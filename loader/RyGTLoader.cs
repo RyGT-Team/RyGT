@@ -3098,8 +3098,15 @@ namespace RyGT
                 // for ~15,000 pipelines (RTX 4070), and with a warm cache races ran no smoother. It replaces
                 // the compile pack option (PERF-GT7-108), which compiled nothing: the pack holds shader
                 // object sets, and GT7 runs without shader objects.
-                AddOption(shaders, "Precompile shaders on the splash screen", "GPU", "precompile_shaders", false);
-                shaders.Controls.Add(Hint("The splash screen waits until every stored shader is built: up to 15 minutes after a driver or ryGT update."));
+                var splash = AddOption(shaders, "Precompile shaders on the splash screen", "GPU", "precompile_shaders", false);
+                var reuse = AddOption(shaders, "Save native pipeline binaries and load them during play", "GPU", "reuse_pipeline_binaries", false);
+                var prepare = new Button { Text = "Prepare recorded pipelines and play", AutoSize = true };
+                prepare.Click += delegate { if (!busy && !IsGameRunning()) PlayFromSwitch(true); };
+                shaders.Controls.Add(prepare);
+                Action update = delegate { splash.Enabled = !reuse.Checked; prepare.Enabled = reuse.Checked; };
+                reuse.CheckedChanged += delegate { update(); };
+                update();
+                shaders.Controls.Add(Hint("With native binaries enabled, Play skips the full pipeline pass. Prepare runs it for this launch only. New effects compile during play. Driver support varies. Native binaries can increase memory use on NVIDIA."));
                 // FEAT-SGT-400: the preparation tour (SHADGT_PREPARE_SHADERS). On, the launcher sets auto and
                 // the renderer runs it with a new shader store only (FEAT-SGT-322); off sets nothing. Off by
                 // default: with its code in the game, the load of a race hangs now and then.
