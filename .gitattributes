@@ -13,3 +13,15 @@
 *.elf binary
 *.dll binary
 *.exe binary
+*.wav binary
+*.ttf binary
+
+# Diagnostic overlay hashes and patches are identical on Windows and Linux.
+ci/diagnostics/*.py text eol=lf
+ci/diagnostics/*.json text eol=lf
+# Unified diff context has a required leading space, including empty lines.
+ci/diagnostics/*.patch text eol=lf whitespace=-blank-at-eol
+ci/diagnostics/*.h text eol=lf
+ci/runtime/*.patch text eol=lf whitespace=-blank-at-eol
+ci/runtime/*.json text eol=lf
+ci/runtime/*.py text eol=lf

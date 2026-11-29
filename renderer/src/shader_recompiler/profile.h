@@ -1,0 +1,102 @@
+// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include "common/diagnostics.h"
+#include "common/types.h"
+
+namespace Shader {
+
+struct Profile {
+    /// D2: guest buffers that are only read are read through the direct-memory page table.
+    bool direct_buffers{};
+    u32 max_viewport_width{};
+    u32 max_viewport_height{};
+    u32 max_shared_memory_size{};
+    u32 supported_spirv{0x00010000};
+    u32 subgroup_size{};
+    u32 sparse_page_shift{};
+    bool support_int8{};
+    bool support_int16{};
+    bool support_int64{};
+    bool support_float16{};
+    bool support_float64{};
+    bool supports_denorm_behavior_independence{};
+    bool supports_rounding_mode_independence{};
+    bool support_fp16_denorm_preserve{};
+    bool support_fp16_denorm_flush{};
+    bool support_fp16_round_to_zero{};
+    bool support_fp32_denorm_preserve{};
+    bool discard_kills{}; ///< FIX-223
+    bool support_fp32_denorm_flush{};
+    bool support_fp32_round_to_zero{};
+    bool support_fp64_denorm_preserve{};
+    bool support_fp64_denorm_flush{};
+    bool support_fp64_round_to_zero{};
+    bool support_fp16_signed_zero_inf_nan_preserve{};
+    bool support_fp32_signed_zero_inf_nan_preserve{};
+    bool support_fp64_signed_zero_inf_nan_preserve{};
+    bool supports_image_load_store_lod{};
+    bool supports_native_cube_calc{};
+    bool native_cube_sampling{};
+    bool supports_trinary_minmax{};
+    bool supports_buffer_fp32_atomic_min_max{};
+    bool supports_image_fp32_atomic_min_max{};
+    bool supports_buffer_int64_atomics{};
+    bool supports_shared_int64_atomics{};
+    bool supports_workgroup_explicit_memory_layout{};
+    bool supports_amd_shader_explicit_vertex_parameter{};
+    bool supports_fragment_shader_barycentric{};
+    bool supports_shader_subgroup_clock{};
+    /// AMD-311: which of the six vertex orders per-vertex reads use with AMD's explicit vertex
+    /// parameter extension (index into AmdVertexOrders in spirv_emit_context.cpp; 0 as before).
+    u32 amd_vertex_order{};
+    /// AMD-313: FIX-215/216's NaN rules for MED3/MIN3/MAX3 on AMD's trinary path (default on).
+    bool amd_nan_rules{true};
+    /// FIX-GT7-138: FIX-215's NaN rule for MED3 on GPUs without the trinary extension too (NVIDIA,
+    /// Intel; default on, SHADGT_MED3_NAN=0 turns it off).
+    bool med3_nan_rule{true};
+    /// AMD-306: pixel shaders keep whole quads and reconverge at the end of branches
+    /// (VK_KHR_shader_quad_control, VK_KHR_shader_maximal_reconvergence), so texture samples in
+    /// branches get their derivatives from all four pixels as on the PS4.
+    bool supports_quad_derivatives{};
+    /// AMD-307: with AMD's explicit vertex parameter extension, per-vertex reads find the vertex
+    /// order matching the barycentrics per triangle. Stages that write the position also write it
+    /// to OrderCheckRefLocation (interpolated) and OrderCheckVertexLocation (per vertex); the
+    /// pixel shader keeps the order whose blend of the per-vertex copy equals the interpolated one.
+    bool vertex_order_check{};
+    bool has_broken_spirv_clamp{};
+    bool lower_left_origin_mode{};
+    bool needs_manual_interpolation{};
+    /// PERF-SGT-151: AMD's older compiler interpolates by hand only the attributes the program
+    /// also reads with V_INTERP_MOV (SHADGT_MANUAL_INTERP_ALL=1: every attribute).
+    bool manual_interp_mov_only{};
+    bool needs_lds_barriers{};
+    /// FIX-188: #65's Intel Arc translation (memory-only compute barriers, 64-bit shared memory
+    /// as two 32-bit halves); other GPUs keep the translation they had before it.
+    bool intel_arc_workarounds{};
+    bool needs_buffer_offsets{};
+    bool needs_unorm_fixup{};
+    bool needs_clip_distance_emulation{};
+    bool supports_shader_stencil_export{};
+    /// DIAG-GTS-459 (SHADGT_DIAG_LDS_READS=1): GPU address of 64 slots of two u32 counters a hull
+    /// shader's emulated LDS reads add to (reads, reads outside the patch); 0: off.
+    u64 lds_read_counters{};
+    /// FIX-SGT-143 (RyGT #86): extra per-vertex attributes hull and domain shaders declare and
+    /// keep in use (Vulkan::TessAttrPad(); AMD 1).
+    u32 tess_attr_pad{};
+    /// DIAG-SGT-144 (RyGT #86, SHADGT_DIAG_TES_DUMP=<hex hash>): GPU address of a host-visible dump
+    /// buffer the domain shader `tes_dump_hash` appends its output vertices and patches to.
+    u64 tes_dump_address{};
+    u64 tes_dump_hash{};
+
+    bool TesDump(u64 pgm_hash) const {
+        // Diagnostics builds only: a constant false in Release drops every dump and trace.
+        return Common::DiagnosticsBuilt && tes_dump_address != 0 && pgm_hash == tes_dump_hash;
+    }
+
+    bool operator==(const Profile&) const = default;
+};
+
+} // namespace Shader

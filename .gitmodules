@@ -28,3 +28,157 @@
 [submodule "3rdparty/stb"]
 	path = 3rdparty/stb
 	url = https://github.com/nothings/stb.git
+
+[submodule "externals/zlib-ng"]
+	path = renderer/externals/zlib-ng
+	url = https://github.com/shadps4-emu/ext-zlib-ng.git
+	shallow = true
+[submodule "externals/fmt"]
+	path = renderer/externals/fmt
+	url = https://github.com/shadps4-emu/ext-fmt.git
+	shallow = true
+[submodule "externals/vulkan-headers"]
+	path = renderer/externals/vulkan-headers
+	url = https://github.com/KhronosGroup/Vulkan-Headers.git
+	shallow = true
+[submodule "externals/vma"]
+	path = renderer/externals/vma
+	url = https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
+	shallow = true
+[submodule "externals/glslang"]
+	path = renderer/externals/glslang
+	url = https://github.com/KhronosGroup/glslang.git
+	shallow = true
+[submodule "externals/robin-map"]
+	path = renderer/externals/robin-map
+	url = https://github.com/Tessil/robin-map.git
+	shallow = true
+[submodule "externals/xbyak"]
+	path = renderer/externals/xbyak
+	url = https://github.com/herumi/xbyak.git
+	shallow = true
+[submodule "externals/magic_enum"]
+	path = renderer/externals/magic_enum
+	url = https://github.com/Neargye/magic_enum.git
+	shallow = true
+[submodule "externals/toml11"]
+	path = renderer/externals/toml11
+	url = https://github.com/ToruNiina/toml11.git
+	shallow = true
+[submodule "externals/zydis"]
+	path = renderer/externals/zydis
+	url = https://github.com/zyantific/zydis.git
+	shallow = true
+[submodule "externals/sirit"]
+	path = renderer/externals/sirit
+	url = https://github.com/shadps4-emu/sirit.git
+	shallow = true
+[submodule "externals/xxhash"]
+	path = renderer/externals/xxhash
+	url = https://github.com/Cyan4973/xxHash.git
+	shallow = true
+[submodule "externals/tracy"]
+	path = renderer/externals/tracy
+	url = https://github.com/shadps4-emu/tracy.git
+	shallow = true
+[submodule "externals/ext-boost"]
+	path = renderer/externals/ext-boost
+	url = https://github.com/shadps4-emu/ext-boost.git
+	shallow = true
+[submodule "externals/ffmpeg-core"]
+	path = renderer/externals/ffmpeg-core
+	url = https://github.com/shadps4-emu/ext-ffmpeg-core.git
+	shallow = true
+[submodule "externals/half"]
+	path = renderer/externals/half
+	url = https://github.com/ROCm/half.git
+	shallow = true
+[submodule "externals/pugixml"]
+	path = renderer/externals/pugixml
+	url = https://github.com/zeux/pugixml.git
+	shallow = true
+[submodule "externals/discord-rpc"]
+	path = renderer/externals/discord-rpc
+	url = https://github.com/shadps4-emu/ext-discord-rpc.git
+	shallow = true
+[submodule "externals/LibAtrac9"]
+	path = renderer/externals/LibAtrac9
+	url = https://github.com/shadps4-emu/ext-LibAtrac9.git
+	shallow = true
+[submodule "externals/libpng"]
+	path = renderer/externals/libpng
+	url = https://github.com/pnggroup/libpng
+	shallow = true
+[submodule "externals/hwinfo"]
+	path = renderer/externals/hwinfo
+	url = https://github.com/shadps4-emu/ext-hwinfo
+	shallow = true
+[submodule "externals/ext-wepoll"]
+	path = renderer/externals/ext-wepoll
+	url = https://github.com/shadps4-emu/ext-wepoll.git
+	shallow = true
+	branch = dist
+[submodule "externals/json"]
+	path = renderer/externals/json
+	url = https://github.com/nlohmann/json.git
+[submodule "externals/miniz"]
+	path = renderer/externals/miniz
+	url = https://github.com/richgel999/miniz
+[submodule "externals/aacdec/fdk-aac"]
+	path = renderer/externals/aacdec/fdk-aac
+	url = https://android.googlesource.com/platform/external/aac
+[submodule "externals/freetype"]
+	path = renderer/externals/freetype
+	url = https://github.com/freetype/freetype.git
+	shallow = true
+[submodule "externals/CLI11"]
+	path = renderer/externals/CLI11
+	url = https://github.com/shadexternals/CLI11.git
+[submodule "externals/sdl3"]
+	path = renderer/externals/sdl3
+	url = https://github.com/shadexternals/sdl3.git
+	branch = main
+[submodule "externals/cpp-httplib"]
+	path = renderer/externals/cpp-httplib
+	url = https://github.com/shadexternals/cpp-httplib.git
+[submodule "externals/openal-soft"]
+	path = renderer/externals/openal-soft
+	url = https://github.com/shadexternals/openal-soft.git
+[submodule "externals/libusb"]
+	path = renderer/externals/libusb
+	url = https://github.com/shadexternals/libusb.git
+	branch = shadps4
+[submodule "externals/minimp3"]
+	path = renderer/externals/minimp3
+	url = https://github.com/lieff/minimp3
+	shallow = true
+[submodule "externals/ImGuiFileDialog"]
+	path = renderer/externals/ImGuiFileDialog
+	url = https://github.com/shadexternals/ImGuiFileDialog.git
+[submodule "externals/spdlog"]
+	path = renderer/externals/spdlog
+	url = https://github.com/gabime/spdlog.git
+	shallow = true
+	branch = v2.x
+[submodule "externals/libressl"]
+	path = renderer/externals/libressl
+	url = https://github.com/shadexternals/libressl
+[submodule "externals/miniupnp"]
+	path = renderer/externals/miniupnp
+	url = https://github.com/miniupnp/miniupnp.git
+[submodule "externals/protobuf"]
+	path = renderer/externals/protobuf
+	url = https://github.com/shadexternals/protobuf.git
+[submodule "externals/zstd"]
+	path = renderer/externals/zstd
+	url = https://github.com/shadexternals/zstd.git
+[submodule "externals/zarchive"]
+	path = renderer/externals/zarchive
+	url = https://github.com/shadexternals/ZArchive.git
+[submodule "externals/abseil-cpp"]
+	path = renderer/externals/abseil-cpp
+	url = https://github.com/abseil/abseil-cpp.git
+[submodule "externals/imgui"]
+	path = renderer/externals/imgui
+	url = https://github.com/shadexternals/imgui.git
+	branch = docking

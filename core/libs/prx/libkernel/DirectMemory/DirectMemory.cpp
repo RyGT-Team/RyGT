@@ -2,15 +2,23 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <thread>
+#include <chrono>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <memory>
 #include <limits>
 #include <stdexcept>
@@ -135,9 +143,43 @@ static int mprotect(void* addr, size_t len, int prot) {
 }
 #endif
 
+#ifdef _WIN32
+extern "C"
+#ifdef _MSC_VER
+__declspec(dllexport)
+#endif
+unsigned RytySerializedMapProtocolVersion_nid_no_patch_cut() { return 1; }
+#endif
+
 namespace {
 
 constexpr int GuestMapFixedFlag = 0x10;
+
+class DependencyScope {
+public:
+    explicit DependencyScope(unsigned zone, std::size_t bytes = 0) : zone(zone), bytes(bytes) {
+        static const bool enabled = [] {
+            const char* value = std::getenv("RYGT_DIAG_DEPENDENCIES");
+            return value && value[0] == '1';
+        }();
+        if (enabled && KernelDiagEnabled()) start = std::chrono::steady_clock::now();
+    }
+    ~DependencyScope() { Finish(); }
+    void Finish() {
+        if (start == std::chrono::steady_clock::time_point{}) return;
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        start = {};
+        KernelDiagRecord(static_cast<KernelDiagZone>(zone),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count(),
+            reinterpret_cast<const void*>(bytes));
+    }
+    DependencyScope(const DependencyScope&) = delete;
+    DependencyScope& operator=(const DependencyScope&) = delete;
+private:
+    unsigned zone;
+    std::size_t bytes;
+    std::chrono::steady_clock::time_point start{};
+};
 
 #if defined(__linux__)
 void* MapAtOrAbove(std::uintptr_t start, size_t len, int prot, size_t alignment) {
@@ -252,6 +294,7 @@ public:
     PhysicalBacking& operator=(const PhysicalBacking&) = delete;
 
     void Map(std::uintptr_t address, std::size_t bytes, std::uint64_t offset, int protection) const {
+        DependencyScope dependency(95, bytes);
 #ifdef _WIN32
         GuestArena::GuestArenaMap_nid_postfix(reinterpret_cast<void*>(address), bytes, section, offset, WinProtFromPosix(protection));
 #else
@@ -356,7 +399,9 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
     const auto nativeProtection = LinuxProtFromSce(prot);
     mutation.Protect(addr, len, (prot & 3) != 0, (prot & 2) != 0, [&] {
         const auto address = reinterpret_cast<std::uintptr_t>(addr);
+        DependencyScope direct_wait(97);
         std::lock_guard lock(g_directLock);
+        direct_wait.Finish();
         if (physStart >= 0) {
             AddMapping(address, len, static_cast<std::uint64_t>(physStart), nativeProtection);
         } else {
@@ -389,11 +434,10 @@ void* MapPlaced(void* addr, size_t len, int prot, int flags, size_t alignment) {
     constexpr int GuestMapFixed = 0x10;
     constexpr int GuestMapNoOverwrite = 0x80;
     constexpr int GuestMapNoCoalesce = 0x400000;
-#if defined(__linux__)
+    // MAP_NO_OVERWRITE (GT7 maps direct memory with MAP_FIXED | MAP_NO_OVERWRITE): DoMapDirect and
+    // DoMapAnon skip ReleaseFixedOverlap for it and call RequireAvailable before placing, so on
+    // Windows the range is known to be free here and a plain fixed placement is right.
     constexpr int SupportedFlags = GuestMapFixed | GuestMapNoOverwrite | GuestMapNoCoalesce;
-#else
-    constexpr int SupportedFlags = GuestMapFixed | GuestMapNoCoalesce;
-#endif
     if ((flags & ~SupportedFlags) != 0) {
         char message[64];
         std::snprintf(message, sizeof(message), "Unsupported memory mapping flags 0x%x", flags);
@@ -485,6 +529,7 @@ bool ProtectionUnchanged(std::uintptr_t start, std::uintptr_t end, int prot) {
 }
 
 void RecordProtection(const void* addr, size_t len, int prot) {
+    DependencyScope dependency(98, len);
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
     std::lock_guard lock(g_protectionLock);
     EraseProtections(start, start + len);
@@ -527,80 +572,336 @@ void NotifyRenderer(const char* name, const void* addr, size_t len) {
 #endif
 }
 
+// Serialize renderer notifications and OS mapping changes as one transition.
+// Guest registry and alias operations must never acquire this mutex.
+std::recursive_mutex g_mappingTransitionMutex;
+
+namespace {
+// PERF-GTS-265: the range a FixedReplacementNotice on this thread already told the renderer about.
+thread_local std::uintptr_t g_noticeStart = 0;
+thread_local std::uintptr_t g_noticeEnd = 0;
+
+bool AlreadyNoticed(const void* addr, size_t len) {
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    return g_noticeStart < g_noticeEnd && start >= g_noticeStart && len <= g_noticeEnd - start;
+}
+
+// PERF-GTS-268: maps made inside noticed runs (fewer than the entries when entries were merged).
+std::atomic<std::uint64_t> g_runMaps{0};
+
+bool BatchMapMerge() {
+    static const bool on = [] {
+        // Off unless set to 1: with it on, an Autopolis race had recorder stalls of 30 to 80 ms
+        // about twice a second (the renderer's work for a whole run at once), and no entries
+        // merged (GT Sport's entries do not follow each other in direct memory).
+        const char* env = std::getenv("RYGT_BATCH_MAP_MERGE");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
+// Every 10 s on stderr: how many fixed batch maps the renderer heard about one by one or as runs.
+void CountBatchNotice(std::size_t entries) {
+    static std::mutex lock;
+    static std::uint64_t windowStart = 0, runs = 0, merged = 0;
+    std::lock_guard guard(lock);
+    ++runs;
+    merged += entries;
+#ifdef _WIN32
+    const std::uint64_t now = GetTickCount64();
+#else
+    const std::uint64_t now = static_cast<std::uint64_t>(std::time(nullptr)) * 1000;
+#endif
+    if (windowStart == 0) windowStart = now;
+    if (now - windowStart >= 10000) {
+        std::fprintf(stderr, "[memory] PERF-GTS-265: fixed batch maps in %.1f s: %llu entries, %llu renderer notices, %llu maps (PERF-GTS-268)\n",
+                     (now - windowStart) / 1000.0, static_cast<unsigned long long>(merged), static_cast<unsigned long long>(runs),
+                     static_cast<unsigned long long>(g_runMaps.exchange(0, std::memory_order_relaxed)));
+        windowStart = now;
+        runs = merged = 0;
+    }
+}
+}
+
+FixedReplacementNotice::FixedReplacementNotice(void* addr, size_t len, std::size_t entries) : transition(g_mappingTransitionMutex), start(nullptr), bytes(0) {
+    CountBatchNotice(entries);
+    if (addr == nullptr || len == 0) return;
+    NotifyRenderer("RytyGpuUnmapMemory", addr, len);
+    g_noticeStart = reinterpret_cast<std::uintptr_t>(addr);
+    g_noticeEnd = g_noticeStart + len;
+    start = addr;
+    bytes = len;
+}
+
+// PERF-GTS-268: the renderer hears once that the run is mapped, as it heard once that it was
+// replaced; DoMapDirect told it for each entry (a third of a streaming batch's time went to the
+// renderer's two notices, Autopolis race start). The transition is held for the whole run, so
+// nothing reads the range in between. Also sent when an entry failed: it only drops what the
+// renderer cached there.
+FixedReplacementNotice::~FixedReplacementNotice() {
+    g_noticeStart = g_noticeEnd = 0;
+    if (bytes != 0 && BatchMapMerge()) NotifyRenderer("RytyGpuMapMemory", start, bytes);
+}
+
+bool FixedRangeInOneAllocation(const void* addr, size_t len) {
+    if (!BatchMapMerge()) return false;
+    GuestAllocations::Mutation mutation;
+    return mutation.Covers(addr, len);
+}
+
 // MAP_FIXED without MAP_NO_OVERWRITE replaces whatever is mapped there (PS4 titles rely on it,
 // e.g. GT Sport remaps a larger block over an existing one). A range wholly inside one registered
 // allocation is remapped in place by RemapFixedIntoRegistered; any other overlap is unmapped first.
+// The renderer is told first, so it drops its copies of the replaced memory. Free address space
+// has none to drop: what was mapped there went through DoMunmap, which told the renderer. Each of
+// these reports waits for the renderer's GPU thread, behind the work it already recorded, and GT7
+// maps thousands of 64 KB pages of direct memory into free space when a race starts.
 void ReleaseFixedOverlap(void* addr, size_t len, int flags) {
+    DependencyScope dependency(99, len);
+    std::lock_guard transition(g_mappingTransitionMutex); // FIX-328
     constexpr int GuestMapNoOverwrite = 0x80;
-    if (addr == nullptr || (flags & GuestMapFixedFlag) == 0 || (flags & GuestMapNoOverwrite) != 0) return;
+    if (addr == nullptr || (flags & GuestMapFixedFlag) == 0) return;
+    bool registered = false;
     bool overlaps = false;
     {
+        DependencyScope allocation_wait(96);
         GuestAllocations::Mutation mutation;
-        overlaps = !mutation.Covers(addr, len) && mutation.Overlaps(addr, len);
+        allocation_wait.Finish();
+        registered = mutation.Overlaps(addr, len);
+        overlaps = registered && !mutation.Covers(addr, len);
     }
-    if (overlaps) {
+    if (!registered) return;
+    if (!AlreadyNoticed(addr, len)) NotifyRenderer("RytyGpuUnmapMemory", addr, len); // PERF-GTS-265
+    if (overlaps && (flags & GuestMapNoOverwrite) == 0) {
         Trace("fixed mapping %p+0x%zx replaces existing mappings", addr, len);
         DoMunmap(addr, len);
     }
 }
 
 int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment) {
+    DependencyScope dependency(92, len);
     ValidateOutput(addr);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
     if (physStart < 0 || (static_cast<std::uint64_t>(physStart) & (PS5_PAGE_SIZE - 1)) != 0 || static_cast<std::uint64_t>(physStart) >= DIRECT_MEMORY_SIZE || len > DIRECT_MEMORY_SIZE - static_cast<std::uint64_t>(physStart)) {
         return SCE_KERNEL_ERROR_EINVAL;
     }
-    if (*addr != nullptr && (flags & GuestMapFixedFlag) != 0) NotifyRenderer("RytyGpuUnmapMemory", *addr, len);
+    std::lock_guard transition(g_mappingTransitionMutex); // FIX-328
     ReleaseFixedOverlap(*addr, len, flags);
-    GuestAllocations::Mutation mutation;
-    if (RemapFixedIntoRegistered(mutation, *addr, len, prot, flags, physStart)) {
-        RecordProtection(*addr, len, prot);
-        NotifyRenderer("RytyGpuMapMemory", *addr, len);
+    const int result = [&]() {
+        DependencyScope allocation_wait(96);
+        GuestAllocations::Mutation mutation;
+        allocation_wait.Finish();
+        if (*addr != nullptr && (flags & GuestMapFixedFlag) != 0) FlushPendingUnmaps(*addr, len); // PERF-GT7-092
+        if (RemapFixedIntoRegistered(mutation, *addr, len, prot, flags, physStart)) {
+            RecordProtection(*addr, len, prot);
+            return 0;
+        }
+        if (*addr != nullptr && (flags & GuestMapFixedFlag) != 0) mutation.RequireAvailable(*addr, len);
+        DependencyScope direct_wait(97);
+        std::lock_guard lock(g_directLock);
+        direct_wait.Finish();
+        ValidatePhysicalRange(static_cast<std::uint64_t>(physStart), len);
+        void* mapped = MapAligned(*addr, len, PROT_NONE, flags, alignment);
+        try {
+            AddMapping(reinterpret_cast<std::uintptr_t>(mapped), len, static_cast<std::uint64_t>(physStart), LinuxProtFromSce(prot));
+            mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0);
+        } catch (...) {
+            EraseMappings(reinterpret_cast<std::uintptr_t>(mapped), reinterpret_cast<std::uintptr_t>(mapped) + len);
+            Unmap(mapped, len);
+            throw;
+        }
+        *addr = mapped;
+        RecordProtection(mapped, len, prot);
+        Trace("map direct %p+0x%zx phys=0x%llx prot=0x%x flags=0x%x align=0x%zx", mapped, len, static_cast<unsigned long long>(physStart), prot, flags, alignment);
+        return 0;
+    }();
+    // PERF-GTS-268: inside a noticed run the renderer is told once, when the run is mapped.
+    const bool inRun = BatchMapMerge() && (flags & GuestMapFixedFlag) != 0 && AlreadyNoticed(*addr, len);
+    if (inRun) g_runMaps.fetch_add(1, std::memory_order_relaxed);
+    if (result == 0 && !inRun) NotifyRenderer("RytyGpuMapMemory", *addr, len);
+    return result;
+}
+
+namespace {
+
+// With g_directLock held.
+bool PhysicalRangeAllocated(std::uint64_t phys, std::size_t len) {
+    for (std::size_t offset = 0; offset < len; offset += PS5_PAGE_SIZE) {
+        if (!g_physPages.contains(phys + offset)) return false;
+    }
+    return true;
+}
+
+// With g_directLock held. Without coalesce each part goes through AddMapping, as in DoMapDirect.
+// With coalesce a physically contiguous group of parts is one native view, but the direct mapping
+// records stay one per part, as DoMapDirect leaves them (sceKernelVirtualQuery reports each part).
+void AddRunMappings(std::uintptr_t address, const DirectMapPart* parts, std::size_t count, int nativeProt, bool coalesce) {
+    std::uintptr_t cursor = address;
+    for (std::size_t i = 0; i < count;) {
+        const auto phys = static_cast<std::uint64_t>(parts[i].phys);
+        std::size_t bytes = parts[i].length;
+        std::size_t next = i + 1;
+        while (coalesce && next < count && static_cast<std::uint64_t>(parts[next].phys) == phys + bytes) {
+            bytes += parts[next].length;
+            ++next;
+        }
+        if (next == i + 1) {
+            AddMapping(cursor, bytes, phys, nativeProt);
+        } else {
+            // AddMapping's native views for the group, then its records split at the parts.
+            AddMapping(cursor, bytes, phys, nativeProt);
+            EraseMappings(cursor, cursor + bytes);
+            std::uintptr_t partAddress = cursor;
+            for (std::size_t k = i; k < next; ++k) {
+                const auto partPhys = static_cast<std::uint64_t>(parts[k].phys);
+                const auto& page = g_physPages.at(partPhys);
+                g_directMappings.emplace(partAddress, DirectMapping{partAddress + parts[k].length, partPhys, page.backing->MemoryType(), page.backing});
+                partAddress += parts[k].length;
+            }
+        }
+        cursor += bytes;
+        i = next;
+    }
+}
+
+// The allocation registry gets one range per part, as DoMapDirect leaves it (a later partial unmap
+// and sceKernelVirtualQuery then see what they saw before the runs).
+void AddRunAllocations(GuestAllocations::Mutation& mutation, std::uintptr_t address, const DirectMapPart* parts, std::size_t count, int prot) {
+    std::uintptr_t cursor = address;
+    for (std::size_t i = 0; i < count; ++i) {
+        mutation.Add(reinterpret_cast<void*>(cursor), parts[i].length, (prot & 3) != 0, (prot & 2) != 0);
+        cursor += parts[i].length;
+    }
+}
+
+}
+
+// PERF-GT7-090: GT7 streams textures with sceKernelBatchMap2 batches of about 1,000 fixed 64 KB
+// direct mappings and 100 unmaps (Trial Mountain's landmark: 43-48 ms on the game's job thread,
+// which its render thread waits for). Taken one by one, each part paid the allocation lock, the
+// overlap checks, the protection record and the renderer's report (its locks, its region lookups,
+// the page warmer's wake-up) on top of the native mapping itself: about half of the batch. A run
+// of consecutive parts takes the path DoMapDirect takes for each of them: all over registered
+// memory (remapped in place) or all over free space. Covers() holds for the run exactly when it
+// holds for every part, the parts being contiguous; a run over both kinds, or with a part
+// DoMapDirect would refuse, goes back part by part.
+int DoMapDirectRun(void* addr, size_t len, int prot, int flags, const DirectMapPart* parts, size_t count, bool coalesce) {
+    DependencyScope dependency(92, len);
+    std::lock_guard transition(g_mappingTransitionMutex); // FIX-328
+    constexpr int GuestMapNoOverwrite = 0x80;
+    if (addr == nullptr || parts == nullptr || count < 2 || (flags & GuestMapFixedFlag) == 0) return 1;
+    const auto address = reinterpret_cast<std::uintptr_t>(addr);
+    if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 || (address & (PS5_PAGE_SIZE - 1)) != 0) return 1;
+    if (len > std::numeric_limits<std::uintptr_t>::max() - address) return 1;
+    if ((prot & ~0xF7) != 0) return 1; // LinuxProtFromSce throws: the first part reports it
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& part = parts[i];
+        if (part.length == 0 || (part.length & (PS5_PAGE_SIZE - 1)) != 0) return 1;
+        if (part.phys < 0 || (static_cast<std::uint64_t>(part.phys) & (PS5_PAGE_SIZE - 1)) != 0 || static_cast<std::uint64_t>(part.phys) >= DIRECT_MEMORY_SIZE || part.length > DIRECT_MEMORY_SIZE - static_cast<std::uint64_t>(part.phys)) return 1;
+        total += part.length;
+    }
+    if (total != len) return 1;
+    const auto nativeProtection = LinuxProtFromSce(prot);
+    bool registered = false;
+    {
+        DependencyScope allocation_wait(96);
+        GuestAllocations::Mutation mutation;
+        allocation_wait.Finish();
+        registered = mutation.Overlaps(addr, len);
+        if (registered && (!mutation.Covers(addr, len) || (flags & GuestMapNoOverwrite) != 0)) return 1;
+    }
+    {
+        DependencyScope direct_wait(97);
+        std::lock_guard lock(g_directLock);
+        direct_wait.Finish();
+        for (std::size_t i = 0; i < count; ++i) {
+            if (!PhysicalRangeAllocated(static_cast<std::uint64_t>(parts[i].phys), parts[i].length)) return 1;
+        }
+    }
+    if (registered) {
+        // ReleaseFixedOverlap for a covered range: the renderer drops its copies, nothing is unmapped.
+        NotifyRenderer("RytyGpuUnmapMemory", addr, len);
+        DependencyScope allocation_wait(96);
+        GuestAllocations::Mutation mutation;
+        allocation_wait.Finish();
+        FlushPendingUnmaps(addr, len); // PERF-GT7-092 (not expected over registered memory)
+        // Changed by another thread since: the parts go one by one (the report above only made
+        // the renderer drop copies their own reports drop again).
+        if (!mutation.Covers(addr, len)) return 1;
+        Trace("remap fixed run %p+0x%zx prot=0x%x parts=%zu", addr, len, prot, count);
+        mutation.Protect(addr, len, (prot & 3) != 0, (prot & 2) != 0, [&] {
+            DependencyScope direct_wait(97);
+            std::lock_guard lock(g_directLock);
+            direct_wait.Finish();
+            AddRunMappings(address, parts, count, nativeProtection, coalesce);
+        });
+        RecordProtection(addr, len, prot);
+        NotifyRenderer("RytyGpuMapMemory", addr, len);
         return 0;
     }
-    if (*addr != nullptr && (flags & GuestMapFixedFlag) != 0) mutation.RequireAvailable(*addr, len);
+    DependencyScope allocation_wait(96);
+    GuestAllocations::Mutation mutation;
+    allocation_wait.Finish();
+    FlushPendingUnmaps(addr, len); // PERF-GT7-092
+    if (mutation.Overlaps(addr, len)) return 1; // registered by another thread since
+    DependencyScope direct_wait(97);
     std::lock_guard lock(g_directLock);
-    ValidatePhysicalRange(static_cast<std::uint64_t>(physStart), len);
-    void* mapped = MapAligned(*addr, len, PROT_NONE, flags, alignment);
+    direct_wait.Finish();
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!PhysicalRangeAllocated(static_cast<std::uint64_t>(parts[i].phys), parts[i].length)) return 1;
+    }
+    void* mapped = MapAligned(addr, len, PROT_NONE, flags, 0);
+    bool registeredParts = false;
     try {
-        AddMapping(reinterpret_cast<std::uintptr_t>(mapped), len, static_cast<std::uint64_t>(physStart), LinuxProtFromSce(prot));
-        mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0);
+        AddRunMappings(reinterpret_cast<std::uintptr_t>(mapped), parts, count, nativeProtection, coalesce);
+        registeredParts = true;
+        AddRunAllocations(mutation, reinterpret_cast<std::uintptr_t>(mapped), parts, count, prot);
     } catch (...) {
+        if (registeredParts) {
+            // The parts registered before the failure go again (nothing native is unmapped twice).
+            try { mutation.Unmap(mapped, len, [](const void*, std::size_t, const void*, bool) {}); } catch (...) {}
+        }
         EraseMappings(reinterpret_cast<std::uintptr_t>(mapped), reinterpret_cast<std::uintptr_t>(mapped) + len);
         Unmap(mapped, len);
         throw;
     }
-    *addr = mapped;
     RecordProtection(mapped, len, prot);
-    Trace("map direct %p+0x%zx phys=0x%llx prot=0x%x flags=0x%x align=0x%zx", mapped, len, static_cast<unsigned long long>(physStart), prot, flags, alignment);
+    Trace("map direct run %p+0x%zx prot=0x%x flags=0x%x parts=%zu", mapped, len, prot, flags, count);
     NotifyRenderer("RytyGpuMapMemory", mapped, len);
     return 0;
 }
 
 int DoMapAnon(void** addr, size_t len, int prot, int flags) {
+    DependencyScope dependency(93, len);
     ValidateOutput(addr);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
-    if (*addr != nullptr && (flags & GuestMapFixedFlag) != 0) NotifyRenderer("RytyGpuUnmapMemory", *addr, len);
+    std::lock_guard transition(g_mappingTransitionMutex); // FIX-328
     ReleaseFixedOverlap(*addr, len, flags);
-    GuestAllocations::Mutation mutation;
-    if (RemapFixedIntoRegistered(mutation, *addr, len, prot, flags)) {
-        RecordProtection(*addr, len, prot);
-        NotifyRenderer("RytyGpuMapMemory", *addr, len);
+    const int result = [&]() {
+        DependencyScope allocation_wait(96);
+        GuestAllocations::Mutation mutation;
+        allocation_wait.Finish();
+        if (*addr != nullptr && (flags & GuestMapFixedFlag) != 0) FlushPendingUnmaps(*addr, len); // PERF-GT7-092
+        if (RemapFixedIntoRegistered(mutation, *addr, len, prot, flags)) {
+            RecordProtection(*addr, len, prot);
+            return 0;
+        }
+        if (*addr != nullptr && (flags & GuestMapFixedFlag) != 0) mutation.RequireAvailable(*addr, len);
+        void* mapped = MapAligned(*addr, len, LinuxProtFromSce(prot), flags, PS5_PAGE_SIZE);
+        try {
+            mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0);
+        } catch (...) {
+            Unmap(mapped, len);
+            throw;
+        }
+        *addr = mapped;
+        RecordProtection(mapped, len, prot);
+        Trace("map anon %p+0x%zx prot=0x%x flags=0x%x", mapped, len, prot, flags);
         return 0;
-    }
-    if (*addr != nullptr && (flags & GuestMapFixedFlag) != 0) mutation.RequireAvailable(*addr, len);
-    void* mapped = MapAligned(*addr, len, LinuxProtFromSce(prot), flags, PS5_PAGE_SIZE);
-    try {
-        mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0);
-    } catch (...) {
-        Unmap(mapped, len);
-        throw;
-    }
-    *addr = mapped;
-    RecordProtection(mapped, len, prot);
-    Trace("map anon %p+0x%zx prot=0x%x flags=0x%x", mapped, len, prot, flags);
-    NotifyRenderer("RytyGpuMapMemory", mapped, len);
-    return 0;
+    }();
+    if (result == 0) NotifyRenderer("RytyGpuMapMemory", *addr, len);
+    return result;
 }
 
 int DoMprotect(const void* addr, size_t len, int prot) {
@@ -622,7 +923,10 @@ int DoMprotect(const void* addr, size_t len, int prot) {
     if (first >= GuestArenaBase && end <= GuestArenaEnd && ProtectionUnchanged(first, end, prot)) return 0;
     const auto* pointer = reinterpret_cast<const void*>(first);
     const auto nativeProtection = LinuxProtFromSce(prot);
+    DependencyScope allocation_wait(96);
     GuestAllocations::Mutation mutation;
+    allocation_wait.Finish();
+    FlushPendingUnmaps(pointer, bytes); // PERF-GT7-092
 #ifdef _WIN32
     MEMORY_BASIC_INFORMATION memory{};
     if (VirtualQuery(pointer, &memory, sizeof(memory)) != sizeof(memory)) throw std::runtime_error("Cannot query guest memory protection range");
@@ -642,22 +946,59 @@ int DoMprotect(const void* addr, size_t len, int prot) {
 }
 
 int DoMunmap(void* addr, size_t len) {
+    DependencyScope dependency(94, len);
     Trace("unmap %p+0x%zx", addr, len);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 || !addr) return SCE_KERNEL_ERROR_EINVAL;
+    std::lock_guard transition(g_mappingTransitionMutex);
     NotifyRenderer("RytyGpuUnmapMemory", addr, len);
+    DependencyScope allocation_wait(96);
     GuestAllocations::Mutation mutation;
+    allocation_wait.Finish();
+    FlushPendingUnmaps(addr, len); // PERF-GT7-092
+    // PERF-GT7-090 (RYGT_BATCHMAP_MERGE=2, the default since PERF-GT7-095): adjacent guest arena
+    // pieces go to libc as one range
+    // once the registry is done (the same unmap: a run mapped as one native view and released part
+    // by part was split again for every part, quadratic in its length).
+    [[maybe_unused]] static const bool mergePieces = [] {
+        const char* value = std::getenv("RYGT_BATCHMAP_MERGE");
+        return !value || std::atoi(value) >= 2;
+    }();
+    std::uintptr_t arenaBegin = 0;
+    std::uintptr_t arenaEnd = 0;
+    const auto flushArena = [&] {
+        if (arenaEnd == arenaBegin) return;
+        munmap(reinterpret_cast<void*>(arenaBegin), arenaEnd - arenaBegin);
+        arenaBegin = arenaEnd = 0;
+    };
     mutation.Unmap(addr, len, [&](const void* piece, std::size_t pieceBytes, const void* allocation, bool last) {
         auto* pieceAddress = const_cast<void*>(piece);
+        DependencyScope direct_wait(97);
         std::lock_guard lock(g_directLock);
+        direct_wait.Finish();
         EraseMappings(reinterpret_cast<std::uintptr_t>(piece), reinterpret_cast<std::uintptr_t>(piece) + pieceBytes);
 #if defined(__linux__)
         Unmap(pieceAddress, pieceBytes);
 #else
-        if (KernelArena::Get().Contains(pieceAddress, pieceBytes)) munmap(pieceAddress, pieceBytes);
-        else if (last) munmap_release(const_cast<void*>(allocation));
+        if (KernelArena::Get().Contains(pieceAddress, pieceBytes) && !mergePieces) {
+            munmap(pieceAddress, pieceBytes);
+            return;
+        }
+        if (KernelArena::Get().Contains(pieceAddress, pieceBytes)) {
+            const auto begin = reinterpret_cast<std::uintptr_t>(piece);
+            if (arenaEnd != begin) flushArena();
+            if (arenaEnd == arenaBegin) arenaBegin = begin;
+            arenaEnd = begin + pieceBytes;
+            return;
+        }
+        flushArena();
+        if (last) munmap_release(const_cast<void*>(allocation));
         else munmap(pieceAddress, pieceBytes);
 #endif
     });
+    if (arenaEnd != arenaBegin) {
+        std::lock_guard lock(g_directLock);
+        flushArena();
+    }
     RecordProtection(addr, len, -1);
     // The renderer was told before the unmap so it stops using the memory; this tells it the
     // pages are gone, so answers it cached in between are dropped.
@@ -665,11 +1006,232 @@ int DoMunmap(void* addr, size_t len) {
     return 0;
 }
 
+// PERF-GT7-092 (on by default since PERF-GT7-095; RYGT_DEFER_UNMAP=0 off): GT7's streaming batches
+// unmap about 1,000 64 KB views on the
+// job thread its render thread waits for (Trial Mountain's landmark: ~8 ms of UnmapViewOfFile2
+// and placeholder coalescing, each view a TLB flush on every core). The guest-visible unmap stays
+// immediate (allocation registry, direct mappings, protection records, and the renderer's report,
+// which may still use the memory); only the native views are removed later, on a worker thread,
+// once the batches have paused. Until then the old views keep the physical pages mapped where the
+// game no longer looks. Anything placing or protecting memory over a pending range finishes its
+// removal first (FlushPendingUnmaps), and the arena does not hand the range out meanwhile (it is
+// released with the views).
+namespace {
+
+struct PendingUnmap {
+    std::uintptr_t begin = 0;
+    std::uintptr_t end = 0;
+    std::vector<std::pair<void*, std::size_t>> pieces;
+    std::chrono::steady_clock::time_point queued{};
+};
+
+std::mutex g_pendingLock;
+std::condition_variable g_pendingWake;
+std::deque<PendingUnmap> g_pendingUnmaps;
+std::uintptr_t g_inflightBegin = 0;
+std::uintptr_t g_inflightEnd = 0;
+std::mutex g_unmapWork; // held while a pending unmap is carried out
+std::atomic<long long> g_lastBatchNs{0};
+std::atomic<unsigned long long> g_deferredCount{0};
+std::atomic<unsigned long long> g_flushedEarly{0};
+
+long long SteadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void CarryOutPending(PendingUnmap& entry) {
+    {
+        // Adjacent pieces as one range (see DoMunmap).
+        std::lock_guard lock(g_directLock);
+        std::uintptr_t begin = 0;
+        std::uintptr_t end = 0;
+        for (const auto& [piece, bytes] : entry.pieces) {
+            const auto start = reinterpret_cast<std::uintptr_t>(piece);
+            if (start != end && end != begin) {
+                munmap(reinterpret_cast<void*>(begin), end - begin);
+                begin = end = 0;
+            }
+            if (end == begin) begin = start;
+            end = start + bytes;
+        }
+        if (end != begin) munmap(reinterpret_cast<void*>(begin), end - begin);
+    }
+    NotifyRenderer("RytyGpuMappingChanged", reinterpret_cast<void*>(entry.begin), entry.end - entry.begin);
+}
+
+void UnmapWorker() {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    using SetDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+    if (const auto set = reinterpret_cast<SetDescription>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription")))) set(GetCurrentThread(), L"Ryty:UnmapLater");
+#endif
+    for (;;) {
+        {
+            std::unique_lock lock(g_pendingLock);
+            g_pendingWake.wait(lock, [] { return !g_pendingUnmaps.empty(); });
+        }
+        // The game's batches first: 1 ms without one, or 30 ms after the oldest pending unmap.
+        for (;;) {
+            long long oldest = 0;
+            {
+                std::lock_guard lock(g_pendingLock);
+                if (g_pendingUnmaps.empty()) break;
+                oldest = std::chrono::duration_cast<std::chrono::nanoseconds>(g_pendingUnmaps.front().queued.time_since_epoch()).count();
+            }
+            const long long now = SteadyNs();
+            if (now - g_lastBatchNs.load(std::memory_order_relaxed) > 1'000'000 || now - oldest > 30'000'000) break;
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
+        }
+        std::lock_guard work(g_unmapWork);
+        PendingUnmap entry;
+        {
+            std::lock_guard lock(g_pendingLock);
+            if (g_pendingUnmaps.empty()) continue;
+            entry = std::move(g_pendingUnmaps.front());
+            g_pendingUnmaps.pop_front();
+            g_inflightBegin = entry.begin;
+            g_inflightEnd = entry.end;
+        }
+        try {
+            CarryOutPending(entry);
+        } catch (const std::exception& error) {
+            // The game's unmap returned long ago: no GuardMemoryCall turns this into an error it
+            // can handle, so the reason is logged as one would be, and the range is left as it is
+            // (the views not yet released stay mapped, the arena keeps the range, the registry no
+            // longer has it). Without this the exception ended the process, unreported.
+            static std::atomic<unsigned> logged{0};
+            if (logged.fetch_add(1) < 50) {
+                std::fprintf(stderr, "[memory] PERF-GT7-092: deferred unmap of %p+0x%llx failed: %s\n",
+                    reinterpret_cast<void*>(entry.begin), static_cast<unsigned long long>(entry.end - entry.begin), error.what());
+            }
+            // The pieces released before the failure are gone for the renderer's cached answers too.
+            NotifyRenderer("RytyGpuMappingChanged", reinterpret_cast<void*>(entry.begin), entry.end - entry.begin);
+        }
+        std::lock_guard lock(g_pendingLock);
+        g_inflightBegin = 0;
+        g_inflightEnd = 0;
+    }
+}
+
+}
+
+bool DeferUnmapEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("RYGT_DEFER_UNMAP");
+        const bool on = !(value && value[0] == '0'); // PERF-GT7-095: on unless set to 0
+        if (on) std::fprintf(stderr, "[memory] PERF-GT7-092: native views of batch unmaps are removed later (RYGT_DEFER_UNMAP=0 turns it off)\n");
+        return on;
+    }();
+    return enabled;
+}
+
+void NoteBatchMapActivity() {
+    if (DeferUnmapEnabled()) g_lastBatchNs.store(SteadyNs(), std::memory_order_relaxed);
+}
+
+bool PendingUnmapContains(std::uintptr_t address) {
+    if (!DeferUnmapEnabled()) return false;
+    std::lock_guard lock(g_pendingLock);
+    if (address >= g_inflightBegin && address < g_inflightEnd) return true;
+    for (const auto& entry : g_pendingUnmaps) {
+        if (address >= entry.begin && address < entry.end) return true;
+    }
+    return false;
+}
+
+void FlushPendingUnmaps(const void* addr, size_t len) {
+    if (!DeferUnmapEnabled() || len == 0) return;
+    const auto begin = reinterpret_cast<std::uintptr_t>(addr);
+    const auto end = begin + len;
+    {
+        std::lock_guard lock(g_pendingLock);
+        bool any = g_inflightEnd > begin && g_inflightBegin < end;
+        for (const auto& entry : g_pendingUnmaps) {
+            if (any) break;
+            any = entry.end > begin && entry.begin < end;
+        }
+        if (!any) return;
+    }
+    std::lock_guard work(g_unmapWork); // the worker's unmap in flight finishes first
+    std::vector<PendingUnmap> mine;
+    {
+        std::lock_guard lock(g_pendingLock);
+        for (auto it = g_pendingUnmaps.begin(); it != g_pendingUnmaps.end();) {
+            if (it->end > begin && it->begin < end) {
+                mine.push_back(std::move(*it));
+                it = g_pendingUnmaps.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& entry : mine) CarryOutPending(entry);
+    g_flushedEarly.fetch_add(mine.size(), std::memory_order_relaxed);
+}
+
+int DoMunmapDeferred(void* addr, size_t len) {
+    if (!DeferUnmapEnabled()) return DoMunmap(addr, len);
+    if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 || !addr) return SCE_KERNEL_ERROR_EINVAL;
+#ifdef _WIN32
+    // Only guest arena memory (all of GT7's streaming pools); anything else as before.
+    if (!KernelArena::Get().Contains(addr, len)) return DoMunmap(addr, len);
+#else
+    return DoMunmap(addr, len);
+#endif
+    DependencyScope dependency(94, len);
+    Trace("unmap (native views later) %p+0x%zx", addr, len);
+    std::lock_guard transition(g_mappingTransitionMutex); // FIX-328
+    NotifyRenderer("RytyGpuUnmapMemory", addr, len);
+    static std::once_flag started;
+    std::call_once(started, [] { std::thread(UnmapWorker).detach(); });
+    PendingUnmap entry;
+    entry.begin = reinterpret_cast<std::uintptr_t>(addr);
+    entry.end = entry.begin + len;
+    bool queued = false;
+    {
+        DependencyScope allocation_wait(96);
+        GuestAllocations::Mutation mutation;
+        allocation_wait.Finish();
+        FlushPendingUnmaps(addr, len); // an older pending unmap over the range (not expected)
+        try {
+            mutation.Unmap(addr, len, [&](const void* piece, std::size_t pieceBytes, const void*, bool) {
+                DependencyScope direct_wait(97);
+                std::lock_guard lock(g_directLock);
+                direct_wait.Finish();
+                EraseMappings(reinterpret_cast<std::uintptr_t>(piece), reinterpret_cast<std::uintptr_t>(piece) + pieceBytes);
+                entry.pieces.emplace_back(const_cast<void*>(piece), pieceBytes);
+            });
+        } catch (...) {
+            CarryOutPending(entry); // the pieces already taken off the registry go now
+            throw;
+        }
+        // Queued before the registry is released: a map over the range by another thread takes the
+        // registry after this and finds the entry (FlushPendingUnmaps inside its Mutation).
+        if (!entry.pieces.empty()) {
+            entry.queued = std::chrono::steady_clock::now();
+            std::lock_guard lock(g_pendingLock);
+            g_pendingUnmaps.push_back(std::move(entry));
+            queued = true;
+        }
+    }
+    RecordProtection(addr, len, -1);
+    if (!queued) return 0;
+    g_pendingWake.notify_one();
+    const auto n = g_deferredCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 3 || n % 2000 == 0) {
+        std::fprintf(stderr, "[memory] PERF-GT7-092: %llu unmaps deferred, %llu finished early by a map over them\n", n, g_flushedEarly.load());
+    }
+    return 0;
+}
+
 int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
     ValidateOutput(addr);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    DependencyScope allocation_wait(96);
     GuestAllocations::Mutation mutation;
+    allocation_wait.Finish();
     const bool fixed = *addr != nullptr && (flags & GuestMapFixedFlag) != 0;
+    if (fixed) FlushPendingUnmaps(*addr, len); // PERF-GT7-092
     if (fixed) mutation.RequireAvailable(*addr, len);
     constexpr int GuestMapNoCoalesce = 0x400000;
     void* mapped = MapAligned(fixed ? *addr : nullptr, len, PROT_NONE, fixed ? GuestMapFixedFlag | (flags & GuestMapNoCoalesce) : 0, alignment);
@@ -685,7 +1247,9 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
 }
 
 void CreateDirectMemoryBacking(int64_t start, size_t len, int memoryType) {
+    DependencyScope direct_wait(97);
     std::lock_guard lock(g_directLock);
+    direct_wait.Finish();
     const auto first = static_cast<std::uint64_t>(start);
     for (std::size_t offset = 0; offset < len; offset += PS5_PAGE_SIZE) {
         if (g_physPages.contains(first + offset)) throw std::runtime_error("physical allocation overlaps live direct memory");
@@ -700,11 +1264,14 @@ void CreateDirectMemoryBacking(int64_t start, size_t len, int memoryType) {
 // Releasing direct memory on a PS4 also unmaps every virtual mapping of it; titles release
 // without unmapping first (GT Sport maps, queries and releases scratch blocks this way).
 void UnmapDirectMemory(int64_t start, size_t len) {
+    std::lock_guard transition(g_mappingTransitionMutex);
     const auto first = static_cast<std::uint64_t>(start);
     const auto last = first + len;
     std::vector<std::pair<std::uintptr_t, std::size_t>> ranges;
     {
+        DependencyScope direct_wait(97);
         std::lock_guard lock(g_directLock);
+        direct_wait.Finish();
         for (const auto& [base, mapping] : g_directMappings) {
             const auto mappingEnd = mapping.phys + (mapping.end - base);
             const auto overlapFirst = std::max(first, mapping.phys);
@@ -721,7 +1288,9 @@ void UnmapDirectMemory(int64_t start, size_t len) {
 
 void ForgetDirectMemory(int64_t start, size_t len) {
     const auto first = static_cast<std::uint64_t>(start);
+    DependencyScope direct_wait(97);
     std::lock_guard lock(g_directLock);
+    direct_wait.Finish();
     ValidatePhysicalRange(first, len);
     g_physPages.erase(g_physPages.lower_bound(first), g_physPages.lower_bound(first + len));
     Trace("release physical 0x%llx+0x%zx", static_cast<unsigned long long>(first), len);
@@ -738,7 +1307,9 @@ bool GuestProtection(uintptr_t addr, int* prot) {
 }
 
 bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset, int* memoryType) {
+    DependencyScope direct_wait(97);
     std::lock_guard lock(g_directLock);
+    direct_wait.Finish();
     const auto next = g_directMappings.upper_bound(address);
     if (next == g_directMappings.begin()) return false;
     const auto it = std::prev(next);

@@ -57,6 +57,10 @@ constexpr int PAD_ACTIVE_PLAYERS = 2;
 // Per player: slot 0 is player 1 (the initial user), slots 1-3 players 2-4.
 namespace Pad {
 void Initialize();
+// GT7 ultrawide: widens the race camera to GPU.aspect_ratio (WideCamera.cpp).
+void InstallWideCamera();
+// Hybrid CPUs: pins the busy threads to the P-cores, without power throttling (CoreBoost.cpp).
+void InstallCoreBoost();
 PadData ReadState(int slot);
 bool Connected(int slot);
 void SetVibration(int slot, std::uint8_t large, std::uint8_t small);
@@ -74,9 +78,19 @@ namespace Pad {
 void StartWheel();
 void ApplyWheel(PadInputState& state);
 WheelState ReadWheel();
+// The wheel position (-32768..32767) as the game expects it: scaled from the configured rotation
+// to the lock the game set for the current car (if any), and clamped at that lock.
+int SteeringForGame(int steering);
+// The lock to lock in degrees the game last asked for (f8 81), 0 until it does.
+int GameRange();
+// DIAG-RT-039: RYGT_WHEEL_LOG=1 writes the wheel's log lines (settings, bindings, the title's
+// commands, reports and what it reads) to stderr.log at any log level, without the usual caps.
+// Off, they stay on stdout, which the default log level (Warning) does not write.
+bool WheelLog();
 // While the title has the wheel open as a steering wheel, its L1/R1 (the G29's shift paddles)
 // belong to the wheel alone; on the ordinary pad they would also move the camera.
 void SetWheelOpened(bool opened);
+void KeepT300ForceFeedbackAlive();
 // A force-feedback output report the title sent to the wheel (Logitech classic commands).
 void WheelReport(const std::uint8_t* report, std::size_t length);
 // A Fanatec wheel's configuration (feature report 0x31), as the title's Fanatec SDK reads it.
@@ -94,6 +108,8 @@ struct WheelSettings {
     // forces), or a Logitech G29 (046d:c24f).
     unsigned vendor = 0x0eb7;
     unsigned product = 0x0e05;
+    // FEAT-RT-031: native T300RS identity presented to the guest's Thrustmaster SDK.
+    bool IsT300() const { return vendor == 0x044f && product == 0xb66d; }
     bool IsFanatec() const { return vendor == 0x0eb7; }
     int capability = 0;          // steering-wheel capability bits reported to the game
     int ffbGain = 100;           // force feedback strength in percent
@@ -106,6 +122,11 @@ struct WheelSettings {
     // the title only turns on its wheel mode (and force feedback) for such a pad. Off by
     // default: in that mode the paddles do not shift yet.
     bool padIsWheel = false;
+    // Scale the steering to the lock the game asks for per car (the G29's range command), as a
+    // real wheel does on a PS4. 0 reports the whole configured rotation for every car.
+    bool carLock = true;
+    // Percent of pedal travel ignored at the released end (0-20), so a noisy pedal rests at 0.
+    int pedalDeadzone = 2;
 };
 const WheelSettings& Wheel();
 
@@ -119,5 +140,10 @@ extern "C" bool PadFetchOutput_nid_postfix(std::uint32_t* seenSequence, PadOutpu
 extern "C" void PadPublishInputSlot_nid_postfix(int slot, const PadInputState& input);
 extern "C" bool PadFetchOutputSlot_nid_postfix(int slot, std::uint32_t* seenSequence, PadOutputState* out);
 extern "C" void PadSetConnectedSlots_nid_postfix(std::uint32_t mask);
+
+// DIAG-RT-039: a wheel log line, on stderr while RYGT_WHEEL_LOG is on (APS5_LOG_* from General.hpp).
+#define PAD_WHEEL_LOG(fmt, ...) (Pad::WheelLog() ? APS5_LOG_ERR(fmt, __VA_ARGS__) : APS5_LOG_OUT(fmt, __VA_ARGS__))
+// How many lines a capped wheel log may write: `limit` normally, far more with RYGT_WHEEL_LOG.
+#define PAD_WHEEL_LOG_LIMIT(limit) (Pad::WheelLog() ? (limit) * 50 : (limit))
 
 #endif

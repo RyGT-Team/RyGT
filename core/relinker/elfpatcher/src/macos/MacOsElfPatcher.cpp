@@ -1,4 +1,6 @@
 #include <elfpatcher/macos/MacOsElfPatcher.hpp>
+#include <elfpatcher/apple/AppleImages.hpp>
+#include <elfpatcher/apple/CodeSignature.hpp>
 #include <io/BufferUtils.hpp>
 #include <algorithm>
 #include <cstring>
@@ -48,6 +50,15 @@ extern "C" void RytyMetalUpdateBuffer(void* handle, const void* data, unsigned l
 extern "C" void RytyMetalDestroyBuffer(void* handle) {
     (void)handle;
 }
+extern "C" void RytyMetalCopyBuffer(void* srcHandle, unsigned long srcOffset, void* dstHandle, unsigned long dstOffset, unsigned long length) {
+    (void)srcHandle; (void)srcOffset; (void)dstHandle; (void)dstOffset; (void)length;
+}
+extern "C" void RytyMetalCopyTexture(void* srcHandle, void* dstHandle, int width, int height) {
+    (void)srcHandle; (void)dstHandle; (void)width; (void)height;
+}
+extern "C" unsigned long RytyMetalGetDeviceMaxBufferLength(void) {
+    return 256UL * 1024UL * 1024UL;
+}
 extern "C" void RytyMetalSetViewport(double x, double y, double width, double height, double znear, double zfar) {
     (void)x; (void)y; (void)width; (void)height; (void)znear; (void)zfar;
 }
@@ -56,6 +67,33 @@ extern "C" void RytyMetalSetScissorRect(unsigned int x, unsigned int y, unsigned
 }
 extern "C" void RytyMetalSetBlendMode(int blendMode) {
     (void)blendMode;
+}
+extern "C" void RytyMetalSetCullMode(int cullMode) {
+    (void)cullMode;
+}
+extern "C" void RytyMetalSetTriangleFillMode(int fillMode) {
+    (void)fillMode;
+}
+extern "C" void RytyMetalSetFrontFacingWinding(int winding) {
+    (void)winding;
+}
+extern "C" void RytyMetalSetDepthBias(float depthBias, float slopeScale, float clamp) {
+    (void)depthBias; (void)slopeScale; (void)clamp;
+}
+extern "C" void RytyMetalSetStencilReferenceValue(unsigned int referenceValue) {
+    (void)referenceValue;
+}
+extern "C" void RytyMetalSetRenderPipelineState(void* pipelineState) {
+    (void)pipelineState;
+}
+extern "C" void RytyMetalSetComputePipelineState(void* computePipeline) {
+    (void)computePipeline;
+}
+extern "C" void RytyMetalDispatchThreadgroups(unsigned int threadsX, unsigned int threadsY, unsigned int threadsZ, unsigned int tgX, unsigned int tgY, unsigned int tgZ) {
+    (void)threadsX; (void)threadsY; (void)threadsZ; (void)tgX; (void)tgY; (void)tgZ;
+}
+extern "C" void RytyMetalSetSamplerState(int index, void* sampler) {
+    (void)index; (void)sampler;
 }
 extern "C" void RytyMetalDrawPrimitives(int primitiveType, unsigned int start, unsigned int count) {
     (void)primitiveType; (void)start; (void)count;
@@ -70,6 +108,15 @@ extern "C" int RytyMetalSupportsFeatureSet(int featureSet) {
     (void)featureSet;
     return 1;
 }
+extern "C" void RytyMetalSetSampleCount(int sampleCount) {
+    (void)sampleCount;
+}
+extern "C" void RytyMetalSetRasterizerDiscardEnabled(int enabled) {
+    (void)enabled;
+}
+extern "C" int RytyMetalGetDeviceCapabilities(void) {
+    return 0x00020200; // 2.2.0
+}
 #endif
 
 namespace Elfpatcher::MacOs {
@@ -82,10 +129,14 @@ constexpr std::uint32_t CPU_SUBTYPE_ALL = 0x00000003;
 constexpr std::uint32_t MH_EXECUTE = 0x00000002;
 
 constexpr std::uint32_t LC_SEGMENT_64 = 0x19;
+constexpr std::uint32_t LC_SYMTAB = 0x02;
+constexpr std::uint32_t LC_DYSYMTAB = 0x0b;
 constexpr std::uint32_t LC_LOAD_DYLIB = 0x0c;
 constexpr std::uint32_t LC_LOAD_DYLINKER = 0x0e;
+constexpr std::uint32_t LC_UUID = 0x1b;
 constexpr std::uint32_t LC_MAIN = 0x80000028;
 constexpr std::uint32_t LC_RPATH = 0x8000001c;
+constexpr std::uint32_t LC_SOURCE_VERSION = 0x2a;
 constexpr std::uint32_t LC_BUILD_VERSION = 0x32;
 constexpr std::uint32_t LC_CODE_SIGNATURE = 0x1d;
 
@@ -158,6 +209,50 @@ struct LinkeditDataCommand {
     std::uint32_t DataSize;
 };
 
+struct UuidCommand {
+    std::uint32_t Cmd;
+    std::uint32_t CmdSize;
+    std::uint8_t Uuid[16];
+};
+
+struct SourceVersionCommand {
+    std::uint32_t Cmd;
+    std::uint32_t CmdSize;
+    std::uint64_t Version;
+};
+
+struct SymtabCommand {
+    std::uint32_t Cmd;
+    std::uint32_t CmdSize;
+    std::uint32_t SymOff;
+    std::uint32_t NSyms;
+    std::uint32_t StrOff;
+    std::uint32_t StrSize;
+};
+
+struct DysymtabCommand {
+    std::uint32_t Cmd;
+    std::uint32_t CmdSize;
+    std::uint32_t ILocalsym;
+    std::uint32_t NLocalsym;
+    std::uint32_t IExtdefsym;
+    std::uint32_t NExtdefsym;
+    std::uint32_t IUndefsym;
+    std::uint32_t NUndefsym;
+    std::uint32_t TocOff;
+    std::uint32_t NToc;
+    std::uint32_t ModtabOff;
+    std::uint32_t NModtab;
+    std::uint32_t ExtrefsymOff;
+    std::uint32_t NExtrefsym;
+    std::uint32_t IndirectsymOff;
+    std::uint32_t NIndirectsym;
+    std::uint32_t Extreloff;
+    std::uint32_t NExtrel;
+    std::uint32_t Locreloff;
+    std::uint32_t NLocrel;
+};
+
 #pragma pack(push, 1)
 struct Section64 {
     char SectName[16];
@@ -172,6 +267,14 @@ struct Section64 {
     std::uint32_t Reserved1;
     std::uint32_t Reserved2;
     std::uint32_t Reserved3;
+};
+
+struct Nlist64 {
+    std::uint32_t NStrx;
+    std::uint8_t NType;
+    std::uint8_t NSect;
+    std::uint16_t NDesc;
+    std::uint64_t NValue;
 };
 #pragma pack(pop)
 
@@ -214,15 +317,61 @@ std::vector<std::uint8_t> makeRpathCommand(const std::string& path) {
     return buf;
 }
 
-std::vector<std::uint8_t> makeBuildVersionCommand() {
+std::vector<std::uint8_t> makeBuildVersionCommand(std::uint32_t platform, std::uint32_t minOs, std::uint32_t sdk) {
     std::vector<std::uint8_t> buf(sizeof(BuildVersionCommand), 0);
     auto* cmd = reinterpret_cast<BuildVersionCommand*>(buf.data());
     cmd->Cmd = LC_BUILD_VERSION;
     cmd->CmdSize = sizeof(BuildVersionCommand);
-    cmd->Platform = 1; // PLATFORM_MACOS
-    cmd->MinOS = 0x000B0000; // macOS 11.0
-    cmd->SDK = 0x000E0000; // macOS 14.0
+    cmd->Platform = platform;
+    cmd->MinOS = minOs;
+    cmd->SDK = sdk;
     cmd->NTools = 0;
+    return buf;
+}
+
+std::vector<std::uint8_t> makeUuidCommand(const std::vector<std::uint8_t>& seed) {
+    std::vector<std::uint8_t> buf(sizeof(UuidCommand), 0);
+    auto* cmd = reinterpret_cast<UuidCommand*>(buf.data());
+    cmd->Cmd = LC_UUID;
+    cmd->CmdSize = sizeof(UuidCommand);
+    std::uint64_t h1 = 0x811c9dc5, h2 = 0xcbf29ce484222325ULL;
+    for (std::size_t i = 0; i < seed.size(); ++i) {
+        h1 = (h1 ^ seed[i]) * 16777619u;
+        h2 = (h2 ^ seed[i]) * 1099511628211ULL;
+    }
+    std::memcpy(cmd->Uuid, &h1, 8);
+    std::memcpy(cmd->Uuid + 8, &h2, 8);
+    return buf;
+}
+
+std::vector<std::uint8_t> makeSourceVersionCommand(std::uint64_t version) {
+    std::vector<std::uint8_t> buf(sizeof(SourceVersionCommand), 0);
+    auto* cmd = reinterpret_cast<SourceVersionCommand*>(buf.data());
+    cmd->Cmd = LC_SOURCE_VERSION;
+    cmd->CmdSize = sizeof(SourceVersionCommand);
+    cmd->Version = version;
+    return buf;
+}
+
+std::vector<std::uint8_t> makeSymtabCommand(std::uint32_t symOff, std::uint32_t nSyms, std::uint32_t strOff, std::uint32_t strSize) {
+    std::vector<std::uint8_t> buf(sizeof(SymtabCommand), 0);
+    auto* cmd = reinterpret_cast<SymtabCommand*>(buf.data());
+    cmd->Cmd = LC_SYMTAB;
+    cmd->CmdSize = sizeof(SymtabCommand);
+    cmd->SymOff = symOff;
+    cmd->NSyms = nSyms;
+    cmd->StrOff = strOff;
+    cmd->StrSize = strSize;
+    return buf;
+}
+
+std::vector<std::uint8_t> makeDysymtabCommand(std::uint32_t nSyms) {
+    std::vector<std::uint8_t> buf(sizeof(DysymtabCommand), 0);
+    auto* cmd = reinterpret_cast<DysymtabCommand*>(buf.data());
+    cmd->Cmd = LC_DYSYMTAB;
+    cmd->CmdSize = sizeof(DysymtabCommand);
+    cmd->IExtdefsym = 0;
+    cmd->NExtdefsym = nSyms;
     return buf;
 }
 
@@ -236,62 +385,14 @@ std::vector<std::uint8_t> makeCodeSignatureCommand(std::uint32_t offset, std::ui
     return buf;
 }
 
-static void writeBe32(std::vector<std::uint8_t>& buf, std::size_t offset, std::uint32_t val) {
-    buf[offset] = static_cast<std::uint8_t>((val >> 24) & 0xff);
-    buf[offset + 1] = static_cast<std::uint8_t>((val >> 16) & 0xff);
-    buf[offset + 2] = static_cast<std::uint8_t>((val >> 8) & 0xff);
-    buf[offset + 3] = static_cast<std::uint8_t>(val & 0xff);
-}
-
-std::vector<std::uint8_t> makeAdHocCodeSignatureBlob(std::size_t binarySize) {
-    const std::string identifier = "ryty.bundle";
-    const std::uint32_t nCodeSlots = static_cast<std::uint32_t>((binarySize + 4095) / 4096);
-    const std::uint32_t codeDirHeaderSize = 44;
-    const std::uint32_t hashOffset = codeDirHeaderSize + static_cast<std::uint32_t>(identifier.size()) + 1;
-    const std::uint32_t hashSize = 20; // SHA-1 dummy hash
-    const std::uint32_t codeDirTotalSize = hashOffset + nCodeSlots * hashSize;
-
-    const std::uint32_t superBlobHeaderSize = 12;
-    const std::uint32_t blobIndexSize = 8;
-    const std::uint32_t totalBlobSize = superBlobHeaderSize + blobIndexSize + codeDirTotalSize;
-
-    std::vector<std::uint8_t> blob(totalBlobSize, 0);
-
-    // SuperBlob Header (big endian)
-    writeBe32(blob, 0, 0xfade0cc0); // CSMAGIC_EMBEDDED_SIGNATURE
-    writeBe32(blob, 4, totalBlobSize);
-    writeBe32(blob, 8, 1); // count = 1
-
-    // BlobIndex[0]
-    writeBe32(blob, 12, 0); // type = CS_CSSLOT_CODEDIRECTORY
-    writeBe32(blob, 16, superBlobHeaderSize + blobIndexSize); // offset to CodeDirectory
-
-    // CodeDirectory Header
-    const std::size_t cdOff = superBlobHeaderSize + blobIndexSize;
-    writeBe32(blob, cdOff, 0xfade0c02); // CSMAGIC_CODEDIRECTORY
-    writeBe32(blob, cdOff + 4, codeDirTotalSize);
-    writeBe32(blob, cdOff + 8, 0x00020400); // version
-    writeBe32(blob, cdOff + 12, 0x00000002); // flags = CS_ADHOC
-    writeBe32(blob, cdOff + 16, hashOffset);
-    writeBe32(blob, cdOff + 20, codeDirHeaderSize);
-    writeBe32(blob, cdOff + 24, 0); // nSpecialSlots
-    writeBe32(blob, cdOff + 28, nCodeSlots);
-    writeBe32(blob, cdOff + 32, static_cast<std::uint32_t>(binarySize)); // codeLimit
-    blob[cdOff + 36] = hashSize; // hashSize
-    blob[cdOff + 37] = 1; // hashType = CS_HASHTYPE_SHA1
-    blob[cdOff + 38] = 0; // platform
-    blob[cdOff + 39] = 12; // pageSize (2^12 = 4096)
-    writeBe32(blob, cdOff + 40, 0); // spare1
-
-    // Copy identifier
-    std::memcpy(blob.data() + cdOff + codeDirHeaderSize, identifier.c_str(), identifier.size() + 1);
-
-    return blob;
-}
 
 }
 
 MacOsElfPatcher::MacOsElfPatcher() = default;
+
+void MacOsElfPatcher::SetOptions(const Apple::MachOOptions& options) {
+    options_ = options;
+}
 
 std::vector<std::uint8_t> MacOsElfPatcher::Patch(
     const std::vector<std::uint8_t>& sourceElf,
@@ -302,19 +403,47 @@ std::vector<std::uint8_t> MacOsElfPatcher::Patch(
     bool, bool,
     const std::vector<Codegen::TrampolineSite>& trampolines
 ) {
+    // iOS / iOS Simulator target: the guest image is embedded into a signed
+    // arm64 container (read-only __GUEST segment) for the A64 translation
+    // runtime. The x86-64 rebase/trampoline machinery below only applies to
+    // the macOS target, where the guest actually executes.
+    if (options_.IsIosFamily()) {
+        std::cout << (options_.platform == Apple::MachOOptions::Platform::IosSimulator
+                          ? "[Experimental] Building iOS Simulator arm64 guest container (Metal bridge)..."
+                          : "[Experimental] Building iOS arm64 guest container (Metal bridge)...")
+                  << std::endl;
+        RytyMetalInitializeDevice();
+        std::vector<std::uint8_t> guestPayload = sourceElf;
+        return Apple::MakeIosGuestImage(guestPayload, options_, "");
+    }
+
     std::cout << "[Experimental] Building macOS Mach-O bundle with Metal API bridge..." << std::endl;
     RytyMetalInitializeDevice();
 
     // ---- Fixed load commands (kept from the original writer) ----
     const auto dylinkerCmd = makeDylinkerCommand("/usr/lib/dyld");
-    const auto buildVerCmd = makeBuildVersionCommand();
+    const auto buildVerCmd = makeBuildVersionCommand(1 /* PLATFORM_MACOS */, options_.minOs, options_.sdk);
     const auto metalLibCmd = makeDylibCommand("/System/Library/Frameworks/Metal.framework/Versions/A/Metal");
     const auto metalKitLibCmd = makeDylibCommand("/System/Library/Frameworks/MetalKit.framework/Versions/A/MetalKit");
     const auto cocoaLibCmd = makeDylibCommand("/System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa");
     const auto quartzCoreLibCmd = makeDylibCommand("/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore");
     const auto libSystemCmd = makeDylibCommand("/usr/lib/libSystem.B.dylib");
-    std::string rpath = runPath.empty() ? "@executable_path/libs" : runPath;
-    const auto rpathCmd = makeRpathCommand(rpath);
+    std::vector<std::vector<std::uint8_t>> rpathCmds;
+    // 2.0.0 porting scheme: an explicit empty run path (--rpath "") bakes no
+    // LC_RPATH into the image, matching the Linux DT_RUNPATH behaviour.
+    if (!runPath.empty()) {
+        std::string rpaths = runPath;
+        std::size_t rstart = 0;
+        while (rstart < rpaths.size()) {
+            const auto pos = rpaths.find_first_of(":;", rstart);
+            const std::string path = rpaths.substr(rstart, pos == std::string::npos ? std::string::npos : pos - rstart);
+            if (!path.empty()) {
+                rpathCmds.push_back(makeRpathCommand(path));
+            }
+            if (pos == std::string::npos) break;
+            rstart = pos + 1;
+        }
+    }
 
     // ---- Parse the incoming (relinked) ELF program headers ----
     struct GuestLoad { std::uint64_t off, vaddr, filesz, memsz; std::uint32_t flags; };
@@ -510,15 +639,68 @@ std::vector<std::uint8_t> MacOsElfPatcher::Patch(
     const std::uint64_t trampVmaddr = guestEnd;
     const std::uint64_t linkeditVmaddr = (trampVmaddr + trampolineTotalSize + PageMask) & ~PageMask;
 
+    const std::uint64_t entryVA = e_entry + rebase;
+
+    // ---- Build Mach-O Symbol Table and String Table ----
+    std::vector<Nlist64> symEntries;
+    std::string strTable;
+    strTable.push_back('\0'); // Offset 0 is empty string
+
+    // Sym 0: _main entry point
+    {
+        Nlist64 sym{};
+        sym.NStrx = static_cast<std::uint32_t>(strTable.size());
+        strTable += "_main";
+        strTable.push_back('\0');
+        sym.NType = 0x0f; // N_SECT | N_EXT
+        sym.NSect = 1;    // __TEXT section
+        sym.NDesc = 0;
+        sym.NValue = entryVA;
+        symEntries.push_back(sym);
+    }
+
+    // Sym 1..N: Trampoline sites
+    for (std::size_t idx = 0; idx < trampolines.size(); ++idx) {
+        Nlist64 sym{};
+        sym.NStrx = static_cast<std::uint32_t>(strTable.size());
+        strTable += "_trampoline_" + std::to_string(idx);
+        strTable.push_back('\0');
+        sym.NType = 0x0e; // N_SECT (local)
+        sym.NSect = 1;
+        sym.NDesc = 0;
+        sym.NValue = trampVmaddr + idx * 16;
+        symEntries.push_back(sym);
+    }
+
+    const auto uuidCmd = makeUuidCommand(sourceElf);
+    const auto sourceVerCmd = makeSourceVersionCommand(options_.sourceVersion);
+
+    // ---- Ad-hoc code signature layout ----
+    // The SuperBlob is placed page-aligned after the symbol/string tables, inside
+    // __LINKEDIT (the codesign convention). The CodeDirectory hashes every byte of
+    // the file in front of it, so its position and size must be fixed before the
+    // load commands are written; the hashes themselves are computed over the
+    // finished image after assembly.
+    const std::string signatureIdentifier = options_.identifier.empty() ? std::string("ryty.bundle") : options_.identifier;
+    const std::uint32_t signatureCommandCount = 1; // LC_CODE_SIGNATURE
+
     // ---- Compute load command sizes and the page-aligned payload position ----
+    std::uint64_t totalRpathSize = 0;
+    for (const auto& cmd : rpathCmds) totalRpathSize += cmd.size();
+
     const std::uint32_t cmdsCount = static_cast<std::uint32_t>(segs.size() + 2 /*tramp,linkedit*/ + 1 /*main*/
-        + 1 /*dylinker*/ + 1 /*buildver*/ + 5 /*dylibs*/ + 1 /*rpath*/);
-    const std::uint64_t cmdsSize = sizeof(SegmentCommand64) * (segs.size() + 2)
+        + 1 /*dylinker*/ + 1 /*buildver*/ + 5 /*dylibs*/ + rpathCmds.size()
+        + 1 /*uuid*/ + 1 /*sourcever*/ + 1 /*symtab*/ + 1 /*dysymtab*/
+        + signatureCommandCount);
+    const std::uint64_t cmdsSizeWithoutSyms = sizeof(SegmentCommand64) * (segs.size() + 2)
         + (haveExec ? sizeof(Section64) : 0)
         + sizeof(MainCommand)
         + dylinkerCmd.size() + buildVerCmd.size()
         + metalLibCmd.size() + metalKitLibCmd.size() + cocoaLibCmd.size()
-        + quartzCoreLibCmd.size() + libSystemCmd.size() + rpathCmd.size();
+        + quartzCoreLibCmd.size() + libSystemCmd.size() + totalRpathSize
+        + uuidCmd.size() + sourceVerCmd.size()
+        + sizeof(LinkeditDataCommand) /* LC_CODE_SIGNATURE */;
+    const std::uint64_t cmdsSize = cmdsSizeWithoutSyms + sizeof(SymtabCommand) + sizeof(DysymtabCommand);
     const std::uint64_t headerAll = sizeof(MachOHeader64) + cmdsSize;
     const std::uint64_t payloadFileOff = (headerAll + PageMask) & ~PageMask; // page-aligned file position of the ELF
 
@@ -539,10 +721,25 @@ std::vector<std::uint8_t> MacOsElfPatcher::Patch(
     cursor = (cursor + PageMask) & ~PageMask;
     const std::uint64_t linkeditFileOff = cursor;
 
+    const std::uint32_t symTabOffset = static_cast<std::uint32_t>(linkeditFileOff);
+    const std::uint32_t nSyms = static_cast<std::uint32_t>(symEntries.size());
+    const std::uint32_t symTabBytes = nSyms * sizeof(Nlist64);
+    const std::uint32_t strTabOffset = symTabOffset + symTabBytes;
+    const std::uint32_t strTabBytes = static_cast<std::uint32_t>(strTable.size());
+    const std::uint64_t symstrBytes = static_cast<std::uint64_t>(symTabBytes) + strTabBytes;
+    const std::uint64_t signatureFileOff = (linkeditFileOff + symstrBytes + PageMask) & ~PageMask;
+    const std::uint32_t signatureSize = Apple::AdHocSignatureSize(
+        signatureFileOff, signatureIdentifier.size(),
+        options_.entitlements.empty() ? nullptr : &options_.entitlements);
+    const std::uint64_t linkeditDataSize = (signatureFileOff - linkeditFileOff) + signatureSize;
+
+    const auto symtabCmd = makeSymtabCommand(symTabOffset, nSyms, strTabOffset, strTabBytes);
+    const auto dysymtabCmd = makeDysymtabCommand(nSyms);
+    const auto codeSignatureCmd = makeCodeSignatureCommand(static_cast<std::uint32_t>(signatureFileOff), signatureSize);
+
     // ---- Entry point ----
     std::uint64_t entryoff = 0;
     bool foundEntry = false;
-    const std::uint64_t entryVA = e_entry + rebase;
     for (const auto& g : segs) {
         if (entryVA >= g.vmaddr && entryVA < g.vmaddr + g.vmsize) {
             entryoff = g.fileoff + (entryVA - g.vmaddr);
@@ -589,7 +786,7 @@ std::vector<std::uint8_t> MacOsElfPatcher::Patch(
 
     // ---- Assemble the Mach-O ----
     std::vector<std::uint8_t> result;
-    result.reserve(static_cast<std::size_t>(linkeditFileOff + 0x1000));
+    result.reserve(static_cast<std::size_t>(linkeditFileOff + linkeditDataSize + 0x1000));
     const auto appendBytes = [&](const void* ptr, std::size_t size) {
         const auto* bytePtr = static_cast<const std::uint8_t*>(ptr);
         result.insert(result.end(), bytePtr, bytePtr + size);
@@ -654,8 +851,8 @@ std::vector<std::uint8_t> MacOsElfPatcher::Patch(
         SegmentCommand64 sc{};
         sc.Cmd = LC_SEGMENT_64; sc.CmdSize = sizeof(SegmentCommand64);
         std::strncpy(sc.SegName, "__LINKEDIT", 16);
-        sc.VAddr = linkeditVmaddr; sc.VSize = 0x1000;
-        sc.FileOff = linkeditFileOff; sc.FileSize = 0; // codesign(1) fills this
+        sc.VAddr = linkeditVmaddr; sc.VSize = (linkeditDataSize + PageMask) & ~PageMask;
+        sc.FileOff = linkeditFileOff; sc.FileSize = linkeditDataSize;
         sc.MaxProt = 1; sc.InitProt = 1;
         appendBytes(&sc, sizeof(sc));
     }
@@ -668,14 +865,21 @@ std::vector<std::uint8_t> MacOsElfPatcher::Patch(
     }
     appendBytes(dylinkerCmd.data(), dylinkerCmd.size());
     appendBytes(buildVerCmd.data(), buildVerCmd.size());
+    appendBytes(uuidCmd.data(), uuidCmd.size());
+    appendBytes(sourceVerCmd.data(), sourceVerCmd.size());
+    appendBytes(symtabCmd.data(), symtabCmd.size());
+    appendBytes(dysymtabCmd.data(), dysymtabCmd.size());
     appendBytes(metalLibCmd.data(), metalLibCmd.size());
     appendBytes(metalKitLibCmd.data(), metalKitLibCmd.size());
     appendBytes(cocoaLibCmd.data(), cocoaLibCmd.size());
     appendBytes(quartzCoreLibCmd.data(), quartzCoreLibCmd.size());
     appendBytes(libSystemCmd.data(), libSystemCmd.size());
-    appendBytes(rpathCmd.data(), rpathCmd.size());
+    for (const auto& cmd : rpathCmds) {
+        appendBytes(cmd.data(), cmd.size());
+    }
+    appendBytes(codeSignatureCmd.data(), codeSignatureCmd.size());
 
-    // ---- File data: payload, synthetic images, trampolines ----
+    // ---- File data: payload, synthetic images, trampolines, symbol table ----
     padTo(payloadFileOff);
     appendBytes(payload.data(), payload.size());
     for (const auto& g : segs) {
@@ -685,10 +889,44 @@ std::vector<std::uint8_t> MacOsElfPatcher::Patch(
     }
     padTo(trampFileOff);
     appendBytes(trampolineBuf.data(), trampolineBuf.size());
-    padTo(linkeditFileOff); // __LINKEDIT must start within the file even when empty
+    padTo(linkeditFileOff);
+    if (!symEntries.empty()) {
+        appendBytes(symEntries.data(), symEntries.size() * sizeof(Nlist64));
+    }
+    if (!strTable.empty()) {
+        appendBytes(strTable.data(), strTable.size());
+    }
 
+    // ---- Ad-hoc code signature over the finished image ----
+    // Everything in front of the signature (header, load commands, segments,
+    // trampolines, symbol and string tables) is hashed page by page.
+    padTo(signatureFileOff);
+    if (result.size() != signatureFileOff) throw std::runtime_error("macOS writer: signature offset does not match the assembled image");
+    Apple::AdHocSignatureSpec signatureSpec;
+    signatureSpec.image = result.data();
+    signatureSpec.codeLimit = signatureFileOff;
+    signatureSpec.identifier = signatureIdentifier;
+    signatureSpec.entitlements = options_.entitlements.empty() ? nullptr : &options_.entitlements;
+    signatureSpec.hardenedRuntime = options_.hardenedRuntime;
+    const auto signature = Apple::BuildAdHocSignature(signatureSpec);
+    if (signature.size() != signatureSize) throw std::runtime_error("macOS writer: signature size mismatch");
+    appendBytes(signature.data(), signature.size());
+
+    std::cerr << "[ryty] ad-hoc code signature: offset=0x" << std::hex << signatureFileOff
+              << " size=0x" << signatureSize << " pages=" << ((signatureFileOff + 4095) / 4096) << std::dec << "\n";
     std::cerr << "[ryty] e_entry=0x" << std::hex << e_entry << " entryoff=0x" << entryoff
               << std::dec << " | total size " << result.size() << " bytes\n";
+
+    // 2.0.0 --universal: wrap the x86_64 guest slice with a native arm64
+    // Rosetta launcher so Apple Silicon Macs run the port out of the box.
+    if (options_.universal) {
+        Apple::MachOOptions launcherOptions = options_;
+        launcherOptions.identifier = "ryty.launcher";
+        const auto launcher = Apple::MakeArm64LauncherSlice(launcherOptions, "");
+        std::cerr << "[ryty] universal binary: arm64 launcher " << launcher.size()
+                  << " bytes + x86_64 guest slice " << result.size() << " bytes\n";
+        return Apple::MakeUniversalBinary(launcher, result);
+    }
     return result;
 }
 

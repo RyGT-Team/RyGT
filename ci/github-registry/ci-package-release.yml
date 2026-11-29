@@ -1,0 +1,206 @@
+name: RyGT Release CI package
+run-name: RyGT Release development build
+on:
+  push:
+    branches: [development]
+  workflow_call:
+    inputs:
+      renderer_sha:
+        type: string
+        required: false
+        default: ''
+      source_sha:
+        type: string
+        required: false
+        default: ''
+    secrets:
+      GITLAB_PACKAGE_TOKEN:
+        required: false
+      CODESIGN_PFX_BASE64:
+        required: false
+      CODESIGN_PFX_PASSWORD:
+        required: false
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rygts-release-package
+  cancel-in-progress: false
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    outputs:
+      controller_commit: ${{ steps.controller.outputs.commit }}
+      commit: ${{ steps.source.outputs.commit }}
+      renderer_commit: ${{ steps.source.outputs.renderer_commit }}
+      needed: ${{ steps.source.outputs.needed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: RyGT-Team/RyGT
+          ref: ${{ github.repository == 'RyGT-Team/RyGT' && github.event_name == 'push' && github.sha || inputs.source_sha || 'development' }}
+          persist-credentials: false
+      - name: Select exact GitHub runtime revision
+        id: controller
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Test renderer revision and package controls
+        run: python3 -m unittest discover -s ci/tests -p 'test_*.py'
+      - id: source
+        env:
+          SOURCE_OVERRIDE_SHA: ${{ steps.controller.outputs.commit }}
+          RENDERER_OVERRIDE_SHA: ${{ inputs.renderer_sha }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 ci/github-registry/registry_ci.py resolve ci
+  windows:
+    needs: [source, tests]
+    if: needs.source.outputs.needed == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      SOURCE_SHA: ${{ needs.source.outputs.commit }}
+      RENDERER_SHA: ${{ needs.source.outputs.renderer_commit }}
+      RYGT_CI_ROOT: C:/rygt-ci/${{ github.run_id }}-release
+    steps:
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      # FEAT-GTS-263: adcpatch is built with the .NET SDK pinned in ci/runtime-toolchain.json.
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.401'
+      - name: Fetch exact GitHub source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:SOURCE_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid source SHA' }
+          New-Item -ItemType Directory -Force $env:RYGT_CI_ROOT | Out-Null
+          Set-Location $env:RYGT_CI_ROOT
+          git init
+          git config core.longpaths true
+          git remote add origin https://github.com/RyGT-Team/RyGT.git
+          git fetch --depth=1 origin $env:SOURCE_SHA
+          if ($LASTEXITCODE) { throw 'GitHub fetch failed' }
+          git checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -or (git rev-parse HEAD) -cne $env:SOURCE_SHA) { throw 'Source mismatch' }
+      - name: Build Release launcher, renderer, runtime libraries and tools
+        shell: pwsh
+        env:
+          RYGT_CODESIGN: '1'
+          CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
+          CODESIGN_PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location $env:RYGT_CI_ROOT
+          python -m unittest discover -s ci/tests -p 'test_*.py'
+          if ($LASTEXITCODE) { throw 'CI regression tests failed' }
+          . ./ci/setup-hosted-windows.ps1
+          & ./ci/build-windows.ps1 -Target Launcher
+          & ./ci/build-windows.ps1 -Target Renderer -Flavor Release
+          & ./ci/build-windows.ps1 -Target Runtime
+          & ./ci/build-windows.ps1 -Target Tools
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-release-${{ needs.source.outputs.commit }}-renderer-${{ needs.source.outputs.renderer_commit }}
+          path: |
+            ${{ env.RYGT_CI_ROOT }}/artifacts/launcher/**
+            ${{ env.RYGT_CI_ROOT }}/artifacts/renderer/**
+            ${{ env.RYGT_CI_ROOT }}/artifacts/runtime/**
+            ${{ env.RYGT_CI_ROOT }}/artifacts/tools/**
+          if-no-files-found: error
+          retention-days: 7
+  tests:
+    needs: source
+    if: needs.source.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      SOURCE_SHA: ${{ needs.source.outputs.commit }}
+      RENDERER_SHA: ${{ needs.source.outputs.renderer_commit }}
+    steps:
+      - name: Fetch exact GitHub source
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init source
+          cd source
+          git remote add origin https://github.com/RyGT-Team/RyGT.git
+          git fetch --depth=1 origin "$SOURCE_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Build and test converter
+        working-directory: source
+        run: |
+          python3 -m unittest discover -s ci/tests -p 'test_*.py'
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build
+          cmake --preset linux-release-cli
+          cmake --build --preset linux-release-cli --parallel 2
+          ctest --test-dir build/linux-release-cli --output-on-failure --no-tests=error --output-junit converter-tests.xml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: converter-tests-release-${{ needs.source.outputs.commit }}
+          path: source/converter-tests.xml
+          retention-days: 7
+  package:
+    needs: [source, windows, tests]
+    runs-on: ubuntu-24.04
+    env:
+      SOURCE_SHA: ${{ needs.source.outputs.commit }}
+      RENDERER_SHA: ${{ needs.source.outputs.renderer_commit }}
+      CI_CHANNEL: ci
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: RyGT-Team/RyGT
+          ref: ${{ needs.source.outputs.controller_commit }}
+          persist-credentials: false
+      - name: Fetch exact GitHub source
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init source
+          cd source
+          git remote add origin https://github.com/RyGT-Team/RyGT.git
+          git fetch --depth=1 origin "$SOURCE_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-release-${{ needs.source.outputs.commit }}-renderer-${{ needs.source.outputs.renderer_commit }}
+          path: source/artifacts/
+      - name: Assemble and validate Release package
+        working-directory: source
+        env:
+          CI_COMMIT_SHA: ${{ needs.source.outputs.commit }}
+          CI_PIPELINE_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CI_CHANNEL: ci
+        run: python3 ci/package.py
+      - name: Verify package provenance and checksum
+        run: python3 ci/github-registry/registry_ci.py verify ci
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: package_artifact
+        with:
+          name: ci-${{ needs.source.outputs.commit }}-renderer-${{ needs.source.outputs.renderer_commit }}
+          path: |
+            source/dist/RyGT-ci-*.zip
+            source/dist/RyGT-ci-*.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: manifest_artifact
+        with:
+          name: package-manifest-release-${{ needs.source.outputs.commit }}-renderer-${{ needs.source.outputs.renderer_commit }}
+          path: source/dist/CI-PACKAGES.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Summarize artifacts
+        env:
+          PACKAGE_URL: ${{ steps.package_artifact.outputs.artifact-url }}
+          MANIFEST_URL: ${{ steps.manifest_artifact.outputs.artifact-url }}
+        run: |
+          echo "### CI artifacts" >> "$GITHUB_STEP_SUMMARY"
+          echo "[Package and checksum]($PACKAGE_URL) | [Manifest]($MANIFEST_URL)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Source: [${SOURCE_SHA}](https://github.com/RyGT-Team/RyGT/commit/${SOURCE_SHA})" >> "$GITHUB_STEP_SUMMARY"
+          # FEAT-RT-058: an in-repository renderer is built from the source commit's renderer/ folder.
+          if [ "$RENDERER_SHA" = "$SOURCE_SHA" ]; then renderer_url="https://github.com/RyGT-Team/RyGT/tree/${RENDERER_SHA}/renderer"; else renderer_url="https://github.com/RyGT-Team/shadGT/commit/${RENDERER_SHA}"; fi
+          echo "Renderer: [${RENDERER_SHA}](${renderer_url})" >> "$GITHUB_STEP_SUMMARY"

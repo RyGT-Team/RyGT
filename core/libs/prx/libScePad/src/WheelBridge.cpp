@@ -1,5 +1,6 @@
 #include "prx/libScePad/include/PadState.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -21,7 +23,9 @@
 #include <windows.h>
 
 #include "SDL.h"
+#include "GameSerial.hpp"
 #include "prx/libScePad/include/InputMapping.hpp"
+#include "prx/libScePad/include/T300Protocol.hpp"
 #include "prx/libScePad/include/WheelInput.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -32,6 +36,16 @@ std::atomic<bool> ready{false};
 // When the wheel thread started; titles ask for a wheel during the first seconds after that.
 std::atomic<std::int64_t> startedAt{0};
 std::atomic<bool> wheelOpened{false};
+// Lock to lock in degrees that the game asked the wheel for (per car), 0 until it does.
+std::atomic<int> gameRange{0};
+
+// f8 81 <range low> <range high>, sent by both the G29 and the Fanatec drivers: the steering lock
+// the game wants for this car, in degrees.
+void SetGameRange(int range) {
+    if (range >= 40 && range <= 1080 && gameRange.exchange(range) != range) {
+        PAD_WHEEL_LOG("Pad: game set the wheel range to %d degrees", range);
+    }
+}
 
 // The G29's four effect slots, as set by the title's Logitech classic force-feedback commands
 // (byte 0: slot mask << 4 | operation; byte 1: effect type; bytes 2-7: parameters).
@@ -41,6 +55,18 @@ struct ForceSlot {
     std::uint8_t parameters[6]{};
 };
 std::mutex forceMutex;
+T300Protocol t300;
+SDL_JoystickID t300Device = -1;
+std::uint64_t t300LastActivity = 0;
+constexpr std::uint64_t T300IdleTimeoutMs = 2000;
+
+std::uint64_t T300Time() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+WheelForces T300Forces(std::uint64_t now) {
+    const auto f = t300.Decode(now);
+    return {f.active, f.constant, f.spring, f.springCenter, f.springLimit, f.damper, f.friction};
+}
 ForceSlot forceSlots[4];
 bool autocenter = true;
 int commandsLogged = 0;
@@ -90,8 +116,8 @@ WheelForces DecodeFanatec(int fallbackSpring) {
 }
 
 void LogFanatec(const std::uint8_t* report, const char* note) {
-    if (commandsLogged++ >= 300) return;
-    APS5_LOG_OUT("Pad: fanatec ffb [%02x] %02x %02x %02x %02x %02x %02x %02x%s", report[0], report[1], report[2], report[3], report[4],
+    if (commandsLogged++ >= PAD_WHEEL_LOG_LIMIT(300)) return;
+    PAD_WHEEL_LOG("Pad: fanatec ffb [%02x] %02x %02x %02x %02x %02x %02x %02x%s", report[0], report[1], report[2], report[3], report[4],
         report[5], report[6], report[7], note);
 }
 
@@ -116,19 +142,27 @@ void FanatecReport(const std::uint8_t* report, std::size_t length) {
         if (news) LogFanatec(r, stop ? " (stop)" : "");
     } else {
         LogFanatec(r, first == 0xf8 ? " (extended)" : " (not handled)");
+        if (first == 0xf8 && c[1] == 0x81) SetGameRange(c[2] | (c[3] << 8));
     }
     static int updates = 0;
-    if (++updates % 2000 == 0) {
+    if (++updates % (Pad::WheelLog() ? 500 : 2000) == 0) {
         const WheelForces f = DecodeFanatec(0);
-        APS5_LOG_OUT("Pad: fanatec ffb: %d reports, constant %d spring %d damper %d friction %d", updates, f.constant, f.spring, f.damper,
+        PAD_WHEEL_LOG("Pad: fanatec ffb: %d reports, constant %d spring %d damper %d friction %d", updates, f.constant, f.spring, f.damper,
             f.friction);
     }
-    if (WheelInput* input = wheel.load()) input->SetForces(DecodeFanatec(FallbackSpring()));
+    if (WheelInput* input = wheel.load()) {
+        const bool playForce = length >= 8 && (first & 0x0f) == 0x01 &&
+                               (c[1] == 0x08 || c[1] == 0x0b || c[1] == 0x0c);
+        input->SetForces(DecodeFanatec(FallbackSpring()), playForce);
+    }
 }
 
-void LogCommand(const std::uint8_t* command, const char* note) {
-    if (commandsLogged++ >= 200) return;
-    APS5_LOG_OUT("Pad: wheel ffb %02x %02x %02x %02x %02x %02x %02x %02x%s", command[0], command[1], command[2], command[3], command[4],
+// DIAG-RT-039: with RYGT_WHEEL_LOG an effect update that changes nothing but its level (sent
+// every frame while driving) is left out, so the log keeps every other command of a session.
+void LogCommand(const std::uint8_t* command, const char* note, bool news = true) {
+    if (Pad::WheelLog() && !news) return;
+    if (commandsLogged++ >= PAD_WHEEL_LOG_LIMIT(200)) return;
+    PAD_WHEEL_LOG("Pad: wheel ffb %02x %02x %02x %02x %02x %02x %02x %02x%s", command[0], command[1], command[2], command[3], command[4],
         command[5], command[6], command[7], note);
 }
 
@@ -192,6 +226,23 @@ void wheelThread() {
         SDL_Event event;
         while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_JOYDEVICEADDED, SDL_JOYDEVICEREMOVED) > 0) input.HandleEvent(event);
         SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+        if (Pad::Wheel().IsT300()) {
+            std::lock_guard lock(forceMutex);
+            const auto device = input.AttachedWheel();
+            if (device != t300Device) {
+                t300 = {};
+                t300Device = device;
+                t300LastActivity = 0;
+            }
+            const auto now = T300Time();
+            // A title can hold an infinite effect while it polls the wheel. Stop it if both
+            // input polls and valid output reports cease, even if the handle never closes.
+            if (t300LastActivity != 0 && now - t300LastActivity >= T300IdleTimeoutMs) {
+                t300.StopAll();
+                t300LastActivity = 0;
+            }
+            input.SetForces(T300Forces(now), false);
+        }
         input.Update();
         ready.store(true);
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
@@ -218,6 +269,18 @@ void ApplyWheel(PadInputState& state) {
         // reporting itself as the wheel, the title is in wheel mode and shifts with L1/R1.)
         fromWheel.buttons &= ~static_cast<std::uint32_t>(0x0C00);
         state.buttons &= ~static_cast<std::uint32_t>(0x0C00);
+        // FIX-RT-040 (RyGT #130, test switch): RYGT_WHEEL_PAD_BUTTONS=0 keeps all of the wheel's
+        // buttons off the ordinary pad while the title has the wheel open; the title still reads
+        // them through the wheel's own handle. GT7 maps that pad as a DualShock, so a wheel button
+        // given a wheel job in GT7 (the camera, say) also did the pad job of its pad button
+        // (Square: downshift). Off by default until menus are known to work from the wheel alone.
+        static const bool wheelOnly = [] {
+            const char* value = std::getenv("RYGT_WHEEL_PAD_BUTTONS");
+            const bool off = value != nullptr && value[0] == '0';
+            if (off) PAD_WHEEL_LOG("Pad: %s", "FIX-RT-040: wheel buttons reach the game only through the wheel (RYGT_WHEEL_PAD_BUTTONS=0)");
+            return off;
+        }();
+        if (wheelOnly) fromWheel.buttons = 0;
     }
     state.buttons |= fromWheel.buttons;
     for (std::size_t axis = 0; axis < state.sticks.size(); ++axis) {
@@ -228,16 +291,40 @@ void ApplyWheel(PadInputState& state) {
 }
 
 void SetWheelOpened(bool opened) {
+    if (Wheel().IsT300()) {
+        std::lock_guard lock(forceMutex);
+        wheelOpened.store(opened);
+        if (!opened) {
+            t300 = {};
+            t300LastActivity = 0;
+        }
+        return;
+    }
     wheelOpened.store(opened);
+}
+
+void KeepT300ForceFeedbackAlive() {
+    std::lock_guard lock(forceMutex);
+    if (wheelOpened.load() && t300Device >= 0) t300LastActivity = T300Time();
 }
 
 void WheelReport(const std::uint8_t* report, std::size_t length) {
     if (report == nullptr || length < 2) return;
     std::lock_guard lock(forceMutex);
+    if (Wheel().IsT300()) {
+        const auto now = T300Time();
+        if (wheelOpened.load() && t300Device >= 0 && t300.Report(report, length, now)) {
+            t300LastActivity = now;
+            if (WheelInput* input = wheel.load())
+                input->SetForces(T300Forces(now), report[0] >= 0x31 && report[0] <= 0x39);
+        }
+        return;
+    }
     if (Wheel().IsFanatec()) {
         FanatecReport(report, length);
         return;
     }
+    bool drivingCommand = false;
     // Byte 0 is the report id; the rest holds 8-byte commands.
     for (std::size_t offset = 1; offset + 8 <= length; offset += 8) {
         const std::uint8_t* c = report + offset;
@@ -247,6 +334,7 @@ void WheelReport(const std::uint8_t* report, std::size_t length) {
         const std::uint8_t first = c[0];
         if (first == 0xf8) {
             LogCommand(c, c[1] == 0x81 ? " (wheel range)" : c[1] == 0x12 ? " (leds)" : " (extended)");
+            if (c[1] == 0x81) SetGameRange(c[2] | (c[3] << 8));
             continue;
         }
         if (first == 0xf5) { autocenter = false; LogCommand(c, " (autocenter off)"); continue; }
@@ -258,24 +346,37 @@ void WheelReport(const std::uint8_t* report, std::size_t length) {
             LogCommand(c, " (not handled)");
             continue;
         }
+        bool news = false;
         for (int index = 0; index < 4; ++index) {
             if ((mask & (1 << index)) == 0) continue;
             ForceSlot& slot = forceSlots[index];
+            const bool wasPlaying = slot.playing;
+            const std::uint8_t oldType = slot.type;
             if (operation == 0x0 || operation == 0x1 || operation == 0xc) {
                 slot.type = c[1];
                 std::memcpy(slot.parameters, c + 2, 6);
             }
             if (operation == 0x1 || operation == 0x2) slot.playing = true;
             if (operation == 0x3) slot.playing = false;
+            drivingCommand |= slot.playing;
+            news |= slot.playing != wasPlaying || slot.type != oldType;
         }
-        LogCommand(c, "");
+        LogCommand(c, "", news);
+    }
+    // DIAG-RT-039: now and then, the forces the G29 commands add up to (as for Fanatec below).
+    static int updates = 0;
+    if (++updates % (Pad::WheelLog() ? 500 : 2000) == 0) {
+        const WheelForces f = DecodeForces(0);
+        PAD_WHEEL_LOG("Pad: wheel ffb: %d reports, constant %d spring %d (centre %d, limit %d) damper %d friction %d, autocenter %d",
+            updates, f.constant, f.spring, f.springCenter, f.springLimit, f.damper, f.friction, autocenter ? 1 : 0);
     }
     if (WheelInput* input = wheel.load()) {
-        input->SetForces(DecodeForces(FallbackSpring()));
+        input->SetForces(DecodeForces(FallbackSpring()), drivingCommand);
     }
 }
 
 bool WheelFeatureReport(int reportId, std::uint8_t* report, std::size_t length) {
+    if (Wheel().IsT300()) return T300Protocol::Feature(reportId, report, length);
     if (!Wheel().IsFanatec() || report == nullptr) return false;
     if (reportId == 0x33) {
         // The rim's extra inputs (analog paddles, dials, encoders), read while driving: all at
@@ -305,6 +406,27 @@ WheelState ReadWheel() {
     return {};
 }
 
+int SteeringForGame(int steering) {
+    const auto& settings = Wheel();
+    const int range = gameRange.load();
+    if (!settings.carLock || range <= 0 || range >= settings.rotation) return steering;
+    // The wheel turns `rotation` degrees lock to lock but the car only `range`: report the same
+    // angle on the game's narrower scale, so the wheel on screen follows the real one 1:1 and
+    // stops at the car's lock.
+    const long long scaled = static_cast<long long>(steering) * settings.rotation / range;
+    return static_cast<int>(std::clamp<long long>(scaled, -32768, 32767));
+}
+
+int GameRange() { return gameRange.load(); }
+
+bool WheelLog() {
+    static const bool on = [] {
+        const char* text = std::getenv("RYGT_WHEEL_LOG");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return on;
+}
+
 bool WaitForWheel(int milliseconds) {
     // Windows reports a wheel a moment after the joystick subsystem starts, so the first sample
     // can come before it. Wait for a wheel itself, but only until the given time after startup,
@@ -322,8 +444,15 @@ const WheelSettings& Wheel() {
     static const WheelSettings settings = [] {
         WheelSettings result;
         std::unique_ptr<char, decltype(&SDL_free)> base(SDL_GetBasePath(), SDL_free);
-        const std::string path = std::string(base ? base.get() : "") + "ryty-wheel.ini";
+        // FEAT-RT-031: each title can choose its own wheel profile in a shared folder.
+        const std::string_view directory = base ? base.get() : "";
+        const auto root = std::filesystem::path(std::u8string(directory.begin(), directory.end()));
+        auto path = root / (std::string(GameSerial::GameSerial()) + ".ryty-wheel.ini");
         std::ifstream file(path);
+        if (!file) {
+            path = root / "ryty-wheel.ini";
+            file.open(path);
+        }
         std::string line;
         while (std::getline(file, line)) {
             line = line.substr(0, line.find_first_of("#;"));
@@ -339,9 +468,11 @@ const WheelSettings& Wheel() {
             for (auto& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (key == "rotation") result.rotation = std::max(90, std::atoi(value.c_str()));
             else if (key == "pedalmax") result.pedalMax = static_cast<unsigned>(std::max(1L, std::strtol(value.c_str(), nullptr, 0)));
+            else if (key == "pedaldeadzone") result.pedalDeadzone = std::clamp(std::atoi(value.c_str()), 0, 20);
             else if (key == "angleunit") result.angleRadians = value == "rad" || value == "radians";
             else if (key == "ffbgain") result.ffbGain = std::atoi(value.c_str());
             else if (key == "padiswheel") result.padIsWheel = std::atoi(value.c_str()) != 0;
+            else if (key == "carlock") result.carLock = std::atoi(value.c_str()) != 0;
             else if (key == "ffbinvert") result.ffbInvert = std::atoi(value.c_str()) != 0;
             else if (key == "ffbdamping") result.ffbDamping = std::clamp(std::atoi(value.c_str()), 0, 100);
             else if (key == "ffbdetail") result.ffbDetail = std::clamp(std::atoi(value.c_str()), 0, 200);
@@ -352,12 +483,20 @@ const WheelSettings& Wheel() {
                     result.vendor = static_cast<unsigned>(std::strtoul(value.substr(0, colon).c_str(), nullptr, 16));
                     result.product = static_cast<unsigned>(std::strtoul(value.substr(colon + 1).c_str(), nullptr, 16));
                 }
-            } else APS5_LOG_OUT("Pad: unknown setting '%s' in %s", key.c_str(), path.c_str());
+            } else {
+                const auto utf8Path = path.u8string();
+                PAD_WHEEL_LOG("Pad: unknown wheel setting '%s' in %s", key.c_str(),
+                    reinterpret_cast<const char*>(utf8Path.c_str()));
+            }
         }
-        APS5_LOG_OUT("Pad: force feedback: gain %d%%, damping %d%%, detail %d%%%s", result.ffbGain, result.ffbDamping, result.ffbDetail,
+        PAD_WHEEL_LOG("Pad: force feedback: gain %d%%, damping %d%%, detail %d%%%s", result.ffbGain, result.ffbDamping, result.ffbDetail,
             result.ffbInvert ? ", reversed" : "");
-        APS5_LOG_OUT("Pad: wheel settings: rotation %d, pedal max %u, angle in %s, present as %04x:%04x, capability 0x%x",
+        APS5_LOG_ERR("Pad: pedal deadzone %d%%", result.pedalDeadzone);
+        PAD_WHEEL_LOG("Pad: wheel settings: rotation %d, pedal max %u, angle in %s, present as %04x:%04x, capability 0x%x",
             result.rotation, result.pedalMax, result.angleRadians ? "radians" : "degrees", result.vendor, result.product, result.capability);
+        const auto settingsPath = path.u8string();
+        PAD_WHEEL_LOG("Pad: wheel settings: car lock %d, pad is wheel %d, from %s%s", result.carLock ? 1 : 0, result.padIsWheel ? 1 : 0,
+            reinterpret_cast<const char*>(settingsPath.c_str()), file.is_open() ? "" : " (not found, defaults)");
         return result;
     }();
     return settings;

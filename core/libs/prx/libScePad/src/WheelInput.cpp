@@ -14,7 +14,12 @@ namespace {
 constexpr std::uint16_t VendorLogitech = 0x046D;
 constexpr std::uint16_t VendorFanatec = 0x0EB7;
 constexpr std::uint16_t VendorMoza = 0x346E;
+constexpr std::uint16_t VendorSimagic = 0x3670;  // Simagic EVO bases
 constexpr std::uint16_t VendorThrustmaster = 0x044F;
+// Simagic's Alpha EVO bases (3670:0500-0502; 0500 is the Alpha EVO Sport). SDL's own wheel list
+// only has the older Simagic bases (0483:0522). Not the whole vendor: 0x3670 also covers Simagic's
+// pedals and shifters.
+constexpr std::array SimagicEvoWheels{std::uint16_t{0x0500}, std::uint16_t{0x0501}, std::uint16_t{0x0502}};
 
 // Logitech wheels in PlayStation mode (G29, G923 PS, G27, G25, Driving Force GT, G PRO PS).
 constexpr std::array LogitechPlayStationWheels{
@@ -40,6 +45,16 @@ bool isThrustmasterWheel(std::uint16_t vendor, SDL_JoystickType type) {
            type != SDL_JOYSTICK_TYPE_THROTTLE && type != SDL_JOYSTICK_TYPE_ARCADE_STICK;
 }
 
+// A resting position this close to the middle is read as a centred axis by pedalAmount.
+constexpr int CentredRestLimit = 8000;
+// Logitech pedals rest at the top of their range; a reading this high is a released pedal.
+constexpr int LogitechReleasedPedal = 30000;
+// A pedal counts as fully pressed from this much of its travel on.
+constexpr float FullPressAt = 0.97f;
+// A raised Logitech pedal rest is logged only when it moves this much (the first reports can
+// arrive while the driver is still settling).
+constexpr int RestRaiseLogStep = 100;
+
 std::string lower(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return value;
@@ -48,14 +63,16 @@ std::string lower(std::string value) {
 // 0..1 travel of a pedal axis from its resting position. A pedal that rests at one end of the
 // range is read towards the other end (Logitech pedals rest high, most others rest low); one
 // that rests near the middle is read towards the positive end, or the negative end if inverted.
-float pedalAmount(int value, int rest, bool invert) {
+float pedalAmount(int value, int rest, bool invert, int deadzonePercent) {
     float amount;
     if (rest > 8000) amount = static_cast<float>(rest - value) / static_cast<float>(rest + 32768);
     else if (rest < -8000) amount = static_cast<float>(value - rest) / static_cast<float>(32767 - rest);
     else if (!invert) amount = static_cast<float>(value - rest) / static_cast<float>(32767 - rest);
     else amount = static_cast<float>(rest - value) / static_cast<float>(rest + 32768);
-    // A little dead travel at both ends so a noisy pedal rests at 0 and a worn one still reaches 1.
-    return std::clamp((amount - 0.02f) / 0.95f, 0.0f, 1.0f);
+    // A little dead travel at both ends so a noisy pedal rests at 0 and a worn one still reaches 1
+    // (PedalDeadzone at the released end, 2% by default; 3% at the pressed end).
+    const float start = static_cast<float>(deadzonePercent) / 100.0f;
+    return std::clamp((amount - start) / (FullPressAt - start), 0.0f, 1.0f);
 }
 
 void applyStick(Pad::InputControl control, std::array<bool, 4>& negative, std::array<bool, 4>& positive) {
@@ -82,8 +99,8 @@ WheelInput::WheelInput(const Pad::InputConfig& config)
         APS5_LOG_ERR("Pad: SDL joystick init failed: %s", SDL_GetError());
         return;
     }
-    if (springStrength > 0 && (SDL_WasInit(SDL_INIT_HAPTIC) & SDL_INIT_HAPTIC) == 0 && SDL_InitSubSystem(SDL_INIT_HAPTIC) != 0) {
-        APS5_LOG_OUT("Pad: SDL haptic init failed, wheels will not self-center: %s", SDL_GetError());
+    if ((SDL_WasInit(SDL_INIT_HAPTIC) & SDL_INIT_HAPTIC) == 0 && SDL_InitSubSystem(SDL_INIT_HAPTIC) != 0) {
+        APS5_LOG_ERR("Pad: SDL haptic init failed, wheel force feedback unavailable: %s", SDL_GetError());
     }
     for (int deviceIndex = 0; deviceIndex < SDL_NumJoysticks(); ++deviceIndex) open(deviceIndex);
 }
@@ -97,6 +114,7 @@ bool WheelInput::IsWheel(int deviceIndex) {
     const std::uint16_t vendor = SDL_JoystickGetDeviceVendor(deviceIndex);
     const std::uint16_t product = SDL_JoystickGetDeviceProduct(deviceIndex);
     return vendor == VendorMoza || vendor == VendorFanatec || isLogitechWheel(vendor, product) ||
+           (vendor == VendorSimagic && contains(SimagicEvoWheels, product)) ||
            isThrustmasterWheel(vendor, SDL_JoystickGetDeviceType(deviceIndex));
 }
 
@@ -124,7 +142,7 @@ void WheelInput::open(int deviceIndex) {
     device->buttonLogged.assign(static_cast<std::size_t>(std::max(0, SDL_JoystickNumButtons(joystick))), false);
     // DirectInput reports zeros until the first poll, so the resting positions are read a moment later.
     device->restAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
-    APS5_LOG_OUT("Pad: connected %s: %s (%04x:%04x, %d axes, %d buttons, %d hats)", device->wheel ? "wheel" : "joystick",
+    PAD_WHEEL_LOG("Pad: connected %s: %s (%04x:%04x, %d axes, %d buttons, %d hats)", device->wheel ? "wheel" : "joystick",
         device->name.c_str(), device->vendor, device->product, axes, SDL_JoystickNumButtons(joystick), SDL_JoystickNumHats(joystick));
     startSpring(*device);
     devices.push_back(std::move(device));
@@ -132,13 +150,28 @@ void WheelInput::open(int deviceIndex) {
 }
 
 void WheelInput::startSpring(Device& device) {
-    if (!device.wheel || SDL_JoystickIsHaptic(device.joystick) != SDL_TRUE) return;
+    if (!device.wheel) return;
+    const int isHaptic = SDL_JoystickIsHaptic(device.joystick);
+    if (isHaptic != SDL_TRUE) {
+        if (isHaptic < 0) {
+            APS5_LOG_ERR("Pad: FFB capability query failed for %s (%04x:%04x): %s",
+                device.name.c_str(), device.vendor, device.product, SDL_GetError());
+        } else {
+            APS5_LOG_ERR("Pad: SDL reports no FFB for %s (%04x:%04x)",
+                device.name.c_str(), device.vendor, device.product);
+        }
+        return;
+    }
     device.haptic = SDL_HapticOpenFromJoystick(device.joystick);
-    if (device.haptic == nullptr) return;
+    if (device.haptic == nullptr) {
+        APS5_LOG_ERR("Pad: could not open FFB for %s (%04x:%04x): %s",
+            device.name.c_str(), device.vendor, device.product, SDL_GetError());
+        return;
+    }
     const unsigned int features = SDL_HapticQuery(device.haptic);
     device.hapticFeatures = features;
     const int axes = SDL_HapticNumAxes(device.haptic);
-    APS5_LOG_OUT("Pad: wheel force feedback: %d axes, effects 0x%x", axes, features);
+    APS5_LOG_ERR("Pad: wheel force feedback: %d axes, effects 0x%x", axes, features);
     if (springStrength <= 0) return;
     if ((features & SDL_HAPTIC_SPRING) != 0) {
         // Some drivers reject a condition effect without an explicit direction, so a second
@@ -162,26 +195,26 @@ void WheelInput::startSpring(Device& device) {
             device.springEffect = SDL_HapticNewEffect(device.haptic, &effect);
             if (device.springEffect >= 0 && SDL_HapticRunEffect(device.haptic, device.springEffect, 1) == 0) {
                 device.conditionNeedsDirection = attempt == 1;
-                APS5_LOG_OUT("Pad: wheel centering spring at %d%%", springStrength);
+                PAD_WHEEL_LOG("Pad: wheel centering spring at %d%%", springStrength);
                 return;
             }
-            APS5_LOG_OUT("Pad: wheel spring attempt %d failed: %s", attempt + 1, SDL_GetError());
+            PAD_WHEEL_LOG("Pad: wheel spring attempt %d failed: %s", attempt + 1, SDL_GetError());
             if (device.springEffect >= 0) SDL_HapticDestroyEffect(device.haptic, device.springEffect);
             device.springEffect = -1;
         }
     }
     if ((features & SDL_HAPTIC_AUTOCENTER) != 0 && SDL_HapticSetAutocenter(device.haptic, springStrength) == 0) {
-        APS5_LOG_OUT("Pad: wheel autocenter at %d%%", springStrength);
+        PAD_WHEEL_LOG("Pad: wheel autocenter at %d%%", springStrength);
         return;
     }
-    APS5_LOG_OUT("Pad: wheel has no centering spring: %s", SDL_GetError());
+    PAD_WHEEL_LOG("Pad: wheel has no centering spring: %s", SDL_GetError());
 }
 
 void WheelInput::close(SDL_JoystickID instanceId) {
     const auto it = std::find_if(devices.begin(), devices.end(), [instanceId](const auto& device) { return device->instanceId == instanceId; });
     if (it == devices.end()) return;
     Device& device = **it;
-    APS5_LOG_OUT("Pad: disconnected %s", device.name.c_str());
+    PAD_WHEEL_LOG("Pad: disconnected %s", device.name.c_str());
     if (device.haptic != nullptr) {
         for (const int effect : {device.springEffect, device.constantEffect, device.gameSpringEffect, device.damperEffect, device.frictionEffect}) {
             if (effect >= 0) SDL_HapticDestroyEffect(device.haptic, effect);
@@ -194,6 +227,11 @@ void WheelInput::close(SDL_JoystickID instanceId) {
 }
 
 WheelInput::Device* WheelInput::primary() const {
+    // A wheel maker's pedals and shifters share its USB vendor, so a wheel with force feedback
+    // (the base) comes first.
+    for (const auto& device : devices) {
+        if (device->wheel && device->haptic != nullptr) return device.get();
+    }
     for (const auto& device : devices) {
         if (device->wheel) return device.get();
     }
@@ -211,8 +249,27 @@ bool WheelInput::userOverrides(const Pad::JoystickBinding& binding) const {
 }
 
 void WheelInput::addDefaults(Device& wheel, std::vector<ActiveBinding>& out) const {
-    const auto add = [this, &out](Device& device, Pad::JoystickBinding binding) {
-        if (!userOverrides(binding)) out.push_back({std::move(binding), &device});
+    // `out` holds the user's own bindings so far. FIX-RT-038 (RyGT #130): a default is also left
+    // out when the user bound its wheel button, hat direction or axis to something else, so one
+    // physical control never sends two pad buttons (a button moved to the camera kept shifting).
+    const std::size_t userCount = out.size();
+    const auto add = [this, &out, userCount](Device& device, Pad::JoystickBinding binding) {
+        if (userOverrides(binding)) return;
+        for (std::size_t index = 0; index < userCount; ++index) {
+            const auto& user = out[index];
+            if (user.device != &device) continue;
+            const auto& taken = user.binding;
+            const bool same = (binding.axis >= 0 && taken.axis == binding.axis) ||
+                              (binding.joystickButton >= 0 && taken.joystickButton == binding.joystickButton) ||
+                              (binding.axis < 0 && binding.joystickButton < 0 && binding.hat != 0 && taken.axis < 0 &&
+                               taken.joystickButton < 0 && (taken.hat & binding.hat) != 0);
+            if (same) {
+                PAD_WHEEL_LOG("Pad: default for %s (button %d, axis %d, hat %d) skipped: that control is bound to something else",
+                    device.name.c_str(), binding.joystickButton, binding.axis, binding.hat);
+                return;
+            }
+        }
+        out.push_back({std::move(binding), &device});
     };
     using Pad::InputControl;
     using Pad::PadButton;
@@ -283,7 +340,7 @@ void WheelInput::rebuild() {
     const auto describe = [this](Pad::InputControl control, const char* label) {
         for (const auto& entry : active) {
             if (entry.binding.control != control || entry.binding.axis < 0) continue;
-            APS5_LOG_OUT("Pad: %s = axis %d of %s", label, entry.binding.axis, entry.device->name.c_str());
+            PAD_WHEEL_LOG("Pad: %s = axis %d of %s", label, entry.binding.axis, entry.device->name.c_str());
             return;
         }
     };
@@ -291,6 +348,14 @@ void WheelInput::rebuild() {
     describe(Pad::InputControl::Throttle, "throttle");
     describe(Pad::InputControl::Brake, "brake");
     describe(Pad::InputControl::Clutch, "clutch");
+    // DIAG-RT-039: every binding in use, the user's first, so a button reaching the game twice shows.
+    if (Pad::WheelLog()) {
+        for (const auto& entry : active) {
+            const auto& b = entry.binding;
+            PAD_WHEEL_LOG("Pad: binding: control %d pad button 0x%x <- %s button %d axis %d hat %d%s", static_cast<int>(b.control),
+                static_cast<unsigned>(b.button), entry.device->name.c_str(), b.joystickButton, b.axis, b.hat, b.invert ? " inverted" : "");
+        }
+    }
 }
 
 void WheelInput::HandleEvent(const SDL_Event& event) {
@@ -307,17 +372,71 @@ void WheelInput::logActivity(Device& device) {
         const int value = SDL_JoystickGetAxis(device.joystick, static_cast<int>(axis));
         if (std::abs(value - device.rest[axis]) < 16000) continue;
         device.axisLogged[axis] = true;
-        APS5_LOG_OUT("Pad: %s axis %zu moved (rests at %d)", device.name.c_str(), axis, device.rest[axis]);
+        PAD_WHEEL_LOG("Pad: %s axis %zu moved (rests at %d)", device.name.c_str(), axis, device.rest[axis]);
     }
     for (std::size_t button = 0; button < device.buttonLogged.size(); ++button) {
         if (device.buttonLogged[button] || SDL_JoystickGetButton(device.joystick, static_cast<int>(button)) == 0) continue;
         device.buttonLogged[button] = true;
-        APS5_LOG_OUT("Pad: %s button %zu pressed", device.name.c_str(), button);
+        PAD_WHEEL_LOG("Pad: %s button %zu pressed", device.name.c_str(), button);
     }
     if (!device.hatLogged && SDL_JoystickNumHats(device.joystick) > 0 && SDL_JoystickGetHat(device.joystick, 0) != SDL_HAT_CENTERED) {
         device.hatLogged = true;
-        APS5_LOG_OUT("Pad: %s hat pressed", device.name.c_str());
+        PAD_WHEEL_LOG("Pad: %s hat pressed", device.name.c_str());
     }
+}
+
+// Logged as an error so it reaches stderr.log in release builds, where the pedal range is checked.
+void WheelInput::logRest(const Device& device, const char* note) {
+    std::string values;
+    for (std::size_t axis = 0; axis < device.rest.size(); ++axis) {
+        if (axis > 0) values += ',';
+        values += std::to_string(device.rest[axis]);
+    }
+    APS5_LOG_ERR("Pad: %s (%04x:%04x) axis rest %s: %s", device.name.c_str(), device.vendor, device.product, note, values.c_str());
+}
+
+// Windows' Logitech driver can report a pedal axis at the middle of its range until the pedal is
+// first moved, and the resting positions may be captured before that. A Logitech pedal read
+// against a middle rest loses the first half of its travel (it counts as a centred axis), so once
+// such an axis reports a released pedal (the top of its range), that becomes its rest. Only axes
+// bound to Throttle, Brake or Clutch are corrected: a centred axis that is not a pedal (G Hub's
+// combined-pedals axis, say) reaches the top of its range when pushed fully and must keep its
+// centred rest. Steering (axis 0) and other makers' wheels are left alone. Returns true when a
+// rest changed.
+bool WheelInput::correctLogitechPedalRest(Device& device) {
+    if (!device.restCaptured || !isLogitechWheel(device.vendor, device.product)) return false;
+    bool corrected = false;
+    for (std::size_t axis = 1; axis < device.rest.size(); ++axis) {
+        if (!isPedalAxis(device, axis)) continue;
+        const int rest = device.rest[axis];
+        const int value = SDL_JoystickGetAxis(device.joystick, static_cast<int>(axis));
+        if (rest > CentredRestLimit) {
+            // A pedal resting high: its rest is the highest value it has reported released, so a
+            // rest taken while the driver was still settling does not leave dead travel.
+            if (value <= rest) continue;
+            if (value - rest >= RestRaiseLogStep) {
+                APS5_LOG_ERR("Pad: %s axis %zu rest raised from %d to %d", device.name.c_str(), axis, rest, value);
+            }
+            device.rest[axis] = static_cast<std::int16_t>(value);
+            continue;
+        }
+        if (rest < -CentredRestLimit || value <= LogitechReleasedPedal) continue;
+        APS5_LOG_ERR("Pad: %s axis %zu rest %d is centred; pedal released at %d, using that as its rest", device.name.c_str(), axis,
+            device.rest[axis], value);
+        device.rest[axis] = static_cast<std::int16_t>(value);
+        corrected = true;
+    }
+    if (corrected) logRest(device, "corrected");
+    return corrected;
+}
+
+// True when one of the active bindings reads this axis of this device as Throttle, Brake or Clutch.
+bool WheelInput::isPedalAxis(const Device& device, std::size_t axis) const {
+    return std::any_of(active.begin(), active.end(), [&device, axis](const ActiveBinding& entry) {
+        const auto control = entry.binding.control;
+        return entry.device == &device && entry.binding.axis == static_cast<int>(axis) &&
+               (control == Pad::InputControl::Throttle || control == Pad::InputControl::Brake || control == Pad::InputControl::Clutch);
+    });
 }
 
 bool WheelInput::Update() {
@@ -345,7 +464,9 @@ bool WheelInput::Update() {
             }
             device->restCaptured = true;
             captured = true;
+            logRest(*device, "captured");
         }
+        captured = correctLogitechPedalRest(*device) || captured;
         logActivity(*device);
     }
     if (captured) rebuild();
@@ -364,7 +485,7 @@ bool WheelInput::Update() {
                 continue;
             }
             if (!entry.device->restCaptured) continue;
-            const auto amount = static_cast<std::uint16_t>(std::lround(pedalAmount(value, entry.device->rest[binding.axis], binding.invert) * 65535.0f));
+            const auto amount = static_cast<std::uint16_t>(std::lround(pedalAmount(value, entry.device->rest[binding.axis], binding.invert, Pad::Wheel().pedalDeadzone) * 65535.0f));
             if (binding.control == Pad::InputControl::Throttle) next.throttle = std::max(next.throttle, amount);
             if (binding.control == Pad::InputControl::Brake) next.brake = std::max(next.brake, amount);
             if (binding.control == Pad::InputControl::Clutch) next.clutch = std::max(next.clutch, amount);
@@ -380,11 +501,50 @@ bool WheelInput::Update() {
         else applyStick(binding.control, next.negative, next.positive);
     }
     WheelForces wanted;
+    std::chrono::steady_clock::time_point lastCommand;
     {
         std::lock_guard lock(forcesMutex);
         wanted = forces;
+        lastCommand = lastDriveCommand;
     }
-    if (Device* wheel = primary(); wheel != nullptr && wheel->haptic != nullptr && wanted.active) playForces(*wheel, wanted, next.steering);
+    Device* wheel = primary();
+    if (wheel && wheel->haptic) {
+        const bool nativeT300 = Pad::Wheel().IsT300();
+        const bool hasT300Force = wanted.constant != 0 || wanted.spring != 0 || wanted.damper != 0;
+        if (wanted.active && (!nativeT300 || hasT300Force)) {
+            playForces(*wheel, wanted, next.steering);
+        } else if (nativeT300 && wheel->played.active) {
+            // FEAT-RT-031: destroy native effects on stop, pad close or loss of guest polling.
+            for (auto* id : {&wheel->constantEffect, &wheel->gameSpringEffect, &wheel->damperEffect, &wheel->frictionEffect}) {
+                if (*id >= 0) SDL_HapticDestroyEffect(wheel->haptic, *id);
+                *id = -1;
+            }
+            wheel->played = {};
+            wheel->slowConstant = 0;
+            wheel->steeringSpeed = 0;
+            wheel->centering = 0;
+            wheel->lastSteeringAt = {};
+        }
+    }
+    if (wheel && wheel->vendor == VendorThrustmaster && wheel->lowerName.find("t300") != std::string::npos && now >= nextCheck) {
+        nextCheck = now + std::chrono::seconds(1);
+        const bool recent = lastCommand != std::chrono::steady_clock::time_point{} &&
+                            now - lastCommand <= std::chrono::seconds(1);
+        if (recent && wheel->haptic && wanted.active && (wheel->hapticFeatures & SDL_HAPTIC_STATUS)) {
+            auto checkEffect = [&](const char* label, int id, int requested) {
+                if (id < 0 || requested == 0 || Pad::Wheel().ffbGain <= 0) return;
+                const int status = SDL_HapticGetEffectStatus(wheel->haptic, id);
+                if (status == 0) {
+                    if (SDL_HapticRunEffect(wheel->haptic, id, 1) < 0)
+                        PAD_WHEEL_LOG("Pad: could not restart %s force: %s", label, SDL_GetError());
+                }
+            };
+            checkEffect("constant", wheel->constantEffect, wanted.constant);
+            checkEffect("spring", wheel->gameSpringEffect, wanted.spring);
+            checkEffect("damper", wheel->damperEffect, wanted.damper);
+            checkEffect("friction", wheel->frictionEffect, wanted.friction);
+        }
+    }
     std::lock_guard lock(sampleMutex);
     const bool changed = next != sample;
     sample = next;
@@ -403,6 +563,11 @@ void WheelInput::Apply(PadInputState& state) const {
     state.touchRight = state.touchRight || sample.touchRight;
 }
 
+SDL_JoystickID WheelInput::AttachedWheel() const {
+    const Device* device = primary();
+    return device && SDL_JoystickGetAttached(device->joystick) ? device->instanceId : -1;
+}
+
 WheelState WheelInput::State() const {
     std::lock_guard lock(sampleMutex);
     WheelState state;
@@ -416,8 +581,13 @@ WheelState WheelInput::State() const {
 }
 
 void WheelInput::SetForces(const WheelForces& wanted) {
+    SetForces(wanted, false);
+}
+
+void WheelInput::SetForces(const WheelForces& wanted, bool drivingCommand) {
     std::lock_guard lock(forcesMutex);
     forces = wanted;
+    if (drivingCommand) lastDriveCommand = std::chrono::steady_clock::now();
 }
 
 namespace {
@@ -467,7 +637,7 @@ void WheelInput::playForces(Device& device, const WheelForces& wanted, int steer
         // The title drives the wheel now; its own springs replace the startup one.
         SDL_HapticDestroyEffect(device.haptic, device.springEffect);
         device.springEffect = -1;
-        APS5_LOG_OUT("Pad: wheel force feedback taken over by the %s", "game");
+        PAD_WHEEL_LOG("Pad: wheel force feedback taken over by the %s", "game");
     }
     const auto& settings = Pad::Wheel();
     const int gain = std::clamp(settings.ffbGain, 0, 200);
@@ -513,13 +683,14 @@ void WheelInput::playForces(Device& device, const WheelForces& wanted, int steer
         const int level = scale(settings.ffbInvert ? -constant : constant);
         effect.constant.level = static_cast<Sint16>(std::clamp(level, -32767, 32767));
         const int id = playEffect(device.haptic, device.constantEffect, effect, running);
-        if (id < 0 && device.constantEffect < 0) APS5_LOG_OUT("Pad: wheel refused a constant force: %s", SDL_GetError());
+        if (id < 0 && device.constantEffect < 0) PAD_WHEEL_LOG("Pad: wheel refused a constant force: %s", SDL_GetError());
         device.constantEffect = id;
         device.played.constant = constant;
     }
     const auto condition = [&](Uint16 type, unsigned feature, int& id, int coefficient, int center, int& playedCoefficient, int* playedCenter, int limit) {
         if ((device.hapticFeatures & feature) == 0) return;
-        if (id >= 0 && !moved(coefficient, playedCoefficient) && (playedCenter == nullptr || !moved(center, *playedCenter))) return;
+        if (id >= 0 && !moved(coefficient, playedCoefficient) &&
+            (playedCenter == nullptr || (!moved(center, *playedCenter) && limit == device.played.springLimit))) return;
         SDL_HapticEffect effect = conditionEffect(type, device.conditionNeedsDirection, scale(coefficient), center, limit);
         int result = playEffect(device.haptic, id, effect, running);
         if (result < 0 && !device.conditionNeedsDirection) {
@@ -529,7 +700,10 @@ void WheelInput::playForces(Device& device, const WheelForces& wanted, int steer
         }
         id = result;
         playedCoefficient = coefficient;
-        if (playedCenter != nullptr) *playedCenter = center;
+        if (playedCenter != nullptr) {
+            *playedCenter = center;
+            device.played.springLimit = limit;
+        }
     };
     condition(SDL_HAPTIC_SPRING, SDL_HAPTIC_SPRING, device.gameSpringEffect, wanted.spring, wanted.springCenter, device.played.spring, &device.played.springCenter, wanted.springLimit);
     condition(SDL_HAPTIC_DAMPER, SDL_HAPTIC_DAMPER, device.damperEffect, wanted.damper, 0, device.played.damper, nullptr, 0xFFFF);

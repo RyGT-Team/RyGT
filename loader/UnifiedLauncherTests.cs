@@ -1,0 +1,1164 @@
+// FEAT-GTS-290: checks of the launcher for both games: RyGT-Launcher.ini (the game picked last and each
+// game's folder), each game's settings file read and written as its own launcher did, the accent
+// colours, and the pages built for each game and after switching. Built with test-launcher.cmd.
+// SPDX-License-Identifier: GPL-2.0-only
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+
+namespace RyGT
+{
+    static class UnifiedLauncherTests
+    {
+        static int checks;
+        static void Check(bool value, string message)
+        { checks++; if (!value) throw new Exception(message); }
+
+        static string Folder(string root, string name)
+        {
+            string path = Path.Combine(root, name);
+            Directory.CreateDirectory(path);
+            return path;
+        }
+
+        static void StateChecks(string root)
+        {
+            // A RyGTS folder: GT Sport is the default. FEAT-RT-005: both games' folder is the launcher's,
+            // and GT7 is ready there once GT7's files are in it.
+            string gts = Folder(root, "RyGTS");
+            var state = new LauncherState(gts);
+            Check(state.Last == GameKind.GTSport, "A RyGTS folder starts with GT Sport");
+            Check(state.RootOf(GameKind.GTSport) == gts && state.RootOf(GameKind.GT7) == gts, "Both games' folder is the launcher's");
+            Check(state.Ready(GameKind.GTSport) && !state.Ready(GameKind.GT7), "Only GT Sport is ready without GT7's files");
+            Check(state.FormerGt7Root() == null, "No former GT7 folder");
+            Check(!File.Exists(Path.Combine(gts, LauncherState.FileName)), "Reading writes nothing");
+            Directory.CreateDirectory(Path.Combine(gts, "libs"));
+            File.WriteAllText(Path.Combine(gts, "libs", "libSceTextToSpeech.prx"), "");
+            Check(new LauncherState(gts).Ready(GameKind.GT7), "GT7 is ready once its stubs are in the launcher's folder");
+            File.Delete(Path.Combine(gts, "libs", "libSceTextToSpeech.prx"));
+            // A GT7 folder an older launcher saved (gt7_root): ignored, shown as the former folder; other lines survive.
+            string gt7 = Folder(root, "ryGT7");
+            File.WriteAllText(Path.Combine(gt7, "RyGT7.ini"), "game=\n");
+            File.WriteAllText(Path.Combine(gts, LauncherState.FileName), "# a comment\nfuture=1\ngt7_root=" + gt7 + "\n");
+            state = new LauncherState(gts);
+            state.SetRoot(GameKind.GT7, gts + "\\other");
+            Check(state.RootOf(GameKind.GT7) == gts && state.FormerGt7Root() == gt7, "A saved GT7 folder is ignored and named as the former one");
+            state.Last = GameKind.GT7;
+            state.Save();
+            var text = File.ReadAllText(Path.Combine(gts, LauncherState.FileName));
+            Check(text.Contains("game=gt7") && text.Contains("gt7_root=" + gt7) && text.Contains("gts_root=\r\n"), "Saved: game, the old GT7 folder kept as it was");
+            Check(text.Contains("# a comment") && text.Contains("future=1"), "Unknown lines kept");
+            var again = new LauncherState(gts);
+            Check(again.Last == GameKind.GT7 && again.RootOf(GameKind.GT7) == gts, "Read back");
+            // GT Sport's folder is the launcher's own and can't be changed outside a transient session.
+            again.SetRoot(GameKind.GTSport, gt7);
+            Check(again.Setting(GameKind.GTSport) == "" && again.RootOf(GameKind.GTSport) == gts && again.Ready(GameKind.GTSport),
+                  "GT Sport's folder stays the launcher's");
+            File.WriteAllText(Path.Combine(gts, LauncherState.FileName), "game=gts\ngts_root=" + gt7 + "\n");
+            Check(new LauncherState(gts).RootOf(GameKind.GTSport) == gts, "A saved GT Sport folder is ignored");
+            // FIX-RT-007: --game (snapshots, --setup --game) is transient, and it ignores saved folders too.
+            File.WriteAllText(Path.Combine(gts, LauncherState.FileName), "game=gt7\ngts_root=" + gt7 + "\ngt7_root=" + gt7 + "\n");
+            var forced = new LauncherState(gts) { Transient = true };
+            Check(forced.RootOf(GameKind.GT7) == gts && forced.RootOf(GameKind.GTSport) == gts && forced.FormerGt7Root() == gt7,
+                  "--game ignores the saved folders and still names the former GT7 folder");
+            string empty = Folder(root, "emptyGT7");
+            File.WriteAllText(Path.Combine(gts, LauncherState.FileName), "gt7_root=" + empty + "\n");
+            Check(new LauncherState(gts).FormerGt7Root() == null, "An empty former GT7 folder is not named");
+            // A transient session may still point GT Sport elsewhere. FEAT-GTS-291: GT Sport may use the
+            // ryGT7 folder too, every name either game writes there follows its serial.
+            var pointed = new LauncherState(gts) { Transient = true };
+            pointed.SetRoot(GameKind.GTSport, gt7);
+            Check(pointed.Ready(GameKind.GTSport), "GT Sport in a ryGT7 folder is ready");
+            // The launcher inside a ryGT7 folder: GT7 is the default, and both games' folder is the launcher's.
+            var inside = new LauncherState(gt7);
+            Check(inside.Last == GameKind.GT7 && inside.RootOf(GameKind.GT7) == gt7 && inside.RootOf(GameKind.GTSport) == gt7 &&
+                  inside.Ready(GameKind.GT7) && inside.Ready(GameKind.GTSport), "A ryGT7 folder starts with GT7, and GT Sport may share it");
+            // One folder for both, as set: GT7's folder set to GT Sport's (the launcher's), both ready.
+            var shared = new LauncherState(gts) { Transient = true };
+            File.WriteAllText(Path.Combine(gts, "GTSport.exe"), "MZ");
+            File.WriteAllText(Path.Combine(gts, "GT7.exe"), "MZ");
+            shared.SetRoot(GameKind.GTSport, gts); // the RyGT-Launcher.ini above names another one
+            shared.SetRoot(GameKind.GT7, gts);
+            Check(shared.RootOf(GameKind.GT7) == gts && shared.RootOf(GameKind.GTSport) == gts &&
+                  shared.Ready(GameKind.GT7) && shared.Ready(GameKind.GTSport), "Both games in one folder are ready");
+            File.Delete(Path.Combine(gts, "GTSport.exe"));
+            File.Delete(Path.Combine(gts, "GT7.exe"));
+            // Transient (tests, --setup --game): never written.
+            var transient = new LauncherState(root) { Transient = true };
+            transient.Save();
+            Check(!File.Exists(Path.Combine(root, LauncherState.FileName)), "Transient state is not saved");
+            Check(GameInfo.Parse("GTS") == GameKind.GTSport && GameInfo.Parse("gt7") == GameKind.GT7 && GameInfo.Parse("gt6") == null, "--game values");
+            // FEAT-RT-042: GT7's screen shape as RYGT_ASPECT / SHADGT_ASPECT.
+            Check(RenderResolution.ScreenShape("auto", new Size(1920, 1200)) == "1920:1200", "Match the window: a 16:10 window passes 1920:1200");
+            Check(RenderResolution.ScreenShape("auto", new Size(2560, 1080)) == "2560:1080", "Match the window: an ultrawide output passes its own shape");
+            Check(RenderResolution.ScreenShape("auto", new Size(1920, 1080)) == "16:9", "Match the window: a 16:9 output is the game's 16:9");
+            Check(RenderResolution.ScreenShape("16:10", Size.Empty) == "16:10" && RenderResolution.ScreenShape("4:3", Size.Empty) == "4:3", "A chosen shape is passed as saved");
+            Check(RenderResolution.ScreenShape(null, Size.Empty) == "16:9" && RenderResolution.ScreenShape("16:9", Size.Empty) == "16:9" &&
+                  RenderResolution.ScreenShape("wide", Size.Empty) == "16:9", "No, 16:9 or an unknown shape is 16:9");
+        }
+
+        static void SettingsChecks(string root)
+        {
+            // FEAT-GTS-291: each game's settings file is named after its serial.
+            Check(GameInfo.GTSport.IniPath(@"X:\g") == @"X:\g\CUSA03220.RyGT.ini" && GameInfo.GT7.IniPath(@"X:\g") == @"X:\g\CUSA24769.RyGT.ini",
+                  "<serial>.RyGT.ini");
+            // GT Sport: its settings (RyGT.ini as RyGTS 0.2.2 wrote it, renamed) come back byte for byte.
+            string gts = Folder(root, "settings-gts");
+            string ini = GameInfo.GTSport.IniPath(gts);
+            string old = "game=D:\\GTS\\CUSA03220\r\nupdate=D:\\GTS\\CUSA03220-patch\r\nmodules=D:\\fw\\sys_modules\r\nfonts=\r\n" +
+                         "stdout_level=Info\r\nhdd_streaming=1\r\nshow_advanced=1\r\nprompt_obsolete=0\r\nenv=1|SHADGT_PARALLEL_WORKERS=4\r\n";
+            File.WriteAllText(ini, old);
+            var settings = new Settings(ini);
+            Check(settings.Game == "D:\\GTS\\CUSA03220" && settings.HddStreaming && settings.ShowAdvanced && !settings.PromptObsolete &&
+                  settings.Env.Count == 1 && settings.StdoutLevel == "Info", "GT Sport's RyGT.ini read");
+            settings.Save();
+            Check(File.ReadAllText(ini) == old, "GT Sport's settings written as before");
+            Check(!settings.IsGt7, "CUSA03220.RyGT.ini is GT Sport's");
+            // GT7: RyGT7.ini as ryGT7 0.1.6 wrote it, merged with online play's keys from RyGT.ini.
+            string gt7 = Folder(root, "settings-gt7");
+            string ini7 = GameInfo.GT7.IniPath(gt7);
+            string old7 = "game=E:\\GT7\\CUSA24769\r\nupdate=\r\nmodules=E:\\fw\r\nfonts=E:\\fw\\fonts\r\nstdout_level=Warning\r\nshow_advanced=0\r\nenv=0|RYGT_NEO=1\r\n";
+            File.WriteAllText(ini7, old7 + "online=1\r\nonline_id=Racer\r\n");
+            var settings7 = new Settings(ini7);
+            Check(settings7.IsGt7 && settings7.Game == "E:\\GT7\\CUSA24769" && settings7.Env.Count == 1, "GT7's settings read");
+            settings7.Save();
+            Check(File.ReadAllText(ini7) == old7 + "online=1\r\nonline_id=Racer\r\n", "GT7's written as before (no GT Sport lines), online play's keys kept");
+            Check(!File.Exists(Path.Combine(gt7, "RyGT.ini")), "No copy of GT7's values in RyGT.ini any more");
+            settings7.StdoutLevel = "Error";
+            settings7.Save();
+            OnlinePlay.WriteIni(gt7, new Dictionary<string, string> { { "online_id", "Other" } });
+            string both = File.ReadAllText(ini7);
+            Check(both.Contains("stdout_level=Error") && both.Contains("online_id=Other") && !both.Contains("online_id=Racer") && both.Contains("online=1"),
+                  "The launcher's and online play's settings share GT7's file");
+            // A game without a folder keeps its values in memory and writes nothing.
+            var none = new Settings(null);
+            none.Game = "x";
+            none.Save();
+            Check(none.Game == "x", "A folderless game's settings stay in memory");
+        }
+
+        static void AccentChecks()
+        {
+            Color red = GameInfo.GTSport.Accent, blue = GameInfo.GT7.Accent;
+            Check(red.R > red.B * 3 && GameInfo.GTSport.AccentText.R > GameInfo.GTSport.AccentText.B, "GT Sport is red");
+            Check(blue.B > blue.R * 3 && GameInfo.GT7.AccentText.B > GameInfo.GT7.AccentText.R, "GT7 is blue");
+            var half = Anim.Mix(red, blue, 0.5f);
+            Check(half.R == (red.R + blue.R) / 2 && Math.Abs(half.B - (red.B + blue.B) / 2) <= 1, "The fade passes half way");
+            Check(Anim.Mix(red, blue, 0) == Color.FromArgb(red.ToArgb()) && Anim.Mix(red, blue, 1).ToArgb() == blue.ToArgb(), "The fade ends on the colours");
+        }
+
+        static List<string> Pages(LoaderForm form)
+        {
+            var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
+                .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form);
+            return pages.Keys.ToList();
+        }
+
+        static void CheckSceneSelector(LoaderForm form, GameInfo game, string root)
+        {
+            var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
+                .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form);
+            var display = pages["Display"];
+            var scene = (System.Windows.Forms.ComboBox)display.Controls.Find("SceneResolution", true).Single();
+            var output = (System.Windows.Forms.ComboBox)display.Controls.Find("OutputResolution", true).Single();
+            Check((string)scene.SelectedItem == "Game default", "Existing profiles use the game's scene size");
+            Check(output.Items.Contains("3840 x 2160"), "4K is a selectable window size");
+            // FEAT-RT-042, FIX-RT-049: the screen shape, what reaches each game, and older profiles.
+            var shape = (System.Windows.Forms.ComboBox)display.Controls.Find("ScreenShape", true).Single();
+            var shapePreview = display.Controls.Find("ScenePreview", true).Single();
+            var launch = typeof(LoaderForm).GetMethod("ConfigureDisplayLaunch", BindingFlags.NonPublic | BindingFlags.Static);
+            Func<string, System.Diagnostics.ProcessStartInfo> configured = preset => {
+                var start = new System.Diagnostics.ProcessStartInfo();
+                foreach (string name in new[] { "RYGT_ASPECT", "SHADGT_ASPECT", "RYGT_NATIVE_4K", "SHADGT_PATCH", "RYGT_PATCH",
+                                                "RYGT_NEO", "SHADGT_NEO", "SHADGT_PS4_PRO", "SHADGT_WIDE_SCENE", "SHADGT_UI_HIRES", "RYGT_TALL_SCENE" })
+                    start.EnvironmentVariables.Remove(name);
+                if (preset != null) start.EnvironmentVariables["SHADGT_ASPECT"] = preset;
+                launch.Invoke(null, new object[] { start, root, game, new List<EnvVar>() });
+                return start;
+            };
+            bool sport = game.Kind == GameKind.GTSport;
+            // FIX-RT-050: the same two rows for both games; a wider shape is rendered natively by default.
+            var widePicture = (System.Windows.Forms.ComboBox)display.Controls.Find("WidePicture", true).Single();
+            Check(shape.Enabled && shape.SelectedIndex == 0 && shape.Items.Count == 6 &&
+                  shape.Items.Contains("16:10") && shape.Items.Contains("4:3") && shape.Items.Contains("32:9"),
+                  "Screen shape starts at 16:9; both games list the same shapes");
+            Check(widePicture.Enabled && widePicture.Items.Count == 2 && widePicture.SelectedIndex == 0 &&
+                  ((string)widePicture.SelectedItem).StartsWith("Native") && ((string)widePicture.Items[1]).Contains("old method"),
+                  "Shape rendering starts at Native; Stretched is named the old method");
+            var plain = configured(null);
+            Check(plain.EnvironmentVariables["SHADGT_ASPECT"] == "16:9" &&
+                  plain.EnvironmentVariables["RYGT_ASPECT"] == (sport ? null : "16:9") &&
+                  (!sport || plain.EnvironmentVariables["SHADGT_WIDE_SCENE"] == "0"), "16:9 reaches " + game.TitleId);
+            output.SelectedItem = "3440 x 1440";
+            // A shape saved by a launcher before 0.3.20 (GPU.aspect_ratio) is shown and reaches the game.
+            string fresh = File.ReadAllText(game.ConfigPath(root));
+            Check(!fresh.Contains("screen_aspect"), "No screen shape was chosen yet");
+            string older = fresh.Contains("\"aspect_ratio\"")
+                ? System.Text.RegularExpressions.Regex.Replace(fresh, "\"aspect_ratio\":\"[^\"]*\"", "\"aspect_ratio\":\"3440:1440\"")
+                : fresh.Replace("\"GPU\":{", "\"GPU\":{\"aspect_ratio\":\"3440:1440\",");
+            Check(older.Contains("\"aspect_ratio\":\"3440:1440\""), "The test profile holds an older launcher's shape");
+            File.WriteAllText(game.ConfigPath(root), older);
+            using (var before = new LoaderForm(game.Kind, root)) {
+                var kept = (System.Windows.Forms.ComboBox)before.Controls.Find("ScreenShape", true).Single();
+                Check((string)kept.SelectedItem == "Custom (3440:1440)", "An older launcher's shape is shown, " + game.TitleId);
+                var keptPicture = (System.Windows.Forms.ComboBox)before.Controls.Find("WidePicture", true).Single();
+                Check(keptPicture.SelectedIndex == 1, "An older launcher's shape stays stretched, " + game.TitleId);
+            }
+            var legacy = configured(null);
+            // GT7 is handed "auto" as the output's width:height (FEAT-RT-042); GT Sport's renderer reads "auto".
+            string legacyShape = legacy.EnvironmentVariables["SHADGT_ASPECT"];
+            Check((sport ? legacyShape == "auto" && legacy.EnvironmentVariables["RYGT_ASPECT"] == null
+                         : legacyShape != null && legacyShape != "auto" && legacyShape != "16:9" && legacyShape.Contains(":") &&
+                           legacy.EnvironmentVariables["RYGT_ASPECT"] == legacyShape) &&
+                  (!sport || (legacy.EnvironmentVariables["SHADGT_WIDE_SCENE"] == "1" && legacy.EnvironmentVariables["SHADGT_UI_HIRES"] == "1" &&
+                              File.ReadAllText(game.ConfigPath(root)).Contains("\"wide_scene_alloc\":false"))),
+                  "An older launcher's shape reaches " + game.TitleId + (sport ? " as the wide picture on its 16:9 scene" : ""));
+            File.WriteAllText(game.ConfigPath(root), fresh);
+            shape.SelectedIndex = 1;
+            string matched = File.ReadAllText(game.ConfigPath(root));
+            Check((string)shape.SelectedItem == "Match the window or display" && matched.Contains("\"screen_aspect\":\"auto\"") &&
+                  matched.Contains("\"screen_stretch\":false") && matched.Contains("\"native_resolution\":\"game\"") &&
+                  (!sport || (matched.Contains("\"wide_scene\":true") && matched.Contains("\"wide_scene_alloc\":true") &&
+                              matched.Contains("\"wide_scene_height\":1080"))),
+                  "Match the window is saved as a native shape for " + game.TitleId);
+            Check(shapePreview.Text.Contains("Rendered at 2576 × 1080  →  Window 3440 × 1440") && !shapePreview.Text.Contains("Old method"),
+                  "Native: the scene takes the window's shape at the game's height, " + game.TitleId);
+            // FIX-RT-052: the Render resolution line says the size really rendered, not "Game default".
+            Check((string)scene.SelectedItem == "2576 x 1080" && scene.Items.Contains("3440 x 1440") &&
+                  !scene.Items.Contains("Game default") && !scene.Items.Contains("2560 x 1440") &&
+                  !scene.Items.Cast<string>().Any(line => line.Contains("default")),
+                  "The Render resolution list shows the sizes of the chosen shape, and calls none a default, " + game.TitleId);
+            Check(scene.Items.Cast<string>().Distinct().Count() == scene.Items.Count && scene.SelectedIndex == 0,
+                  "Two lines that render the same scene are shown once, " + game.TitleId);
+            if (sport) {
+                // GT Sport's native wide scene needs no patch of the executable: the launch is whole here.
+                var native = configured(null);
+                Check(native.EnvironmentVariables["SHADGT_ASPECT"] == "2576:1080" && native.EnvironmentVariables["SHADGT_WIDE_SCENE"] == "1" &&
+                      native.EnvironmentVariables["SHADGT_UI_HIRES"] == "1", "The native shape reaches GT Sport");
+            }
+            // The launcher closed and opened again: the choices come back as they were made. (GT Sport's
+            // native scene saves the keys an older profile used for its wide scene; it must not be
+            // read back as an ultrawide Render resolution, which would win over both rows.)
+            using (var again = new LoaderForm(game.Kind, root)) {
+                var againScene = (System.Windows.Forms.ComboBox)again.Controls.Find("SceneResolution", true).Single();
+                var againShape = (System.Windows.Forms.ComboBox)again.Controls.Find("ScreenShape", true).Single();
+                var againPicture = (System.Windows.Forms.ComboBox)again.Controls.Find("WidePicture", true).Single();
+                Check((string)againScene.SelectedItem == "2576 x 1080" && (string)againShape.SelectedItem == "Match the window or display" &&
+                      againPicture.SelectedIndex == 0, "A native shape survives reopening as it was chosen, " + game.TitleId);
+                againPicture.SelectedIndex = 1;
+                string stretchedAgain = File.ReadAllText(game.ConfigPath(root));
+                Check(again.Controls.Find("ScenePreview", true).Single().Text.Contains("Old method") &&
+                      stretchedAgain.Contains("\"screen_stretch\":true") && stretchedAgain.Contains("\"native_resolution\":\"game\"") &&
+                      (!sport || stretchedAgain.Contains("\"wide_scene\":false")) &&
+                      (string)againScene.SelectedItem == "Game default",
+                      "Stretched can be chosen after reopening, " + game.TitleId);
+                againPicture.SelectedIndex = 0;
+            }
+            if (sport) {
+                var reread = configured(null);
+                Check(reread.EnvironmentVariables["SHADGT_ASPECT"] == "2576:1080" &&
+                      File.ReadAllText(game.ConfigPath(root)).Contains("\"native_resolution\":\"game\""),
+                      "Play reads GT Sport's native shape back from the shape, not as a render resolution");
+            }
+            scene.SelectedItem = "3440 x 1440";
+            Check(shapePreview.Text.Contains("Rendered at 3440 × 1440  →  Window 3440 × 1440") &&
+                  File.ReadAllText(game.ConfigPath(root)).Contains("\"native_resolution\":\"2560x1440\"") &&
+                  (!sport || File.ReadAllText(game.ConfigPath(root)).Contains("\"wide_scene_height\":1440")),
+                  "Native: the render resolution gives the height, " + game.TitleId);
+            scene.SelectedIndex = 0;
+            widePicture.SelectedIndex = 1;
+            matched = File.ReadAllText(game.ConfigPath(root));
+            Check((string)scene.SelectedItem == "Game default" && matched.Contains("\"screen_stretch\":true") && (!sport || (matched.Contains("\"wide_scene\":false") && matched.Contains("\"wide_scene_alloc\":false"))),
+                  "Stretched is saved for " + game.TitleId);
+            Check(shapePreview.Text.Contains("Game default render resolution") && shapePreview.Text.Contains("Old method") &&
+                  shapePreview.Text.Contains("stretched over the window") &&
+                  shapePreview.Text.Contains("race HUD unstretched") == sport, "The preview names the old method");
+            var filled = configured(null);
+            // GT7 is handed the output's own width:height where GT Sport's renderer reads "auto" (FEAT-RT-042).
+            Func<string, bool> followsOutput = v => sport ? v == "auto" : v != null && v.Length >= 8 && v.Contains(":");
+            Check(followsOutput(filled.EnvironmentVariables["SHADGT_ASPECT"]) &&
+                  filled.EnvironmentVariables["RYGT_ASPECT"] == (sport ? null : filled.EnvironmentVariables["SHADGT_ASPECT"]) &&
+                  (!sport || (filled.EnvironmentVariables["SHADGT_WIDE_SCENE"] == "1" && filled.EnvironmentVariables["SHADGT_UI_HIRES"] == "1")),
+                  "The screen's shape reaches " + game.TitleId);
+            var outside = configured("21:9");
+            Check(outside.EnvironmentVariables["SHADGT_ASPECT"] == "21:9" && (!sport || outside.EnvironmentVariables["SHADGT_WIDE_SCENE"] == "0"),
+                  "An aspect set outside the Display page wins");
+            // "21:9" is 2.333; a 3440 x 1440 screen is 2.389 and gets its own shape, a 32:9 one the named shape.
+            shape.SelectedItem = "21:9";
+            Check(File.ReadAllText(game.ConfigPath(root)).Contains("\"screen_aspect\":\"21:9\"") &&
+                  followsOutput(configured(null).EnvironmentVariables["SHADGT_ASPECT"]), "A named 21:9 follows a real 21:9 screen");
+            output.SelectedItem = "5120 x 1440";
+            Check(configured(null).EnvironmentVariables["SHADGT_ASPECT"] == "21:9", "A named 21:9 stays 21:9 on a 32:9 screen");
+            output.SelectedItem = "1280 x 720";
+            if (sport) {
+                var narrow = configured(null);
+                Check(narrow.EnvironmentVariables["SHADGT_ASPECT"] == "16:9" && narrow.EnvironmentVariables["SHADGT_WIDE_SCENE"] == "0" &&
+                      !shapePreview.Text.Contains("Old method"), "GT Sport does not fill a 16:9 window");
+                // A 16:10 screen: GT Sport's plain stretch, and the preview says what it does to the interface.
+                shape.SelectedItem = "16:10";
+                string tallProfile = System.Text.RegularExpressions.Regex.Replace(
+                    System.Text.RegularExpressions.Regex.Replace(File.ReadAllText(game.ConfigPath(root)), "\"window_width\":\\d+", "\"window_width\":1920"),
+                    "\"window_height\":\\d+", "\"window_height\":1200");
+                string wideWindow = File.ReadAllText(game.ConfigPath(root));
+                File.WriteAllText(game.ConfigPath(root), tallProfile);
+                var tall = configured(null);
+                Check(tall.EnvironmentVariables["SHADGT_ASPECT"] == "auto" && tall.EnvironmentVariables["SHADGT_WIDE_SCENE"] == "0" &&
+                      tall.EnvironmentVariables["SHADGT_UI_HIRES"] == null, "GT Sport's 16:10 is its plain stretch on a 16:10 screen");
+                // FEAT-RT-051: with a renderer that has the taller scene (FEAT-SGT-210) and Native, the
+                // launch asks for a 1920 x 1200 scene and saves what the renderer reads from the profile.
+                string fakeRenderer = Path.Combine(root, SwitchWalker.RendererFile);
+                Check(!File.Exists(fakeRenderer), "The test folder has no renderer of its own");
+                Directory.CreateDirectory(Path.GetDirectoryName(fakeRenderer));
+                File.WriteAllBytes(fakeRenderer, System.Text.Encoding.ASCII.GetBytes("RYGT_TALL_SCREEN\0RYGT_TALL_SCENE\0"));
+                try {
+                    var picture = configured(null);
+                    Check(picture.EnvironmentVariables["SHADGT_WIDE_SCENE"] == "1" && picture.EnvironmentVariables["SHADGT_UI_HIRES"] == "1" &&
+                          picture.EnvironmentVariables["RYGT_TALL_SCENE"] == null && picture.EnvironmentVariables["SHADGT_ASPECT"] == "auto",
+                          "Stretched on a 16:10 screen keeps the 16:9 scene with menus and HUD 16:9");
+                    Check(tallProfile.Contains("\"screen_stretch\":true"), "The test profile is on Stretched here");
+                    File.WriteAllText(game.ConfigPath(root), tallProfile.Replace("\"screen_stretch\":true", "\"screen_stretch\":false"));
+                    var nativeTall = configured(null);
+                    string savedTall = File.ReadAllText(game.ConfigPath(root));
+                    Check(nativeTall.EnvironmentVariables["SHADGT_ASPECT"] == "1920:1200" && nativeTall.EnvironmentVariables["RYGT_TALL_SCENE"] == "1" &&
+                          nativeTall.EnvironmentVariables["SHADGT_WIDE_SCENE"] == "1" && nativeTall.EnvironmentVariables["SHADGT_UI_HIRES"] == "1" &&
+                          nativeTall.EnvironmentVariables["SHADGT_PATCH"] == null && savedTall.Contains("\"wide_scene_height\":1200") &&
+                          savedTall.Contains("\"wide_scene_alloc\":true") && savedTall.Contains("\"native_resolution\":\"game\""),
+                          "Native on a 16:10 screen asks GT Sport for a 1920 x 1200 scene");
+                } finally { File.Delete(fakeRenderer); }
+                File.WriteAllText(game.ConfigPath(root), wideWindow);
+                Check(configured(null).EnvironmentVariables["SHADGT_ASPECT"] == "16:9", "GT Sport's 16:10 does nothing in a 16:9 window");
+            } else {
+                shape.SelectedItem = "16:10";
+                var taller = configured(null);
+                Check(taller.EnvironmentVariables["SHADGT_ASPECT"] == "16:10" && taller.EnvironmentVariables["RYGT_ASPECT"] == "16:10" &&
+                      !shapePreview.Text.Contains("Old method"), "A taller shape reaches GT7 and is not the old method");
+                // FEAT-RT-051: Native on a 16:10 window is a 1920 x 1200 scene in GT7 too, and the page says it.
+                string wideWindow7 = File.ReadAllText(game.ConfigPath(root));
+                Check(wideWindow7.Contains("\"screen_stretch\":true") && wideWindow7.Contains("\"screen_aspect\":\"16:10\""),
+                      "The GT7 test profile is on 16:10, Stretched here");
+                string tall7 = System.Text.RegularExpressions.Regex.Replace(
+                    System.Text.RegularExpressions.Regex.Replace(wideWindow7, "\"window_width\":\\d+", "\"window_width\":1920"),
+                    "\"window_height\":\\d+", "\"window_height\":1200").Replace("\"screen_stretch\":true", "\"screen_stretch\":false");
+                File.WriteAllText(game.ConfigPath(root), tall7);
+                // Only with a renderer that renders GT7's menus at 16:9 inside the taller scene
+                // (FEAT-SGT-243, RYGT_GT7_TALL_MENUS): without it the launch keeps the 16:9 scene.
+                string fakeRenderer7 = Path.Combine(root, SwitchWalker.RendererFile);
+                Check(!File.Exists(fakeRenderer7), "The GT7 test folder has no renderer of its own");
+                var olderRenderer = configured(null);
+                Check(olderRenderer.EnvironmentVariables["SHADGT_ASPECT"] == "1920:1200" && olderRenderer.EnvironmentVariables["RYGT_ASPECT"] == "1920:1200" &&
+                      olderRenderer.EnvironmentVariables["SHADGT_PATCH"] == null,
+                      "Native on a 16:10 window keeps GT7's 16:9 scene on a renderer without the taller menus");
+                Directory.CreateDirectory(Path.GetDirectoryName(fakeRenderer7));
+                File.WriteAllBytes(fakeRenderer7, System.Text.Encoding.ASCII.GetBytes("RYGT_GT7_TALL_MENUS\0"));
+                try {
+                    using (var tallForm = new LoaderForm(game.Kind, root)) {
+                        var tallScene = (System.Windows.Forms.ComboBox)tallForm.Controls.Find("SceneResolution", true).Single();
+                        var tallPicture = (System.Windows.Forms.ComboBox)tallForm.Controls.Find("WidePicture", true).Single();
+                        var tallPreview = tallForm.Controls.Find("ScenePreview", true).Single();
+                        Check((string)tallScene.SelectedItem == "1920 x 1200" && tallPicture.SelectedIndex == 0 &&
+                              tallPreview.Text.Contains("Rendered at 1920 × 1200  →  Window 1920 × 1200") && !tallPreview.Text.Contains("16:9 picture"),
+                              "Native on a 16:10 window is a 1920 x 1200 scene in GT7");
+                        tallPicture.SelectedIndex = 1;
+                        Check((string)tallScene.SelectedItem == "Game default" && tallPreview.Text.Contains("from the 16:9 picture"),
+                              "Stretched on a 16:10 window keeps GT7's 16:9 scene");
+                    }
+                } finally { File.Delete(fakeRenderer7); }
+                File.WriteAllText(game.ConfigPath(root), wideWindow7);
+            }
+            shape.SelectedIndex = 0;
+            Check(File.ReadAllText(game.ConfigPath(root)).Contains("\"screen_aspect\":\"16:9\"") &&
+                  configured(null).EnvironmentVariables["SHADGT_ASPECT"] == "16:9", "Back to 16:9");
+            scene.SelectedItem = "2560 x 1440";
+            var config = File.ReadAllText(game.ConfigPath(root));
+            Check(config.Contains("2560x1440"), "Scene preset persisted for " + game.TitleId);
+            Check(display.Controls.Find("CameraShape", true).Length == 0 && display.Controls.Find("WideSceneHeight", true).Length == 0,
+                  "Render resolution replaces both wide selectors");
+            Check(display.Controls.Find("CustomRenderResolution", true).Length == 1, "Custom rendering dimensions are available");
+            var preview = display.Controls.Find("ScenePreview", true).Single();
+            var screen = (System.Windows.Forms.ComboBox)display.Controls.Find("DisplayMode", true).Single();
+            output.SelectedItem = "1280 x 720";
+            Check(preview.Text.Contains("Rendered at 2560 × 1440  →  Window 1280 × 720"), "Window size and render resolution are distinct");
+            screen.SelectedIndex = 1;
+            Check(!output.Enabled && preview.Text.Contains("Display " + output.Text.Replace(" x ", " × ")), "Borderless shows the effective display resolution");
+            screen.SelectedIndex = 0;
+            Check(output.Enabled && (string)output.SelectedItem == "1280 x 720", "Window size is restored after borderless");
+            output.SelectedItem = "2560 x 1080";
+            scene.SelectedItem = "Auto (fit to window size)";
+            Check(preview.Text.Contains("Rendered at 2560 × 1080  →  Window 2560 × 1080"), "Auto fits the entire 21:9 window");
+            output.SelectedItem = "5120 x 1440";
+            Check(preview.Text.Contains("Rendered at 5120 × 1440  →  Window 5120 × 1440"), "Auto follows a change to a 32:9 window");
+            string automatic = File.ReadAllText(game.ConfigPath(root));
+            Check(automatic.Contains("\"native_resolution\":\"auto\"") &&
+                  (game.Kind != GameKind.GTSport || automatic.Contains("\"wide_scene_height\":1440")),
+                  "Auto and the current ultrawide allocation survive reopening");
+            screen.SelectedIndex = 1;
+            Check((string)scene.SelectedItem == "Auto (fit to display resolution)", "Fullscreen Auto refers to the display");
+            screen.SelectedIndex = 0;
+            Check((string)scene.SelectedItem == "Auto (fit to window size)" && preview.Text.Contains("Rendered at 5120 × 1440"),
+                  "Windowed Auto is restored after fullscreen");
+            output.SelectedItem = "1280 x 720";
+            Check(preview.Text.Contains("Rendered at 1280 × 720") && (game.Kind != GameKind.GTSport ||
+                  File.ReadAllText(game.ConfigPath(root)).Contains("\"wide_scene\":false")), "Auto returns to 16:9");
+            scene.SelectedItem = "2560 x 1440";
+            var graphics = pages["Graphics"];
+            var hdr = (System.Windows.Forms.CheckBox)display.Controls.Find("HdrOutput", true).Single();
+            hdr.Checked = true;
+            Check(File.ReadAllText(game.ConfigPath(root)).Contains("\"hdr_allowed\":true"), "HDR on Display writes the current game's profile");
+            hdr.Checked = false;
+            var pro = (System.Windows.Forms.ComboBox)graphics.Controls.Find("ProMode", true).Single();
+            var warning = graphics.Controls.Find("ProReconstructionWarning", true).Single();
+            var guide = graphics.Controls.Find("ImageQualityGuide", true).Single();
+            var checker = (System.Windows.Forms.CheckBox)graphics.Controls.Find("ps4_pro_checkerboard", true).Single();
+            bool gts = game.Kind == GameKind.GTSport;
+            Check(graphics.Controls.Find("ps4_pro_garage60", true).Length == (gts ? 0 : 1) &&
+                  graphics.Controls.Find("ps4_pro_replay_blur", true).Length == (gts ? 0 : 1),
+                  "Only GT7 has the two additional effects");
+            pro.SelectedIndex = 2;
+            Check(scene.Enabled && !checker.Checked, "Pro with a 1080p TV allows fixed resolution");
+            pro.SelectedIndex = 1;
+            Check(!scene.Enabled && preview.Text.Contains("checkerboard"), "Pro with a 4K TV owns the scene");
+            Check(warning.Text.Contains("DLSS") && warning.Text.Contains("Game default") &&
+                  preview.Text.Contains("3840 × 2160") && preview.Text.Contains("1080p TV"),
+                  "Checkerboard explains the separate paths to native 4K and DLSS");
+            pro.SelectedIndex = 3;
+            Check(!scene.Enabled, "Full excludes fixed resolution");
+            pro.SelectedIndex = 4;
+            Check(!scene.Enabled, "Custom with checkerboard excludes fixed resolution");
+            pro.SelectedIndex = 2;
+            Check(scene.Enabled && (string)scene.SelectedItem == "2560 x 1440", "Fixed preset survives TV changes");
+            output.SelectedItem = "3440 x 1440";
+            Check(scene.Enabled && preview.Text.Contains("2560 × 1440") && preview.Text.Contains("centered"),
+                  "Fixed 16:9 remains centered on a wide output");
+            pro.SelectedIndex = 0;
+            // FIX-RT-052: ultrawide sizes are not lines of the list any more: Screen shape gives them,
+            // and each line shows the size really rendered.
+            Check(!scene.Items.Contains("3440 x 1440") && !scene.Items.Contains("5120 x 1440") && scene.Items.Contains("3840 x 2160"),
+                  "At a 16:9 shape the list holds 16:9 sizes");
+            widePicture.SelectedIndex = 0;
+            shape.SelectedIndex = 1;
+            Check((string)scene.SelectedItem == "3440 x 1440" && preview.Text.Contains("Rendered at 3440 × 1440") &&
+                  File.ReadAllText(game.ConfigPath(root)).Contains("\"native_resolution\":\"2560x1440\""),
+                  "Exact ultrawide render size, from the screen's shape");
+            shape.SelectedItem = "21:9";
+            output.SelectedItem = "5120 x 1440";
+            Check(preview.Text.Contains("same aspect ratio"), "Warn before presenting a different wide aspect");
+            shape.SelectedIndex = 1;
+            Check((string)scene.SelectedItem == "5120 x 1440" && preview.Text.Contains("Rendered at 5120 × 1440"), "32:9 at 1440p");
+            scene.SelectedIndex = 0;
+            Check((string)scene.SelectedItem == "3840 x 1080" &&
+                  preview.Text.Contains("Rendered at 3840 × 1080  →  Window 5120 × 1440"), "32:9 at 1080p in a larger window");
+            var stored = File.ReadAllText(game.ConfigPath(root));
+            Check(stored.Contains("\"native_resolution\":\"game\"") && (!gts || stored.Contains("\"wide_scene_height\":1080")),
+                  "The wide scene reaches the game profile");
+            // A size of another shape saved by an older launcher, or typed in Custom, stays as it is.
+            File.WriteAllText(game.ConfigPath(root), stored.Replace("\"native_resolution\":\"game\"", "\"native_resolution\":\"4096x1152\""));
+            using (var reopened = new LoaderForm(game.Kind, root)) {
+                var selected = (System.Windows.Forms.ComboBox)reopened.Controls.Find("SceneResolution", true).Single();
+                Check((string)selected.SelectedItem == "4096 x 1152 (fixed shape)" &&
+                      reopened.Controls.Find("ScenePreview", true).Single().Text.Contains("Rendered at 4096 × 1152"),
+                      "A saved ultrawide size survives reopening");
+            }
+            File.WriteAllText(game.ConfigPath(root), stored);
+            shape.SelectedIndex = 0;
+            scene.SelectedItem = "2560 x 1440";
+            Check(preview.Text.Contains("centered"), "Switching back to a standard render size restores 16:9");
+            scene.SelectedIndex = 0;
+            var method = (System.Windows.Forms.ComboBox)graphics.Controls.Find("UpscalingMethod", true).Single();
+            method.SelectedItem = "NVIDIA DLSS";
+            Check((string)method.SelectedItem == "NVIDIA DLSS" && guide.Text.Contains("Render resolution"),
+                  "DLSS guidance matches this game's quality settings");
+            // DLSS is not recommended for now, in both games, and only while it is the selected method.
+            var dlssAdvice = graphics.Controls.Find("DlssAdvice", true).Single();
+            Check(dlssAdvice.Text.StartsWith("Not recommended for now") && dlssAdvice.Text.Contains("RTX 4070") &&
+                  dlssAdvice.Text.Contains("graphics card is the limit"), "DLSS carries its advice, " + game.TitleId);
+            method.SelectedIndex = 0;
+            Check(dlssAdvice.Text == "", "No DLSS advice with upscaling off");
+            method.SelectedItem = "NVIDIA DLSS";
+            Check(dlssAdvice.Text.StartsWith("Not recommended for now"), "The DLSS advice comes back with DLSS");
+            var quality = (System.Windows.Forms.ComboBox)graphics.Controls.Find("UpscalingQuality", true).Single();
+            foreach (var label in new[] { "Quality", "Balanced", "Performance", "Ultra Performance", "Auto" }) {
+                quality.SelectedItem = label;
+                using (var reopened = new LoaderForm(game.Kind, root)) {
+                    var restored = (System.Windows.Forms.ComboBox)reopened.Controls.Find("UpscalingQuality", true).Single();
+                    Check(Equals(restored.SelectedItem, label), "DLSS preset survives reopening: " + label);
+                }
+            }
+            quality.SelectedItem = "DLAA (native resolution)";
+            Check((string)quality.SelectedItem == "DLAA (native resolution)" && guide.Text.Contains("DLAA"),
+                  "NVIDIA native quality is DLAA");
+            using (var reopened = new LoaderForm(game.Kind, root)) {
+                var restored = (System.Windows.Forms.ComboBox)reopened.Controls.Find("UpscalingQuality", true).Single();
+                Check((string)restored.SelectedItem == "DLAA (native resolution)", "DLAA survives reopening");
+            }
+            // FIX-RT-048: the preview announces what Play refuses, with upscaling as it is saved now.
+            scene.SelectedItem = "2560 x 1440";
+            Check(preview.Text.Contains("Turn off upscaling") && !preview.Text.Contains("Rendered at"),
+                  "A fixed render resolution with DLSS on is refused before Play, " + game.TitleId);
+            scene.SelectedIndex = 0;
+            Check(preview.Text.Contains("Game default render resolution"), "Game default goes with DLSS");
+            method.SelectedItem = "Off";
+            Check(!quality.Items.Contains("DLAA (native resolution)"), "DLAA is exclusive to NVIDIA");
+            Check(guide.Text.Contains("native 4K"), "Upscaling Off explains native 4K");
+            scene.SelectedItem = "2560 x 1440";
+            Check(preview.Text.Contains("Rendered at 2560 × 1440"), "Without upscaling the fixed size is accepted");
+            // Upscaling chosen afterwards, on the Graphics page: the Display page says so when it is shown again.
+            method.SelectedItem = "NVIDIA DLSS";
+            form.ShowSettings("Display", false);
+            Check(preview.Text.Contains("Turn off upscaling"), "The preview follows upscaling turned on later");
+            // A DLSS flag left on without the DLSS files upscales nothing and is shown as off: not refused.
+            Func<string, object> flagOn = k => k == "dlss_enabled" || k == "fsr_enabled" ? (object)(k == "dlss_enabled") : null;
+            string noDlss = Path.Combine(Path.GetTempPath(), "RyGT-no-dlss-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(noDlss);
+            try {
+                Check(Equals(LoaderForm.ShownUpscaling(root, game.Kind, flagOn)("dlss_enabled"), true) &&
+                      Equals(LoaderForm.ShownUpscaling(noDlss, game.Kind, flagOn)("dlss_enabled"), false) &&
+                      Equals(LoaderForm.ShownUpscaling(noDlss, game.Kind, flagOn)("fsr_enabled"), false),
+                      "DLSS counts as upscaling only with its files, " + game.TitleId);
+            } finally { Directory.Delete(noDlss, true); }
+            method.SelectedItem = "Off";
+            scene.SelectedIndex = 0;
+        }
+
+        static void FormChecks(string root)
+        {
+            string gts = Folder(root, "form-gts"), gt7 = Folder(root, "form-gt7");
+            foreach (var install in new[] { gts, gt7 }) {
+                string dlss = Folder(install, "dlss");
+                foreach (var dll in new[] { "nvngx_dlss.dll", "ryGT_dlss.dll" }) File.WriteAllText(Path.Combine(dlss, dll), "");
+            }
+            File.WriteAllText(Path.Combine(gt7, "RyGT7.ini"), "");
+            using (var form = new LoaderForm(GameKind.GTSport, gts))
+            {
+                CheckSceneSelector(form, GameInfo.GTSport, gts);
+                var pages = Pages(form);
+                Check(pages.Contains("Display") && pages.Contains("Graphics") && pages.Contains("Shaders") && pages.Contains("Controls") &&
+                      pages.Contains("Advanced") && !pages.Contains("Online") && !pages.Contains("Account"), "GT Sport's pages");
+                Check(Dark.Accent.ToArgb() == GameInfo.GTSport.Accent.ToArgb(), "GT Sport's accent");
+                Check(form.Text == GameInfo.GTSport.WindowTitle, "GT Sport's window title");
+                // GT7 has no folder here: only the Game and About pages, and Play is off.
+                form.SelectGame(GameKind.GT7);
+                pages = Pages(form);
+                Check(pages.SequenceEqual(new[] { "Game", "About" }), "A folderless GT7 gets the Game and About pages");
+                Check(Dark.Accent.ToArgb() == GameInfo.GT7.Accent.ToArgb(), "GT7's accent after the switch");
+            }
+            using (var form = new LoaderForm(GameKind.GT7, gt7))
+            {
+                CheckSceneSelector(form, GameInfo.GT7, gt7);
+                var pages = Pages(form);
+                Check(pages.Contains("Online") && pages.Contains("Account") && pages.Contains("Controls") && pages.Contains("Graphics"), "GT7's pages");
+                // ryGT7's defaults are written into GT7's own config, as ryGT7's launcher did.
+                // GAME-004: GT7's config follows its own serial.
+                string config = File.ReadAllText(Path.Combine(gt7, "user", "custom_configs", "CUSA24769.json"));
+                Check(!File.Exists(Path.Combine(gt7, "user", "custom_configs", "CUSA03220.json")), "GT7 never writes GT Sport's config name");
+                Check(config.Contains("\"readbacks_mode\":2") && config.Contains("\"native_renderer\":true"), "GT7's defaults written");
+                Check(!File.Exists(Path.Combine(gts, "user", "custom_configs", "CUSA03220.json")) ||
+                      !File.ReadAllText(Path.Combine(gts, "user", "custom_configs", "CUSA03220.json")).Contains("readbacks_mode"), "GT Sport's config untouched by GT7");
+                Check(form.Text == GameInfo.GT7.WindowTitle, "GT7's window title");
+            }
+        }
+
+        /// A small program whose version information names product as its ProductName.
+        static void FakeLauncher(string path, string product)
+        {
+            var options = new System.CodeDom.Compiler.CompilerParameters { GenerateExecutable = true, OutputAssembly = path };
+            var result = new Microsoft.CSharp.CSharpCodeProvider().CompileAssemblyFromSource(options,
+                "[assembly: System.Reflection.AssemblyProduct(\"" + product + "\")] static class P { static void Main() { } }");
+            if (result.Errors.HasErrors) throw new Exception("Could not build the test launcher " + path);
+        }
+
+        /// FEAT-GTS-291: older launchers beside RyGTLauncher.exe go to <name>.old; nothing else does.
+        static void OldLauncherChecks(string root)
+        {
+            string folder = Folder(root, "old-launchers");
+            FakeLauncher(Path.Combine(folder, "RyGTS.exe"), "RyGTS");
+            FakeLauncher(Path.Combine(folder, "RyGT7.exe"), "ryGT7");
+            FakeLauncher(Path.Combine(folder, "GTSport.exe"), "RyGTS"); // a game, even if it claimed the product
+            string self = Path.Combine(folder, Updater.LauncherExe);
+            File.WriteAllText(self, "");
+            var notes = OldLaunchers.Retire(folder, self);
+            Check(notes.Count == 2 && notes.All(n => n.StartsWith("Renamed")), "Two older launchers renamed: " + string.Join(" | ", notes));
+            Check(!File.Exists(Path.Combine(folder, "RyGTS.exe")) && File.Exists(Path.Combine(folder, "RyGTS.exe.old")), "RyGTS.exe became RyGTS.exe.old");
+            Check(!File.Exists(Path.Combine(folder, "RyGT7.exe")) && File.Exists(Path.Combine(folder, "RyGT7.exe.old")), "RyGT7.exe became RyGT7.exe.old");
+            Check(File.Exists(Path.Combine(folder, "GTSport.exe")) && File.Exists(self), "The game and the launcher stay");
+            Check(LauncherState.LooksLikeGt7(folder), "A ryGT7 folder whose RyGT7.exe was renamed is still one");
+            // Not a launcher: a RyGTS.exe without that product (another program, or this launcher under the old name).
+            string other = Folder(root, "not-launchers");
+            FakeLauncher(Path.Combine(other, "RyGTS.exe"), "RyGT Launcher");
+            File.WriteAllText(Path.Combine(other, "RyGT7.exe"), "not a program");
+            Check(OldLaunchers.Retire(other, Path.Combine(other, Updater.LauncherExe)).Count == 0, "Neither is renamed");
+            Check(File.Exists(Path.Combine(other, "RyGTS.exe")) && File.Exists(Path.Combine(other, "RyGT7.exe")), "Only the old launchers are renamed");
+            // The running launcher itself is never renamed.
+            string running = Folder(root, "running");
+            FakeLauncher(Path.Combine(running, "RyGTS.exe"), "RyGTS");
+            Check(OldLaunchers.Retire(running, Path.Combine(running, "RyGTS.exe")).Count == 0 && File.Exists(Path.Combine(running, "RyGTS.exe")), "Not the running launcher");
+            // A roll back to a release from before RyGTLauncher.exe puts the old launcher back.
+            File.Delete(self);
+            Check(OldLaunchers.PutBack(folder) == Path.Combine(folder, "RyGTS.exe") && File.Exists(Path.Combine(folder, "RyGTS.exe")), "Put back after a roll back");
+            // One updater: a package only updates the folder of a game it has files for.
+            var gtsPackage = new[] { "RyGTLauncher.exe", "libs/libc.prx", "user/custom_configs/CUSA03220.json" };
+            var gt7Package = new[] { "RyGTLauncher.exe", "libs/libc.prx", "patches/CUSA24769.xml" };
+            Check(Updater.PackageIsFor(gtsPackage, GameInfo.GTSport.TitleId) && !Updater.PackageIsFor(gtsPackage, GameInfo.GT7.TitleId), "GT Sport's package is GT Sport's");
+            Check(Updater.PackageIsFor(gt7Package, GameInfo.GT7.TitleId) && !Updater.PackageIsFor(gt7Package, GameInfo.GTSport.TitleId), "GT7's package is GT7's");
+            Check(Updater.PackageIsFor(gtsPackage.Concat(gt7Package), GameInfo.GT7.TitleId), "A package for both games updates either");
+            // FIX-RT-044: rygt- release tags, and nightlies told apart by their renderer too.
+            Check(Updater.TagVersion("rygt-2026-11-23") == "2026-11-23" && Updater.TagVersion("gt-sport-2026-11-16") == "2026-11-16", "Release tags read as dates");
+            string rygt = new string('a', 40), shadgt = new string('b', 40), newer = new string('c', 40);
+            string nightly = Path.Combine(folder, "nightly-check");
+            Directory.CreateDirectory(nightly);
+            Put(Path.Combine(nightly, "BUILD_INFO.txt"), "{\"commit\": \"" + rygt + "\", \"renderer_source\": \"https://github.com/RyGT-Team/shadGT.git\n" + shadgt + "\"}");
+            string installed = Updater.InstalledVersion(nightly);
+            Check(installed == "ci-aaaaaaaa+bbbbbbbb", "An installed nightly names its renderer: " + installed);
+            Check(Updater.Display(installed) == "nightly aaaaaaaa, renderer bbbbbbbb" && Updater.Display("ci-aaaaaaaa") == "nightly aaaaaaaa", "Nightlies are shown with their renderer");
+            var same = new ReleaseInfo { Artifact = true, Version = "ci-aaaaaaaa+bbbbbbbb", Commit = rygt, RendererCommit = shadgt };
+            var renderer = new ReleaseInfo { Artifact = true, Version = "ci-aaaaaaaa+cccccccc", Commit = rygt, RendererCommit = newer };
+            var release = new ReleaseInfo { Version = "2026-11-23", Commit = rygt };
+            Check(!Updater.IsNewer(same, installed, nightly), "The same build is not offered again");
+            Check(Updater.IsNewer(renderer, installed, nightly), "A newer renderer on the same RyGT commit is offered");
+            Check(!Updater.IsNewer(release, installed, nightly), "A release of the same RyGT commit is not offered");
+            Check(Updater.IsNewer(renderer, "ci-aaaaaaaa", nightly), "An installed version recorded before FIX-RT-044 still compares by renderer");
+            // FEAT-RT-058: the renderer is built in RyGT, at the same commit: a nightly is named by that one commit.
+            string oneRepo = Path.Combine(folder, "nightly-one-repo");
+            Directory.CreateDirectory(oneRepo);
+            Put(Path.Combine(oneRepo, "BUILD_INFO.txt"), "{\"commit\": \"" + rygt + "\", \"renderer_source\": \"https://github.com/RyGT-Team/RyGT.git\n" + rygt + "\"}");
+            string oneRepoInstalled = Updater.InstalledVersion(oneRepo);
+            Check(oneRepoInstalled == "ci-aaaaaaaa", "A nightly whose renderer is its own commit has one commit: " + oneRepoInstalled);
+            var sameOneRepo = new ReleaseInfo { Artifact = true, Version = "ci-aaaaaaaa", Commit = rygt, RendererCommit = rygt };
+            var nextOneRepo = new ReleaseInfo { Artifact = true, Version = "ci-cccccccc", Commit = newer, RendererCommit = newer };
+            Check(!Updater.IsNewer(sameOneRepo, oneRepoInstalled, oneRepo) && Updater.IsNewer(nextOneRepo, oneRepoInstalled, oneRepo), "One-repository nightlies compare by their commit");
+            // FEAT-RT-045: a nightly's changelog is its commit description as bullets.
+            var run = new Dictionary<string, object> { { "head_commit", new Dictionary<string, object> { { "message",
+                "Merge pull request #151 from RyGT-Team/feat/x\n\nFEAT-SGT-189: GT7 DLSS below\nthe output\n\n- one\n- two\n  wrapped\n\nCo-Authored-By: A <a@b>" },
+                { "author", new Dictionary<string, object> { { "name", "Will" }, { "email", "w@example.com" } } } } } };
+            string nightlyNotes = Updater.CommitNotes(run, "fallback");
+            Check(nightlyNotes == "## Changes:\n- FEAT-SGT-189: GT7 DLSS below *(Will)*", "Nightly notes are the commit title and author: " + nightlyNotes);
+            Check(Updater.CommitNotes(new Dictionary<string, object>(), "fallback") == "fallback", "Nightly notes fall back without a message");
+        }
+
+        static void Put(string path, string text)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            File.WriteAllText(path, text);
+        }
+
+        /// GAME-004: in a GT7 folder the old serial's files take GT7's own (CUSA24769); never overwriting,
+        /// never in a GT Sport folder, and a second run does nothing.
+        static void SerialChecks(string root)
+        {
+            Check(GameInfo.GTSport.ConfigPath(@"X:\g") == @"X:\g\user\custom_configs\CUSA03220.json" &&
+                  GameInfo.GT7.ConfigPath(@"X:\g") == @"X:\g\user\custom_configs\CUSA24769.json", "Each game's config is named after its serial");
+            string gt7 = Folder(root, "serial-gt7");
+            File.WriteAllText(Path.Combine(gt7, "RyGT7.ini"), "game=\n");
+            string configs = Path.Combine(gt7, "user", "custom_configs"), shaders = Path.Combine(gt7, "shaders");
+            string inputs = Path.Combine(gt7, "user", "input_config");
+            Put(Path.Combine(configs, "CUSA03220.json"), "{\"GPU\":{\"race_fps_lock\":60}}");
+            Put(Path.Combine(shaders, "CUSA03220-amd.vkpipelinecache"), "cache");
+            Put(Path.Combine(shaders, "CUSA03220.manifest", "a.bin"), "manifest");
+            Put(Path.Combine(shaders, "CUSA03220-direct-sets.v3", "b.bin"), "sets");
+            Put(Path.Combine(shaders, "CUSA03220-nvidia.vkpipelinecache"), "old");
+            Put(Path.Combine(shaders, "CUSA24769-nvidia.vkpipelinecache"), "new"); // already there: kept
+            Put(Path.Combine(shaders, "shader-manifest.txt"), "other");
+            Put(Path.Combine(inputs, "CUSA03220.ini"), "bindings");
+            Put(Path.Combine(inputs, "default.ini"), "default");
+            var notes = SerialMigration.MigrateGt7(gt7);
+            Check(notes.Count == 5 && notes.All(n => n.Contains("renamed")), "Five renamed: " + string.Join(" | ", notes));
+            Check(File.ReadAllText(Path.Combine(configs, "CUSA24769.json")).Contains("race_fps_lock") && !File.Exists(Path.Combine(configs, "CUSA03220.json")),
+                  "The config takes GT7's serial");
+            Check(File.Exists(Path.Combine(shaders, "CUSA24769-amd.vkpipelinecache")) && !File.Exists(Path.Combine(shaders, "CUSA03220-amd.vkpipelinecache")), "A pipeline cache renamed");
+            Check(File.Exists(Path.Combine(shaders, "CUSA24769.manifest", "a.bin")) && !Directory.Exists(Path.Combine(shaders, "CUSA03220.manifest")), "The manifest folder renamed");
+            Check(File.Exists(Path.Combine(shaders, "CUSA24769-direct-sets.v3", "b.bin")), "The direct sets renamed");
+            Check(File.ReadAllText(Path.Combine(shaders, "CUSA24769-nvidia.vkpipelinecache")) == "new" &&
+                  File.ReadAllText(Path.Combine(shaders, "CUSA03220-nvidia.vkpipelinecache")) == "old", "An existing new name is never overwritten");
+            Check(File.Exists(Path.Combine(shaders, "shader-manifest.txt")) && File.Exists(Path.Combine(inputs, "default.ini")), "Other files stay");
+            Check(File.Exists(Path.Combine(inputs, "CUSA24769.ini")) && !File.Exists(Path.Combine(inputs, "CUSA03220.ini")), "The input config renamed");
+            Check(SerialMigration.MigrateGt7(gt7).Count == 0, "A second run does nothing");
+            // The new config already there: the old one stays, untouched.
+            Put(Path.Combine(configs, "CUSA03220.json"), "{}");
+            Check(SerialMigration.MigrateGt7(gt7).Count == 0 && File.ReadAllText(Path.Combine(configs, "CUSA24769.json")).Contains("race_fps_lock") &&
+                  File.ReadAllText(Path.Combine(configs, "CUSA03220.json")) == "{}", "The new config is never overwritten");
+            // A GT Sport folder is never touched.
+            string gts = Folder(root, "serial-gts");
+            Put(Path.Combine(gts, "user", "custom_configs", "CUSA03220.json"), "{}");
+            Put(Path.Combine(gts, "shaders", "CUSA03220.manifest", "a.bin"), "manifest");
+            Check(SerialMigration.MigrateGt7(gts).Count == 0 && File.Exists(Path.Combine(gts, "user", "custom_configs", "CUSA03220.json")) &&
+                  Directory.Exists(Path.Combine(gts, "shaders", "CUSA03220.manifest")) && !File.Exists(Path.Combine(gts, "user", "custom_configs", "CUSA24769.json")),
+                  "GT Sport's folder untouched");
+            // The launcher renames when GT7's folder is opened, before its pages read the settings, and logs it.
+            string opened = Folder(root, "serial-open");
+            File.WriteAllText(Path.Combine(opened, "RyGT7.ini"), "game=\n");
+            Put(Path.Combine(opened, "user", "custom_configs", "CUSA03220.json"), "{\"GPU\":{\"race_fps_lock\":60}}");
+            using (var form = new LoaderForm(GameKind.GT7, opened)) { }
+            string migrated = Path.Combine(opened, "user", "custom_configs", "CUSA24769.json");
+            Check(File.Exists(migrated) && File.ReadAllText(migrated).Contains("\"race_fps_lock\":60") &&
+                  !File.Exists(Path.Combine(opened, "user", "custom_configs", "CUSA03220.json")), "Opening GT7's folder keeps its settings under the new name");
+            string log = Path.Combine(LogFiles.Folder(opened, GameInfo.Of(GameKind.GT7).TitleId), "setup.log"); // logs\<serial>
+            Check(File.Exists(log) && File.ReadAllText(log).Contains("CUSA03220.json to CUSA24769.json"), "The rename is in the setup log");
+        }
+
+        // FEAT-GTS-291: each game's app0 is app0\<serial>; App0Layout.Migrate moves a folder's older app0 there.
+        static void App0Checks(string root)
+        {
+            const string flat = "app0\\sce_module\\libc.prx.guest.prx", perGame = "app0\\CUSA03220\\sce_module\\libc.prx.guest.prx";
+            var gts = GameInfo.GTSport;
+            Check(App0Layout.Folder("D:\\RyGT", "CUSA03220") == "D:\\RyGT\\app0\\CUSA03220" && App0Layout.IsSerial("CUSA24769") &&
+                  !App0Layout.IsSerial("sce_module") && !App0Layout.IsSerial("cusa03220"), "app0\\<serial> names");
+            string option;
+            Check(App0Layout.SetupFolder("D:\\RyGT", "CUSA24769", true, out option) == "D:\\RyGT\\app0\\CUSA24769" && option == " --app0 app0/CUSA24769",
+                  "Set up writes app0\\<serial> and tells the converter");
+            Check(App0Layout.SetupFolder("D:\\RyGT", "CUSA24769", false, out option) == "D:\\RyGT\\app0" && option == "",
+                  "Set up writes app0 as before with an older converter or runtime");
+
+            // Fresh: nothing to move.
+            string fresh = Folder(root, "a0-new");
+            Check(App0Layout.Migrate(fresh, gts, false).Count == 0 && !Directory.Exists(Path.Combine(fresh, "app0")), "A fresh folder: nothing done");
+            Check(App0Layout.Top(fresh, "CUSA03220") == Path.Combine(fresh, "app0"), "Top is app0 without app0\\<serial>");
+
+            // Existing, with a GTSport.exe converted before --app0: kept until Set up, then moved.
+            string old = Folder(root, "a0-old");
+            Put(Path.Combine(old, "GTSport.exe"), "MZ " + flat);
+            Put(Path.Combine(old, "app0", "sce_module", "libc.prx.guest.prx"), "converted");
+            Put(Path.Combine(old, "app0", "gt.idx"), "a real copy");
+            Check(App0Layout.LoadsFlatApp0(Path.Combine(old, "GTSport.exe")), "An older exe loads app0\\sce_module");
+            Check(App0Layout.Migrate(old, gts, false).Count == 0 && File.Exists(Path.Combine(old, "app0", "sce_module", "libc.prx.guest.prx")),
+                  "Play keeps app0 for an exe that loads app0\\sce_module");
+            var notes = App0Layout.Migrate(old, gts, true);
+            string own = Path.Combine(old, "app0", "CUSA03220");
+            Check(notes.Count == 3 && File.ReadAllText(Path.Combine(own, "sce_module", "libc.prx.guest.prx")) == "converted" &&
+                  File.ReadAllText(Path.Combine(own, "gt.idx")) == "a real copy" &&
+                  Directory.GetFileSystemEntries(Path.Combine(old, "app0")).Length == 1 &&
+                  Directory.GetDirectories(old, "app0.moving-*").Length == 0, "Set up moves app0 into app0\\CUSA03220 in three steps");
+            Check(App0Layout.Top(old, "CUSA03220") == own && App0Layout.Top(old, "CUSA24769") == Path.Combine(old, "app0"), "Top follows the serial");
+            // Idempotent: a second run finds nothing, also with a new exe.
+            Put(Path.Combine(old, "GTSport.exe"), "MZ " + perGame);
+            Check(!App0Layout.LoadsFlatApp0(Path.Combine(old, "GTSport.exe")), "A new exe loads app0\\<serial>");
+            Check(App0Layout.Migrate(old, gts, false).Count == 0 && App0Layout.Migrate(old, gts, true).Count == 0, "A second run does nothing");
+
+            // A new exe beside an older app0 (Set up cut short before it moved it): Play moves it.
+            string leftover = Folder(root, "a0-left");
+            Put(Path.Combine(leftover, "GTSport.exe"), "MZ " + perGame);
+            Put(Path.Combine(leftover, "app0", "sce_module", "libc.prx.guest.prx"), "converted");
+            Check(App0Layout.Migrate(leftover, gts, false).Count == 3 &&
+                  File.Exists(Path.Combine(leftover, "app0", "CUSA03220", "sce_module", "libc.prx.guest.prx")), "Play moves app0 for a new exe");
+
+            // Interrupted after step 1 (app0 renamed, no new app0) and after step 2 (new, empty app0).
+            foreach (bool afterStep2 in new[] { false, true })
+            {
+                string cut = Folder(root, "a0-cut" + (afterStep2 ? "2" : "1"));
+                Put(Path.Combine(cut, "GTSport.exe"), "MZ " + perGame);
+                Put(Path.Combine(cut, "app0.moving-CUSA03220-1", "sce_module", "libc.prx.guest.prx"), "converted");
+                if (afterStep2) Directory.CreateDirectory(Path.Combine(cut, "app0"));
+                notes = App0Layout.Migrate(cut, gts, false);
+                Check(notes.Count == (afterStep2 ? 1 : 2) && File.Exists(Path.Combine(cut, "app0", "CUSA03220", "sce_module", "libc.prx.guest.prx")) &&
+                      Directory.GetDirectories(cut, "app0.moving-*").Length == 0, "An interrupted move is finished" + (afterStep2 ? " after step 2" : " after step 1"));
+                Check(App0Layout.Migrate(cut, gts, false).Count == 0, "And not done twice");
+            }
+            // An interrupted move whose app0\<serial> exists meanwhile: nothing overwritten, both kept.
+            string clash = Folder(root, "a0-clash");
+            Put(Path.Combine(clash, "app0.moving-CUSA03220-1", "gt.idx"), "older");
+            Put(Path.Combine(clash, "app0", "CUSA03220", "gt.idx"), "newer");
+            notes = App0Layout.Migrate(clash, gts, true);
+            Check(notes.Count == 1 && notes[0].Contains("already exists") && File.ReadAllText(Path.Combine(clash, "app0", "CUSA03220", "gt.idx")) == "newer" &&
+                  File.ReadAllText(Path.Combine(clash, "app0.moving-CUSA03220-1", "gt.idx")) == "older", "Never overwritten");
+            // Both exes: whose app0 it is isn't clear, so nothing moves.
+            string both = Folder(root, "a0-both");
+            Put(Path.Combine(both, "GTSport.exe"), "MZ " + perGame);
+            Put(Path.Combine(both, "GT7.exe"), "MZ app0\\CUSA24769\\sce_module\\");
+            Put(Path.Combine(both, "app0", "sce_module", "libc.prx.guest.prx"), "converted");
+            notes = App0Layout.Migrate(both, gts, true);
+            Check(notes.Count == 1 && notes[0].Contains("both") && File.Exists(Path.Combine(both, "app0", "sce_module", "libc.prx.guest.prx")) &&
+                  !Directory.Exists(Path.Combine(both, "app0", "CUSA03220")), "Both exes: app0 left as it is");
+            // The other game's folder: GT7's app0 is never moved for GT Sport.
+            string other = Folder(root, "a0-gt7");
+            Put(Path.Combine(other, "GT7.exe"), "MZ");
+            Put(Path.Combine(other, "app0", "sce_module", "libc.prx.guest.prx"), "converted");
+            Check(App0Layout.Migrate(other, gts, true).Count == 0 && File.Exists(Path.Combine(other, "app0", "sce_module", "libc.prx.guest.prx")),
+                  "Another game's folder untouched");
+            // GT7 moves into its own serial, and an app0 holding another game's serial folder beside older files is left alone.
+            Check(App0Layout.Migrate(other, GameInfo.GT7, true).Count == 3 &&
+                  File.Exists(Path.Combine(other, "app0", "CUSA24769", "sce_module", "libc.prx.guest.prx")), "GT7's app0 goes to app0\\CUSA24769");
+            Put(Path.Combine(other, "app0", "sce_module", "stray.prx"), "older");
+            File.Delete(Path.Combine(other, "GT7.exe"));
+            notes = App0Layout.Migrate(other, gts, true);
+            Check(notes.Count == 1 && File.Exists(Path.Combine(other, "app0", "sce_module", "stray.prx")) && !Directory.Exists(Path.Combine(other, "app0", "CUSA03220")),
+                  "Another game's app0\\<serial> beside older files: left alone");
+
+            // The launcher moves it before Play, with each step in the game's setup log.
+            string played = Folder(root, "a0-play");
+            Put(Path.Combine(played, "GTSport.exe"), "MZ " + perGame);
+            Put(Path.Combine(played, "app0", "sce_module", "libc.prx.guest.prx"), "converted");
+            using (var form = new LoaderForm(GameKind.GTSport, played))
+                typeof(LoaderForm).GetMethod("MigrateApp0", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(form, null);
+            string log = Path.Combine(LogFiles.Folder(played, "CUSA03220"), "setup.log");
+            Check(Directory.Exists(Path.Combine(played, "app0", "CUSA03220", "sce_module")) && File.Exists(log) &&
+                  File.ReadAllText(log).Contains("step 3 of 3"), "Play's move is in logs\\CUSA03220\\setup.log");
+        }
+
+        static List<string> Moves(string folder, GameInfo game) { return SharedNames.Migrate(folder, game); }
+
+        /// FEAT-GTS-291: the settings file, convert, temp0 and data take the game's serial (SharedNames).
+        static void SharedNameChecks(string root)
+        {
+            var gts = GameInfo.GTSport;
+            var gt7 = GameInfo.GT7;
+            Check(gts.OwnFolder(@"X:\g", "convert") == @"X:\g\convert\CUSA03220" && gt7.OwnFolder(@"X:\g", "data") == @"X:\g\data\CUSA24769",
+                  "<name>\\<serial>");
+            // A RyGTS folder: RyGT.ini renamed byte for byte, convert, temp0 and data moved in three steps each.
+            string sport = Folder(root, "sn-gts");
+            Put(Path.Combine(sport, "GTSport.exe"), "MZ");
+            string ini = "game=D:\\GTS\\CUSA03220\r\nupdate=\r\nstdout_level=Info\r\n";
+            Put(Path.Combine(sport, "RyGT.ini"), ini);
+            Put(Path.Combine(sport, "convert", "eboot.elf"), "elf");
+            Put(Path.Combine(sport, "convert", "sce_module", "libc.prx"), "module");
+            Put(Path.Combine(sport, "temp0", "a.tmp"), "tmp");
+            var notes = Moves(sport, gts);
+            Check(notes.Count == 7, "One rename and two moves of three steps: " + string.Join(" | ", notes));
+            Check(File.ReadAllText(gts.IniPath(sport)) == ini && !File.Exists(Path.Combine(sport, "RyGT.ini")), "RyGT.ini is CUSA03220.RyGT.ini");
+            Check(File.ReadAllText(Path.Combine(sport, "convert", "CUSA03220", "eboot.elf")) == "elf" &&
+                  File.Exists(Path.Combine(sport, "convert", "CUSA03220", "sce_module", "libc.prx")) &&
+                  Directory.GetFileSystemEntries(Path.Combine(sport, "convert")).Length == 1, "convert is convert\\CUSA03220");
+            Check(File.Exists(Path.Combine(sport, "temp0", "CUSA03220", "a.tmp")) && !Directory.Exists(Path.Combine(sport, "data")), "temp0 moved, no data made");
+            Check(Directory.GetDirectories(sport, "*.moving-*").Length == 0, "nothing left on the way");
+            Check(Moves(sport, gts).Count == 0, "A second run does nothing");
+            Check(Moves(sport, gt7).Count == 0 && !File.Exists(gt7.IniPath(sport)), "GT7 never takes GT Sport's files");
+
+            // A ryGT7 folder: RyGT7.ini and the RyGT.ini beside it (online play) become CUSA24769.RyGT.ini.
+            string seven = Folder(root, "sn-gt7");
+            Put(Path.Combine(seven, "GT7.exe"), "MZ");
+            Put(Path.Combine(seven, "RyGT7.ini"), "game=E:\\GT7\r\nstdout_level=Warning\r\nenv=1|RYGT_NEO=1\r\n");
+            Put(Path.Combine(seven, "RyGT.ini"), "online=1\r\naccount_key=k\r\nstdout_level=Warning\r\ngame=E:\\GT7\r\nupdate=\r\n");
+            Put(Path.Combine(seven, "data", "gt7offline", "catalog.bin"), "cars");
+            Put(Path.Combine(seven, "convert", "offline-patch.txt"), "none");
+            notes = Moves(seven, gt7);
+            string merged = File.ReadAllText(gt7.IniPath(seven));
+            Check(merged == "game=E:\\GT7\r\nstdout_level=Warning\r\nenv=1|RYGT_NEO=1\r\nonline=1\r\naccount_key=k\r\nupdate=\r\n",
+                  "RyGT7.ini's lines, then RyGT.ini's other keys: " + merged);
+            Check(!File.Exists(Path.Combine(seven, "RyGT7.ini")) && !File.Exists(Path.Combine(seven, "RyGT.ini")) &&
+                  Directory.GetFiles(seven, "RyGT7.ini.moved-*").Length == 1 && Directory.GetFiles(seven, "RyGT.ini.moved-*").Length == 1,
+                  "Both old files kept as .moved-<date>");
+            Check(File.ReadAllText(Path.Combine(seven, "data", "CUSA24769", "gt7offline", "catalog.bin")) == "cars" &&
+                  File.Exists(Path.Combine(seven, "convert", "CUSA24769", "offline-patch.txt")), "data and convert moved into CUSA24769");
+            Check(LauncherState.LooksLikeGt7(seven), "Still a ryGT7 folder after its RyGT7.ini was renamed");
+            Check(new Settings(gt7.IniPath(seven)).Env.Count == 1 && OnlinePlay.Enabled(seven), "GT7's settings and online play read from the new file");
+            Check(Moves(seven, gt7).Count == 0, "And not done twice");
+            // A newer file that lacks a key of an old one: the old one stays.
+            Put(Path.Combine(seven, "RyGT.ini"), "account_pass=p\r\n");
+            notes = Moves(seven, gt7);
+            Check(notes.Count == 1 && File.Exists(Path.Combine(seven, "RyGT.ini")) && !File.ReadAllText(gt7.IniPath(seven)).Contains("account_pass"),
+                  "Nothing dropped, nothing overwritten");
+            File.Delete(Path.Combine(seven, "RyGT.ini"));
+
+            // GT Sport in a ryGT7 folder before GT7.exe exists: RyGT.ini there is GT7's, never taken.
+            string fresh7 = Folder(root, "sn-gt7-fresh");
+            Put(Path.Combine(fresh7, "RyGT7.ini"), "game=\r\n");
+            Put(Path.Combine(fresh7, "RyGT.ini"), "online=0\r\n");
+            Put(Path.Combine(fresh7, "convert", "eboot.elf"), "gt7");
+            Check(Moves(fresh7, gts).Count == 0 && File.Exists(Path.Combine(fresh7, "RyGT.ini")) && File.Exists(Path.Combine(fresh7, "convert", "eboot.elf")),
+                  "GT Sport leaves a ryGT7 folder's old files alone");
+
+            // Interrupted after step 1 and step 2, and a move whose target exists meanwhile.
+            foreach (bool afterStep2 in new[] { false, true })
+            {
+                string cut = Folder(root, "sn-cut" + (afterStep2 ? "2" : "1"));
+                Put(Path.Combine(cut, "GTSport.exe"), "MZ");
+                Put(Path.Combine(cut, "convert.moving-CUSA03220-1", "eboot.elf"), "elf");
+                if (afterStep2) Directory.CreateDirectory(Path.Combine(cut, "convert"));
+                notes = Moves(cut, gts);
+                Check(notes.Count == (afterStep2 ? 1 : 2) && File.Exists(Path.Combine(cut, "convert", "CUSA03220", "eboot.elf")) &&
+                      Directory.GetDirectories(cut, "convert.moving-*").Length == 0, "An interrupted move is finished" + (afterStep2 ? " after step 2" : " after step 1"));
+                Check(Moves(cut, gts).Count == 0, "And not twice");
+            }
+            string clash = Folder(root, "sn-clash");
+            Put(Path.Combine(clash, "GTSport.exe"), "MZ");
+            Put(Path.Combine(clash, "temp0.moving-CUSA03220-1", "a.tmp"), "older");
+            Put(Path.Combine(clash, "temp0", "CUSA03220", "a.tmp"), "newer");
+            notes = Moves(clash, gts);
+            Check(notes.Count == 1 && notes[0].Contains("already exists") && File.ReadAllText(Path.Combine(clash, "temp0", "CUSA03220", "a.tmp")) == "newer" &&
+                  File.ReadAllText(Path.Combine(clash, "temp0.moving-CUSA03220-1", "a.tmp")) == "older", "Never overwritten");
+
+            // The launcher moves them when the game's folder is opened, before the pages read the settings,
+            // and the top-level setup.log is now the game's logs\<serial>\setup.log.
+            string opened = Folder(root, "sn-open");
+            Put(Path.Combine(opened, "GT7.exe"), "MZ");
+            Put(Path.Combine(opened, "RyGT7.ini"), "game=E:\\GT7\\CUSA24769\r\n");
+            Put(Path.Combine(opened, "data", "gt7offline", "catalog.bin"), "cars");
+            using (var form = new LoaderForm(GameKind.GT7, opened)) { }
+            Check(new Settings(gt7.IniPath(opened)).Game == "E:\\GT7\\CUSA24769" && File.Exists(Path.Combine(opened, "data", "CUSA24769", "gt7offline", "catalog.bin")),
+                  "Opening GT7's folder moves its settings and data");
+            string log = Path.Combine(LogFiles.Folder(opened, gt7.TitleId), "setup.log");
+            Check(File.Exists(log) && File.ReadAllText(log).Contains("CUSA24769.RyGT.ini") && File.ReadAllText(log).Contains("data\\CUSA24769") &&
+                  !File.Exists(Path.Combine(opened, "setup.log")), "Each step is in logs\\CUSA24769\\setup.log");
+            typeof(LoaderForm).GetMethod("AppendSetupLog", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { opened, gt7.TitleId, new[] { "a line" } });
+            Check(File.ReadAllText(log).Contains("a line") && !File.Exists(Path.Combine(opened, "setup.log")), "AppendSetupLog writes logs\\<serial>\\setup.log");
+        }
+
+        /// FEAT-GTS-291: ONE folder for both games: GTSport.exe and GT7.exe side by side, each game's files apart.
+        static void OneFolderChecks(string root)
+        {
+            var gts = GameInfo.GTSport;
+            var gt7 = GameInfo.GT7;
+            string folder = Folder(root, "one-folder");
+            Put(Path.Combine(folder, "GTSport.exe"), "MZ");
+            Put(Path.Combine(folder, "GT7.exe"), "MZ");
+            Put(Path.Combine(folder, "patches", "CUSA24769.xml"), "<patch/>");
+            // An old RyGT.ini beside both exes: whose it is isn't clear, so it stays as it is.
+            Put(Path.Combine(folder, "RyGT.ini"), "game=?\r\n");
+            Put(Path.Combine(folder, "data", "gt7offline", "catalog.bin"), "cars");
+            Check(Moves(folder, gts).Count == 0 && Moves(folder, gt7).Count == 0 && File.Exists(Path.Combine(folder, "RyGT.ini")) &&
+                  Directory.Exists(Path.Combine(folder, "data", "gt7offline")), "Old files beside both exes: left as they are");
+            File.Delete(Path.Combine(folder, "RyGT.ini"));
+            Directory.Delete(Path.Combine(folder, "data"), true);
+
+            var state = new LauncherState(folder) { Transient = true };
+            state.SetRoot(GameKind.GT7, folder);
+            Check(state.RootOf(GameKind.GTSport) == folder && state.RootOf(GameKind.GT7) == folder &&
+                  state.Ready(GameKind.GTSport) && state.Ready(GameKind.GT7), "Both games ready in one folder");
+
+            // Every name either game writes is its own.
+            var paths = new List<string[]>
+            {
+                new[] { gts.IniPath(folder), gt7.IniPath(folder) },
+                new[] { gts.ConfigPath(folder), gt7.ConfigPath(folder) },
+                new[] { gts.OwnFolder(folder, "convert"), gt7.OwnFolder(folder, "convert") },
+                new[] { gts.OwnFolder(folder, "temp0"), gt7.OwnFolder(folder, "temp0") },
+                new[] { gts.OwnFolder(folder, "data"), gt7.OwnFolder(folder, "data") },
+                new[] { LogFiles.Folder(folder, gts.TitleId), LogFiles.Folder(folder, gt7.TitleId) },
+                new[] { App0Layout.Folder(folder, gts.TitleId), App0Layout.Folder(folder, gt7.TitleId) },
+                new[] { Path.Combine(folder, "user", "savedata", gts.TitleId), Path.Combine(folder, "user", "savedata", gt7.TitleId) },
+            };
+            Check(paths.All(p => !string.Equals(p[0], p[1], StringComparison.OrdinalIgnoreCase)), "Each game's settings, config, convert, temp0, data, logs, app0 and saves apart");
+
+            // Each game's settings, written through the launcher, stay in its own file.
+            var sportSettings = new Settings(gts.IniPath(folder)) { Game = "D:\\GTS\\CUSA03220", StdoutLevel = "Info" };
+            sportSettings.Save();
+            var sevenSettings = new Settings(gt7.IniPath(folder)) { Game = "E:\\GT7\\CUSA24769", StdoutLevel = "Error" };
+            sevenSettings.Save();
+            OnlinePlay.WriteIni(folder, new Dictionary<string, string> { { "online", "1" } });
+            Check(new Settings(gts.IniPath(folder)).Game == "D:\\GTS\\CUSA03220" && new Settings(gts.IniPath(folder)).StdoutLevel == "Info" &&
+                  !File.ReadAllText(gts.IniPath(folder)).Contains("online"), "GT Sport's settings untouched by GT7's and online play's");
+            Check(new Settings(gt7.IniPath(folder)).Game == "E:\\GT7\\CUSA24769" && OnlinePlay.Enabled(folder), "GT7's settings and online play in GT7's file");
+            Check(!File.Exists(Path.Combine(folder, "RyGT.ini")) && !File.Exists(Path.Combine(folder, "RyGT7.ini")), "No shared settings file");
+
+            // Both games' launcher pages on the one folder: each writes only its own files, and GT Sport's
+            // CUSA03220 files are never taken for GT7's old names (GAME-004's rename is for ryGT7 folders only).
+            Put(Path.Combine(folder, "shaders", "CUSA03220-amd.vkpipelinecache"), "gt sport");
+            Put(Path.Combine(folder, "user", "input_config", "CUSA03220.ini"), "gt sport");
+            Check(SerialMigration.MigrateGt7(folder).Count == 0, "No GAME-004 rename in a folder with GTSport.exe");
+            using (var form = new LoaderForm(GameKind.GT7, folder)) { }
+            using (var form = new LoaderForm(GameKind.GTSport, folder)) { }
+            Check(File.Exists(gt7.ConfigPath(folder)) && File.ReadAllText(gt7.ConfigPath(folder)).Contains("\"readbacks_mode\":2") &&
+                  (!File.Exists(gts.ConfigPath(folder)) || !File.ReadAllText(gts.ConfigPath(folder)).Contains("readbacks_mode")),
+                  "GT7's defaults in CUSA24769.json, GT Sport's config untouched");
+            Check(new Settings(gts.IniPath(folder)).Game == "D:\\GTS\\CUSA03220" && new Settings(gt7.IniPath(folder)).Game == "E:\\GT7\\CUSA24769",
+                  "Opening both games keeps each one's settings");
+            Check(File.ReadAllText(Path.Combine(folder, "shaders", "CUSA03220-amd.vkpipelinecache")) == "gt sport" &&
+                  !File.Exists(Path.Combine(folder, "shaders", "CUSA24769-amd.vkpipelinecache")) &&
+                  File.Exists(Path.Combine(folder, "user", "input_config", "CUSA03220.ini")), "GT Sport's shaders and input config stay GT Sport's");
+            // GT Sport's settings in a ryGT7 folder without GTSport.exe yet: GAME-004 leaves its CUSA03220 files too.
+            string gt7Only = Folder(root, "one-folder-gt7");
+            Put(Path.Combine(gt7Only, "GT7.exe"), "MZ");
+            Put(gt7.IniPath(gt7Only), "game=\r\n");
+            Put(gts.IniPath(gt7Only), "game=D:\\GTS\r\n");
+            Put(Path.Combine(gt7Only, "shaders", "CUSA03220.manifest", "a.bin"), "gt sport");
+            Check(SerialMigration.MigrateGt7(gt7Only).Count == 0 && Directory.Exists(Path.Combine(gt7Only, "shaders", "CUSA03220.manifest")),
+                  "GT Sport's settings in GT7's folder: no GAME-004 rename");
+            Check(!Directory.Exists(Path.Combine(folder, "convert")) || Directory.GetFileSystemEntries(Path.Combine(folder, "convert")).All(e => App0Layout.IsSerial(Path.GetFileName(e))),
+                  "Nothing written to convert outside a game's own folder");
+        }
+
+        /// A little-endian ELF64 x86-64 header with one PT_LOAD of 16 bytes at 0x1000, then those bytes.
+        static byte[] TestElf(ulong shoff, ushort shnum)
+        {
+            var e = new byte[0x1010];
+            new byte[] { 0x7f, (byte)'E', (byte)'L', (byte)'F', 2, 1, 1 }.CopyTo(e, 0);
+            BitConverter.GetBytes((ushort)0xfe10).CopyTo(e, 0x10); BitConverter.GetBytes((ushort)62).CopyTo(e, 0x12);
+            BitConverter.GetBytes(1u).CopyTo(e, 0x14); BitConverter.GetBytes(0x40ul).CopyTo(e, 0x20);
+            BitConverter.GetBytes(shoff).CopyTo(e, 0x28); BitConverter.GetBytes((ushort)64).CopyTo(e, 0x34);
+            BitConverter.GetBytes((ushort)56).CopyTo(e, 0x36); BitConverter.GetBytes((ushort)1).CopyTo(e, 0x38);
+            BitConverter.GetBytes((ushort)64).CopyTo(e, 0x3a); BitConverter.GetBytes(shnum).CopyTo(e, 0x3c);
+            BitConverter.GetBytes(1u).CopyTo(e, 0x40); BitConverter.GetBytes(0x1000ul).CopyTo(e, 0x48);
+            BitConverter.GetBytes(0x10ul).CopyTo(e, 0x60); BitConverter.GetBytes(0x10ul).CopyTo(e, 0x68);
+            return e;
+        }
+
+        /// A SELF wrapping TestElf(0, 0) with one segment entry of the given flags (blocked, for segment 0).
+        static byte[] TestSelf(ulong flags)
+        {
+            byte[] elf = TestElf(0, 0);
+            int header = 32 + 32, data = header + 0x40 + 0x38;
+            var d = new byte[data + 0x10];
+            new byte[] { 0x4f, 0x15, 0x3d, 0x1d }.CopyTo(d, 0);
+            BitConverter.GetBytes((ulong)d.Length).CopyTo(d, 16); BitConverter.GetBytes((ushort)1).CopyTo(d, 24);
+            BitConverter.GetBytes(flags | 0x800).CopyTo(d, 32); BitConverter.GetBytes((ulong)data).CopyTo(d, 40);
+            BitConverter.GetBytes(0x10ul).CopyTo(d, 48); BitConverter.GetBytes(0x10ul).CopyTo(d, 56);
+            Array.Copy(elf, 0, d, header, 0x40 + 0x38);
+            return d;
+        }
+
+        static bool NotDecrypted(byte[] file)
+        {
+            try { byte[] elf = Self.ToElf(file, "eboot.bin"); return Self.HeaderProblem(elf) != null; }
+            catch (NotDecryptedException) { return true; }
+        }
+
+        /// FIX-RT-029: Set up tells an encrypted (not decrypted) dump from a usable one before the converter.
+        static void DumpChecks(string root)
+        {
+            Check(!NotDecrypted(TestElf(0, 0)), "A decrypted ELF without sections is usable");
+            Check(!NotDecrypted(TestSelf(0x4)), "A fake-signed SELF (signed, not encrypted) is usable");
+            Check(Self.ToElf(TestSelf(0x4), "eboot.bin").Length == 0x1010, "The fake-signed SELF unwraps to its ELF");
+            Check(NotDecrypted(TestSelf(0x4 | 0x2)), "A SELF with encrypted segments is not decrypted");
+            Check(NotDecrypted(new byte[] { 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0 }), "A file without SELF or ELF magic is not decrypted");
+            Check(NotDecrypted(TestElf(0xa63e75c, 10)), "RyGT#87: a section header table past the end of the file is not decrypted");
+            Check(!NotDecrypted(TestElf(0x1000, 0)), "A section offset without sections is ignored, as the converter does");
+            string log = Path.Combine(Folder(root, "convert-log"), "convert.log");
+            File.WriteAllLines(log, new[] { "Console: ps4; System: Windows", "FAIL: Invalid ELF section header table (offset 0xa63e75c)" });
+            var fromLog = NotDecryptedException.FromConverterLog(log, @"X:\FPKG\eboot.bin");
+            Check(fromLog != null && fromLog.File == @"X:\FPKG\eboot.bin" && fromLog.Explanation.Contains("decrypt"), "The converter's ELF header error means not decrypted");
+            File.WriteAllLines(log, new[] { "FAIL: relocation out of range" });
+            Check(NotDecryptedException.FromConverterLog(log, "eboot.bin") == null, "Other converter failures keep the generic message");
+        }
+
+        static void WheelSettingsChecks(string root)
+        {
+            var folder = Path.Combine(root, "wheel-settings");
+            Directory.CreateDirectory(folder);
+            var legacy = Path.Combine(folder, "ryty-wheel.ini");
+            const string oldSettings = "Present = 046d:c24f\r\nFfbGain = 55\r\nCapability = 0x10\r\n";
+            File.WriteAllText(legacy, oldSettings);
+
+            var gt7 = new Wheel(folder, GameInfo.GT7);
+            Check(gt7.Present == 1 && gt7.Gain == 55, "GT7 inherits the shared wheel settings");
+            gt7.Present = Array.IndexOf(Wheel.PresentIds, "044f:b66d");
+            gt7.Save();
+
+            var gts = new Wheel(folder, GameInfo.GTSport);
+            Check(gts.Present == 1, "GT Sport keeps its wheel profile after GT7 saves");
+            gts.Present = 0;
+            gts.Save();
+
+            gt7 = new Wheel(folder, GameInfo.GT7);
+            gts = new Wheel(folder, GameInfo.GTSport);
+            Check(Wheel.PresentIds[gt7.Present] == "044f:b66d", "GT7 reloads the native T300RS identity");
+            Check(Wheel.PresentIds[gts.Present] == "0eb7:0e05", "GT Sport reloads its own profile");
+            Check(File.ReadAllText(legacy) == oldSettings, "Saving preserves the shared wheel settings");
+            Check(File.ReadAllText(Wheel.SettingsPath(folder, GameInfo.GT7)).Contains("Capability = 0x10"),
+                "The per-game file keeps settings that are not edited by the launcher");
+        }
+
+        /// FIX-RT-063: the setup log line names each applied custom variable and its value.
+        static void CustomEnvironmentLogChecks()
+        {
+            var entries = new List<EnvVar>
+            {
+                new EnvVar { Enabled = true, Name = "SHADGT_EXAMPLE", Value = "1" },
+                new EnvVar { Enabled = false, Name = "SHADGT_OFF", Value = "1" },
+                new EnvVar { Enabled = true, Name = "RYGT_OTHER", Value = "" },
+                new EnvVar { Enabled = true, Name = "bad name", Value = "1" },
+            };
+            string line = CustomEnvironment.Describe(entries);
+            Check(line == "2 custom environment variable(s) applied: SHADGT_EXAMPLE=1, RYGT_OTHER removed.",
+                  "The setup log names each applied custom variable: " + line);
+            Check(CustomEnvironment.Describe(new List<EnvVar>()) == null, "No line without custom variables");
+        }
+
+        /// The Controls page's feel sliders (FEAT-RT-062), by key.
+        static Dictionary<string, Slider> FeelSliders(LoaderForm form)
+        {
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            var page = (ControlsPage)typeof(LoaderForm).GetField("controls", flags).GetValue(form);
+            return (Dictionary<string, Slider>)typeof(ControlsPage).GetField("feel", flags).GetValue(page);
+        }
+
+        /// FEAT-RT-062: both games' Controls pages read and write one controller settings file; the
+        /// games' own settings move into it once, the selected game's first, and stay where they were.
+        static void SharedControlsChecks(string root)
+        {
+            var gts = GameInfo.GTSport;
+            var gt7 = GameInfo.GT7;
+            string folder = Folder(root, "shared-controls");
+            Put(Path.Combine(folder, "GTSport.exe"), "MZ");
+            Put(Path.Combine(folder, "GT7.exe"), "MZ");
+            Put(Path.Combine(folder, "patches", "CUSA24769.xml"), "<patch/>");
+            string sportConfig = "{\"Input\":{\"trigger_strength\":42,\"haptics_engine\":60,\"keyboard_player\":2,\"controller_ports\":\"x\"}}";
+            string sevenConfig = "{\"Input\":{\"trigger_strength\":120,\"background_controller_input\":true}}";
+            Put(gts.ConfigPath(folder), sportConfig);
+            Put(gt7.ConfigPath(folder), sevenConfig);
+            string shared = SharedControls.PathOf(folder);
+            Check(shared == Path.Combine(folder, "user", "input_config", "controller.json"), "Shared controller settings beside the bindings");
+
+            var notes = SharedControls.Migrate(folder, gt7, gts);
+            Check(notes.Count == 3 && SharedControls.ReadInt(folder, "trigger_strength", 0) == 120 &&
+                  SharedControls.ReadInt(folder, "haptics_engine", 0) == 60 && SharedControls.ReadInt(folder, "keyboard_player", 0) == 1 &&
+                  SharedControls.ReadInt(folder, "haptics_road", -1) == -1,
+                  "Moved once: both pages' keys as the selected game had them (its default when unsaved), GT Sport's rumble, " +
+                  "nothing neither had: " + string.Join(" | ", notes));
+            Check(!File.ReadAllText(shared).Contains("controller_ports") && !File.ReadAllText(shared).Contains("background_controller_input"),
+                  "Ports and GT7's background input stay per game");
+            Check(File.ReadAllText(gts.ConfigPath(folder)) == sportConfig && File.ReadAllText(gt7.ConfigPath(folder)) == sevenConfig,
+                  "The games' configs are left as they were (older renderers still read them)");
+            Check(SharedControls.Migrate(folder, gts, gt7).Count == 0 && SharedControls.ReadInt(folder, "trigger_strength", 0) == 120,
+                  "A second run takes nothing, even with the other game first");
+
+            // A change on one game's page is the other's.
+            using (var form = new LoaderForm(GameKind.GT7, folder))
+            {
+                var sliders = FeelSliders(form);
+                Check(sliders.Count == SharedControls.Rumble.Length + SharedControls.Triggers.Length, "GT7's page has the HD rumble and trigger sliders");
+                Check(sliders["trigger_strength"].Value == 120 && sliders["haptics_engine"].Value == 60 && sliders["haptics_road"].Value == 100,
+                      "GT7's page shows the shared values (100 when unset)");
+                sliders["haptics_road"].Value = 150;
+            }
+            Check(SharedControls.ReadInt(folder, "haptics_road", 0) == 150 && !File.ReadAllText(gt7.ConfigPath(folder)).Contains("haptics_road"),
+                  "GT7's page saves to the shared file");
+            using (var form = new LoaderForm(GameKind.GTSport, folder))
+            {
+                var sliders = FeelSliders(form);
+                Check(sliders["haptics_road"].Value == 150 && sliders["trigger_strength"].Value == 120, "GT Sport's page shows GT7's change");
+                sliders["trigger_lock"].Value = 0;
+            }
+            using (var form = new LoaderForm(GameKind.GT7, folder))
+                Check(FeelSliders(form)["trigger_lock"].Value == 0, "GT7's page shows GT Sport's change");
+            Check(SharedControls.ReadInt(folder, "trigger_strength", 0) == 120, "Opening the pages moves nothing again");
+
+            // GT Sport's package ships trigger_strength 42; a GT7 player who never moved GT7's slider played at 100.
+            foreach (var selected in new[] { gt7, gts })
+            {
+                string packaged = Folder(root, "shared-controls-packaged-" + selected.Key);
+                Put(gts.ConfigPath(packaged), "{\"Input\":{\"trigger_strength\":42}}");
+                Put(gt7.ConfigPath(packaged), "{\"GPU\":{\"race_fps_lock\":60}}");
+                SharedControls.Migrate(packaged, selected, selected == gt7 ? gts : gt7);
+                int expected = selected == gt7 ? 100 : 42;
+                Check(SharedControls.ReadInt(packaged, "trigger_strength", 0) == expected,
+                      selected.Short + " picked last keeps its trigger strength (" + expected + "%)");
+            }
+        }
+
+        static int Main()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "RyGT-unified-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            try
+            {
+                StateChecks(root);
+                SettingsChecks(root);
+                WheelSettingsChecks(root);
+                AccentChecks();
+                FormChecks(root);
+                OldLauncherChecks(root);
+                SerialChecks(root);
+                App0Checks(root);
+                SharedNameChecks(root);
+                OneFolderChecks(root);
+                SharedControlsChecks(root);
+                DumpChecks(root);
+                CustomEnvironmentLogChecks();
+            }
+            catch (Exception e) { Console.Error.WriteLine("FAIL: " + e); return 1; }
+            finally { try { Directory.Delete(root, true); } catch { } }
+            Console.WriteLine("PASS: " + checks + " unified launcher checks");
+            return 0;
+        }
+    }
+}

@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <stdexcept>
 #include <string>
 #include <xmmintrin.h>
@@ -16,25 +18,44 @@
 #include <windows.h>
 #endif
 
-// Reclaim a reused guest allocation for CPU stack use before executing on it.
-// Renderer page watches must be invalidated while the current stack is still safe;
-// a fault after switching to a protected stack may not be dispatchable by Windows.
-static void PrepareCpuStack(void* context, std::uint64_t size) {
+struct CpuStackRegistration {
+    using Release = void (*)(std::uint64_t, std::uint64_t);
+    Release release = nullptr;
 #ifdef _WIN32
-    using Invalidate = void (*)(std::uint64_t, std::uint64_t);
-    static std::atomic<Invalidate> cached{nullptr};
-    auto invalidate = cached.load(std::memory_order_acquire);
-    if (!invalidate) {
-        if (HMODULE renderer = GetModuleHandleA("libSceVideoOut.prx")) {
-            invalidate = reinterpret_cast<Invalidate>(reinterpret_cast<void*>(
-                GetProcAddress(renderer, "RytyGpuInvalidateMemory")));
-            if (invalidate) cached.store(invalidate, std::memory_order_release);
-        }
+    HMODULE renderer = nullptr;
+#endif
+};
+
+// Register the context lifetime so native geometry mirrors cannot watch its stack
+// pages again before Finalize. Other GPU resource watches retain their coherence path.
+// These callbacks use the host C ABI, not the guest's APS5_VABI calling convention.
+static bool RegisterCpuStack(void* context, std::uint64_t size, CpuStackRegistration& registration) {
+#ifdef _WIN32
+    using Register = int (*)(std::uint64_t, std::uint64_t);
+    HMODULE renderer = nullptr;
+    if (!GetModuleHandleExA(0, "libSceVideoOut.prx", &renderer)) return false;
+    const auto acquire = reinterpret_cast<Register>(reinterpret_cast<void*>(
+        GetProcAddress(renderer, "RytyGpuRegisterCpuStack")));
+    const auto release = reinterpret_cast<CpuStackRegistration::Release>(reinterpret_cast<void*>(
+        GetProcAddress(renderer, "RytyGpuUnregisterCpuStack")));
+    if (!acquire || !release || acquire(reinterpret_cast<std::uint64_t>(context), size) == 0) {
+        FreeLibrary(renderer);
+        return false;
     }
-    if (invalidate) invalidate(reinterpret_cast<std::uint64_t>(context), size);
+    registration.release = release;
+    registration.renderer = renderer;
 #else
     (void)context;
     (void)size;
+    (void)registration;
+#endif
+    return true;
+}
+
+static void UnregisterCpuStack(void* context, std::uint64_t size, const CpuStackRegistration& registration) {
+    if (registration.release) registration.release(reinterpret_cast<std::uint64_t>(context), size);
+#ifdef _WIN32
+    if (registration.renderer) FreeLibrary(registration.renderer);
 #endif
 }
 
@@ -61,10 +82,11 @@ enum class FiberState : std::uint32_t {
     Running = 2,
     Suspending = 3,
     Suspended = 4,
+    Finalizing = 5,
 };
 
 struct Fiber {
-    std::uint64_t magic;
+    std::atomic<std::uint64_t> magic;
     std::atomic<FiberState> state;
     std::uint32_t reserved;
     GuestFiberEntry entry;
@@ -74,10 +96,63 @@ struct Fiber {
     void* savedStack;
     char name[FIBER_MAX_NAME_LENGTH + 1];
     bool contextSizeCheck;
+    CpuStackRegistration stackRegistration;
+    // The stack the fiber runs on: the guest's context, or a larger host one (see HostStack).
+    std::uint8_t* stack;
+    std::uint64_t stackSize;
 };
 static_assert(sizeof(Fiber) <= FIBER_OBJECT_SIZE, "guest reserves 0x100 bytes for SceFiber");
 
 static constexpr std::uint64_t FIBER_MAGIC = 0x5245424946355041ull;
+
+// RyGT: a fiber runs on a host stack the size of its guest context plus headroom. The guest sized
+// the context for its own code; Windows' exception dispatch (every write fault of the renderer's
+// page tracking) and HLE functions run on it too, and title code never probes its stack (no
+// __chkstk), so a frame past the context's end left the process without a handler run: GT7 died
+// on the way to Deep Forest's events (its 'Updat' fibers have 256 KB contexts and call a function
+// with a 67 KB frame). Host stacks are kept per guest context address, so re-initializing a fiber
+// over the same context reuses its stack. RYGT_FIBER_HOST_STACKS=0: the guest's context, as before.
+static void UseHostStack(Fiber* fiber) {
+    fiber->stack = fiber->context;
+    fiber->stackSize = fiber->contextSize;
+#ifdef _WIN32
+    static const bool enabled = [] {
+        const char* env = std::getenv("RYGT_FIBER_HOST_STACKS");
+        return !(env && env[0] == '0');
+    }();
+    if (!enabled) return;
+    constexpr std::uint64_t Headroom = 512 * 1024;
+    constexpr std::uint64_t Granule = 64 * 1024;
+    const std::uint64_t size = (fiber->contextSize + Headroom + Granule - 1) / Granule * Granule;
+    struct HostStack {
+        std::uint8_t* base;
+        std::uint64_t size;
+    };
+    static std::mutex mutex;
+    static std::unordered_map<const std::uint8_t*, HostStack> stacks;
+    std::lock_guard lock(mutex);
+    auto& host = stacks[fiber->context];
+    if (host.size < size) {
+        if (host.base) VirtualFree(host.base, 0, MEM_RELEASE);
+        host.base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        host.size = host.base ? size : 0;
+        static std::atomic<unsigned> logged{0};
+        if (logged.fetch_add(1) < 8) {
+            std::fprintf(stderr, "[fiber] '%s' runs on a host stack of 0x%llx bytes (context 0x%llx)\n", fiber->name,
+                         static_cast<unsigned long long>(host.size), static_cast<unsigned long long>(fiber->contextSize));
+        }
+    }
+    if (host.base) {
+        fiber->stack = host.base;
+        fiber->stackSize = host.size;
+    }
+#endif
+}
+
+// The part of the stack the context size check fills and measures: the top contextSize bytes.
+static std::uint64_t* CheckedWords(const Fiber* fiber) {
+    return reinterpret_cast<std::uint64_t*>(fiber->stack + fiber->stackSize - fiber->contextSize);
+}
 
 static std::atomic<bool> g_contextSizeCheck{false};
 
@@ -269,12 +344,12 @@ static void SetBounds(const StackBounds&) {}
 #endif
 
 static StackBounds FiberBounds(const Fiber* fiber) {
-    return {fiber->context + fiber->contextSize, fiber->context, fiber->context};
+    return {fiber->stack + fiber->stackSize, fiber->stack, fiber->stack};
 }
 
 static Fiber* AsFiber(FiberObject* object) {
     auto* fiber = reinterpret_cast<Fiber*>(object);
-    return fiber && fiber->magic == FIBER_MAGIC ? fiber : nullptr;
+    return fiber && fiber->magic.load(std::memory_order_acquire) == FIBER_MAGIC ? fiber : nullptr;
 }
 
 extern "C" [[noreturn]] void Aps5FiberMain_nid_no_patch(Fiber* fiber) {
@@ -284,7 +359,7 @@ extern "C" [[noreturn]] void Aps5FiberMain_nid_no_patch(Fiber* fiber) {
 }
 
 static void PrepareInitialStack(Fiber* fiber) {
-    const auto top = reinterpret_cast<std::uintptr_t>(fiber->context + fiber->contextSize) & ~static_cast<std::uintptr_t>(15);
+    const auto top = reinterpret_cast<std::uintptr_t>(fiber->stack + fiber->stackSize) & ~static_cast<std::uintptr_t>(15);
     auto* frame = reinterpret_cast<InitialFrame*>(top - 256);
     std::memset(frame, 0, sizeof(*frame));
     frame->mxcsr = _mm_getcsr();
@@ -338,21 +413,26 @@ int32_t APS5_VABI _sceFiberInitializeImpl_nid_postfix(FiberObject* object, const
     if ((reinterpret_cast<std::uintptr_t>(addr_context) & 15) != 0 || (size_context & 15) != 0) return SCE_FIBER_ERROR_ALIGNMENT;
     if (addr_context == nullptr) return SCE_FIBER_ERROR_INVALID;
     if (size_context < FIBER_MIN_CONTEXT_SIZE) return SCE_FIBER_ERROR_RANGE;
-    PrepareCpuStack(addr_context, size_context);
+    if (size_context > UINTPTR_MAX - reinterpret_cast<std::uintptr_t>(addr_context)) return SCE_FIBER_ERROR_RANGE;
+    if (AsFiber(object)) return SCE_FIBER_ERROR_STATE;
+    CpuStackRegistration registration;
+    if (!RegisterCpuStack(addr_context, size_context, registration)) return SCE_FIBER_ERROR_STATE;
     auto* fiber = reinterpret_cast<Fiber*>(object);
     std::memset(object, 0, FIBER_OBJECT_SIZE);
-    fiber->magic = FIBER_MAGIC;
     fiber->state.store(FiberState::Idle, std::memory_order_relaxed);
     fiber->entry = entry;
     fiber->argOnInitialize = arg_on_initialize;
     fiber->context = static_cast<std::uint8_t*>(addr_context);
     fiber->contextSize = size_context;
+    fiber->stackRegistration = registration;
     std::strncpy(fiber->name, name, FIBER_MAX_NAME_LENGTH);
+    UseHostStack(fiber);
     fiber->contextSizeCheck = g_contextSizeCheck.load(std::memory_order_relaxed);
     if (fiber->contextSizeCheck) {
-        auto* words = static_cast<std::uint64_t*>(addr_context);
+        auto* words = CheckedWords(fiber);
         std::fill(words, words + size_context / sizeof(std::uint64_t), FIBER_CONTEXT_FILL);
     }
+    fiber->magic.store(FIBER_MAGIC, std::memory_order_release);
     if (TraceFibers()) std::fprintf(stderr, "[fiber] init %s object=%p context=%p+0x%llx entry=%p\n", fiber->name, static_cast<void*>(object), addr_context, static_cast<unsigned long long>(size_context), reinterpret_cast<void*>(entry));
     return SCE_OK;
 }
@@ -360,9 +440,12 @@ int32_t APS5_VABI _sceFiberInitializeImpl_nid_postfix(FiberObject* object, const
 int32_t APS5_VABI sceFiberFinalize(FiberObject* object) {
     auto* fiber = AsFiber(object);
     if (!fiber) return object ? SCE_FIBER_ERROR_INVALID : SCE_FIBER_ERROR_NULL;
-    const auto state = fiber->state.load(std::memory_order_acquire);
-    if (state == FiberState::Running || state == FiberState::Suspending) return SCE_FIBER_ERROR_STATE;
-    fiber->magic = 0;
+    auto state = fiber->state.load(std::memory_order_acquire);
+    do {
+        if (state != FiberState::Idle && state != FiberState::Suspended) return SCE_FIBER_ERROR_STATE;
+    } while (!fiber->state.compare_exchange_weak(state, FiberState::Finalizing, std::memory_order_acq_rel));
+    UnregisterCpuStack(fiber->context, fiber->contextSize, fiber->stackRegistration);
+    fiber->magic.store(0, std::memory_order_release);
     return SCE_OK;
 }
 
@@ -437,7 +520,7 @@ int32_t APS5_VABI sceFiberGetInfo(FiberObject* object, FiberInfo* fiber_info) {
     std::memcpy(fiber_info->name, fiber->name, sizeof(fiber_info->name));
     fiber_info->size_context_margin = static_cast<uint64_t>(-1);
     if (fiber->contextSizeCheck) {
-        const auto* words = reinterpret_cast<const std::uint64_t*>(fiber->context);
+        const auto* words = CheckedWords(fiber);
         const auto* end = words + fiber->contextSize / sizeof(std::uint64_t);
         fiber_info->size_context_margin = static_cast<uint64_t>(std::find_if(words, end, [](std::uint64_t word) { return word != FIBER_CONTEXT_FILL; }) - words) * sizeof(std::uint64_t);
     }

@@ -241,6 +241,26 @@ void RytyMetalDestroyBuffer(RytyMetalBufferHandle handle) {
     (void)handle;
 }
 
+void RytyMetalCopyBuffer(RytyMetalBufferHandle srcHandle, unsigned long srcOffset, RytyMetalBufferHandle dstHandle, unsigned long dstOffset, unsigned long length) {
+    (void)srcHandle; (void)srcOffset; (void)dstHandle; (void)dstOffset; (void)length;
+}
+
+void RytyMetalCopyTexture(RytyMetalTextureHandle srcHandle, RytyMetalTextureHandle dstHandle, int width, int height) {
+    (void)srcHandle; (void)dstHandle; (void)width; (void)height;
+}
+
+unsigned long RytyMetalGetDeviceMaxBufferLength(void) {
+#if defined(__APPLE__)
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (device && [device respondsToSelector:@selector(maxBufferLength)]) {
+        return (unsigned long)[device maxBufferLength];
+    }
+    return 256UL * 1024UL * 1024UL; // 256MB fallback
+#else
+    return 256UL * 1024UL * 1024UL;
+#endif
+}
+
 void RytyMetalSetViewport(double x, double y, double width, double height, double znear, double zfar) {
     (void)x; (void)y; (void)width; (void)height; (void)znear; (void)zfar;
 }
@@ -251,6 +271,46 @@ void RytyMetalSetScissorRect(unsigned int x, unsigned int y, unsigned int width,
 
 void RytyMetalSetBlendMode(int blendMode) {
     (void)blendMode;
+}
+
+void RytyMetalSetCullMode(int cullMode) {
+    (void)cullMode;
+}
+
+void RytyMetalSetTriangleFillMode(int fillMode) {
+    (void)fillMode;
+}
+
+void RytyMetalSetFrontFacingWinding(int winding) {
+    (void)winding;
+}
+
+void RytyMetalSetDepthBias(float depthBias, float slopeScale, float clamp) {
+    (void)depthBias;
+    (void)slopeScale;
+    (void)clamp;
+}
+
+void RytyMetalSetStencilReferenceValue(unsigned int referenceValue) {
+    (void)referenceValue;
+}
+
+void RytyMetalSetRenderPipelineState(void* pipelineState) {
+    (void)pipelineState;
+}
+
+void RytyMetalSetComputePipelineState(void* computePipeline) {
+    (void)computePipeline;
+}
+
+void RytyMetalDispatchThreadgroups(unsigned int threadsX, unsigned int threadsY, unsigned int threadsZ, unsigned int tgX, unsigned int tgY, unsigned int tgZ) {
+    (void)threadsX; (void)threadsY; (void)threadsZ;
+    (void)tgX; (void)tgY; (void)tgZ;
+}
+
+void RytyMetalSetSamplerState(int index, void* sampler) {
+    (void)index;
+    (void)sampler;
 }
 
 void RytyMetalDrawPrimitives(int primitiveType, unsigned int start, unsigned int count) {
@@ -268,4 +328,16 @@ unsigned long RytyMetalGetMaxThreadsPerThreadgroup(void) {
 int RytyMetalSupportsFeatureSet(int featureSet) {
     (void)featureSet;
     return 1;
+}
+
+void RytyMetalSetSampleCount(int sampleCount) {
+    (void)sampleCount;
+}
+
+void RytyMetalSetRasterizerDiscardEnabled(int enabled) {
+    (void)enabled;
+}
+
+int RytyMetalGetDeviceCapabilities(void) {
+    return 0x00020200; // 2.2.0
 }

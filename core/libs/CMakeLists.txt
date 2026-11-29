@@ -92,7 +92,15 @@ foreach(LIB_DIR ${LIBS_DIRS})
         else()
             target_link_libraries(${LIB_NAME} PRIVATE libkernel libc)
         endif()
+        # The RytyNet online-mode bridge (experimental): libSceHttp sends its
+        # requests through it and libSceNpManager reports its online state.
+        if(LIB_NAME STREQUAL "libSceHttp" OR LIB_NAME STREQUAL "libSceNpManager")
+            target_link_libraries(${LIB_NAME} PRIVATE libRytyNet)
+        endif()
         if(WIN32 AND LIB_NAME STREQUAL "libSceNet")
+            target_link_libraries(${LIB_NAME} PRIVATE ws2_32)
+            target_compile_definitions(${LIB_NAME} PRIVATE _WIN32_WINNT=0x0602)
+        elseif(WIN32 AND LIB_NAME STREQUAL "libSceNpSessionSignaling")
             target_link_libraries(${LIB_NAME} PRIVATE ws2_32)
             target_compile_definitions(${LIB_NAME} PRIVATE _WIN32_WINNT=0x0602)
         elseif(WIN32 AND LIB_NAME STREQUAL "libSceNetCtl")
@@ -111,10 +119,16 @@ foreach(LIB_DIR ${LIBS_DIRS})
         set(UNPATCHED_FILE ${UNPATCHED_DIR}/${LIB_NAME}.prx)
         set(PATCHED_FILE ${PATCHED_DIR}/${LIB_NAME}.prx)
 
+        set(PRESERVE_BRIDGE_EXPORTS)
+        if(LIB_NAME STREQUAL "libRytyNet")
+            # Native HTTP and NP libraries import these C++ bridge symbols by name.
+            set(PRESERVE_BRIDGE_EXPORTS --preserve-prefix _ZN7RytyNet)
+        endif()
+
         add_custom_command(
                 OUTPUT ${PATCHED_FILE}
                 COMMAND ${CMAKE_COMMAND} -E copy ${UNPATCHED_FILE} ${PATCHED_FILE}
-                COMMAND $<TARGET_FILE:nid_patcher> ${LIB_NAME} --preserve-exports "${LIBC_UNPATCHED}" "${PATCHED_FILE}"
+                COMMAND $<TARGET_FILE:nid_patcher> ${LIB_NAME} --preserve-exports "${LIBC_UNPATCHED}" ${PRESERVE_BRIDGE_EXPORTS} "${PATCHED_FILE}"
                 DEPENDS nid_patcher ${LIB_NAME} ${UNPATCHED_FILE} ${LIBC_UNPATCHED}
                 COMMENT "Patching NIDs for ${LIB_NAME}"
         )
@@ -134,7 +148,26 @@ add_custom_command(
 add_custom_target(libcohtml_prospero DEPENDS ${LIBCOHTML_PROSPERO_PATCHED})
 list(APPEND PATCHED_OUTPUTS ${LIBCOHTML_PROSPERO_PATCHED})
 
+# FEAT-GTS-261: libSceSsl2 is the PS4's second module name for the libSceSsl API (same 50 exports);
+# GT Sport and GT7 load both.
+set(LIBSCESSL_PATCHED ${PATCHED_DIR}/libSceSsl.prx)
+set(LIBSCESSL2_PATCHED ${PATCHED_DIR}/libSceSsl2.prx)
+add_custom_command(
+        OUTPUT ${LIBSCESSL2_PATCHED}
+        COMMAND ${CMAKE_COMMAND} -E copy "${LIBSCESSL_PATCHED}" "${LIBSCESSL2_PATCHED}"
+        DEPENDS ${LIBSCESSL_PATCHED}
+        VERBATIM
+)
+list(APPEND PATCHED_OUTPUTS ${LIBSCESSL2_PATCHED})
+
 add_custom_target(libs DEPENDS ${PATCHED_OUTPUTS})
+
+# FEAT-GTS-261: placeholders for PS4 libraries the game loads but RyGTS does not implement.
+set(RYTY_PLACEHOLDER_OUTPUT ${PATCHED_DIR})
+add_subdirectory(placeholders ${CMAKE_CURRENT_BINARY_DIR}/placeholders)
+if(RYTY_PLACEHOLDER_TARGETS)
+    add_dependencies(libs ${RYTY_PLACEHOLDER_TARGETS})
+endif()
 
 if(BUILD_TESTING)
     add_library(host_thread_local_test_library SHARED tests/HostThreadLocalLibrary.cpp)

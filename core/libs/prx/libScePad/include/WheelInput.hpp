@@ -59,8 +59,10 @@ public:
     bool Update();
     void Apply(PadInputState& state) const;
     WheelState State() const;
+    SDL_JoystickID AttachedWheel() const;
     // Called from any thread; the forces are played on the wheel by the next Update.
     void SetForces(const WheelForces& forces);
+    void SetForces(const WheelForces& forces, bool drivingCommand);
 
 private:
     struct Device {
@@ -122,6 +124,9 @@ private:
     void addDefaults(Device& primary, std::vector<ActiveBinding>& out) const;
     bool userOverrides(const Pad::JoystickBinding& binding) const;
     void logActivity(Device& device);
+    static void logRest(const Device& device, const char* note);
+    bool isPedalAxis(const Device& device, std::size_t axis) const;
+    bool correctLogitechPedalRest(Device& device);
     Device* primary() const;
 
     std::vector<Pad::JoystickBinding> userBindings;
@@ -133,6 +138,7 @@ private:
     mutable std::mutex sampleMutex;
     std::mutex forcesMutex;
     WheelForces forces{};
+    std::chrono::steady_clock::time_point lastDriveCommand{}, nextCheck{};
     int springStrength = 30;
 };
 

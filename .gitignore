@@ -1,6 +1,8 @@
 # Build outputs
 build/
 build-*/
+# GT7 packaging sources (FEAT-GTS-291), not build output
+!/build-support/
 out/
 *.o
 *.obj
@@ -26,7 +28,7 @@ compile_commands.json
 # Test and tooling artifacts
 Testing/
 CTestTestfile.cmake.tmp
-tests/
+/tests/
 *.spv
 *.registry.json
 port-report*.json
@@ -56,3 +58,13 @@ Thumbs.db
 /converter-tests.xml
 /dist/
 /.ci-runtime-base.zip
+
+# CI bridge regression tests are source files.
+!/ci/tests/
+
+/.ci-renderer-diagnostics/
+
+# FEAT-GTS-263: upstream sources the Tools target clones for adcpatch, and its build output
+tools/GTAdhocToolchain/
+tools/adcpatch/bin/
+tools/adcpatch/obj/

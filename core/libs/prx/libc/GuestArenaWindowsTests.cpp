@@ -105,9 +105,96 @@ int main() {
         GuestArenaReset_nid_postfix(fixed, 2 * Page);
         GuestArenaRelease_nid_postfix(fixed, 2 * Page);
         CloseHandle(section);
+
+        // GT7 streams direct memory as 64 KB maps at ascending addresses of descending backing
+        // offsets into free placeholder space, out of order here: one exact view each, carved from
+        // the placeholder without disturbing the neighbors or the backing.
+        constexpr std::size_t Piece = 0x10000;
+        constexpr int Pieces = 16;
+        auto* stream = reinterpret_cast<std::uint8_t*>(0xf3ff000000ull);
+        GuestArenaMarkUsed_nid_postfix(stream, Pieces * Piece + Page);
+        HANDLE pool = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, Pieces * Piece, nullptr);
+        Require(pool != nullptr, "could not create streaming backing");
+        auto* backing = static_cast<std::uint8_t*>(MapViewOfFile(pool, FILE_MAP_ALL_ACCESS, 0, 0, Pieces * Piece));
+        Require(backing != nullptr, "could not view streaming backing");
+        for (int i : {3, 0, 15, 7, 1, 2, 14, 4, 5, 6, 8, 9, 13, 10, 11, 12}) {
+            GuestArenaMap_nid_postfix(stream + i * Piece, Piece, pool, (Pieces - 1 - i) * Piece, PAGE_READWRITE);
+            stream[i * Piece] = static_cast<std::uint8_t>(100 + i);
+        }
+        for (int i = 0; i < Pieces; ++i) {
+            const auto view = Query(stream + i * Piece);
+            Require(view.Type == MEM_MAPPED && view.AllocationBase == stream + i * Piece && view.RegionSize == Piece, "streamed piece is not one exact view");
+            Require(backing[(Pieces - 1 - i) * Piece] == 100 + i, "streamed piece maps the wrong backing offset");
+        }
+        Require(Query(stream + Pieces * Piece).State == MEM_RESERVE, "placeholder after the streamed pieces was lost");
+        // FIX-RT-001: an alias across pieces from different backing offsets is stitched run by run.
+        {
+            auto* stitched = static_cast<std::uint8_t*>(GuestArenaMapAlias_nid_postfix(reinterpret_cast<std::uintptr_t>(stream), 4 * Piece));
+            Require(stitched != nullptr, "no alias across pieces of different backing offsets");
+            for (int i = 0; i < 4; ++i) Require(stitched[i * Piece] == 100 + i, "stitched alias shows the wrong piece");
+            stitched[2 * Piece + 1] = 77;
+            Require(stream[2 * Piece + 1] == 77 && backing[(Pieces - 3) * Piece + 1] == 77, "stitched alias does not share the backing");
+            GuestArenaUnmapAlias_nid_postfix(stitched);
+            Require(stream[2 * Piece + 1] == 77, "unmapping a stitched alias damaged guest memory");
+            stream[2 * Piece + 1] = 0;
+        }
+        GuestArenaMap_nid_postfix(stream + Pieces * Piece, Page, pool, 0, PAGE_READONLY);
+        Require(stream[Pieces * Piece] == 115 && Query(stream + Pieces * Piece).Protect == PAGE_READONLY, "single page streamed map");
+        GuestArenaReset_nid_postfix(stream + 7 * Piece, Piece);
+        Require(Query(stream + 7 * Piece).State == MEM_RESERVE && Query(stream + 7 * Piece).RegionSize == Piece, "released piece is not its own placeholder");
+        Require(stream[6 * Piece] == 106 && stream[8 * Piece] == 108, "releasing a piece damaged its neighbors");
+        GuestArenaMap_nid_postfix(stream + 7 * Piece, Piece, pool, (Pieces - 1) * Piece, PAGE_READWRITE);
+        stream[7 * Piece] = 42;
+        Require(stream[0] == 42, "remapped piece does not alias its backing");
+        // Mapping over pieces that are already mapped takes the general path.
+        GuestArenaMap_nid_postfix(stream + 10 * Piece, 2 * Piece, pool, 0, PAGE_READWRITE);
+        Require(stream[10 * Piece] == 115 && Query(stream + 10 * Piece).RegionSize == 2 * Piece, "map over mapped pieces");
+        Require(stream[9 * Piece] == 109 && stream[12 * Piece] == 112, "map over mapped pieces damaged its neighbors");
+        GuestArenaReset_nid_postfix(stream, Pieces * Piece + Page);
+        Require(Query(stream).State == MEM_RESERVE && Query(stream + Pieces * Piece).State == MEM_RESERVE, "streamed pieces were not released");
+        UnmapViewOfFile(backing);
+        CloseHandle(pool);
+
+        // FIX-GT7-105: a range larger than the view chunk (2 MB) is mapped as views cut at guest
+        // addresses that are multiples of it; releasing a chunk unmaps its view only, and a release
+        // inside a chunk remaps the rest of that chunk only.
+        {
+            constexpr std::size_t Chunk = 0x200000;
+            constexpr std::size_t Lead = 0x10000; // the range starts 64 KB past a chunk boundary
+            constexpr std::size_t Bytes = 4 * Chunk;
+            auto* big = reinterpret_cast<std::uint8_t*>(0xf3fd000000ull);
+            auto* start = big + Lead;
+            const auto expected = [&](const std::uint8_t* at) { return static_cast<std::uint8_t>((at - start) / Page * 7 + 1); };
+            const auto intact = [&](const std::uint8_t* from, const std::uint8_t* to) {
+                for (auto* at = from; at < to; at += Page) if (*at != expected(at)) return false;
+                return true;
+            };
+            GuestArenaMarkUsed_nid_postfix(big, 5 * Chunk);
+            HANDLE bigPool = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, static_cast<DWORD>(Bytes + Chunk), nullptr);
+            Require(bigPool != nullptr, "could not create large backing");
+            GuestArenaMap_nid_postfix(start, Bytes, bigPool, Page, PAGE_READWRITE);
+            for (auto* at = start; at < start + Bytes; at += Page) *at = expected(at);
+            Require(Query(start).AllocationBase == start && Query(start).RegionSize == Chunk - Lead, "first view does not end at the next chunk boundary");
+            for (int i = 1; i < 4; ++i) {
+                Require(Query(big + i * Chunk).AllocationBase == big + i * Chunk && Query(big + i * Chunk).RegionSize == Chunk, "a middle view is not one chunk");
+            }
+            Require(Query(big + 4 * Chunk).AllocationBase == big + 4 * Chunk && Query(big + 4 * Chunk).RegionSize == Lead, "last view is not the rest of the range");
+            GuestArenaReset_nid_postfix(big + 2 * Chunk, Chunk);
+            Require(Query(big + 2 * Chunk).State == MEM_RESERVE && Query(big + 2 * Chunk).RegionSize == Chunk, "released chunk is not its own placeholder");
+            Require(intact(start, big + 2 * Chunk) && intact(big + 3 * Chunk, start + Bytes), "releasing a chunk damaged the other chunks");
+            GuestArenaReset_nid_postfix(big + Chunk + 0x80000, 0x40000);
+            Require(Query(big + Chunk + 0x80000).State == MEM_RESERVE && Query(big + Chunk + 0x80000).RegionSize == 0x40000, "partial release inside a chunk");
+            Require(Query(big + Chunk).Type == MEM_MAPPED && Query(big + Chunk + 0xc0000).Type == MEM_MAPPED, "the rest of a partly released chunk is not mapped");
+            Require(intact(start, big + Chunk + 0x80000) && intact(big + Chunk + 0xc0000, big + 2 * Chunk) && intact(big + 3 * Chunk, start + Bytes),
+                    "a release inside a chunk damaged the rest of the range");
+            GuestArenaReset_nid_postfix(big, 5 * Chunk);
+            Require(Query(big).State == MEM_RESERVE && Query(big + 4 * Chunk).State == MEM_RESERVE, "chunked views were not all released");
+            GuestArenaRelease_nid_postfix(big, 5 * Chunk);
+            CloseHandle(bigPool);
+        }
         VirtualFree(driverBase, 0, MEM_RELEASE);
         VirtualFree(largeHost, 0, MEM_RELEASE);
-        std::puts("PASS: partitioned arena, host collisions, reuse, fixed mappings, partial unmap, shared aliases");
+        std::puts("PASS: partitioned arena, host collisions, reuse, fixed mappings, partial unmap, shared aliases, streamed pieces, chunked views");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s (Windows error %lu)\n", error.what(), GetLastError());
