@@ -7101,9 +7101,17 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         return;
     }
     if (!region.dirty_sorted) {
-        std::ranges::sort(dirty);
+        // FIX-SGT-259: only the pages added since the last refresh are sorted, then merged into
+        // the sorted rest. The whole list was sorted again at each refresh: pages no draw uses
+        // stay pending, so after a GT Sport race the list grew and the sort was 4.8% of the
+        // recorder thread's time on the pre-race screen (the recorder at 96% of a core).
+        const auto mid = dirty.begin() + std::min(region.dirty_sorted_size, dirty.size());
+        std::sort(mid, dirty.end());
+        dirty.erase(std::unique(mid, dirty.end()), dirty.end());
+        std::inplace_merge(dirty.begin(), mid, dirty.end());
         dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
         region.dirty_sorted = true;
+        region.dirty_sorted_size = dirty.size();
     }
     // Regions survive scene changes and may hold unrelated allocations. Refresh only the
     // pages this operation uses; the rest stay pending, with their original CPU snapshots,
@@ -7272,6 +7280,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         }
     }
     dirty.erase(first, last);
+    region.dirty_sorted_size = dirty.size(); // FIX-SGT-259: still sorted
     if (dedup_download_pages) region.recent_downloads = {};
     // PERF-104 (port of shadgt7's switch): consecutive pages are watched again in one call.
     // SHADGT_NATIVE_REFRESH_BATCH=0: each page on its own (diagnosis).

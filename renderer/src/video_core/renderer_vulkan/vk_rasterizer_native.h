@@ -697,6 +697,9 @@ private:
         /// FIX-GT7-033: of those, the pages the GPU wrote since their last copy.
         std::unique_ptr<std::unordered_set<VAddr>> gpu_pages = std::make_unique<std::unordered_set<VAddr>>(); ///< recently CPU-written pages changed by GPU work
         bool dirty_sorted = true;
+        /// FIX-SGT-259: how many leading dirty_pages are sorted and unique (pages are only
+        /// appended after them until the next refresh).
+        size_t dirty_sorted_size = 0;
         struct DownloadPageGroup {
             VAddr number{};
             u64 bits{};
