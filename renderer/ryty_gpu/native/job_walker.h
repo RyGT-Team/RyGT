@@ -104,5 +104,7 @@ bool Readable(const void* address, size_t size);
 u64 ReadablePrefix(const void* address, u64 size);
 /// Memory leaves the readable cache after an unmap, remap, or guest protection change.
 void ForgetReadable(u64 address, u64 size);
+/// LOCAL PROTOTYPE lazy grid: told before Readable/ReadablePrefix query page protection.
+inline void (*noaccess_hook)(u64 address, u64 size) = nullptr;
 
 } // namespace Native

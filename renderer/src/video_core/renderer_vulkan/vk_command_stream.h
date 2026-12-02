@@ -251,6 +251,10 @@ private:
     std::atomic<bool> sleeping{};
 };
 
+// LOCAL DIAG: told of every copy recorded through a CmdBuf (op 1 buffer, 2 buffer->image,
+// 3 image->buffer, 4 image, 5 fill, 6 update; bytes, texels for image copies).
+inline thread_local void (*g_diag_copy_hook)(const void* cmdbuf, u32 op, u64 bytes) = nullptr;
+
 /// PERF-084: what Scheduler::CommandBuffer() returns. Records into the scheduler's command ring
 /// when it has a command thread, else calls the command buffer directly. The methods are the
 /// vk::CommandBuffer calls the renderer makes, with the same arguments; data they point at is
@@ -589,6 +593,7 @@ public:
 
     void copyBuffer(vk::Buffer src, vk::Buffer dst,
                     vk::ArrayProxy<const vk::BufferCopy> const& regions) const {
+        if (g_diag_copy_hook) { u64 b = 0; for (const auto& c : regions) b += c.size; g_diag_copy_hook(this, 1, b); } // LOCAL DIAG
         if (!ring) {
             direct.copyBuffer(src, dst, regions);
             return;
@@ -600,6 +605,7 @@ public:
 
     void copyBufferToImage(vk::Buffer src, vk::Image dst, vk::ImageLayout layout,
                            vk::ArrayProxy<const vk::BufferImageCopy> const& regions) const {
+        if (g_diag_copy_hook) { u64 b = 0; for (const auto& c : regions) b += u64(c.imageExtent.width) * c.imageExtent.height * c.imageExtent.depth; g_diag_copy_hook(this, 2, b); } // LOCAL DIAG
         if (!ring) {
             direct.copyBufferToImage(src, dst, layout, regions);
             return;
@@ -612,6 +618,7 @@ public:
 
     void copyImageToBuffer(vk::Image src, vk::ImageLayout layout, vk::Buffer dst,
                            vk::ArrayProxy<const vk::BufferImageCopy> const& regions) const {
+        if (g_diag_copy_hook) { u64 b = 0; for (const auto& c : regions) b += u64(c.imageExtent.width) * c.imageExtent.height * c.imageExtent.depth; g_diag_copy_hook(this, 3, b); } // LOCAL DIAG
         if (!ring) {
             direct.copyImageToBuffer(src, layout, dst, regions);
             return;
@@ -625,6 +632,7 @@ public:
     void copyImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
                    vk::ImageLayout dst_layout,
                    vk::ArrayProxy<const vk::ImageCopy> const& regions) const {
+        if (g_diag_copy_hook) { u64 b = 0; for (const auto& c : regions) b += u64(c.extent.width) * c.extent.height * c.extent.depth; g_diag_copy_hook(this, 4, b); } // LOCAL DIAG
         if (!ring) {
             direct.copyImage(src, src_layout, dst, dst_layout, regions);
             return;
@@ -673,11 +681,13 @@ public:
     }
 
     void fillBuffer(vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size, u32 data) const {
+        if (g_diag_copy_hook) g_diag_copy_hook(this, 5, size); // LOCAL DIAG
         Call([=](vk::CommandBuffer cmd) { cmd.fillBuffer(dst, offset, size, data); });
     }
 
     void updateBuffer(vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size,
                       const void* data) const {
+        if (g_diag_copy_hook) g_diag_copy_hook(this, 6, size); // LOCAL DIAG
         if (!ring) {
             direct.updateBuffer(dst, offset, size, data);
             return;

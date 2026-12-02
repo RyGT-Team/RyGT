@@ -313,6 +313,7 @@ private:
         double cpu_end_s = 0.0; ///< when the recorder ended it
         std::vector<GpuSegment> segments;
         u64 uploads_at = 0, upload_bytes_at = 0; ///< registry counters at the segment's start
+        std::vector<std::array<u64, 5>> pgm_rows; ///< LOCAL DIAG: {query, kind, a, c, cpu ns}
     };
     /// OPT-014: what a list bound in one set of its last graphics pipeline layout.
     struct SetMemo {
@@ -1143,6 +1144,25 @@ private:
     /// A copy of the range as it is now (NAT-106 zeros where the CPU can't read).
     std::optional<std::pair<vk::Buffer, u64>> SnapshotRange(VAddr address, u64 size);
     void DropGathers(VAddr address, u64 size); // PERF-GTS-365, FIX-SGT-282
+    /// PERF-SGT-286 (SHADGT_GATHER_CACHE: 0 off, 1 on, 2 on and off every 2 s): gathers kept
+    /// across lists, by (address, size), while GPU work does not write their range and the
+    /// guest bytes hash as they did when made.
+    struct GatherCacheState {
+        struct Entry {
+            std::unique_ptr<Native::Rhi::Buffer> buffer;
+            u64 hash = 0;
+            u64 used_frame = 0;
+        };
+        std::map<std::pair<VAddr, u64>, Entry> entries;
+        std::vector<u8> scratch;
+        u64 bytes = 0;
+        u64 max_size = 0;
+        u64 unmaps = 0;
+    };
+    GatherCacheState gather_cache;
+    static constexpr u64 GatherCacheMaxEntry = u64{64} << 20;
+    static constexpr u64 GatherCacheBudget = u64{512} << 20;
+    void DropGatherCache(VAddr address, u64 size);
     std::optional<std::pair<vk::Buffer, u64>> GuestBufferLookup(VAddr address, u64 size, bool write,
                                                                 bool mirror);
     /// OPT-002: what a T# resolved to the last time (picture and views), by the T# and how the
@@ -1240,6 +1260,14 @@ private:
     void GpuTimeMark(Stream& s);
     void GpuTimeEnd(Stream& s, u64 tick);
     void GpuTimeCollect();
+    void DiagPgmStamp(Stream& s, u32 kind, u64 a, u64 c); // LOCAL DIAG
+    static void DiagCopyHook(const void* cmdbuf, u32 op, u64 bytes); // LOCAL DIAG
+    static inline NativeRenderer* diag_site_renderer = nullptr;  // LOCAL DIAG
+    void DiagBlockSnap(u64 pgm, u32 phase);               // LOCAL DIAG
+    /// PERF-SGT-284: the video-memory copy a GT7 occlusion-block binding uses instead of host
+    /// memory; with no stage, writes the pending copy back to guest memory.
+    std::optional<std::pair<vk::Buffer, u64>> GridScratch(const Shader::Info* stage, VAddr base,
+                                                          u64 size);
     GpuSegment* GpuSeg() {
         auto* t = Ctx().stream.gpu_timing.get();
         return t && !t->segments.empty() ? &t->segments.back() : nullptr;

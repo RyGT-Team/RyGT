@@ -873,7 +873,8 @@ void AddressSpace::Protect(VAddr virtual_addr, u64 size, MemoryPermission perms)
     const bool read = True(perms & MemoryPermission::Read);
     const bool write = True(perms & MemoryPermission::Write);
     const bool execute = True(perms & MemoryPermission::Execute);
-    return impl->Protect(virtual_addr, size, read, write, execute);
+    impl->Protect(virtual_addr, size, read, write, execute);
+    if (protect_hook) protect_hook(virtual_addr, size); // LOCAL PROTOTYPE lazy grid
 }
 
 boost::icl::interval_set<VAddr> AddressSpace::GetUsableRegions() {

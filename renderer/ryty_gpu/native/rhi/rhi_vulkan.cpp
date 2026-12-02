@@ -1149,6 +1149,17 @@ std::unique_ptr<Buffer> VulkanDevice::CreateBuffer(const BufferDesc& desc) {
     TraceResourceChurn("allocate", "buffer", reinterpret_cast<u64>(buffer), info.size,
                        allocation_start, desc.name);
 #endif
+    if (desc.name == "GT7 grid snapshot" || desc.name == "GT7 grid diff") { // LOCAL DIAG
+        VkMemoryPropertyFlags flags = 0;
+        vmaGetMemoryTypeProperties(allocator, info.memoryType, &flags);
+        LOG_ERROR(Render_Vulkan, "LOCAL DIAG {}: {} bytes in memory type {} "
+                  "(device local {}, host visible {}, host cached {}, host coherent {})",
+                  desc.name, info.size, info.memoryType,
+                  (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0,
+                  (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0,
+                  (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0,
+                  (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0);
+    }
     u64 address = 0;
     if (desc.usage & BufferUsageDeviceAddress) {
         address = device.getBufferAddress(vk::BufferDeviceAddressInfo{.buffer = buffer});

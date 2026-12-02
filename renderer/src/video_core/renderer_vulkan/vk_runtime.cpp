@@ -117,8 +117,57 @@ Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
     hoist_uploads = hoist && hoist[0] == '1' && Common::PerfFeatureEnabled(73);
 }
 
+// LOCAL DIAG (not for commit): bytes the runtime records into the scheduler's own command buffer
+// (ahead of the native lists), by caller (module offset) and kind, and by guest 1 MB granule of
+// the destination; logged every 2 s from TickFrame.
+extern "C" char __ImageBase;
+static std::mutex g_sched_mutex;
+static std::unordered_map<u64, std::array<u64, 2>> g_sched_by_caller; // (rva<<4|kind) -> {bytes, calls}
+static std::unordered_map<VAddr, u64> g_sched_by_granule;
+static std::chrono::steady_clock::time_point g_sched_report{};
+static void DiagSchedReport();
+static void DiagSchedBytes(void* caller, u32 kind, VAddr dst, u64 bytes) {
+    {
+        std::scoped_lock lock{g_sched_mutex};
+        const u64 rva = u64(static_cast<char*>(caller) - &__ImageBase);
+        auto& c = g_sched_by_caller[(rva << 4) | kind];
+        c[0] += bytes;
+        ++c[1];
+        g_sched_by_granule[dst >> 20] += bytes;
+    }
+    DiagSchedReport();
+}
+static void DiagSchedReport() {
+    std::scoped_lock lock{g_sched_mutex};
+    const auto now = std::chrono::steady_clock::now();
+    if (g_sched_report == std::chrono::steady_clock::time_point{}) g_sched_report = now;
+    if (now - g_sched_report < std::chrono::seconds{2}) return;
+    g_sched_report = now;
+    std::vector<std::pair<u64, std::array<u64, 2>>> callers(g_sched_by_caller.begin(),
+                                                            g_sched_by_caller.end());
+    std::ranges::sort(callers, [](const auto& a, const auto& b) { return a.second[0] > b.second[0]; });
+    u64 total = 0;
+    for (const auto& c : callers) total += c.second[0];
+    std::string text;
+    for (size_t i = 0; i < std::min<size_t>(callers.size(), 10); ++i) {
+        text += fmt::format(" rva {:#x} kind {}: {} KB in {}", callers[i].first >> 4,
+                            callers[i].first & 15, callers[i].second[0] >> 10, callers[i].second[1]);
+    }
+    std::vector<std::pair<VAddr, u64>> granules(g_sched_by_granule.begin(), g_sched_by_granule.end());
+    std::ranges::sort(granules, [](const auto& a, const auto& b) { return a.second > b.second; });
+    std::string where;
+    for (size_t i = 0; i < std::min<size_t>(granules.size(), 12); ++i) {
+        where += fmt::format(" {:#x}:{}KB", granules[i].first << 20, granules[i].second >> 10);
+    }
+    LOG_WARNING(Render_Vulkan, "LOCAL DIAG sched bytes in 2 s: {} KB;{}; by dst granule{}",
+                total >> 10, text, where);
+    g_sched_by_caller.clear();
+    g_sched_by_granule.clear();
+}
+
 void Runtime::TickFrame() {
     staging_pool.TickFrame();
+    DiagSchedReport(); // LOCAL DIAG
 }
 
 void Runtime::NoteSessionUse(vk::Buffer buffer, u64 offset, u64 size) {
@@ -144,6 +193,19 @@ void Runtime::NoteSessionDraw(std::span<const std::tuple<vk::Buffer, u64, u64, b
     ReportHoisting();
 }
 
+// LOCAL DIAG (not for commit): bytes of buffer-cache uploads by guest 1 MB granule, reported
+// with PERF-066's line every 2 s.
+static std::unordered_map<VAddr, std::array<u64, 2>> g_hoist_bytes; // granule -> {hoisted, in place}
+static u64 g_hoist_total[2]{};
+static void DiagHoistBytes(const VideoCore::Buffer* dst, std::span<const vk::BufferCopy> copies,
+                           bool hoisted) {
+    for (const auto& copy : copies) {
+        const VAddr at = dst->CpuAddr() + copy.dstOffset;
+        g_hoist_bytes[at >> 20][hoisted ? 0 : 1] += copy.size;
+        g_hoist_total[hoisted ? 0 : 1] += copy.size;
+    }
+}
+
 void Runtime::CopyBufferHoisted(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
                                 std::span<const vk::BufferCopy> copies) {
     SmallVector<vk::BufferCopy, 8> non_empty_copies;
@@ -167,10 +229,12 @@ void Runtime::CopyBufferHoisted(const VideoCore::Buffer* src, const VideoCore::B
         // already recorded for the draw being bound.)
         ++hoist_cuts;
         CopyBuffer(src, dst, copies);
+        DiagHoistBytes(dst, copies, false); // LOCAL DIAG
         return;
     }
     scheduler.UploadCommandBuffer().copyBuffer(src->Handle(), handle, copies);
     ++hoisted_copies;
+    DiagHoistBytes(dst, copies, true); // LOCAL DIAG
 }
 
 void Runtime::ReportHoisting() {
@@ -185,6 +249,23 @@ void Runtime::ReportHoisting() {
                 "PERF-066 uploads in 2.0 s: {} copies recorded ahead of their draws, {} in place "
                 "(a draw of the session uses the bytes); {} draws",
                 hoisted_copies, hoist_cuts, hoist_draws);
+    { // LOCAL DIAG
+        std::vector<std::pair<VAddr, std::array<u64, 2>>> top(g_hoist_bytes.begin(),
+                                                              g_hoist_bytes.end());
+        std::ranges::sort(top, [](const auto& a, const auto& b) {
+            return a.second[0] + a.second[1] > b.second[0] + b.second[1];
+        });
+        std::string text;
+        for (size_t i = 0; i < std::min<size_t>(top.size(), 12); ++i) {
+            text += fmt::format(" {:#x}:{}/{}KB", top[i].first << 20, top[i].second[0] >> 10,
+                                top[i].second[1] >> 10);
+        }
+        LOG_WARNING(Render_Vulkan, "LOCAL DIAG hoist bytes in 2 s: hoisted {} KB, in place {} KB, "
+                    "{} granules; top (MB granule: hoisted/in place){}",
+                    g_hoist_total[0] >> 10, g_hoist_total[1] >> 10, g_hoist_bytes.size(), text);
+        g_hoist_bytes.clear();
+        g_hoist_total[0] = g_hoist_total[1] = 0;
+    }
     hoisted_copies = 0;
     hoist_cuts = 0;
     hoist_draws = 0;
@@ -321,6 +402,10 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
     }
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.copyBuffer(src->Handle(), dst->Handle(), copies);
+    for (const auto& copy : copies) { // LOCAL DIAG: kind 1 copy, 2 if the source has no guest address
+        DiagSchedBytes(__builtin_return_address(0), src->CpuAddr() ? 1 : 2,
+                       dst->CpuAddr() + copy.dstOffset, copy.size);
+    }
 
     for (const auto& copy : copies) {
         AccessBuffer(src, copy.srcOffset, copy.size, vk::PipelineStageFlagBits2::eCopy,
@@ -386,6 +471,7 @@ void Runtime::InlineData(const VideoCore::Buffer* dst, u64 offset, std::span<con
     }
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.updateBuffer(dst->Handle(), offset, data.size(), data.data());
+    DiagSchedBytes(__builtin_return_address(0), 3, dst->CpuAddr() + offset, data.size()); // LOCAL DIAG
 
     AccessBuffer(dst, offset, data.size(), vk::PipelineStageFlagBits2::eCopy,
                  vk::AccessFlagBits2::eTransferWrite);
@@ -436,6 +522,10 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
     }
     cmdbuf.copyBufferToImage(src->Handle(), dst->GetImage(), vk::ImageLayout::eTransferDstOptimal,
                              upload_copies);
+    for (const auto& copy : upload_copies) { // LOCAL DIAG: kind 4 image upload
+        DiagSchedBytes(__builtin_return_address(0), 4, dst->info.guest_address,
+                       BufferImageCopySize(copy, dst->info.pixel_format));
+    }
 
     for (const auto& copy : upload_copies) {
         const auto copy_size = BufferImageCopySize(copy, dst->info.pixel_format);

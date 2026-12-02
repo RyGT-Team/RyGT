@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <boost/icl/separate_interval_set.hpp>
 #include "common/arch.h"
@@ -99,6 +100,9 @@ public:
 
     /// Protects requested region.
     void Protect(VAddr virtual_addr, u64 size, MemoryPermission perms);
+    /// LOCAL PROTOTYPE lazy grid: told after every Protect.
+    inline static void (*protect_hook)(VAddr, u64) = nullptr;
+    inline static std::atomic<u64> protect_calls{0};
 
     // Returns an interval set containing all usable regions.
     boost::icl::interval_set<VAddr> GetUsableRegions();

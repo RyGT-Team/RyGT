@@ -1041,6 +1041,9 @@ bool Instance::CreateDevice() {
     }
     const bool calibrated_timestamps =
         TRACY_GPU_ENABLED ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) : false;
+    if (!TRACY_GPU_ENABLED && std::getenv("SHADGT_DIAG_PGM_TIME")) { // LOCAL DIAG
+        add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+    }
 #ifdef RYTY_GPU
     // ryGT: the device extensions NVIDIA DLSS needs, when the DLSS plugin is used.
     RytyDlss::AddDeviceExtensions(*instance, physical_device,

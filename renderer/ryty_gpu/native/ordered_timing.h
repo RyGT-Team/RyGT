@@ -232,9 +232,17 @@ inline Stack& LocalStack() {
 }
 
 #ifdef SHADGT_DIAGNOSTICS
+// LOCAL DIAG: per-thread stack of the sites entered, read when a copy is recorded.
+inline thread_local bool g_site_track = false;
+inline thread_local std::uint8_t g_site_stack[64];
+inline thread_local std::uint32_t g_site_depth = 0;
 class Scope {
 public:
     explicit Scope(Site site) {
+        if (g_site_track && g_site_depth < 64) { // LOCAL DIAG
+            g_site_stack[g_site_depth++] = site;
+            tracked = true;
+        }
         if (!Enabled()) {
             return;
         }
@@ -256,6 +264,7 @@ public:
         active = true;
     }
     ~Scope() {
+        if (tracked) --g_site_depth; // LOCAL DIAG
         if (!active) {
             return;
         }
@@ -281,6 +290,7 @@ public:
 
 private:
     bool active = false;
+    bool tracked = false; // LOCAL DIAG
 };
 #else
 class Scope {
