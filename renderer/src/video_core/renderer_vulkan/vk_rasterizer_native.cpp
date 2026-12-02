@@ -9727,6 +9727,46 @@ static bool ComputePrefixSnapshotOn() {
     }();
     return on;
 }
+// PERF-SGT-283 (SHADGT_REREAD_COPY=1; off by default until priced): compute constant prefixes
+// the GPU wrote lately, which PERF-SGT-247 leaves to the page table, are read from a GPU copy.
+static bool RereadCopyOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_REREAD_COPY");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+#if !defined(NDEBUG)
+// DIAG (PERF-SGT-283, diagnostics builds): what became of compute constant prefixes read through
+// the page table, every 10 s: 0 copy made, 1 copy reused, 2 copy failed, 3 snapshot (PERF-SGT-247),
+// 4 GPU wrote it lately (left to the page table), 5 left to the page table otherwise.
+static void NoteRereadCopy(u32 kind, u64 bytes) {
+    static std::array<std::atomic<u64>, 6> counts{};
+    static std::atomic<u64> copied_bytes{};
+    static std::atomic<s64> since{};
+    counts[kind].fetch_add(1, std::memory_order_relaxed);
+    if (kind == 0) copied_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    const s64 now = std::chrono::steady_clock::now().time_since_epoch().count();
+    s64 last = since.load(std::memory_order_relaxed);
+    if (last == 0) {
+        since.compare_exchange_strong(last, now);
+        return;
+    }
+    if (now - last < std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                         std::chrono::seconds{10}).count() ||
+        !since.compare_exchange_strong(last, now)) {
+        return;
+    }
+    LOG_INFO(Render_Vulkan,
+             "PERF-SGT-283 (10 s): compute constant prefixes: copies made {} ({} KB), reused {}, "
+             "failed {}; snapshots {}; GPU wrote lately, left in place {}; other in place {}",
+             counts[0].exchange(0), copied_bytes.exchange(0) >> 10, counts[1].exchange(0),
+             counts[2].exchange(0), counts[3].exchange(0), counts[4].exchange(0),
+             counts[5].exchange(0));
+}
+#else
+static void NoteRereadCopy(u32, u64) {}
+#endif
 namespace {
 // By 16 KiB page, the last frame GPU work wrote it; writes over 16 MiB are kept as ranges.
 std::mutex gpu_writes_mutex;
@@ -13187,11 +13227,35 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                                       frame, stage.pgm_hash);
                     }
                     // PERF-SGT-247: GT7 (races too) when nothing wrote the prefix lately.
+                    const bool cs_const_prefix = !desc.is_written &&
+                        stage.hw_stage == Shader::HwStage::Compute && size >= 4_KB &&
+                        desc.post_op == Shader::SharpFetchPostOp::ReadConstPointer;
+                    const bool wrote_lately = cs_const_prefix && ComputePrefixSnapshotOn() &&
+                                              GpuWroteLately(frame, base, 4_KB);
                     const bool prefix_snapshot = SnapshotBelow() >= 4_KB ||
-                        (ComputePrefixSnapshotOn() && !desc.is_written &&
-                         stage.hw_stage == Shader::HwStage::Compute && size >= 4_KB &&
-                         desc.post_op == Shader::SharpFetchPostOp::ReadConstPointer &&
-                         !GpuWroteLately(frame, base, 4_KB));
+                        (ComputePrefixSnapshotOn() && cs_const_prefix && !wrote_lately);
+                    // PERF-SGT-283: a prefix the GPU wrote lately can't be snapshotted when the
+                    // dispatch is recorded (the bytes may not be there yet). It is copied on the
+                    // GPU instead, in list order after the writes, into video memory, and the
+                    // list's later dispatches read that copy until GPU work writes the range
+                    // again (DropGathers at every write). SHADGT_REREAD_COPY=1: on.
+                    if (!prefix_snapshot && wrote_lately && RereadCopyOn()) {
+                        constexpr u64 PrefixSize = 4_KB;
+                        const bool had = Ctx().stream.gathers.contains({base, PrefixSize});
+                        if (const auto copy = GatherOnGpu(base, PrefixSize)) {
+                            if (!had) { // a new copy: the dispatch waits for it
+                                Ctx().stream.list->Barrier(Native::Rhi::ScopeTransfer,
+                                                           Native::Rhi::ScopeCompute);
+                            }
+                            info = {copy->first, copy->second, PrefixSize};
+                            direct_entries[buffer_index][3] = u32(PrefixSize);
+                            NoteRereadCopy(had ? 1 : 0, PrefixSize);
+                        } else {
+                            NoteRereadCopy(2, PrefixSize);
+                        }
+                    } else if (cs_const_prefix) {
+                        NoteRereadCopy(prefix_snapshot ? 3 : wrote_lately ? 4 : 5, 4_KB);
+                    }
                     if (prefix_snapshot && stage.hw_stage == Shader::HwStage::Compute &&
                         size >= 4_KB &&
                         desc.post_op == Shader::SharpFetchPostOp::ReadConstPointer) {
