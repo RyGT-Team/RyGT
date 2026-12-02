@@ -317,6 +317,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_STAGE_WORKERS|choice|Native recorder & sync|1|1..4|Number of buffer stage worker threads (1-4); above 1 the recorder also obtains buffers under a shared lock. Only with the buffer stage.",
     "RYGTSW1|SHADGT_WRITE_THROUGH|flag|Native recorder & sync|off|exactly 1 = on; -DisablePerf 103 keeps it off|CPU stores to pages with GPU-written bytes go through without waiting for the GPU (FIX-079). Opt-in: froze some sessions at scene changes.",
     // Memory & VRAM
+    "RYGTSW1|SHADGT_REREAD_COPY|flag|Memory & VRAM|off|1 = on|Experimental: compute shaders read constants the GPU wrote lately from a copy in video memory, made once per command list, instead of over PCIe (PERF-SGT-283).",
     "RYGTSW1|SHADGT_REUSE_FULL_DOWNLOAD|flag|Memory & VRAM|on|0 = off|Skip staging snapshots covered by a full download.",
     "RYGTSW1|SHADGT_READ_EMPTY_IMAGE_QUEUES|flag|Memory & VRAM|on|0 = off|Check published empty image upload and layout initialization queues before taking their mutexes.",
     "RYGTSW1|SHADGT_IMPORT_COVERAGE_SUMMARY|flag|Memory & VRAM|on|0 = off|Check long imported guest-memory ranges using a summary of completely imported page groups.",
