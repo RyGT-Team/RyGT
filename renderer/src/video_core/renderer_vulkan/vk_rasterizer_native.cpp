@@ -5633,6 +5633,7 @@ void NativeRenderer::FlushWritebacks() {
         const u64 size = entry->info.guest_size;
         SnapshotLease::MarkUnsafe(address, size, 16);
         NoteGpuWrite(frame, address, size); // PERF-SGT-247
+        DropGathers(address, size);         // FIX-SGT-282
         if (overlaps(deferred_ranges, address, size)) {
             flush_deferred();
         } else if (use_batch && overlaps(batch_ranges, address, size)) {
@@ -7453,6 +7454,7 @@ void NativeRenderer::RecordRegionWriteback(const std::shared_ptr<WritebackPlan>&
             const auto& page = plan.parts[i];
             SnapshotLease::MarkUnsafe(page.page, 4096, 16);
             NoteGpuWrite(frame, page.page, 4096); // PERF-SGT-247
+            DropGathers(page.page, 4096);         // FIX-SGT-282
             auto found = regions.find(page.region_begin);
             if (found == regions.end() || found->second.buffer.get() != page.region_buffer)
                 UNREACHABLE_MSG("native writeback region changed after preflight");
@@ -7535,6 +7537,7 @@ void NativeRenderer::RecordCpuWriteback(WritebackPlan& plan) {
         const VAddr address = part.guest_offset;
         SnapshotLease::MarkUnsafe(part.page, 4096, 16);
         NoteGpuWrite(frame, part.page, 4096); // PERF-SGT-247
+        DropGathers(part.page, 4096);         // FIX-SGT-282
         if (plan.shader) { // the bytes before the work, then after it
             auto* before = plan.before[part.before_index].recorded_copy;
             s.cmd.copyBuffer(vk::Buffer{Handle<VkBuffer_T>(before->NativeHandle())}, staging,
@@ -9971,6 +9974,27 @@ static VAddr NativeInplaceFrom() {
     return from;
 }
 
+// PERF-GTS-365: a gather from before a GPU write is stale where it overlaps it. Only those are
+// dropped: clearing them all at every written binding made the list gather again and again. The
+// scan starts the largest gather's size below the write: nothing starting earlier reaches it.
+// FIX-SGT-282: page-table writes and write-backs drop them too, not only bound writes (a merged
+// gather of ~100 MB is more likely to meet one).
+void NativeRenderer::DropGathers(VAddr address, u64 size) {
+    auto& gathers = Ctx().stream.gathers;
+    if (gathers.empty() || size == 0) {
+        return;
+    }
+    const u64 end = address + size;
+    const u64 from = address > Ctx().stream.gather_max ? address - Ctx().stream.gather_max : 0;
+    for (auto it = gathers.lower_bound({from, 0}); it != gathers.end() && it->first.first < end;) {
+        if (it->first.first + it->first.second > address) {
+            it = gathers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAddr address, u64 size,
                                                                             bool write,
                                                                             bool mirror) {
@@ -9978,20 +10002,8 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
         SnapshotLease::MarkUnsafe(address, size, 16);
         NoteGpuWrite(frame, address, size); // PERF-SGT-247
     }
-    // PERF-GTS-365: a gather from before this write is stale where it overlaps it. Only those are
-    // dropped: clearing them all at every written binding made the list gather again and again.
-    // The scan starts the largest gather's size below the write: nothing starting earlier reaches it.
-    if (write && !Ctx().stream.gathers.empty()) {
-        const u64 end = address + size;
-        const u64 from = address > Ctx().stream.gather_max ? address - Ctx().stream.gather_max : 0;
-        for (auto it = Ctx().stream.gathers.lower_bound({from, 0});
-             it != Ctx().stream.gathers.end() && it->first.first < end;) {
-            if (it->first.first + it->first.second > address) {
-                it = Ctx().stream.gathers.erase(it);
-            } else {
-                ++it;
-            }
-        }
+    if (write) {
+        DropGathers(address, size); // PERF-GTS-365
     }
     Ctx().last_bound = Bound::Region;
     NotePerFrameRange(address, size); // FIX-GT7-122
@@ -13166,7 +13178,10 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     !RegionOver(base, size) && direct->EnsureImported(base, size)) {
                     // D3: read in place through the page table; nothing bound.
                     direct_entries[buffer_index] = {u32(base), u32(base >> 32), u32(size), 1u};
-                    if (desc.is_written) NoteGpuWrite(frame, base, size); // PERF-SGT-247
+                    if (desc.is_written) {
+                        NoteGpuWrite(frame, base, size); // PERF-SGT-247
+                        DropGathers(base, size);         // FIX-SGT-282
+                    }
                     if (BindSplitDiagOn()) { // DIAG-SGT-003
                         NoteBindSplit(base, size, desc.is_written ? BindDirectWrite : BindDirectRead,
                                       frame, stage.pgm_hash);
@@ -22510,7 +22525,10 @@ bool NativeRenderer::PrepareBuffers(const Shader::Info& stage, const AmdGpu::Reg
                     desc.IsDirectEligible() && size < (u64{1} << 32) && !region_over &&
                     direct->EnsureImported(base, size)) {
                     direct_entries[buffer_index] = {u32(base), u32(base >> 32), u32(size), 1u};
-                    if (desc.is_written) NoteGpuWrite(frame, base, size); // PERF-SGT-247
+                    if (desc.is_written) {
+                        NoteGpuWrite(frame, base, size); // PERF-SGT-247
+                        DropGathers(base, size);         // FIX-SGT-282
+                    }
                 } else if (const auto found = [&]() -> std::optional<std::pair<vk::Buffer, u64>> {
                                // PERF-SGT-257: as in BindBuffers, a slot without the direct path
                                // reads in place through its descriptor where the page table
