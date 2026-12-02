@@ -1142,6 +1142,7 @@ private:
     static u64 SnapshotBelow();
     /// A copy of the range as it is now (NAT-106 zeros where the CPU can't read).
     std::optional<std::pair<vk::Buffer, u64>> SnapshotRange(VAddr address, u64 size);
+    void DropGathers(VAddr address, u64 size); // PERF-GTS-365, FIX-SGT-282
     std::optional<std::pair<vk::Buffer, u64>> GuestBufferLookup(VAddr address, u64 size, bool write,
                                                                 bool mirror);
     /// OPT-002: what a T# resolved to the last time (picture and views), by the T# and how the
