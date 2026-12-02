@@ -100,6 +100,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <filesystem> // LOCAL DIAG
 #include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
@@ -183,6 +184,7 @@ vk::ImageViewType ConvertImageViewType(AmdGpu::ImageType type);
 #ifdef _WIN32
 #include <intrin.h> // DIAG-SGT-013: _ReturnAddress
 #include <windows.h>
+#include <intrin.h> // LOCAL DIAG grid guard: _ReturnAddress
 #endif
 
 #if defined(NDEBUG)
@@ -2349,6 +2351,13 @@ static bool InPlaceStorageWritesRequested() {
     return !(value && std::strcmp(value, "0") == 0);
 }
 
+static std::optional<std::pair<const Native::Rhi::Buffer*, u64>> GridUploadSource(
+    VAddr address, u64 size, u64 frame); // PERF-SGT-284, below
+static void NoteGridGuestUse(int kind, u64 pgm, VAddr base, u64 size); // LOCAL DIAG, below
+namespace {
+void GridConsumerNote(u32 kind, u64 address, u64 size); // LOCAL DIAG, below
+}
+
 NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     : r{rasterizer}, in_place_storage_writes{InPlaceStorageWritesRequested()} {
     const char* dedup = std::getenv("SHADGT_DEDUP_DOWNLOAD_PAGES"); // PERF-SGT-231
@@ -2470,6 +2479,22 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
         };
         trace.Next(0, address, size);
         if (!direct || size == 0) {
+            return source;
+        }
+        // PERF-SGT-284: GT7's occlusion grid from its video-memory copy.
+        const auto grid_source = GridUploadSource(address, size, frame);
+        if (!grid_source) NoteGridGuestUse(2, 0, address, size); // LOCAL DIAG grid guard
+        GridConsumerNote(grid_source ? 3 : 2, address, size);    // LOCAL DIAG grid consumers
+        if (const auto grid = grid_source;
+            grid && grid->second % r.instance.StorageMinAlignment() == 0) {
+            list.Barrier(Native::Rhi::ScopeAll,
+                         Native::Rhi::ScopeTransfer | Native::Rhi::ScopeCompute);
+            auto wrapped = device->WrapBuffer(grid->first->NativeHandle(), grid->first->Size());
+            source.buffer = wrapped.get();
+            source.offset = grid->second;
+            source.kind = 1;
+            source.guest_writes_tracked = true;
+            source.keep.push_back(std::move(wrapped));
             return source;
         }
         // NAT-146: the GPU's bytes there are in a region (shader-written memory lives in video
@@ -4400,10 +4425,1807 @@ NativeRenderer::Stream& NativeRenderer::Begin() {
     return s;
 }
 
+// LOCAL DIAG (not for commit): per-draw GPU timestamps, SHADGT_DIAG_PGM_TIME=1|2.
+static u32 DiagPgmTimeMode() {
+    static const u32 m = [] {
+        const char* e = std::getenv("SHADGT_DIAG_PGM_TIME");
+        return e && e[0] >= '1' && e[0] <= '9' ? u32(e[0] - '0') : 0u;
+    }();
+    return m;
+}
+static std::atomic<bool> g_pgm_time_active{false};
+static std::FILE* g_pgm_time_file = nullptr;
+static u32 GpuTimeQueryCount() {
+    return DiagPgmTimeMode() ? 32768u : 1024u;
+}
+static void DiagPgmWrite(u64 type, u64 gpu, u64 cpu, u64 a, u64 c) {
+    if (!g_pgm_time_file) return;
+    const u64 row[5] = {type, gpu, cpu, a, c};
+    std::fwrite(row, sizeof(row), 1, g_pgm_time_file);
+}
+
+void NativeRenderer::DiagPgmStamp(Stream& s, u32 kind, u64 a, u64 c) {
+    if (!g_pgm_time_active.load(std::memory_order_relaxed)) return;
+    GpuTiming* t = s.gpu_timing.get();
+    if (!t || t->used + 2 >= GpuTimeQueryCount()) return;
+    const u64 now = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
+    t->pgm_rows.push_back({t->used, kind, a, c, now});
+    s.cmd.writeTimestamp2(DiagPgmTimeMode() == 2 ? vk::PipelineStageFlagBits2::eAllCommands
+                                                 : vk::PipelineStageFlagBits2::eTopOfPipe,
+                          t->pool, t->used++);
+}
+
+// LOCAL DIAG: stamps in the scheduler's primary around the lists a splice executes (kind 8:
+// a drained recorder/worker list, a = its index; 9: the main list's last segment; 10: after it).
+// Rows as program stamps, c = splice serial.
+struct DiagSplicePool {
+    vk::QueryPool pool{};
+    u32 used = 0;
+    u64 serial = 0;
+    std::vector<std::array<u64, 4>> rows; // query, kind, index, cpu ns
+};
+static constexpr u32 DiagSpliceQueries = 256;
+static std::deque<DiagSplicePool> g_splice_pending;
+static std::vector<vk::QueryPool> g_splice_free;
+static DiagSplicePool* g_splice_cur = nullptr;
+static u64 g_splice_serial = 0;
+static void DiagSpliceStamp(vk::Device device, const CmdBuf& primary, u32 kind, u64 index) {
+    if (!g_pgm_time_active.load(std::memory_order_relaxed)) return;
+    if (!g_splice_cur) {
+        vk::QueryPool pool{};
+        if (!g_splice_free.empty()) {
+            pool = g_splice_free.back();
+            g_splice_free.pop_back();
+        } else {
+            const auto [result, made] = device.createQueryPool(vk::QueryPoolCreateInfo{
+                .queryType = vk::QueryType::eTimestamp, .queryCount = DiagSpliceQueries});
+            if (result != vk::Result::eSuccess) return;
+            pool = made;
+        }
+        primary.resetQueryPool(pool, 0, DiagSpliceQueries);
+        g_splice_cur = &g_splice_pending.emplace_back(DiagSplicePool{pool, 0, ++g_splice_serial, {}});
+    }
+    DiagSplicePool& p = *g_splice_cur;
+    if (p.used >= DiagSpliceQueries) return;
+    const u64 now = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
+    p.rows.push_back({p.used, kind, index, now});
+    primary.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe, p.pool, p.used++);
+}
+static void DiagSpliceClose() {
+    g_splice_cur = nullptr;
+}
+static void DiagSpliceCollect(vk::Device device) {
+    static std::vector<u64> stamps;
+    while (!g_splice_pending.empty() && &g_splice_pending.front() != g_splice_cur) {
+        DiagSplicePool& p = g_splice_pending.front();
+        if (p.used) {
+            stamps.assign(p.used, 0);
+            const auto result = device.getQueryPoolResults(
+                p.pool, 0, p.used, stamps.size() * sizeof(u64), stamps.data(), sizeof(u64),
+                vk::QueryResultFlagBits::e64);
+            if (result == vk::Result::eNotReady) return;
+            if (result == vk::Result::eSuccess) {
+                for (const auto& row : p.rows) {
+                    DiagPgmWrite(1 | (row[1] << 8), stamps[row[0]], row[3], row[2], p.serial);
+                }
+            }
+        }
+        g_splice_free.push_back(p.pool);
+        g_splice_pending.pop_front();
+    }
+}
+
+static void DiagPgmTick(vk::Device device, float period) {
+    if (!DiagPgmTimeMode()) return;
+    DiagSpliceCollect(device); // LOCAL DIAG
+    static auto next = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next) return;
+    next = now + std::chrono::milliseconds(500);
+    const bool want = std::filesystem::exists("pgm-time.on");
+    if (want && !g_pgm_time_file) {
+        g_pgm_time_file = std::fopen("pgm-time.bin", "wb");
+        double p = period;
+        u64 bits;
+        std::memcpy(&bits, &p, 8);
+        DiagPgmWrite(4, 0, 0, bits, DiagPgmTimeMode());
+        g_pgm_time_active = g_pgm_time_file != nullptr;
+        LOG_WARNING(Render_Vulkan, "LOCAL DIAG pgm-time: recording ({})", g_pgm_time_active.load());
+    } else if (!want && g_pgm_time_file) {
+        g_pgm_time_active = false;
+        std::fclose(g_pgm_time_file);
+        g_pgm_time_file = nullptr;
+        LOG_WARNING(Render_Vulkan, "LOCAL DIAG pgm-time: stopped");
+    }
+    if (!g_pgm_time_file) return;
+    static const auto fn = reinterpret_cast<PFN_vkGetCalibratedTimestampsEXT>(
+        device.getProcAddr("vkGetCalibratedTimestampsEXT"));
+    if (!fn) {
+        DiagPgmWrite(2, 0, 0, 0, ~0ull);
+        return;
+    }
+    VkCalibratedTimestampInfoEXT infos[2]{};
+    infos[0].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT;
+    infos[0].timeDomain = VK_TIME_DOMAIN_DEVICE_EXT;
+    infos[1].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT;
+    infos[1].timeDomain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT;
+    u64 ts[2]{}, dev = 0;
+    if (fn(static_cast<VkDevice>(device), 2, infos, ts, &dev) == VK_SUCCESS) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        DiagPgmWrite(2, ts[0], ts[1], u64(f.QuadPart), dev);
+    }
+}
+
+// LOCAL DIAG (not for commit): snapshots of one guest block around its programs' dispatches.
+static std::unordered_map<u64, VAddr> g_block_snap_base; // program -> its largest binding's base
+static std::unordered_map<u64, u64> g_block_snap_size;
+void NativeRenderer::DiagBlockSnap(u64 pgm, u32 phase) {
+    static const bool on = std::getenv("SHADGT_DIAG_BLOCK_SNAP") != nullptr;
+    if (!on) return;
+    static constexpr VAddr Base = 0x203200000;
+    static constexpr u64 Size = 0xd5c00;
+    static constexpr u32 Slots = 128;
+    static constexpr u64 Programs[] = {0x5ddb85fd, 0x1efca59c, 0x02fd4648, 0x1efe03c4, 0x929a4548,
+                                       0x580bb020, 0x496e23e1, 0xebdbf166};
+    static decltype(device->CreateBuffer({})) readback;
+    static std::vector<std::array<u64, 4>> meta;
+    static u64 start_frame = 0;
+    static int state = 0; // 0 waiting, 1 recording, 2 waiting to save, 3 done
+    static auto next_check = std::chrono::steady_clock::now();
+    static auto done_at = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (state == 3) return;
+    if (state == 2) {
+        if (now - done_at < std::chrono::seconds(3)) return;
+        if (std::FILE* f = std::fopen("block-snap.bin", "wb")) {
+            const u64 count = meta.size();
+            std::fwrite(&count, 8, 1, f);
+            std::fwrite(meta.data(), 32, meta.size(), f);
+            std::fwrite(readback->Mapped(), 1, Size * meta.size(), f);
+            std::fclose(f);
+        }
+        LOG_WARNING(Render_Vulkan, "LOCAL DIAG block-snap: saved {} copies from frames {}-{}",
+                    meta.size(), start_frame, start_frame + 1);
+        state = 3;
+        return;
+    }
+    if (std::ranges::find(Programs, pgm) == std::end(Programs)) return;
+    if (state == 0) {
+        if (now < next_check) return;
+        next_check = now + std::chrono::milliseconds(500);
+        if (!std::filesystem::exists("block-snap.on")) return;
+        readback = device->CreateBuffer({.size = Size * Slots,
+                                         .usage = Native::Rhi::BufferUsageTransferDst,
+                                         .memory = Native::Rhi::MemoryKind::Readback,
+                                         .name = "diag block snap"});
+        if (!readback || !readback->Mapped()) {
+            LOG_WARNING(Render_Vulkan, "LOCAL DIAG block-snap: no readback buffer");
+            state = 3;
+            return;
+        }
+        start_frame = frame;
+        state = 1;
+        LOG_WARNING(Render_Vulkan, "LOCAL DIAG block-snap: recording from frame {}", frame);
+    }
+    static VAddr grid_base = 0; // the rasterizer's block in the last frame recorded
+    if (frame > start_frame + 5 || meta.size() >= Slots) {
+        state = 2;
+        done_at = now;
+        // CPU accesses to one dword of the rasterizer's depth grid (block +0x10000): 5 s of
+        // reads and writes, then 5 s of writes only (GPU writes do not trap).
+        if (const VAddr watch = grid_base ? grid_base + 0x10000 : 0) {
+            RytyWatchWrites(watch, 5000, "rw block grid");
+            std::thread([watch] {
+                std::this_thread::sleep_for(std::chrono::seconds(6));
+                RytyWatchWrites(watch, 5000, "block grid writes");
+            }).detach();
+            LOG_WARNING(Render_Vulkan, "LOCAL DIAG block-snap: watching CPU access at {:#x}", watch);
+        }
+        return;
+    }
+    const VAddr bound = g_block_snap_base[pgm];
+    const u64 bound_size = g_block_snap_size[pgm];
+    const auto forget = [&] {
+        if (phase == 1) {
+            g_block_snap_base[pgm] = 0; // the next dispatch's binds set it again
+            g_block_snap_size[pgm] = 0;
+        }
+    };
+    if (bound == 0 || bound_size < 0x80000) {
+        forget();
+        return;
+    }
+    if (pgm == 0x1efca59c) grid_base = bound;
+    auto* direct = r.buffer_cache.GetDirectMemory();
+    if (!direct || !direct->EnsureImported(bound, Size)) {
+        forget();
+        return;
+    }
+    const auto found = direct->FindBuffer(bound, Size);
+    if (!found) {
+        forget();
+        return;
+    }
+    EndRendering();
+    Ctx().stream.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeTransfer);
+    const vk::Buffer target{Handle<VkBuffer_T>(readback->NativeHandle())};
+    Ctx().stream.cmd.copyBuffer(found->first->Handle(), target,
+                                vk::BufferCopy{.srcOffset = found->second,
+                                               .dstOffset = Size * meta.size(),
+                                               .size = Size});
+    Ctx().stream.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeAll);
+    meta.push_back({frame, pgm, phase, bound});
+    forget();
+}
+
+// PERF-SGT-284 (SHADGT_GT7_GRID_VRAM=1 on, =2 alternating 2 s arms, the first "on"): GT7's
+// occlusion pass works on one 855 KB block of its per-frame memory (two places, used every
+// other frame). Eight compute programs use it in a row: 0x5ddb85fd clears the depth grid at its
+// start, 0x1efca59c rasterizes triangles into it with atomicMin/Max, 0x02fd4648 reduces it into
+// the upper part, three write a few hundred bytes at its end and 0xebdbf166 copies the block
+// out. In host memory every atomic crossed PCIe: 0x1efca59c alone took 7% of the GPU's PCIe
+// reads at 4 GB/s with 94% of SMs busy and 2% issuing. Nothing else writes the block between its
+// uses (GPU copies two frames apart were identical, and the game's CPU code did not read it), so
+// the programs bind a video-memory copy, filled from guest memory when a place is first used, and
+// the block is copied back once after 0xebdbf166 (or when the list ends).
+static void NoteGpuWrite(u64 frame, VAddr address, u64 size); // PERF-SGT-247, below
+namespace {
+constexpr u64 GridBlockSize = 0xd5c00;
+constexpr u64 GridPrograms[] = {0x5ddb85fd, 0x1efca59c, 0x02fd4648, 0x1efe03c4,
+                                0x929a4548, 0x580bb020, 0x496e23e1, 0xebdbf166};
+constexpr u64 GridLastProgram = 0xebdbf166;
+int GridVramMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_GT7_GRID_VRAM");
+        return env && *env ? std::atoi(env) : 0;
+    }();
+    return mode;
+}
+/// PERF-SGT-285 (SHADGT_MIRROR_REGROW_VRAM: 0 off, 1 on, 2 on and off every 2 s): a mirror
+/// grown over older mirrors copies what they hold from video memory.
+int MirrorRegrowMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_MIRROR_REGROW_VRAM");
+        return env && *env ? std::atoi(env) : 0;
+    }();
+    return mode;
+}
+bool MirrorRegrowArmOn() {
+    if (MirrorRegrowMode() != 2) return MirrorRegrowMode() == 1;
+    const s64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                       .count();
+    return ((ns / 2'000'000'000) & 1) == 0;
+}
+/// LOCAL DIAG: bytes a mirror promotion copied, by arm (0 off, 1 on) and source (0 guest, 1 vram).
+u64 g_regrow_bytes[2][2]{};
+std::chrono::steady_clock::time_point g_regrow_since = std::chrono::steady_clock::now();
+void RegrowReport() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - g_regrow_since < std::chrono::seconds{10}) return;
+    LOG_ERROR(Render_Vulkan,
+              "LOCAL DIAG PERF-SGT-285 (10 s): off arm {} MB from guest; on arm {} MB from guest, {} MB from old mirrors",
+              g_regrow_bytes[0][0] >> 20, g_regrow_bytes[1][0] >> 20, g_regrow_bytes[1][1] >> 20);
+    std::memset(g_regrow_bytes, 0, sizeof(g_regrow_bytes));
+    g_regrow_since = now;
+}
+/// PERF-SGT-286 (SHADGT_GATHER_CACHE: 0 off, 1 on, 2 on and off every 2 s).
+int GatherCacheMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_GATHER_CACHE");
+        return env && *env ? std::atoi(env) : 0;
+    }();
+    return mode;
+}
+bool GatherCacheArmOn() {
+    if (GatherCacheMode() != 2) return GatherCacheMode() == 1;
+    const s64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                       .count();
+    return ((ns / 2'000'000'000) & 1) == 0;
+}
+/// LOCAL DIAG: gather bytes by arm (0 off, 1 on) and source (0 copied from guest, 1 cache hit).
+u64 g_gather_bytes[2][2]{};
+std::chrono::steady_clock::time_point g_gather_since = std::chrono::steady_clock::now();
+void GatherReport() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - g_gather_since < std::chrono::seconds{10}) return;
+    LOG_ERROR(Render_Vulkan,
+              "LOCAL DIAG PERF-SGT-286 (10 s): off arm {} MB gathered from guest; on arm {} MB from guest, {} MB from the cache",
+              g_gather_bytes[0][0] >> 20, g_gather_bytes[1][0] >> 20, g_gather_bytes[1][1] >> 20);
+    std::memset(g_gather_bytes, 0, sizeof(g_gather_bytes));
+    g_gather_since = now;
+}
+/// PERF-SGT-287 (SHADGT_SPAN_MIRROR: 0 off, 1 on, 2 on and off every 2 s): a read-only slot
+/// without the direct path (PERF-SGT-257) binds a video-memory mirror of its range instead of
+/// reading host memory in place through a span alias.
+int SpanMirrorMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_SPAN_MIRROR");
+        return env && *env ? std::atoi(env) : 0;
+    }();
+    return mode;
+}
+bool SpanMirrorArmOn() {
+    if (SpanMirrorMode() != 2) return SpanMirrorMode() == 1;
+    const s64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                       .count();
+    return ((ns / 2'000'000'000) & 1) == 0;
+}
+/// LOCAL DIAG (DIAG-TX): bytes our lists write into guest (host) memory, by writer, every 10 s:
+/// 0 picture write-backs (their guest size), 1 region write-back copies, 2 write-back shader (bytes
+/// it covers; it writes the changed 16-byte units only), 3 CPU write-back readbacks.
+struct TxDiag {
+    std::mutex mutex;
+    u64 bytes[4]{}, count[4]{};
+    std::unordered_map<VAddr, std::array<u64, 3>> pictures; // size, write-backs, format
+    std::unordered_map<VAddr, std::array<u64, 2>> regions;  // region begin: bytes, parts
+    std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+};
+TxDiag g_tx_diag;
+void NoteTx(u32 writer, u64 bytes, VAddr key = 0, u64 format = 0) {
+    auto& d = g_tx_diag;
+    std::scoped_lock lock{d.mutex};
+    d.bytes[writer] += bytes;
+    ++d.count[writer];
+    if (writer == 0) {
+        auto& p = d.pictures[key];
+        p[0] = bytes;
+        ++p[1];
+        p[2] = format;
+    } else if (writer <= 2) {
+        auto& r = d.regions[key];
+        r[0] += bytes;
+        ++r[1];
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const double secs = std::chrono::duration<double>(now - d.since).count();
+    if (secs < 10.0) return;
+    d.since = now;
+    LOG_ERROR(Render_Vulkan,
+              "LOCAL DIAG DIAG-TX ({:.1f} s): MB/s into guest memory: pictures {:.1f} ({:.0f}/s), "
+              "region copies {:.1f} ({:.0f}/s), write-back shader {:.1f} covered ({:.0f}/s), "
+              "CPU write-back {:.1f} ({:.0f}/s)",
+              secs, d.bytes[0] / secs / 1e6, d.count[0] / secs, d.bytes[1] / secs / 1e6,
+              d.count[1] / secs, d.bytes[2] / secs / 1e6, d.count[2] / secs, d.bytes[3] / secs / 1e6,
+              d.count[3] / secs);
+    std::vector<std::pair<VAddr, std::array<u64, 3>>> pics(d.pictures.begin(), d.pictures.end());
+    std::ranges::sort(pics, [](const auto& x, const auto& y) {
+        return x.second[0] * x.second[1] > y.second[0] * y.second[1];
+    });
+    for (size_t i = 0; i < pics.size() && i < 12; ++i) {
+        const auto& [a, p] = pics[i];
+        LOG_ERROR(Render_Vulkan,
+                  "LOCAL DIAG DIAG-TX   picture {:#x} +{:#x} format {}: {:.1f}/s, {:.1f} MB/s", a,
+                  p[0], p[2], p[1] / secs, p[0] * p[1] / secs / 1e6);
+    }
+    std::vector<std::pair<VAddr, std::array<u64, 2>>> regs(d.regions.begin(), d.regions.end());
+    std::ranges::sort(regs, [](const auto& x, const auto& y) { return x.second[0] > y.second[0]; });
+    for (size_t i = 0; i < regs.size() && i < 8; ++i) {
+        const auto& [a, r] = regs[i];
+        LOG_ERROR(Render_Vulkan, "LOCAL DIAG DIAG-TX   region {:#x}: {:.1f} MB/s in {:.0f} parts/s",
+                  a, r[0] / secs / 1e6, r[1] / secs);
+    }
+    std::memset(d.bytes, 0, sizeof(d.bytes));
+    std::memset(d.count, 0, sizeof(d.count));
+    d.pictures.clear();
+    d.regions.clear();
+}
+/// LOCAL DIAG: those binds by arm and outcome, and the ranges bound most (is their memory the same
+/// from one report to the next?).
+struct SpanMirrorDiag {
+    struct Range {
+        u64 size = 0, binds = 0, hash = 0;
+        bool hashed = false;
+    };
+    std::mutex mutex;
+    u64 binds[2]{}, mirrored[2]{}, bytes[2]{}, unbounded = 0, over64 = 0;
+    u64 miss[8]{}; // g_mirror_miss on the on arm; 7 = not tried (over 64 MB or a region)
+    std::unordered_map<VAddr, Range> ranges;
+    std::vector<u8> scratch;
+    std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+};
+SpanMirrorDiag g_span_diag;
+void NoteSpanMirror(bool on, VAddr base, u64 size, bool unbounded, bool mirrored, u32 miss) {
+    auto& d = g_span_diag;
+    std::scoped_lock lock{d.mutex};
+    ++d.binds[on];
+    d.bytes[on] += size;
+    d.mirrored[on] += mirrored;
+    d.unbounded += unbounded;
+    d.over64 += size > 64_MB;
+    if (on && !mirrored) ++d.miss[std::min<u32>(miss, 7)];
+    auto& r = d.ranges[base];
+    r.size = std::max(r.size, size);
+    ++r.binds;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - d.since < std::chrono::seconds{10}) return;
+    d.since = now;
+    LOG_ERROR(Render_Vulkan,
+              "LOCAL DIAG PERF-SGT-287 (10 s): binds off arm {} ({} MB), on arm {} ({} MB, {} from "
+              "a mirror); {} unbounded, {} over 64 MB; on-arm misses: off/over {} refused {} first {} "
+              "same frame {} rewritten {} queued {} not tried {}; {} ranges",
+              d.binds[0], d.bytes[0] >> 20, d.binds[1], d.bytes[1] >> 20, d.mirrored[1], d.unbounded,
+              d.over64, d.miss[1], d.miss[2], d.miss[3], d.miss[4], d.miss[5], d.miss[6], d.miss[7],
+              d.ranges.size());
+    std::vector<std::pair<VAddr, SpanMirrorDiag::Range*>> top;
+    for (auto& [b, rr] : d.ranges) top.emplace_back(b, &rr);
+    std::ranges::sort(top, [](const auto& x, const auto& y) { return x.second->binds > y.second->binds; });
+    for (size_t i = 0; i < top.size() && i < 8; ++i) {
+        auto& [b, rr] = top[i];
+        const char* state = "unreadable";
+        if (i < 6) {
+            const u64 n = Native::ReadablePrefix(reinterpret_cast<const void*>(b),
+                                                 std::min<u64>(rr->size, 64_MB));
+            d.scratch.resize(n);
+            if (n != 0 && Core::RytyMemory::GuardedCopy(d.scratch.data(),
+                                                        reinterpret_cast<const void*>(b), n)) {
+                const u64 h = Native::Parallel::AdaptiveXXH3(d.scratch.data(), n);
+                state = !rr->hashed ? "new" : h == rr->hash ? "same" : "changed";
+                rr->hash = h;
+                rr->hashed = true;
+            }
+        } else {
+            state = "not hashed";
+        }
+        LOG_ERROR(Render_Vulkan, "LOCAL DIAG PERF-SGT-287   {:#x} +{:#x} ({} MB): {} binds, {}", b,
+                  rr->size, rr->size >> 20, rr->binds, state);
+    }
+    std::erase_if(d.ranges, [](const auto& e) { return e.second.binds == 0; });
+    for (auto& [b, rr] : d.ranges) rr.binds = 0;
+    std::memset(d.binds, 0, sizeof(d.binds));
+    std::memset(d.mirrored, 0, sizeof(d.mirrored));
+    std::memset(d.bytes, 0, sizeof(d.bytes));
+    std::memset(d.miss, 0, sizeof(d.miss));
+    d.unbounded = d.over64 = 0;
+}
+bool GridVramArmOn() {
+    if (GridVramMode() != 2) return GridVramMode() == 1;
+    const s64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                       .count();
+    return ((ns / 2'000'000'000) & 1) == 0;
+}
+/// The copies, by the guest address of the block they hold (recorder thread only).
+struct GridState {
+    struct Entry {
+        std::unique_ptr<Native::Rhi::Buffer> buffer;
+        u64 used_frame = 0;
+        std::unique_ptr<Native::Rhi::Buffer> snap; ///< LOCAL PROTOTYPE lazy grid
+        /// LOCAL PROTOTYPE diff write-back: what guest memory holds (the last pass written back).
+        std::unique_ptr<Native::Rhi::Buffer> before;
+        bool before_valid = false;
+    };
+    std::unordered_map<VAddr, Entry> places;
+    VAddr pending = 0; ///< written in video memory, not yet in guest memory
+    bool was_on = false;
+};
+GridState& Grid() {
+    static GridState state;
+    return state;
+}
+
+// LOCAL DIAG grid guard (SHADGT_GT7_GRID_GUARD=1): who uses the occlusion block's guest bytes
+// besides the grid programs. After each pass the block's guest pages are made inaccessible; the
+// first CPU access to a page is recorded (thread's code address, offset, read/write) and the page's
+// protection is put back. Also counted: GPU binds and texture uploads over a known place that do
+// not go to the video-memory copy, and copies refilled from guest memory.
+bool GridGuardOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_GT7_GRID_GUARD");
+        return env && *env == '1';
+    }();
+    return on;
+}
+struct GridGuardState {
+    static constexpr u32 MaxPages = GridBlockSize / 4096 + 2;
+    std::atomic<VAddr> lo{0}, hi{0}; ///< the guarded block; pages from lo & ~0xfff
+    std::atomic<VAddr> prev_lo{0};   ///< the block guarded before (released)
+    std::atomic_flag lock = ATOMIC_FLAG_INIT; ///< handler and arm/release
+    DWORD saved[MaxPages]{};
+    u8 state[MaxPages]{}; ///< 0 not ours, 1 guarded (under lock)
+    struct Hit {
+        u64 rip;
+        u64 offset; ///< from lo (may be past the block on its last page)
+        u32 kind;   ///< 0 read, 1 write, 8 execute
+        u32 thread;
+    };
+    static constexpr u32 HitCap = 8192;
+    Hit hits[HitCap]{};
+    std::atomic<u32> num_hits{0};
+    std::atomic<u64> faults{0}, dropped{0}, releases{0}, rearmed{0};
+};
+GridGuardState& GG() {
+    static GridGuardState s;
+    return s;
+}
+struct GridGuardLock {
+    GridGuardLock() {
+        while (GG().lock.test_and_set(std::memory_order_acquire)) YieldProcessor();
+    }
+    ~GridGuardLock() { GG().lock.clear(std::memory_order_release); }
+};
+bool ProtectAllows(DWORD prot, u64 kind) {
+    if (prot & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    if (kind == 1) {
+        return (prot & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE |
+                        PAGE_EXECUTE_WRITECOPY)) != 0;
+    }
+    return true;
+}
+LONG CALLBACK GridGuardHandler(EXCEPTION_POINTERS* e) {
+    const auto* rec = e->ExceptionRecord;
+    if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters < 2) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    auto& g = GG();
+    const VAddr a = rec->ExceptionInformation[1];
+    const auto near = [&](VAddr at) {
+        const VAddr page0 = at & ~VAddr{0xfff};
+        return at && a >= page0 && a < page0 + GridGuardState::MaxPages * 4096;
+    };
+    if (!near(g.lo.load(std::memory_order_acquire)) &&
+        !near(g.prev_lo.load(std::memory_order_acquire))) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    GridGuardLock lock;
+    void* page = reinterpret_cast<void*>(a & ~VAddr{0xfff});
+    const VAddr lo = g.lo.load();
+    const VAddr page0 = lo & ~VAddr{0xfff};
+    if (lo && a >= page0 && a < page0 + GridGuardState::MaxPages * 4096) {
+        const u32 idx = static_cast<u32>((a - page0) >> 12);
+        if (g.state[idx] == 1) {
+            g.state[idx] = 0;
+            MEMORY_BASIC_INFORMATION mbi{};
+            VirtualQuery(page, &mbi, sizeof(mbi));
+            if (mbi.Protect == PAGE_NOACCESS) {
+                DWORD old;
+                VirtualProtect(page, 4096, g.saved[idx], &old);
+                g.faults.fetch_add(1, std::memory_order_relaxed);
+                const u32 n = g.num_hits.fetch_add(1, std::memory_order_relaxed);
+                if (n < GridGuardState::HitCap) {
+                    g.hits[n] = {static_cast<u64>(e->ContextRecord->Rip), a - lo,
+                                 static_cast<u32>(rec->ExceptionInformation[0]),
+                                 GetCurrentThreadId()};
+                } else {
+                    g.dropped.fetch_add(1, std::memory_order_relaxed);
+                }
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
+    }
+    // Not (or no longer) ours: retry when the page now allows the access (we put it back
+    // between the fault and here), else it is someone else's fault.
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(page, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
+        ProtectAllows(mbi.Protect, rec->ExceptionInformation[0])) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+/// Put back every guarded page (lock held).
+void GridGuardReleaseLocked() {
+    auto& g = GG();
+    const VAddr lo = g.lo.load();
+    if (!lo) return;
+    const VAddr page0 = lo & ~VAddr{0xfff};
+    for (u32 i = 0; i < GridGuardState::MaxPages; ++i) {
+        if (g.state[i] != 1) continue;
+        g.state[i] = 0;
+        void* page = reinterpret_cast<void*>(page0 + VAddr{i} * 4096);
+        MEMORY_BASIC_INFORMATION mbi{};
+        VirtualQuery(page, &mbi, sizeof(mbi));
+        DWORD old;
+        if (mbi.Protect == PAGE_NOACCESS) VirtualProtect(page, 4096, g.saved[i], &old);
+    }
+}
+/// Before anything resolves a range over the guarded block (bind sizes, imports, uploads):
+/// put the pages back so the guard does not change what they see.
+void GridGuardReleaseOver(VAddr base, u64 size) {
+    if (!GridGuardOn()) return;
+    auto& g = GG();
+    const VAddr lo = g.lo.load(std::memory_order_acquire);
+    if (!lo || base >= lo + GridBlockSize + 4096 || base + size <= (lo & ~VAddr{0xfff})) return;
+    GridGuardLock lock;
+    GridGuardReleaseLocked();
+    g.releases.fetch_add(1, std::memory_order_relaxed);
+}
+/// Guard the block at `at` (recorder thread, after its pass).
+void GridGuardArm(VAddr at) {
+    if (!GridGuardOn() || !at) return;
+    static const bool installed = [] { return AddVectoredExceptionHandler(1, GridGuardHandler) != nullptr; }();
+    if (!installed) return;
+    auto& g = GG();
+    GridGuardLock lock;
+    if (g.lo.load() != at) {
+        GridGuardReleaseLocked();
+        g.prev_lo.store(g.lo.load(), std::memory_order_release);
+        g.lo.store(at, std::memory_order_release);
+        g.hi.store(at + GridBlockSize, std::memory_order_release);
+    }
+    const VAddr page0 = at & ~VAddr{0xfff};
+    const VAddr end = at + GridBlockSize;
+    for (u32 i = 0; i < GridGuardState::MaxPages && page0 + VAddr{i} * 4096 < end; ++i) {
+        void* page = reinterpret_cast<void*>(page0 + VAddr{i} * 4096);
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(page, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) continue;
+        if (g.state[i] == 1) {
+            if (mbi.Protect == PAGE_NOACCESS) continue; // still guarded
+            g.state[i] = 0; // someone changed it since: guard again from what it is now
+            g.rearmed.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (mbi.Protect == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD)) continue;
+        DWORD old = 0;
+        if (VirtualProtect(page, 4096, PAGE_NOACCESS, &old)) {
+            g.saved[i] = old;
+            g.state[i] = 1;
+        }
+    }
+}
+struct GridGuestUses {
+    struct Use {
+        u64 count = 0, bytes = 0;
+        u64 min_off = ~u64{0}, max_end = 0; ///< overlap, as offsets in the block
+        u64 whole = 0;                      ///< binds covering the whole block
+        u64 before = 0, after = 0;          ///< binds starting before / ending after it
+        std::map<std::pair<u64, u64>, u64> spans; ///< (offset, end) -> count, first 64
+    };
+    static constexpr u64 Bucket = 0x4000;
+    std::mutex mutex;
+    std::map<std::pair<int, u64>, Use> by; ///< (kind, pgm) -> use
+    std::map<std::pair<u64, u64>, std::pair<u64, u64>> lookups; ///< (caller, GuestBuffer caller) -> (count, bytes)
+    u64 cover[GridBlockSize / Bucket + 1]{}; ///< read binds and uploads touching each 16 KB
+    u64 refills = 0;
+};
+thread_local const void* g_guest_caller = nullptr; ///< GuestBuffer's caller (LOCAL DIAG)
+GridGuestUses& GU() {
+    static GridGuestUses u;
+    return u;
+}
+thread_local bool g_grid_self = false; ///< GridScratch's own guest lookups
+/// Every direct-memory lookup (any thread): the ones over the guarded block, by call site.
+void GridLookupHook(VAddr address, u64 size, const void* caller) {
+    const VAddr lo = GG().lo.load(std::memory_order_acquire);
+    if (!lo || g_grid_self || address >= lo + GridBlockSize || address + size <= lo) return;
+    std::scoped_lock lock{GU().mutex};
+    auto& v = GU().lookups[{reinterpret_cast<u64>(caller), reinterpret_cast<u64>(g_guest_caller)}];
+    ++v.first;
+    v.second += std::min(address + size, lo + GridBlockSize) - std::max(address, lo);
+}
+std::string GridModuleOf(u64 rip) {
+    HMODULE mod{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(rip), &mod)) {
+        return fmt::format("{:#x} (no module)", rip);
+    }
+    char name[MAX_PATH]{};
+    GetModuleFileNameA(mod, name, MAX_PATH);
+    const char* slash = std::strrchr(name, '\\');
+    return fmt::format("{}+{:#x}", slash ? slash + 1 : name, rip - reinterpret_cast<u64>(mod));
+}
+/// The 10 s report (recorder thread).
+void GridGuardReport() {
+    if (!GridGuardOn()) return;
+    static const bool hooked = [] { VideoCore::DirectMemory::find_hook = GridLookupHook; return true; }();
+    (void)hooked;
+    static auto since = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - since < std::chrono::seconds{10}) return;
+    since = now;
+    auto& g = GG();
+    const u32 n = std::min(g.num_hits.load(), GridGuardState::HitCap);
+    std::map<std::pair<u64, u32>, u64> by_rip;
+    std::map<u64, u64> by_64k;
+    std::set<u32> threads;
+    u64 reads = 0, writes = 0, past = 0;
+    for (u32 i = 0; i < n; ++i) {
+        const auto& h = g.hits[i];
+        ++by_rip[{h.rip, h.kind}];
+        if (h.offset >= GridBlockSize) ++past; else ++by_64k[h.offset >> 16];
+        (h.kind == 1 ? writes : reads)++;
+        threads.insert(h.thread);
+    }
+    LOG_ERROR(Render_Vulkan, "LOCAL DIAG grid guard (10 s): {} first accesses to guarded block pages "
+              "({} reads, {} writes, {} past the block, {} dropped), {} threads, {} refills from guest, "
+              "{} releases, {} re-armed",
+              g.faults.load(), reads, writes, past, g.dropped.load(), threads.size(), GU().refills,
+              g.releases.load(), g.rearmed.load());
+    std::vector<std::pair<u64, std::pair<u64, u32>>> top;
+    for (const auto& [k, c] : by_rip) top.push_back({c, k});
+    std::ranges::sort(top, std::greater{});
+    for (size_t i = 0; i < top.size() && i < 10; ++i) {
+        LOG_ERROR(Render_Vulkan, "LOCAL DIAG grid guard   {} x {} at {}", top[i].first,
+                  top[i].second.second == 1 ? "write" : top[i].second.second == 8 ? "exec" : "read",
+                  GridModuleOf(top[i].second.first));
+    }
+    std::string spread;
+    for (const auto& [k, c] : by_64k) spread += fmt::format(" {:x}0000:{}", k, c);
+    if (!spread.empty()) LOG_ERROR(Render_Vulkan, "LOCAL DIAG grid guard   by 64 KB:{}", spread);
+    std::scoped_lock lock{GU().mutex};
+    std::vector<std::pair<u64, std::pair<int, u64>>> uses;
+    for (const auto& [k, v] : GU().by) uses.push_back({v.count, k});
+    std::ranges::sort(uses, std::greater{});
+    for (size_t i = 0; i < uses.size() && i < 16; ++i) {
+        const auto& v = GU().by[uses[i].second];
+        std::vector<std::pair<u64, std::pair<u64, u64>>> spans;
+        for (const auto& [s, c] : v.spans) spans.push_back({c, s});
+        std::ranges::sort(spans, std::greater{});
+        std::string top_spans;
+        for (size_t j = 0; j < spans.size() && j < 4; ++j) {
+            top_spans += fmt::format(" {:#x}-{:#x}:{}", spans[j].second.first, spans[j].second.second,
+                                     spans[j].first);
+        }
+        LOG_ERROR(Render_Vulkan, "LOCAL DIAG grid guard   guest {} {:#010x}: {} times, {:.1f} MB; "
+                  "offsets {:#x}-{:#x}, {} whole, {} start before, {} end after; spans{}",
+                  uses[i].second.first == 2 ? "upload" : uses[i].second.first == 1 ? "write-bind" : "read-bind",
+                  uses[i].second.second, v.count, v.bytes / 1e6, v.min_off, v.max_end, v.whole,
+                  v.before, v.after, top_spans);
+    }
+    std::string cover;
+    for (u64 b = 0; b < std::size(GU().cover); ++b) {
+        cover += fmt::format(" {:x}:{}", b * GridGuestUses::Bucket, GU().cover[b]);
+    }
+    LOG_ERROR(Render_Vulkan, "LOCAL DIAG grid guard   read binds+uploads per 16 KB:{}", cover);
+    std::vector<std::pair<u64, std::pair<u64, u64>>> callers;
+    for (const auto& [c, v] : GU().lookups) callers.push_back({v.first, c});
+    std::ranges::sort(callers, std::greater{});
+    for (size_t i = 0; i < callers.size() && i < 10; ++i) {
+        LOG_ERROR(Render_Vulkan, "LOCAL DIAG grid guard   guest lookup from {} (GuestBuffer from {}): {} times, {:.1f} MB",
+                  GridModuleOf(callers[i].second.first), GridModuleOf(callers[i].second.second),
+                  callers[i].first, GU().lookups[callers[i].second].second / 1e6);
+    }
+    std::ranges::fill(GU().cover, 0);
+    g.num_hits.store(0);
+    g.faults.store(0);
+    g.dropped.store(0);
+    g.releases.store(0);
+    g.rearmed.store(0);
+    GU().lookups.clear();
+    GU().by.clear();
+    GU().refills = 0;
+}
+
+// LOCAL PROTOTYPE lazy grid (SHADGT_GT7_GRID_WRITEBACK=7 always, =8 every other 2 s with the
+// whole block written back in the other arm): the game's CPU reads ~17 of the depth grid's 128
+// pages a pass. The grid (the block's first 512 KB) is not written back: it is copied on the GPU
+// into a mapped snapshot (Resizable BAR), its guest pages are made inaccessible, and the first CPU
+// access to each fills that page from the snapshot through the renderer's writable alias of guest
+// memory (the game's view stays inaccessible until the page is whole), then gives the page its
+// protection back. The rest of the block (read by draws) is written back as before.
+constexpr u64 GridLazyBytes = 0x80000;
+constexpr u32 GridLazyPages = GridLazyBytes / 4096 + 2;
+struct GridLazySlot {
+    VAddr lo = 0;
+    const u8* src = nullptr; ///< snapshot mapping, grid bytes from 0
+    u8* alias = nullptr;     ///< writable alias of guest memory at lo
+    DWORD saved[GridLazyPages]{};
+    u8 state[GridLazyPages]{}; ///< 1: inaccessible and stale
+    u64 armed_at = 0;
+    u32 seq = 0; ///< the GPU writes this after the snapshot copy, at src + GridLazyBytes
+};
+struct GridLazyState {
+    std::atomic_flag lock = ATOMIC_FLAG_INIT;
+    GridLazySlot slots[4];
+    std::atomic<VAddr> los[4]{};
+    std::atomic<u64> faults{0}, fault_ns{0}, max_ns{0}, arms{0}, drops{0}, releases{0};
+    std::atomic<u64> early{0}, timeouts{0}, lost{0}, release_fills{0}, overlap_drops{0};
+    std::atomic<u64> lost_to[3]{}; ///< read-only, read-write, other
+    std::atomic<u64> not_stale{0}; ///< faults in a slot's range on a page not stale
+    u64 arm_seq = 0;
+};
+/// Whether the GPU has copied the snapshot the slot's seq names (it writes seq after the copy).
+bool GridLazySnapDone(const u8* src, u32 seq) {
+    const u32 done = *reinterpret_cast<const volatile u32*>(src + GridLazyBytes);
+    return static_cast<s32>(done - seq) >= 0;
+}
+GridLazyState& GL() {
+    static GridLazyState s;
+    return s;
+}
+struct GridLazyLock {
+    GridLazyLock() {
+        while (GL().lock.test_and_set(std::memory_order_acquire)) YieldProcessor();
+    }
+    ~GridLazyLock() { GL().lock.clear(std::memory_order_release); }
+};
+/// Copy out of the snapshot: video memory the CPU sees as write-combined, where plain loads are
+/// uncached; streaming loads read whole lines.
+__attribute__((target("sse4.1"))) void GridLazyCopy(u8* dst, const u8* src, u64 n) {
+    if ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src) | n) & 15) {
+        std::memcpy(dst, src, n);
+        return;
+    }
+    for (u64 i = 0; i < n; i += 64) {
+        const u64 left = n - i;
+        auto* s = reinterpret_cast<__m128i*>(const_cast<u8*>(src + i));
+        auto* d = reinterpret_cast<__m128i*>(dst + i);
+        if (left >= 64) {
+            const __m128i a = _mm_stream_load_si128(s), b = _mm_stream_load_si128(s + 1),
+                          c = _mm_stream_load_si128(s + 2), e = _mm_stream_load_si128(s + 3);
+            _mm_storeu_si128(d, a);
+            _mm_storeu_si128(d + 1, b);
+            _mm_storeu_si128(d + 2, c);
+            _mm_storeu_si128(d + 3, e);
+        } else {
+            for (u64 j = 0; j < left / 16; ++j) _mm_storeu_si128(d + j, _mm_stream_load_si128(s + j));
+        }
+    }
+}
+VAddr GridLazyPage0(VAddr lo) { return lo & ~VAddr{0xfff}; }
+u32 GridLazyPageCount(VAddr lo) {
+    return static_cast<u32>((((lo + GridLazyBytes + 0xfff) & ~VAddr{0xfff}) - GridLazyPage0(lo)) / 4096);
+}
+/// Give every stale page of the slot its protection back (lock held), filled from the snapshot
+/// unless `fill` is false (an unmap: the memory goes away).
+void GridLazyReleaseLocked(GridLazySlot& s, bool forget, bool fill = true) {
+    if (!s.lo) return;
+    const VAddr page0 = GridLazyPage0(s.lo);
+    for (u32 i = 0; i < GridLazyPageCount(s.lo); ++i) {
+        if (s.state[i] != 1) continue;
+        s.state[i] = 0;
+        if (forget) continue;
+        void* page = reinterpret_cast<void*>(page0 + VAddr{i} * 4096);
+        MEMORY_BASIC_INFORMATION mbi{};
+        DWORD old;
+        if (VirtualQuery(page, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_NOACCESS) {
+            const VAddr page_at = page0 + VAddr{i} * 4096;
+            const VAddr from = std::max(page_at, s.lo);
+            const VAddr to = std::min(page_at + 4096, s.lo + GridLazyBytes);
+            if (fill && s.src && s.alias && to > from) {
+                GridLazyCopy(s.alias + (from - s.lo), s.src + (from - s.lo), to - from);
+                GL().release_fills.fetch_add(1, std::memory_order_relaxed);
+            }
+            VirtualProtect(page, 4096, s.saved[i], &old);
+        }
+    }
+}
+LONG CALLBACK GridLazyHandler(EXCEPTION_POINTERS* e) {
+    const auto* rec = e->ExceptionRecord;
+    if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters < 2) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    auto& g = GL();
+    const VAddr a = rec->ExceptionInformation[1];
+    bool near = false;
+    for (const auto& lo : g.los) {
+        const VAddr l = lo.load(std::memory_order_acquire);
+        near |= l && a >= GridLazyPage0(l) && a < GridLazyPage0(l) + GridLazyPages * 4096;
+    }
+    if (!near) return EXCEPTION_CONTINUE_SEARCH;
+    const auto start = std::chrono::steady_clock::now();
+    // The page may be faulted on before the GPU ran the snapshot copy (the pages are made
+    // inaccessible when the copy is recorded): wait for it (up to 20 ms), outside the lock so the
+    // recorder can go on.
+    {
+        const u8* src = nullptr;
+        u32 seq = 0;
+        {
+            GridLazyLock lock;
+            for (const auto& s : g.slots) {
+                if (s.lo && s.src && a >= GridLazyPage0(s.lo) &&
+                    a < GridLazyPage0(s.lo) + GridLazyPageCount(s.lo) * 4096) {
+                    src = s.src;
+                    seq = s.seq;
+                }
+            }
+        }
+        if (src && !GridLazySnapDone(src, seq)) {
+            g.early.fetch_add(1, std::memory_order_relaxed);
+            while (!GridLazySnapDone(src, seq)) {
+                if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds{20}) {
+                    g.timeouts.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+                YieldProcessor();
+            }
+        }
+    }
+    GridLazyLock lock;
+    void* page = reinterpret_cast<void*>(a & ~VAddr{0xfff});
+    for (auto& s : g.slots) {
+        if (!s.lo || a < GridLazyPage0(s.lo) || a >= GridLazyPage0(s.lo) + GridLazyPageCount(s.lo) * 4096) {
+            continue;
+        }
+        const u32 i = static_cast<u32>((a - GridLazyPage0(s.lo)) >> 12);
+        if (s.state[i] != 1) {
+            g.not_stale.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        MEMORY_BASIC_INFORMATION mbi{};
+        VirtualQuery(page, &mbi, sizeof(mbi));
+        s.state[i] = 0;
+        if (mbi.Protect != PAGE_NOACCESS) break; // someone else changed it: not ours any more
+        const VAddr page_at = reinterpret_cast<VAddr>(page);
+        const VAddr from = std::max(page_at, s.lo);
+        const VAddr to = std::min(page_at + 4096, s.lo + GridLazyBytes);
+        if (to > from) GridLazyCopy(s.alias + (from - s.lo), s.src + (from - s.lo), to - from);
+        DWORD old;
+        VirtualProtect(page, 4096, s.saved[i], &old);
+        const u64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - start).count();
+        g.faults.fetch_add(1, std::memory_order_relaxed);
+        g.fault_ns.fetch_add(ns, std::memory_order_relaxed);
+        u64 seen = g.max_ns.load(std::memory_order_relaxed);
+        while (ns > seen && !g.max_ns.compare_exchange_weak(seen, ns)) {}
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    // Not (or no longer) ours: retry when the page now allows the access.
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(page, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
+        ProtectAllows(mbi.Protect, rec->ExceptionInformation[0])) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+void GridLazyUnmapHook(VAddr address, u64 size) {
+    auto& g = GL();
+    bool any = false;
+    for (const auto& lo : g.los) {
+        const VAddr l = lo.load(std::memory_order_acquire);
+        any |= l && address < l + GridLazyBytes + 4096 && address + size > GridLazyPage0(l);
+    }
+    if (!any) return;
+    GridLazyLock lock;
+    for (u32 k = 0; k < 4; ++k) {
+        auto& s = g.slots[k];
+        if (s.lo && address < s.lo + GridLazyBytes + 4096 && address + size > GridLazyPage0(s.lo)) {
+            GridLazyReleaseLocked(s, false, false); // unmapped: nothing to fill
+            s = {};
+            g.los[k].store(0, std::memory_order_release);
+            g.drops.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+/// The block at `lo` holds a new pass whose grid is in `src` (once the GPU copy runs): make its
+/// grid pages inaccessible (recorder thread).
+void GridConsumerInstall();
+bool GridLazyArm(VAddr lo, const u8* src, u8* alias, u32 seq) {
+    static void* handler = nullptr;
+    static const bool installed = [] {
+        VideoCore::DirectMemory::unmap_hook = GridLazyUnmapHook;
+        GridConsumerInstall();
+        handler = AddVectoredExceptionHandler(1, GridLazyHandler);
+        return handler != nullptr;
+    }();
+    if (!installed || !src || !alias) return false;
+    // LOCAL DIAG: stay first among the vectored handlers (another one may open our pages).
+    static const bool refront = [] {
+        const char* env = std::getenv("SHADGT_GT7_LAZY_REFRONT");
+        return !env || *env != '0';
+    }();
+    if (refront) {
+        if (void* again = AddVectoredExceptionHandler(1, GridLazyHandler)) {
+            RemoveVectoredExceptionHandler(handler);
+            handler = again;
+        }
+    }
+    auto& g = GL();
+    GridLazyLock lock;
+    u32 k = 4;
+    for (u32 j = 0; j < 4 && k == 4; ++j) if (g.slots[j].lo == lo) k = j;
+    for (u32 j = 0; j < 4 && k == 4; ++j) if (!g.slots[j].lo) k = j;
+    if (k == 4) { // the oldest goes (its stale pages get their protection back unfilled)
+        k = 0;
+        for (u32 j = 1; j < 4; ++j) if (g.slots[j].armed_at < g.slots[k].armed_at) k = j;
+        GridLazyReleaseLocked(g.slots[k], false);
+        g.slots[k] = {};
+        g.drops.fetch_add(1, std::memory_order_relaxed);
+    }
+    // A slot of an older pass whose block overlaps this one (GT7 moves the block by a few hundred
+    // bytes) goes: its stale pages are this pass's now (the new arm protects them again).
+    for (u32 j = 0; j < 4; ++j) {
+        auto& o = g.slots[j];
+        if (j == k || !o.lo || o.lo + GridLazyBytes + 4096 <= GridLazyPage0(lo) ||
+            GridLazyPage0(o.lo) >= lo + GridLazyBytes + 4096) {
+            continue;
+        }
+        GridLazyReleaseLocked(o, false, false);
+        o = {};
+        g.los[j].store(0, std::memory_order_release);
+        g.overlap_drops.fetch_add(1, std::memory_order_relaxed);
+    }
+    auto& s = g.slots[k];
+    if (s.lo != lo) {
+        s = {};
+        s.lo = lo;
+    }
+    s.src = src;
+    s.alias = alias;
+    s.armed_at = ++g.arm_seq;  s.seq = seq;
+    g.los[k].store(lo, std::memory_order_release);
+    const VAddr page0 = GridLazyPage0(lo);
+    for (u32 i = 0; i < GridLazyPageCount(lo); ++i) {
+        void* page = reinterpret_cast<void*>(page0 + VAddr{i} * 4096);
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(page, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) continue;
+        if (s.state[i] == 1 && mbi.Protect == PAGE_NOACCESS) continue; // still stale
+        if (s.state[i] == 1) { // protection changed by someone else
+            g.lost.fetch_add(1, std::memory_order_relaxed);
+            const u32 b = mbi.Protect == PAGE_READONLY ? 0 : mbi.Protect == PAGE_READWRITE ? 1 : 2;
+            g.lost_to[b].fetch_add(1, std::memory_order_relaxed);
+        }
+        s.state[i] = 0;
+        if (mbi.Protect == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD)) continue;
+        DWORD old = 0;
+        if (VirtualProtect(page, 4096, PAGE_NOACCESS, &old)) {
+            s.saved[i] = old;
+            s.state[i] = 1;
+        }
+    }
+    g.arms.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+/// The whole block is written back (the other arm): no page of it is stale.
+void GridLazyRelease(VAddr lo) {
+    auto& g = GL();
+    GridLazyLock lock;
+    for (u32 k = 0; k < 4; ++k) {
+        if (g.slots[k].lo == lo) {
+            GridLazyReleaseLocked(g.slots[k], false);
+            g.releases.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+/// A place's copies go (moved or dropped): forget its slot first (recorder thread).
+void GridLazyDrop(VAddr lo) {
+    auto& g = GL();
+    GridLazyLock lock;
+    for (u32 k = 0; k < 4; ++k) {
+        if (g.slots[k].lo == lo) {
+            GridLazyReleaseLocked(g.slots[k], false);
+            g.slots[k] = {};
+            g.los[k].store(0, std::memory_order_release);
+            g.drops.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+/// The renderer is about to check whether [address, address + size) is readable (it reads guest
+/// memory through the game's view without faulting when a page is inaccessible): fill the stale
+/// pages in that range first.
+// LOCAL DIAG grid consumers: who in the renderer reacts to the block in guest memory (protect
+// calls, readability checks, uploads), by call stack, in every write-back mode.
+std::atomic<VAddr> g_known_blocks[4]{};
+void GridKnownBlock(VAddr lo) {
+    for (auto& b : g_known_blocks) if (b.load(std::memory_order_relaxed) == lo) return;
+    static u32 next = 0;
+    g_known_blocks[next++ % 4].store(lo, std::memory_order_release);
+}
+bool GridOverKnown(u64 address, u64 size) {
+    for (const auto& b : g_known_blocks) {
+        const VAddr l = b.load(std::memory_order_acquire);
+        if (l && address < l + GridBlockSize && address + size > l) return true;
+    }
+    return false;
+}
+struct GridConsumers {
+    std::mutex mutex;
+    std::map<std::array<u64, 5>, std::pair<u64, u64>> by[4]; ///< stack -> calls, bytes
+    std::atomic<u64> calls[4]{}, bytes[4]{};
+};
+GridConsumers& GC() {
+    static GridConsumers c;
+    return c;
+}
+/// kind: 0 protect, 1 readability check, 2 upload from guest memory, 3 upload from the copy.
+void GridConsumerNote(u32 kind, u64 address, u64 size) {
+    if (!GridOverKnown(address, size)) return;
+    GC().calls[kind].fetch_add(1, std::memory_order_relaxed);
+    GC().bytes[kind].fetch_add(size, std::memory_order_relaxed);
+    void* frames[8]{};
+    const USHORT n = RtlCaptureStackBackTrace(2, 8, frames, nullptr);
+    std::array<u64, 5> key{};
+    for (USHORT i = 0, k = 0; i < n && k < 5; ++i) key[k++] = reinterpret_cast<u64>(frames[i]);
+    std::scoped_lock lock{GC().mutex};
+    auto& e = GC().by[kind][key];
+    ++e.first;
+    e.second += size;
+}
+void GridConsumerReport() {
+    static auto since = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - since < std::chrono::seconds{10}) return;
+    since = now;
+    static constexpr const char* names[4] = {"protect", "readable check", "upload from guest",
+                                             "upload from copy"};
+    std::scoped_lock lock{GC().mutex};
+    for (u32 k = 0; k < 4; ++k) {
+        LOG_ERROR(Render_Vulkan, "LOCAL DIAG grid consumers (10 s): {} {} calls over the block, {:.1f} MB",
+                  GC().calls[k].exchange(0), names[k], GC().bytes[k].exchange(0) / 1e6);
+        std::vector<std::pair<u64, std::array<u64, 5>>> top;
+        for (const auto& [key, v] : GC().by[k]) top.push_back({v.first, key});
+        std::ranges::sort(top, std::greater{});
+        for (size_t i = 0; i < top.size() && i < 4; ++i) {
+            std::string stack;
+            for (u64 f : top[i].second) if (f) stack += " < " + GridModuleOf(f);
+            LOG_ERROR(Render_Vulkan, "LOCAL DIAG grid consumers   {} x{}", top[i].first, stack);
+        }
+        GC().by[k].clear();
+    }
+}
+void GridLazyFillRange(u64 address, u64 size);
+void GridLazyProtectHook(u64 address, u64 size);
+void GridConsumerInstall() {
+    static const bool done = [] {
+        Native::noaccess_hook = [](u64 a, u64 n) {
+            GridConsumerNote(1, a, n);
+            GridLazyFillRange(a, n);
+        };
+        Core::AddressSpace::protect_hook = [](u64 a, u64 n) {
+            GridConsumerNote(0, a, n);
+            GridLazyProtectHook(a, n);
+        };
+        return true;
+    }();
+    (void)done;
+}
+
+// LOCAL DIAG grid diff (SHADGT_GT7_GRID_DIFF=1): how much of the block changes from one pass to
+// the next at the same address (what a changed-parts-only write-back would still send). Each
+// pass's copy goes to a readback buffer (with a done marker after it); consecutive passes of a
+// place are compared on the CPU once both are back.
+bool GridDiffOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_GT7_GRID_DIFF");
+        return env && *env == '1';
+    }();
+    return on;
+}
+struct GridDiffPass {
+    std::unique_ptr<Native::Rhi::Buffer> buffer;
+    u32 seq = 0;
+    u64 pass = 0;
+};
+struct GridDiffPlace {
+    std::deque<GridDiffPass> in_flight;
+    std::vector<std::unique_ptr<Native::Rhi::Buffer>> spare;
+    std::vector<u8> last;
+    u64 last_pass = 0;
+    u64 next_pass = 0;
+};
+struct GridDiffState {
+    std::unordered_map<VAddr, GridDiffPlace> places;
+    u64 pass = 0;
+    u32 seq = 0;
+    // [0] grid, [1] rest: pages, 256 B lines, 16 B chunks changed; passes compared; unchanged
+    u64 pages[2]{}, lines[2]{}, chunks[2]{};
+    u64 compared = 0, identical = 0, gaps = 0, skipped = 0;
+    u64 hist[5]{}; ///< changed grid pages: 0, 1-8, 9-32, 33-96, 97+
+};
+GridDiffState& GD() {
+    static GridDiffState s;
+    return s;
+}
+constexpr u64 GridDiffBytes = 0xd5c00; // GridBlockSize
+void GridDiffCompare(const u8* now, const u8* before) {
+    auto& d = GD();
+    u64 grid_pages = 0;
+    for (u64 page = 0; page < GridDiffBytes; page += 4096) {
+        const u64 end = std::min(page + 4096, GridDiffBytes);
+        const u32 part = page < 0x80000 ? 0 : 1;
+        if (std::memcmp(now + page, before + page, end - page) == 0) continue;
+        ++d.pages[part];
+        grid_pages += part == 0;
+        for (u64 line = page; line < end; line += 256) {
+            const u64 line_end = std::min(line + 256, end);
+            if (std::memcmp(now + line, before + line, line_end - line) == 0) continue;
+            ++d.lines[part];
+            for (u64 c = line; c < line_end; c += 16) {
+                d.chunks[part] += std::memcmp(now + c, before + c, std::min<u64>(16, line_end - c)) != 0;
+            }
+        }
+    }
+    ++d.compared;
+    d.hist[grid_pages == 0 ? 0 : grid_pages <= 8 ? 1 : grid_pages <= 32 ? 2 : grid_pages <= 96 ? 3 : 4]++;
+}
+/// Collect the passes the GPU has copied back (recorder thread).
+void GridDiffCollect() {
+    auto& d = GD();
+    for (auto& [at, p] : d.places) {
+        while (!p.in_flight.empty()) {
+            auto& f = p.in_flight.front();
+            const u8* bytes = f.buffer->Mapped();
+            const u32 done = *reinterpret_cast<const volatile u32*>(bytes + GridDiffBytes);
+            if (static_cast<s32>(done - f.seq) < 0) break;
+            if (!p.last.empty() && p.last_pass + 1 == f.pass) {
+                const u64 before_pages = d.pages[0] + d.pages[1];
+                GridDiffCompare(bytes, p.last.data());
+                d.identical += d.pages[0] + d.pages[1] == before_pages;
+            } else if (!p.last.empty()) {
+                ++d.gaps;
+            }
+            p.last.assign(bytes, bytes + GridDiffBytes);
+            p.last_pass = f.pass;
+            p.spare.push_back(std::move(f.buffer));
+            p.in_flight.pop_front();
+        }
+    }
+    static auto since = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - since < std::chrono::seconds{10}) return;
+    since = now;
+    const double n = d.compared ? double(d.compared) : 1.0;
+    LOG_ERROR(Render_Vulkan, "LOCAL DIAG grid diff (10 s): {} pass pairs compared ({} identical, "
+              "{} not consecutive, {} not copied); per pass, grid: {:.1f} of 128 pages, {:.0f} of "
+              "2048 lines, {:.1f} KB in 16 B chunks; rest: {:.1f} of 86 pages, {:.0f} of 1372 lines, "
+              "{:.1f} KB; grid pages changed 0: {}, 1-8: {}, 9-32: {}, 33-96: {}, 97+: {}",
+              d.compared, d.identical, d.gaps, d.skipped, d.pages[0] / n, d.lines[0] / n,
+              d.chunks[0] * 16 / 1024.0 / n, d.pages[1] / n, d.lines[1] / n,
+              d.chunks[1] * 16 / 1024.0 / n, d.hist[0], d.hist[1], d.hist[2], d.hist[3], d.hist[4]);
+    for (auto* v : {&d.pages[0], &d.pages[1], &d.lines[0], &d.lines[1], &d.chunks[0], &d.chunks[1]}) *v = 0;
+    for (auto& h : d.hist) h = 0;
+    d.compared = d.identical = d.gaps = d.skipped = 0;
+}
+
+std::atomic<u64> g_lazy_range_fills{0};
+void GridLazyFillRange(u64 address, u64 size) {
+    auto& g = GL();
+    bool any = false;
+    for (const auto& lo : g.los) {
+        const VAddr l = lo.load(std::memory_order_acquire);
+        any |= l && address < l + GridLazyBytes + 4096 && address + size > GridLazyPage0(l);
+    }
+    if (!any) return;
+    GridLazyLock lock;
+    for (auto& s : g.slots) {
+        if (!s.lo || !s.src || !s.alias) continue;
+        const VAddr page0 = GridLazyPage0(s.lo);
+        for (u32 i = 0; i < GridLazyPageCount(s.lo); ++i) {
+            const VAddr page_at = page0 + VAddr{i} * 4096;
+            if (s.state[i] != 1 || page_at + 4096 <= address || page_at >= address + size) continue;
+            s.state[i] = 0;
+            void* page = reinterpret_cast<void*>(page_at);
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQuery(page, &mbi, sizeof(mbi)) || mbi.Protect != PAGE_NOACCESS) continue;
+            const VAddr from = std::max(page_at, s.lo);
+            const VAddr to = std::min(page_at + 4096, s.lo + GridLazyBytes);
+            if (to > from) GridLazyCopy(s.alias + (from - s.lo), s.src + (from - s.lo), to - from);
+            DWORD old;
+            VirtualProtect(page, 4096, s.saved[i], &old);
+            g_lazy_range_fills.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+/// The renderer changed the protection of [address, address + size): a stale page there keeps
+/// the new protection for when it is filled, and becomes inaccessible again.
+std::atomic<u64> g_lazy_reasserted{0};
+void GridLazyProtectHook(u64 address, u64 size) {
+    auto& g = GL();
+    bool any = false;
+    for (const auto& lo : g.los) {
+        const VAddr l = lo.load(std::memory_order_acquire);
+        any |= l && address < l + GridLazyBytes + 4096 && address + size > GridLazyPage0(l);
+    }
+    if (!any) return;
+    GridLazyLock lock;
+    for (auto& s : g.slots) {
+        if (!s.lo) continue;
+        const VAddr page0 = GridLazyPage0(s.lo);
+        for (u32 i = 0; i < GridLazyPageCount(s.lo); ++i) {
+            const VAddr page_at = page0 + VAddr{i} * 4096;
+            if (s.state[i] != 1 || page_at + 4096 <= address || page_at >= address + size) continue;
+            void* page = reinterpret_cast<void*>(page_at);
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQuery(page, &mbi, sizeof(mbi)) || mbi.Protect == PAGE_NOACCESS) continue;
+            DWORD old;
+            if (VirtualProtect(page, 4096, PAGE_NOACCESS, &old)) {
+                s.saved[i] = old;
+                g_lazy_reasserted.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+}
+/// The GPU is about to read the block's guest bytes (a refill): fill every stale page first.
+void GridLazyFlush(VAddr lo) {
+    auto& g = GL();
+    GridLazyLock lock;
+    for (auto& s : g.slots) {
+        if (s.lo != lo || !s.src || !s.alias) continue;
+        const VAddr page0 = GridLazyPage0(s.lo);
+        for (u32 i = 0; i < GridLazyPageCount(s.lo); ++i) {
+            if (s.state[i] != 1) continue; // filled already (the CPU may have written it since)
+            const VAddr from = std::max(page0 + VAddr{i} * 4096, s.lo);
+            const VAddr to = std::min(page0 + VAddr{i + 1} * 4096, s.lo + GridLazyBytes);
+            if (to > from) GridLazyCopy(s.alias + (from - s.lo), s.src + (from - s.lo), to - from);
+        }
+        GridLazyReleaseLocked(s, false);
+    }
+}
+void GridLazyReport() {
+    static auto since = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - since < std::chrono::seconds{10}) return;
+    since = now;
+    auto& g = GL();
+    const u64 f = g.faults.exchange(0);
+    const u64 ns = g.fault_ns.exchange(0);
+    LOG_ERROR(Render_Vulkan, "LOCAL DIAG lazy grid (10 s): {} arms, {} page fills ({:.1f} a pass), "
+              "fill {:.1f} us average, {:.1f} us max, {:.2f} ms in all; {} releases, {} drops; "
+              "{} pages filled for renderer checks; {} faults before the GPU copy ({} waits timed "
+              "out), {} pages whose protection changed under us, {} pages filled on release, {} pages "
+              "made inaccessible again after a renderer protect, {} overlapping slots dropped; "
+              "lost pages now read-only {}, read-write {}, other {}; {} renderer protects in all, "
+              "{} faults on pages not stale",
+              g.arms.load(), f, g.arms.load() ? double(f) / g.arms.load() : 0.0,
+              f ? ns / 1e3 / f : 0.0, g.max_ns.exchange(0) / 1e3, ns / 1e6, g.releases.exchange(0),
+              g.drops.exchange(0), g_lazy_range_fills.exchange(0), g.early.exchange(0),
+              g.timeouts.exchange(0), g.lost.exchange(0), g.release_fills.exchange(0),
+              g_lazy_reasserted.exchange(0), g.overlap_drops.exchange(0), g.lost_to[0].exchange(0),
+              g.lost_to[1].exchange(0), g.lost_to[2].exchange(0),
+              Core::AddressSpace::protect_calls.exchange(0), g.not_stale.exchange(0));
+    g.arms.store(0);
+}
+} // namespace
+
+static void NoteGridGuestUse(int kind, u64 pgm, VAddr base, u64 size) {
+    if (!GridGuardOn() || size == 0) return;
+    for (const auto& [at, known] : Grid().places) {
+        if (base < at + GridBlockSize && base + size > at) {
+            const u64 off = std::max(base, at) - at;
+            const u64 end = std::min(base + size, at + GridBlockSize) - at;
+            std::scoped_lock lock{GU().mutex};
+            auto& v = GU().by[{kind, pgm}];
+            ++v.count;
+            v.bytes += end - off;
+            v.min_off = std::min(v.min_off, off);
+            v.max_end = std::max(v.max_end, end);
+            v.whole += off == 0 && end == GridBlockSize;
+            v.before += base < at;
+            v.after += base + size > at + GridBlockSize;
+            if (const auto it = v.spans.find({off, end}); it != v.spans.end()) {
+                ++it->second;
+            } else if (v.spans.size() < 64) {
+                v.spans[{off, end}] = 1;
+            }
+            if (kind != 1) {
+                for (u64 b = off / GridGuestUses::Bucket; b * GridGuestUses::Bucket < end; ++b) {
+                    ++GU().cover[b];
+                }
+            }
+            return;
+        }
+    }
+}
+
+/// LOCAL PROTOTYPE lazy grid: whether other programs' reads of a known block (and texture uploads
+/// of it) take the video-memory copy (SHADGT_GT7_GRID_WRITEBACK 7, 8, 9; SHADGT_GT7_LAZY_REDIRECT=0
+/// turns it off).
+static bool GridLazyRedirectOn() {
+    static const bool on = [] {
+        const char* wb = std::getenv("SHADGT_GT7_GRID_WRITEBACK");
+        const int mode = wb && *wb ? std::atoi(wb) : 1;
+        const char* env = std::getenv("SHADGT_GT7_LAZY_REDIRECT");
+        return (mode == 7 || mode == 8 || mode == 9) && !(env && *env == '0');
+    }();
+    return on;
+}
+static thread_local bool g_grid_bind_written = false;
+/// Redirected, not inside the block, copy not fresh, misaligned; uploads redirected, uploads missed.
+static std::atomic<u64> g_grid_redirects[6]{};
+
+/// PERF-SGT-284: a texture over the occlusion block (GT7 samples its 512x256 depth grid and
+/// mips, 0xaae00 bytes from the block's start) is uploaded from the copy while that holds the
+/// newest bytes, not from guest memory over PCIe (and not from guest memory the pass has not
+/// been written back to yet).
+static std::optional<std::pair<const Native::Rhi::Buffer*, u64>> GridUploadSource(
+    VAddr address, u64 size, u64 frame) {
+    if (GridVramMode() == 0) return std::nullopt;
+    auto& g = Grid();
+    if (!g.was_on) return std::nullopt;
+    const u64 fresh_frames = GridLazyRedirectOn() ? 4 : 1; // LOCAL PROTOTYPE lazy grid
+    for (const auto& [at, known] : g.places) {
+        if (address >= at && address + size <= at + GridBlockSize && known.buffer &&
+            frame - known.used_frame <= fresh_frames) {
+            if (GridLazyRedirectOn()) ++g_grid_redirects[4];
+            return std::pair{known.buffer.get(), address - at};
+        }
+        if (GridLazyRedirectOn() && address < at + GridBlockSize && address + size > at) {
+            ++g_grid_redirects[5];
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shader::Info* stage,
+                                                                      VAddr base, u64 size) {
+    if (GridVramMode() == 0) return std::nullopt;
+    using Entry = GridState::Entry;
+    auto& places = Grid().places;
+    auto& pending = Grid().pending;
+    auto& was_on = Grid().was_on;
+    auto* direct = r.buffer_cache.GetDirectMemory();
+    const auto guest_view = [&](VAddr at) -> std::optional<std::pair<vk::Buffer, u64>> {
+        g_grid_self = true; // LOCAL DIAG grid guard
+        struct SelfOff { ~SelfOff() { g_grid_self = false; } } self_off;
+        GridGuardReleaseOver(at, GridBlockSize);
+        if (!direct || !direct->EnsureImported(at, GridBlockSize)) return std::nullopt;
+        const auto found = direct->FindBuffer(at, GridBlockSize);
+        if (!found) return std::nullopt;
+        return std::pair{found->first->Handle(), found->second};
+    };
+    const auto write_back = [&] {
+        // LOCAL PROTOTYPE (SHADGT_GT7_GRID_WRITEBACK: 1 write back as before, 0 skip, 2 skip
+        // and write back every other 2 s): the block stays in video memory only; texture uploads
+        // take it from the copy (GridUploadSource), guest memory keeps older bytes.
+        static const int wb_mode = [] {
+            const char* env = std::getenv("SHADGT_GT7_GRID_WRITEBACK");
+            return env && *env ? std::atoi(env) : 1;
+        }();
+        bool skip = wb_mode == 0;
+        if (wb_mode == 2) {
+            const s64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch()).count();
+            skip = ((ns / 2'000'000'000) & 1) == 0;
+        }
+        {
+            static u64 counts[2]{};
+            static auto since = std::chrono::steady_clock::now();
+            ++counts[skip];
+            if (const auto now = std::chrono::steady_clock::now(); now - since >= std::chrono::seconds{10}) {
+                LOG_ERROR(Render_Vulkan, "LOCAL DIAG grid write-back (10 s): {} written back, {} skipped; "
+                          "other reads to the copy {}, from guest: {} not inside, {} copy not fresh, "
+                          "{} misaligned; uploads to the copy {}, from guest {}",
+                          counts[0], counts[1], g_grid_redirects[0].exchange(0),
+                          g_grid_redirects[1].exchange(0), g_grid_redirects[2].exchange(0),
+                          g_grid_redirects[3].exchange(0), g_grid_redirects[4].exchange(0),
+                          g_grid_redirects[5].exchange(0));
+                counts[0] = counts[1] = 0;
+                since = now;
+            }
+        }
+        GridGuardReport(); // LOCAL DIAG grid guard
+        GridConsumerInstall(); // LOCAL DIAG grid consumers
+        GridKnownBlock(pending);
+        GridConsumerReport();
+        if (skip) {
+            GridGuardArm(pending);
+            pending = 0;
+            return;
+        }
+        const auto it = places.find(pending);
+        const auto view = it == places.end() ? std::nullopt : guest_view(pending);
+        if (view) {
+            EndRendering();
+            Ctx().stream.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeTransfer);
+            // LOCAL DIAG (SHADGT_GT7_GRID_WRITEBACK=4): 2 s arms cycle through 9; arm 0 writes the
+            // whole block back, arms 1-4 fill range k with 1.0f, arms 5-8 with all bits set,
+            // instead of copying it (zero, tried first, changed nothing).
+            constexpr u64 poison[5][2] = {{0, 0}, {0, 0x80000}, {0x80000, 0xaae00},
+                                          {0xaae00, 0xc0000}, {0xc0000, GridBlockSize}};
+            u64 arm = 0;
+            if (wb_mode == 4) {
+                const s64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch()).count();
+                arm = static_cast<u64>(ns / 2'000'000'000) % 9;
+            }
+            const u32 fill_value = arm >= 5 ? 0xffffffffu : 0x3f800000u;
+            const vk::Buffer src{Handle<VkBuffer_T>(it->second.buffer->NativeHandle())};
+            const u64 range = arm >= 5 ? arm - 4 : arm;
+            u64 p0 = poison[range][0], p1 = poison[range][1];
+            // LOCAL PROTOTYPE (SHADGT_GT7_GRID_WRITEBACK=5: 0x80000-end only every other 2 s,
+            // the whole block in the other arms; =6 always): draws read the guest block from
+            // 0x80000 on, never its 512 KB depth grid (poison test above).
+            bool fill = true;
+            // LOCAL PROTOTYPE lazy grid (=7 always, =8 every other 2 s): the grid goes to the
+            // mapped snapshot, its guest pages fill on the CPU's first touch.
+            // =9 (control): lazy, and the grid also written back on the GPU.
+            bool lazy = wb_mode == 7 || wb_mode == 9;
+            if (wb_mode == 8) {
+                const s64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch()).count();
+                lazy = ((ns / 2'000'000'000) & 1) == 0;
+            }
+            if (lazy) {
+                auto& snap = it->second.snap;
+                if (!snap) {
+                    snap = device->CreateBuffer({.size = GridLazyBytes + 256,
+                                                 .usage = Native::Rhi::BufferUsageTransferDst,
+                                                 .memory = Native::Rhi::MemoryKind::Upload,
+                                                 .name = "GT7 grid snapshot"});
+                    if (snap && snap->Mapped()) std::memset(snap->Mapped() + GridLazyBytes, 0, 4);
+                }
+                u8* alias = static_cast<u8*>(direct->AliasFor(pending, GridBlockSize));
+                if (snap && snap->Mapped() && alias) {
+                    static u32 snap_seq = 0;
+                    const u32 seq = ++snap_seq;
+                    const vk::Buffer snap_buffer{Handle<VkBuffer_T>(snap->NativeHandle())};
+                    Ctx().stream.cmd.copyBuffer(src, snap_buffer,
+                        vk::BufferCopy{.srcOffset = 0, .dstOffset = 0, .size = GridLazyBytes});
+                    // The copy is done once seq is there (the fault handler waits for it).
+                    Ctx().stream.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeTransfer);
+                    Ctx().stream.cmd.fillBuffer(snap_buffer, GridLazyBytes, 4, seq);
+                    const u64 wb_from = wb_mode == 9 ? 0 : GridLazyBytes;
+                    Ctx().stream.cmd.copyBuffer(src, view->first,
+                        vk::BufferCopy{.srcOffset = wb_from,
+                                       .dstOffset = view->second + wb_from,
+                                       .size = GridBlockSize - wb_from});
+                    Ctx().stream.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeAll);
+                    NoteGpuWrite(frame, pending, GridBlockSize); // PERF-SGT-247
+                    GridLazyArm(pending, snap->Mapped(), alias, seq);
+                    GridLazyReport();
+                    pending = 0;
+                    return;
+                }
+            }
+            GridLazyRelease(pending); // the whole block is written back below
+            // LOCAL PROTOTYPE diff write-back (SHADGT_GT7_GRID_WRITEBACK=11 always, =12 every other
+            // 2 s): only the 16 B words that differ from the last pass written back here go to
+            // guest memory (FIX-203's region write-back shader); "before" then takes this pass.
+            bool diff = wb_mode == 11;
+            if (wb_mode == 12) {
+                const s64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch()).count();
+                diff = ((ns / 2'000'000'000) & 1) == 0;
+            }
+            if (wb_mode == 11 || wb_mode == 12) {
+                static u64 counts[3]{}; // diff, full (no before yet), full (arm or misaligned)
+                static auto since = std::chrono::steady_clock::now();
+                auto& e = it->second;
+                if (!e.before) {
+                    e.before = device->CreateBuffer({.size = GridBlockSize,
+                                                     .usage = Native::Rhi::BufferUsageStorage |
+                                                              Native::Rhi::BufferUsageTransferDst,
+                                                     .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                                                     .name = "GT7 grid written back"});
+                    e.before_valid = false;
+                }
+                const bool aligned = view->second % r.instance.StorageMinAlignment() == 0;
+                const bool use_diff = diff && e.before && e.before_valid && aligned && writeback_pipeline;
+                ++counts[use_diff ? 0 : !e.before_valid ? 1 : 2];
+                if (const auto now = std::chrono::steady_clock::now(); now - since >= std::chrono::seconds{10}) {
+                    LOG_ERROR(Render_Vulkan, "LOCAL PROTOTYPE diff write-back (10 s): {} by changed words, "
+                              "{} whole (nothing written back there yet), {} whole (other arm or misaligned)",
+                              counts[0], counts[1], counts[2]);
+                    counts[0] = counts[1] = counts[2] = 0;
+                    since = now;
+                }
+                if (use_diff) {
+                    auto guest = device->WrapBuffer(reinterpret_cast<u64>(static_cast<VkBuffer>(view->first)),
+                                                    view->second + GridBlockSize);
+                    const std::array<Native::Rhi::Binding, 3> inputs{{
+                        {.slot = 0, .type = Native::Rhi::BindingType::StorageBuffer,
+                         .buffer = it->second.buffer.get(), .offset = 0, .size = GridBlockSize},
+                        {.slot = 1, .type = Native::Rhi::BindingType::StorageBuffer,
+                         .buffer = e.before.get(), .offset = 0, .size = GridBlockSize},
+                        {.slot = 2, .type = Native::Rhi::BindingType::StorageBuffer,
+                         .buffer = guest.get(), .offset = view->second, .size = GridBlockSize}}};
+                    const u32 count = static_cast<u32>(GridBlockSize / 16);
+                    Ctx().stream.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeAll);
+                    Ctx().stream.list->BindPipeline(writeback_pipeline.get());
+                    Ctx().stream.list->PushBindings(inputs);
+                    Ctx().stream.list->PushConstants(
+                        0, std::span<const u8>{reinterpret_cast<const u8*>(&count), sizeof(count)});
+                    Ctx().stream.list->Dispatch((count + 63) / 64, 1, 1);
+                    Ctx().stream.pipelines.Invalidate();
+                    Ctx().stream.keep.push_back(std::move(guest));
+                    Ctx().stream.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeTransfer);
+                } else {
+                    Ctx().stream.cmd.copyBuffer(src, view->first,
+                        vk::BufferCopy{.srcOffset = 0, .dstOffset = view->second, .size = GridBlockSize});
+                }
+                if (e.before) {
+                    Ctx().stream.cmd.copyBuffer(src, vk::Buffer{Handle<VkBuffer_T>(e.before->NativeHandle())},
+                        vk::BufferCopy{.srcOffset = 0, .dstOffset = 0, .size = GridBlockSize});
+                    e.before_valid = true;
+                }
+                Ctx().stream.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeAll);
+                NoteGpuWrite(frame, pending, GridBlockSize); // PERF-SGT-247
+                GridGuardArm(pending);
+                pending = 0;
+                return;
+            }
+            if (wb_mode == 5 || wb_mode == 6) {
+                const s64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch()).count();
+                const bool partial = wb_mode == 6 || ((ns / 2'000'000'000) & 1) == 0;
+                p0 = 0;
+                p1 = partial ? 0x80000 : 0;
+                fill = false;
+            }
+            if (p0 > 0) {
+                Ctx().stream.cmd.copyBuffer(src, view->first,
+                    vk::BufferCopy{.srcOffset = 0, .dstOffset = view->second, .size = p0});
+            }
+            if (fill && p1 > p0) {
+                Ctx().stream.cmd.fillBuffer(view->first, view->second + p0, p1 - p0, fill_value);
+            }
+            if (p1 < GridBlockSize) {
+                Ctx().stream.cmd.copyBuffer(src, view->first,
+                    vk::BufferCopy{.srcOffset = p1, .dstOffset = view->second + p1,
+                                   .size = GridBlockSize - p1});
+            }
+            if (GridDiffOn()) { // LOCAL DIAG grid diff
+                auto& dp = GD().places[pending];
+                const u64 pass = dp.next_pass++;
+                if (dp.in_flight.size() >= 6) {
+                    ++GD().skipped;
+                } else {
+                    std::unique_ptr<Native::Rhi::Buffer> rb;
+                    if (!dp.spare.empty()) {
+                        rb = std::move(dp.spare.back());
+                        dp.spare.pop_back();
+                    } else {
+                        rb = device->CreateBuffer({.size = GridBlockSize + 256,
+                                                   .usage = Native::Rhi::BufferUsageTransferDst,
+                                                   .memory = Native::Rhi::MemoryKind::Readback,
+                                                   .name = "GT7 grid diff"});
+                        if (rb && rb->Mapped()) std::memset(rb->Mapped() + GridBlockSize, 0, 4);
+                    }
+                    if (rb && rb->Mapped()) {
+                        const u32 seq = ++GD().seq;
+                        const vk::Buffer rbb{Handle<VkBuffer_T>(rb->NativeHandle())};
+                        Ctx().stream.cmd.copyBuffer(src, rbb,
+                            vk::BufferCopy{.srcOffset = 0, .dstOffset = 0, .size = GridBlockSize});
+                        Ctx().stream.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeTransfer);
+                        Ctx().stream.cmd.fillBuffer(rbb, GridBlockSize, 4, seq);
+                        dp.in_flight.push_back({std::move(rb), seq, pass});
+                    }
+                }
+                GridDiffCollect();
+            }
+            // LOCAL DIAG yardstick (SHADGT_GT7_GRID_WRITEBACK=10): every other 2 s the whole block
+            // is written back twice; the picture cannot change, the A/B is one write-back's cost.
+            if (wb_mode == 10) {
+                const s64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch()).count();
+                if (((ns / 2'000'000'000) & 1) == 0) {
+                    Ctx().stream.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeTransfer);
+                    Ctx().stream.cmd.copyBuffer(src, view->first,
+                        vk::BufferCopy{.srcOffset = 0, .dstOffset = view->second,
+                                       .size = GridBlockSize});
+                }
+            }
+            Ctx().stream.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeAll);
+            NoteGpuWrite(frame, pending, GridBlockSize); // PERF-SGT-247
+        } else {
+            static std::atomic<u32> logged{};
+            if (Sample(logged)) {
+                LOG_ERROR(Render_Vulkan, "PERF-SGT-284: no guest view to write {:#x} back to",
+                          pending);
+            }
+        }
+        GridGuardArm(pending); // LOCAL DIAG grid guard
+        pending = 0;
+    };
+    if (!stage) {
+        if (pending) write_back();
+        return std::nullopt;
+    }
+    if (size == 0 || stage->hw_stage != Shader::HwStage::Compute ||
+        std::ranges::find(GridPrograms, stage->pgm_hash) == std::end(GridPrograms)) {
+        // LOCAL PROTOTYPE lazy grid: other programs' reads of a known block take the copy too
+        // (guest memory's grid is not written back; they never fault).
+        if (size == 0 || g_grid_bind_written || !GridLazyRedirectOn() || !was_on) return std::nullopt;
+        for (const auto& [at, known] : places) {
+            if (base + size <= at || base >= at + GridBlockSize) continue;
+            const bool inside = base >= at && base + size <= at + GridBlockSize;
+            const bool fresh = known.buffer && frame - known.used_frame <= 4;
+            if (inside && fresh && (base - at) % r.instance.StorageMinAlignment() == 0) {
+                ++g_grid_redirects[0];
+                return std::pair{vk::Buffer{Handle<VkBuffer_T>(known.buffer->NativeHandle())},
+                                 base - at};
+            }
+            ++g_grid_redirects[!inside ? 1 : !fresh ? 2 : 3];
+            static std::atomic<u32> logged{};
+            if (Sample(logged)) {
+                LOG_ERROR(Render_Vulkan, "LOCAL PROTOTYPE lazy grid: {:#x} reads {:#x}+{:#x} over "
+                          "block {:#x} from guest memory ({})", stage->pgm_hash, base, size, at,
+                          !inside ? "not inside" : !fresh ? "copy not fresh" : "misaligned");
+            }
+            break;
+        }
+        return std::nullopt;
+    }
+    if (!GridVramArmOn()) {
+        if (pending) write_back();
+        was_on = false;
+        return std::nullopt;
+    }
+    if (!was_on) {
+        for (const auto& known : places) GridLazyDrop(known.first); // LOCAL PROTOTYPE lazy grid
+        places.clear(); // guest memory moved on without the copies
+        was_on = true;
+    }
+    // A binding inside a known place uses the copy at its offset: 0x5ddb85fd clears and
+    // 0x02fd4648 reads only the grid (the first 512 KB), the others bind the whole block.
+    VAddr place = 0;
+    for (const auto& [at, known] : places) {
+        if (base >= at && base + size <= at + GridBlockSize) {
+            place = at;
+            break;
+        }
+    }
+    if (place && (base - place) % r.instance.StorageMinAlignment() != 0) {
+        static std::atomic<u32> logged{};
+        if (Sample(logged)) {
+            LOG_ERROR(Render_Vulkan, "PERF-SGT-284: {:#x} binds {:#x}+{:#x} at an offset the "
+                      "copy cannot be bound at; guest memory used",
+                      stage->pgm_hash, base, size);
+        }
+        return std::nullopt;
+    }
+    if (!place) {
+        // A new place starts where the block (or its grid, for the clear that opens the pass)
+        // is bound; not in a region, which is video memory already (0x5ddb85fd's second
+        // dispatch).
+        const bool opens = size == GridBlockSize ||
+                           (size == 0x80000 && stage->pgm_hash == GridPrograms[0]);
+        if (!opens || (base & 0xff) != 0 || RegionOver(base, GridBlockSize)) {
+            return std::nullopt;
+        }
+        place = base;
+        if (pending && pending != place) write_back();
+        // A place the block moved off (by a few hundred bytes) is not used again.
+        std::erase_if(places, [&](auto& known) {
+            if (known.first + GridBlockSize <= place || known.first >= place + GridBlockSize) {
+                return false;
+            }
+            GridLazyDrop(known.first); // LOCAL PROTOTYPE lazy grid
+            Ctx().stream.keep.push_back(std::move(known.second.buffer));
+            if (known.second.snap) Ctx().stream.keep.push_back(std::move(known.second.snap));
+            if (known.second.before) Ctx().stream.keep.push_back(std::move(known.second.before));
+            return true;
+        });
+    }
+    if (pending && pending != place) write_back();
+    Entry& entry = places[place];
+    if (!entry.buffer || frame - entry.used_frame > 4) {
+        if (entry.buffer && GridGuardOn()) ++GU().refills; // LOCAL DIAG grid guard
+        GridLazyFlush(place); // LOCAL PROTOTYPE lazy grid
+        entry.before_valid = false; // LOCAL PROTOTYPE diff write-back: refilled from guest memory
+        const auto view = guest_view(place);
+        if (!entry.buffer) {
+            entry.buffer = device->CreateBuffer({.size = GridBlockSize,
+                                                 .usage = Native::Rhi::BufferUsageStorage |
+                                                          Native::Rhi::BufferUsageTransferSrc |
+                                                          Native::Rhi::BufferUsageTransferDst,
+                                                 .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                                                 .name = "GT7 occlusion block"});
+        }
+        if (!view || !entry.buffer) {
+            GridLazyDrop(place); // LOCAL PROTOTYPE lazy grid
+            if (entry.snap) Ctx().stream.keep.push_back(std::move(entry.snap));
+            if (entry.before) Ctx().stream.keep.push_back(std::move(entry.before));
+            places.erase(place);
+            return std::nullopt;
+        }
+        EndRendering();
+        Ctx().stream.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeTransfer);
+        Ctx().stream.cmd.copyBuffer(
+            view->first, vk::Buffer{Handle<VkBuffer_T>(entry.buffer->NativeHandle())},
+            vk::BufferCopy{.srcOffset = view->second, .dstOffset = 0, .size = GridBlockSize});
+        Ctx().stream.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeAll);
+        if (places.size() > 4) { // GT7 moved its frame memory on: drop the oldest
+            auto oldest = places.begin();
+            for (auto it = places.begin(); it != places.end(); ++it) {
+                if (it->first != place && it->second.used_frame < oldest->second.used_frame) {
+                    oldest = it;
+                }
+            }
+            if (oldest->first != place) {
+                GridLazyDrop(oldest->first); // LOCAL PROTOTYPE lazy grid
+                if (oldest->second.snap) Ctx().stream.keep.push_back(std::move(oldest->second.snap));
+            if (oldest->second.before) Ctx().stream.keep.push_back(std::move(oldest->second.before));
+                Ctx().stream.keep.push_back(std::move(oldest->second.buffer));
+                places.erase(oldest);
+            }
+        }
+    }
+    entry.used_frame = frame;
+    pending = place;
+    return std::pair{vk::Buffer{Handle<VkBuffer_T>(entry.buffer->NativeHandle())}, base - place};
+}
+
 bool NativeRenderer::GpuTimeOn() {
     static const bool on = [] {
         const char* env = Common::DiagEnv("SHADGT_DIAG_GPU_TIME");
-        return env && env[0] == '1';
+        return (env && env[0] == '1') || DiagPgmTimeMode() != 0;
     }();
     return on;
 }
@@ -4419,7 +6241,7 @@ void NativeRenderer::GpuTimeBegin(Stream& s) {
     } else {
         const auto [result, made] = r.instance.GetDevice().createQueryPool(vk::QueryPoolCreateInfo{
             .queryType = vk::QueryType::eTimestamp,
-            .queryCount = GpuTimeQueries,
+            .queryCount = GpuTimeQueryCount(),
         });
         if (result != vk::Result::eSuccess) {
             return;
@@ -4435,14 +6257,14 @@ void NativeRenderer::GpuTimeBegin(Stream& s) {
     const auto& registry_stats = registry->GetStats();
     timing->uploads_at = registry_stats.uploads.load(std::memory_order_relaxed);
     timing->upload_bytes_at = registry_stats.upload_bytes.load(std::memory_order_relaxed);
-    s.cmd.resetQueryPool(pool, 0, GpuTimeQueries);
+    s.cmd.resetQueryPool(pool, 0, GpuTimeQueryCount());
     s.cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, timing->used++);
     s.gpu_timing = std::move(timing);
 }
 
 void NativeRenderer::GpuTimeMark(Stream& s) {
     GpuTiming* t = s.gpu_timing.get();
-    if (!t || t->used + 1 >= GpuTimeQueries) {
+    if (!t || t->used + 1 >= GpuTimeQueryCount()) {
         return; // (past the pool's size the rest of the list goes in its last segment)
     }
     const auto& registry_stats = registry->GetStats();
@@ -4462,7 +6284,7 @@ void NativeRenderer::GpuTimeEnd(Stream& s, u64 tick) {
     if (!t) {
         return;
     }
-    if (t->used + 1 < GpuTimeQueries) {
+    if (t->used + 1 < GpuTimeQueryCount()) {
         GpuTimeMark(s); // the end, with an empty segment after it
         t->segments.pop_back();
     }
@@ -4472,7 +6294,37 @@ void NativeRenderer::GpuTimeEnd(Stream& s, u64 tick) {
     gpu_timing_pending.push_back(std::move(s.gpu_timing));
 }
 
+// LOCAL DIAG: a GPU stamp right before each copy recorded into the stream's list (kind 11,
+// a = innermost site | op << 8, c = bytes or texels), so list copies are credited to the
+// function that recorded them.
+void NativeRenderer::DiagCopyHook(const void* cmdbuf, u32 op, u64 bytes) {
+    NativeRenderer* self = diag_site_renderer;
+    if (!self || !g_pgm_time_active.load(std::memory_order_relaxed)) return;
+    Stream& s = self->Ctx().stream;
+    namespace OT = Native::OrderedTiming;
+    const u64 site = OT::g_site_depth ? OT::g_site_stack[OT::g_site_depth - 1] : 63;
+    // Copies through the list's own wrapper (registry downloads/uploads) are another CmdBuf
+    // object for the same command buffer: stamp them too; op | 0x80 marks them.
+    if (s.list && cmdbuf != &s.cmd) op |= 0x80;
+    if (!s.list) {
+        // no list open: count only
+        static std::atomic<u64> other_bytes{}, other_count{};
+        other_bytes += bytes;
+        if ((++other_count & 0xfff) == 0)
+            LOG_ERROR(Render_Vulkan, "LOCAL DIAG copies off the stream: {} ({} MB), last site {} op {}",
+                      other_count.load(), other_bytes.load() >> 20, site, op);
+        return;
+    }
+    self->DiagPgmStamp(s, 11, site | (u64(op) << 8), bytes);
+}
+
 void NativeRenderer::GpuTimeCollect() {
+    DiagPgmTick(r.instance.GetDevice(), r.instance.GetImageLimits().timestampPeriod); // LOCAL DIAG
+    if (g_pgm_time_active.load(std::memory_order_relaxed) && !g_diag_copy_hook) {
+        diag_site_renderer = this; // LOCAL DIAG
+        Native::OrderedTiming::g_site_track = true;
+        g_diag_copy_hook = &NativeRenderer::DiagCopyHook;
+    }
     if (gpu_timing_pending.empty()) {
         return;
     }
@@ -4493,6 +6345,17 @@ void NativeRenderer::GpuTimeCollect() {
             vk::QueryResultFlagBits::e64);
         if (result == vk::Result::eNotReady) {
             break; // the GPU has not run it yet (later lists come after it)
+        }
+        if (result == vk::Result::eSuccess && g_pgm_time_file && !t.pgm_rows.empty()) { // LOCAL DIAG
+            DiagPgmWrite(3, stamps[0], stamps[t.used - 1], t.frame, t.used);
+            for (const auto& row : t.pgm_rows) {
+                DiagPgmWrite(1 | (row[1] << 8), stamps[row[0]], row[4], row[2], row[3]);
+            }
+        }
+        if (DiagPgmTimeMode() != 0) { // LOCAL DIAG: no slow-list analysis (stamps are not segments)
+            gpu_timing_pools.push_back(t.pool);
+            gpu_timing_pending.pop_front();
+            continue;
         }
         if (result == vk::Result::eSuccess && t.used >= 2) {
             const double list_ms = double(stamps[t.used - 1] - stamps[0]) * period_ms;
@@ -5634,6 +7497,9 @@ void NativeRenderer::FlushWritebacks() {
         SnapshotLease::MarkUnsafe(address, size, 16);
         NoteGpuWrite(frame, address, size); // PERF-SGT-247
         DropGathers(address, size);         // FIX-SGT-282
+        if (plan.linear.empty() || !entry->reused.load(std::memory_order_acquire)) {
+            NoteTx(0, size, address, u64(entry->info.pixel_format)); // LOCAL DIAG
+        }
         if (overlaps(deferred_ranges, address, size)) {
             flush_deferred();
         } else if (use_batch && overlaps(batch_ranges, address, size)) {
@@ -7046,6 +8912,40 @@ void NativeRenderer::MakePendingMirrors() {
                 .name = "native mirror"});
             if (!buffer) continue;
         }
+        // PERF-SGT-285: a mirror grown over older mirrors (85-93% of the bytes made at Tokyo,
+        // DIAG-GTS-387) copies what they hold from their buffers in video memory, less the pages
+        // the CPU wrote since they were filled; only the rest is read from guest memory. Begin's
+        // barrier orders it after the lists that filled or refreshed them.
+        struct VramSpan {
+            VAddr begin, end;
+            vk::Buffer src;
+            u64 src_offset;
+        };
+        std::vector<VramSpan> vram_spans;
+        const bool regrow_on = MirrorRegrowArmOn();
+        if (!copy_source && taken != 0 && regrow_on) {
+            SortRegionWrites(); // CPU writes noted so far reach the old mirrors' dirty pages
+            for (auto it = FirstMirror(begin); it != mirrors.end() && it->second.begin < end; ++it) {
+                const Mirror& old = it->second;
+                if (!old.buffer) continue;
+                std::vector<VAddr> dirty = old.dirty_pages;
+                std::ranges::sort(dirty);
+                const vk::Buffer src{Handle<VkBuffer_T>(old.buffer->NativeHandle())};
+                const auto add = [&](VAddr b, VAddr e) {
+                    b = std::max(b, begin);
+                    e = std::min(e, end);
+                    if (b < e) vram_spans.push_back({b, e, src, b - old.begin});
+                };
+                VAddr at = old.begin; // a dirty entry p covers [p, p + 4096), as RefreshMirror reads it
+                for (const VAddr page : dirty) {
+                    if (page >= old.end) break;
+                    if (page + 4096 <= at) continue;
+                    if (page > at) add(at, page);
+                    at = std::max(at, std::min<VAddr>(page + 4096, old.end));
+                }
+                add(at, old.end);
+            }
+        }
         const bool ready = copy_source || direct->TryForEachPart(begin, end - begin, [&] {
             source_callback=true;
             buffer = mirror_preparation->TryAcquire(
@@ -7053,9 +8953,27 @@ void NativeRenderer::MakePendingMirrors() {
             return bool(buffer);
         }, [&](const VideoCore::Buffer& view, u64 view_offset, u64 offset, u64 bytes) {
             const vk::Buffer dst{Handle<VkBuffer_T>(buffer->NativeHandle())};
-            s.cmd.copyBuffer(view.Handle(), dst, vk::BufferCopy{
-                .srcOffset = view_offset, .dstOffset = offset, .size = bytes});
+            u64 done = 0;
+            while (done < bytes) {
+                const VAddr at = begin + offset + done;
+                const auto span = std::ranges::upper_bound(vram_spans, at, {}, &VramSpan::end);
+                u64 run = bytes - done;
+                if (span != vram_spans.end() && span->begin <= at) {
+                    run = std::min<u64>(run, span->end - at);
+                    s.cmd.copyBuffer(span->src, dst, vk::BufferCopy{
+                        .srcOffset = span->src_offset + (at - span->begin),
+                        .dstOffset = offset + done, .size = run});
+                    g_regrow_bytes[1][1] += run; // LOCAL DIAG
+                } else {
+                    if (span != vram_spans.end()) run = std::min<u64>(run, span->begin - at);
+                    s.cmd.copyBuffer(view.Handle(), dst, vk::BufferCopy{
+                        .srcOffset = view_offset + done, .dstOffset = offset + done, .size = run});
+                    g_regrow_bytes[regrow_on ? 1 : 0][0] += run; // LOCAL DIAG
+                }
+                done += run;
+            }
         });
+        RegrowReport(); // LOCAL DIAG
         if(mirror_diag) {
             u32 why=MirrorAcquirePending;
             switch(observation) {
@@ -7103,6 +9021,8 @@ void NativeRenderer::MakePendingMirrors() {
                 mirror_bytes -= it->second.end - it->second.begin;
                 retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
                 NoteOwnedMapChange(); // PERF-GT7-133
+                // PERF-SGT-285: the copies above read it; it lives as long as this list
+                if (!vram_spans.empty() && it->second.buffer) s.keep.push_back(std::move(it->second.buffer));
                 it = mirrors.erase(it); // freed once the GPU is done with it
             }
             RebuildMirrorIndex(); // PERF-SGT-046
@@ -7473,10 +9393,12 @@ void NativeRenderer::RecordRegionWriteback(const std::shared_ptr<WritebackPlan>&
             s.list->PushBindings(inputs);
             s.list->PushConstants(0, std::span<const u8>{reinterpret_cast<const u8*>(&count), sizeof(count)});
             s.list->Dispatch((count + 63) / 64, 1, 1);
+            NoteTx(2, bytes, part.region_begin); // LOCAL DIAG
         } else {
             s.cmd.copyBuffer(vk::Buffer{Handle<VkBuffer_T>(part.region_buffer->NativeHandle())},
                 vk::Buffer{Handle<VkBuffer_T>(part.guest->NativeHandle())},
                 vk::BufferCopy{.srcOffset = part.region_offset, .dstOffset = part.guest_offset, .size = part.size});
+            NoteTx(1, part.size, part.region_begin); // LOCAL DIAG
         }
     }
     s.pipelines.Invalidate();
@@ -7506,6 +9428,7 @@ void NativeRenderer::RecordCpuWriteback(WritebackPlan& plan) {
         if (!part.guest) total += part.size * (plan.shader ? 2 : 1);
     }
     if (!total) return;
+    NoteTx(3, total); // LOCAL DIAG
     CpuWritebackBatch batch;
     const u64 class_size = std::max<u64>(std::bit_ceil(total), 64_KB);
     {
@@ -9718,6 +11641,134 @@ static bool MirrorOutsideCpuStacks(VAddr begin, VAddr end) {
 // Frame time in the heavy first minute -5.7%; 0 mismatches in ~22,000 snapshots compared with
 // what the dispatch read in place (harness verify mode). SHADGT_COMPUTE_PREFIX_SNAPSHOT=0: off;
 // 1: on in every game; unset: on in GT7.
+#if !defined(NDEBUG)
+// LOCAL DIAG (not for commit): host-memory bytes bound per program, SHADGT_DIAG_HOST_BYTES=1.
+// Per frame, the union of each program's host ranges ("unique") and all programs' union, so
+// a range bound by many dispatches counts once; "bound" sums every bind's size.
+namespace {
+struct HostBytesProgram {
+    bool compute = false;
+    std::array<u64, 8> binds{}, bound{};
+    u64 unique_read = 0, unique_write = 0, frames_seen = 0;
+    std::vector<std::pair<VAddr, VAddr>> reads, writes; // this frame
+};
+std::mutex g_host_bytes_mutex;
+std::unordered_map<u64, HostBytesProgram> g_host_bytes;
+std::vector<std::pair<VAddr, VAddr>> g_host_all_reads, g_host_all_writes;
+u64 g_host_frame = 0, g_host_frames = 0, g_host_all_read = 0, g_host_all_write = 0;
+auto g_host_next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+u64 UnionBytes(std::vector<std::pair<VAddr, VAddr>>& v) {
+    std::ranges::sort(v);
+    u64 total = 0;
+    VAddr lo = 0, hi = 0;
+    for (const auto& [a, e] : v) {
+        if (a > hi) {
+            total += hi - lo;
+            lo = a;
+            hi = e;
+        } else {
+            hi = std::max(hi, e);
+        }
+    }
+    total += hi - lo;
+    v.clear();
+    return total;
+}
+} // namespace
+static bool DiagHostBytesOn() {
+    static const bool on = [] {
+        const char* env = Common::DiagEnv("SHADGT_DIAG_HOST_BYTES");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+static void DiagHostBind(u64 frame, u64 pgm, bool compute, u32 path, VAddr base, u64 size) {
+    if (!DiagHostBytesOn() || size == 0) return;
+    std::scoped_lock lock{g_host_bytes_mutex};
+    if (frame != g_host_frame) {
+        for (auto& [h, s] : g_host_bytes) {
+            if (s.reads.empty() && s.writes.empty()) continue;
+            ++s.frames_seen;
+            s.unique_read += UnionBytes(s.reads);
+            s.unique_write += UnionBytes(s.writes);
+        }
+        g_host_all_read += UnionBytes(g_host_all_reads);
+        g_host_all_write += UnionBytes(g_host_all_writes);
+        ++g_host_frames;
+        g_host_frame = frame;
+        if (const auto now = std::chrono::steady_clock::now(); now >= g_host_next) {
+            g_host_next = now + std::chrono::seconds(10);
+            const double f = double(std::max<u64>(g_host_frames, 1));
+            LOG_INFO(Render_Vulkan,
+                     "DIAG-HB (10 s, {} frames): host memory a frame, all programs' union: read "
+                     "{:.2f} MB, written {:.2f} MB; {} programs",
+                     g_host_frames, g_host_all_read / f / 1e6, g_host_all_write / f / 1e6,
+                     g_host_bytes.size());
+            std::vector<std::pair<u64, const HostBytesProgram*>> rows;
+            for (const auto& [h, s] : g_host_bytes) rows.emplace_back(h, &s);
+            std::ranges::sort(rows, [](const auto& x, const auto& y) {
+                return x.second->unique_read + x.second->unique_write >
+                       y.second->unique_read + y.second->unique_write;
+            });
+            u32 shown = 0;
+            for (const auto& [h, s] : rows) {
+                if (shown++ == 30) break;
+                u64 binds = 0;
+                for (u64 n : s->binds) binds += n;
+                LOG_INFO(Render_Vulkan,
+                         "DIAG-HB   {:#010x} {}: unique read {:.3f} MB written {:.3f} MB a frame; "
+                         "{:.0f} binds a frame; bound MB a frame by path d3r {:.2f} d3r-past-prefix "
+                         "{:.2f} d3w {:.2f} viewr {:.2f} vieww {:.2f} gbr {:.2f} gbw {:.2f} "
+                         "prepared {:.2f}",
+                         h, s->compute ? "cs" : "gfx", s->unique_read / f / 1e6,
+                         s->unique_write / f / 1e6, binds / f, s->bound[0] / f / 1e6,
+                         s->bound[1] / f / 1e6, s->bound[2] / f / 1e6, s->bound[3] / f / 1e6,
+                         s->bound[4] / f / 1e6, s->bound[5] / f / 1e6, s->bound[6] / f / 1e6,
+                         s->bound[7] / f / 1e6);
+            }
+            g_host_bytes.clear();
+            g_host_frames = g_host_all_read = g_host_all_write = 0;
+        }
+    }
+    auto& s = g_host_bytes[pgm];
+    s.compute = compute;
+    ++s.binds[path];
+    s.bound[path] += size;
+    if (path == 7) return; // the recorder binds it again when the prepared job is redone
+    const bool write = path == 2 || path == 4 || path == 6;
+    const VAddr from = path == 1 ? base + std::min<u64>(size, 4_KB) : base;
+    if (from >= base + size) return;
+    (write ? s.writes : s.reads).emplace_back(from, base + size);
+    (write ? g_host_all_writes : g_host_all_reads).emplace_back(from, base + size);
+}
+#else
+static void DiagHostBind(u64, u64, bool, u32, VAddr, u64) {}
+#endif
+#if !defined(NDEBUG)
+// LOCAL DIAG (not for commit): debug labels by program for nsys, SHADGT_DIAG_PROGRAM_LABELS=1.
+static bool DiagProgramLabelsOn() {
+    static const bool on = [] {
+        const char* env = Common::DiagEnv("SHADGT_DIAG_PROGRAM_LABELS");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+template <typename Cmd>
+static void DiagLabelBegin(const Cmd& cmd, const char* kind, u64 a, u64 c) {
+    if (!DiagProgramLabelsOn()) return;
+    char name[48];
+    std::snprintf(name, sizeof(name), "%s %08llx %08llx", kind, (unsigned long long)a,
+                  (unsigned long long)c);
+    cmd.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{.pLabelName = name});
+}
+template <typename Cmd>
+static void DiagLabelEnd(const Cmd& cmd) {
+    if (DiagProgramLabelsOn()) cmd.endDebugUtilsLabelEXT();
+}
+#else
+template <typename Cmd> static void DiagLabelBegin(const Cmd&, const char*, u64, u64) {}
+template <typename Cmd> static void DiagLabelEnd(const Cmd&) {}
+#endif
 static bool ComputePrefixSnapshotOn() {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_COMPUTE_PREFIX_SNAPSHOT");
@@ -9730,11 +11781,16 @@ static bool ComputePrefixSnapshotOn() {
 // PERF-SGT-283 (SHADGT_REREAD_COPY=1; off by default until priced): compute constant prefixes
 // the GPU wrote lately, which PERF-SGT-247 leaves to the page table, are read from a GPU copy.
 static bool RereadCopyOn() {
-    static const bool on = [] {
+    static const int mode = [] {
         const char* env = std::getenv("SHADGT_REREAD_COPY");
-        return env && env[0] == '1';
+        return env && *env ? std::atoi(env) : 0;
     }();
-    return on;
+    if (mode != 2) return mode == 1;
+    // LOCAL DIAG: =2 on and off every 2 s (the first "on"), for pricing in one run.
+    const s64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                       .count();
+    return ((ns / 2'000'000'000) & 1) == 0;
 }
 #if !defined(NDEBUG)
 // DIAG (PERF-SGT-283, diagnostics builds): what became of compute constant prefixes read through
@@ -9807,6 +11863,7 @@ static bool GpuWroteLately(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
 
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr address, u64 size,
                                                                       bool write, bool mirror) {
+    g_guest_caller = _ReturnAddress(); // LOCAL DIAG grid guard
     if (size == 0) {
         return std::nullopt;
     }
@@ -10019,7 +12076,26 @@ static VAddr NativeInplaceFrom() {
 // scan starts the largest gather's size below the write: nothing starting earlier reaches it.
 // FIX-SGT-282: page-table writes and write-backs drop them too, not only bound writes (a merged
 // gather of ~100 MB is more likely to meet one).
+// PERF-SGT-286: the cross-list gathers over a range GPU work writes (or all: size ~0).
+void NativeRenderer::DropGatherCache(VAddr address, u64 size) {
+    auto& gc = gather_cache;
+    if (gc.entries.empty() || size == 0) return;
+    const u64 end = size == ~u64{0} ? ~u64{0} : address + size;
+    const u64 from = address > gc.max_size ? address - gc.max_size : 0;
+    for (auto it = gc.entries.lower_bound({from, 0}); it != gc.entries.end() && it->first.first < end;) {
+        if (it->first.first + it->first.second > address) {
+            gc.bytes -= it->first.second;
+            // a list may still read it: it goes with the open list, else when the GPU is done
+            if (Ctx().stream.list) Ctx().stream.keep.push_back(std::move(it->second.buffer));
+            it = gc.entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void NativeRenderer::DropGathers(VAddr address, u64 size) {
+    DropGatherCache(address, size); // PERF-SGT-286
     auto& gathers = Ctx().stream.gathers;
     if (gathers.empty() || size == 0) {
         return;
@@ -10581,7 +12657,91 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GatherOnGpu(VAddr addr
             return std::pair{found->second, u64{0}};
         }
     }
+    // PERF-SGT-286: a gather made in an earlier list is used again while no GPU work wrote its
+    // range since (DropGatherCache at every write) and the guest bytes hash as they did when it
+    // was made (CPU writes). GT7 regathers the same ~1800 unchanged ranges every frame otherwise.
+    const bool cache_on = GatherCacheArmOn();
+    u64 guest_hash = 0;
+    bool hashed = false;
+    if (GatherCacheMode() != 0) {
+        auto& gc = gather_cache;
+        if (const u64 unmaps = g_guest_unmaps.load(std::memory_order_acquire); unmaps != gc.unmaps) {
+            DropGatherCache(0, ~u64{0});
+            gc.unmaps = unmaps;
+        }
+        if (cache_on) {
+            const auto found = gc.entries.find({address, size});
+            if (found != gc.entries.end() || size <= GatherCacheMaxEntry) {
+                const u64 readable =
+                    Native::ReadablePrefix(reinterpret_cast<const void*>(address), size);
+                if (readable == size) {
+                    gc.scratch.resize(size);
+                    if (Core::RytyMemory::GuardedCopy(gc.scratch.data(),
+                                                      reinterpret_cast<const void*>(address), size)) {
+                        guest_hash = Native::Parallel::AdaptiveXXH3(gc.scratch.data(), size);
+                        hashed = true;
+                    }
+                }
+            }
+            if (found != gc.entries.end()) {
+                if (hashed && found->second.hash == guest_hash && !GpuWroteLately(frame, address, size)) {
+                    found->second.used_frame = frame;
+                    const vk::Buffer cached{Handle<VkBuffer_T>(found->second.buffer->NativeHandle())};
+                    if (reuse_gathers) {
+                        auto& s = Ctx().stream;
+                        if (s.gathers.empty()) s.gather_unmaps = gc.unmaps;
+                        s.gathers.emplace(std::pair{address, size}, cached);
+                        s.gather_max = std::max(s.gather_max, size);
+                    }
+                    g_gather_bytes[1][1] += size; // LOCAL DIAG
+                    GatherReport();                // LOCAL DIAG
+                    ++reused;
+                    return std::pair{cached, u64{0}};
+                }
+                DropGatherCache(address, size); // changed: made again below
+            }
+        }
+    }
     ++made;
+    g_gather_bytes[cache_on ? 1 : 0][0] += size; // LOCAL DIAG
+    GatherReport();                                // LOCAL DIAG
+    { // LOCAL DIAG: is a made gather's data new, the same as last time, or CPU-written?
+        struct Seen { u64 hash, frame; };
+        static std::unordered_map<u64, Seen> seen;
+        static u64 n[5]{}, b[5]{}, dyn = 0, dyn_b = 0, reg = 0; // first, same frame, unchanged, changed, unreadable
+        static auto diag_since = std::chrono::steady_clock::now();
+        static std::vector<u8> scratch;
+        const u64 readable = Native::ReadablePrefix(reinterpret_cast<const void*>(address), size);
+        u64 hash = 0;
+        int kind = 4;
+        if (readable == size) {
+            scratch.resize(size);
+            if (Core::RytyMemory::GuardedCopy(scratch.data(), reinterpret_cast<const void*>(address), size)) {
+                hash = Native::Parallel::AdaptiveXXH3(scratch.data(), size);
+                const u64 key = address * 0x9E3779B97F4A7C15ull ^ size;
+                const auto [it, fresh] = seen.try_emplace(key, Seen{hash, frame});
+                kind = fresh ? 0 : it->second.frame == frame ? 1 : it->second.hash == hash ? 2 : 3;
+                it->second = {hash, frame};
+            }
+        }
+        ++n[kind];
+        b[kind] += size;
+        if (IsDynamic(address, address + size, nullptr, nullptr)) { ++dyn; dyn_b += size; }
+        if (RegionOver(address, size)) ++reg;
+        if (const auto now = std::chrono::steady_clock::now(); now - diag_since >= std::chrono::seconds{10}) {
+            LOG_ERROR(Render_Vulkan,
+                      "LOCAL DIAG gathers (10 s): first {} ({} KB), again same frame {} ({} KB), "
+                      "unchanged since an earlier frame {} ({} KB), changed {} ({} KB), unreadable {}; "
+                      "CPU-dynamic {} ({} KB), over a region {}; {} keys",
+                      n[0], b[0] >> 10, n[1], b[1] >> 10, n[2], b[2] >> 10, n[3], b[3] >> 10, n[4],
+                      dyn, dyn_b >> 10, reg, seen.size());
+            std::memset(n, 0, sizeof(n));
+            std::memset(b, 0, sizeof(b));
+            dyn = dyn_b = reg = 0;
+            diag_since = now;
+            if (seen.size() > 200000) seen.clear();
+        }
+    }
     auto gathered = device->CreateBuffer({.size = size,
                                           .usage = Native::Rhi::BufferUsageStorage |
                                                    Native::Rhi::BufferUsageVertex |
@@ -10605,9 +12765,29 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GatherOnGpu(VAddr addr
                                             .size = bytes});
         });
     s.buffers_written = true;
-    s.keep.push_back(std::move(gathered));
     if (!all) {
+        s.keep.push_back(std::move(gathered));
         return std::nullopt;
+    }
+    if (cache_on && hashed) { // PERF-SGT-286: kept for later lists
+        auto& gc = gather_cache;
+        gc.bytes += size;
+        if (gc.bytes > GatherCacheBudget) { // unused longest first
+            std::vector<std::pair<u64, std::pair<VAddr, u64>>> by_age;
+            for (const auto& [key, e] : gc.entries) by_age.emplace_back(e.used_frame, key);
+            std::ranges::sort(by_age);
+            for (const auto& [used, key] : by_age) {
+                if (gc.bytes <= GatherCacheBudget * 3 / 4) break;
+                const auto it = gc.entries.find(key);
+                gc.bytes -= key.second;
+                s.keep.push_back(std::move(it->second.buffer));
+                gc.entries.erase(it);
+            }
+        }
+        gc.max_size = std::max(gc.max_size, size);
+        gc.entries[{address, size}] = {std::move(gathered), guest_hash, frame};
+    } else {
+        s.keep.push_back(std::move(gathered));
     }
     if (reuse_gathers) { // PERF-GTS-365
         if (s.gathers.empty()) s.gather_unmaps = g_guest_unmaps.load(std::memory_order_acquire);
@@ -13065,6 +15245,9 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             }();
             auto* readable_direct = r.buffer_cache.GetDirectMemory();
             g_bind_hash = stage.pgm_hash; // DIAG-SGT-003
+            if (bindable && std::ranges::find(GridPrograms, stage.pgm_hash) != std::end(GridPrograms)) {
+                GridGuardReleaseOver(base, size); // LOCAL DIAG grid guard: only for the grid pass
+            }
             if (bindable) size = Native::ReadableBindingSize(base, size, desc.is_written,
                 readable_cut, readable_direct != nullptr,
                 [&](u64 a, u64 n) { std::shared_lock lock{buffer_map_mutex}; return RegionOver(a, n) != nullptr; },
@@ -13073,7 +15256,27 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             if (bindable) size = PerFrameReadCut(base, size, desc.is_written); // FIX-GT7-195
             if (bindable) size = PerFrameWriteCut(base, size, desc.is_written); // FIX-SGT-191
             if (bindable) size = ListedReadCut(base, size, desc.is_written); // FIX-GT7-196
+            // PERF-SGT-284: GT7's occlusion block from video memory.
+            std::optional<std::pair<vk::Buffer, u64>> grid;
             if (bindable && size != 0) {
+                if (stage.hw_stage == Shader::HwStage::Compute &&
+                    size > g_block_snap_size[stage.pgm_hash]) { // LOCAL DIAG: block snapshot
+                    g_block_snap_size[stage.pgm_hash] = size;
+                    g_block_snap_base[stage.pgm_hash] = base;
+                }
+                g_grid_bind_written = desc.is_written; // LOCAL PROTOTYPE lazy grid
+                grid = GridScratch(&stage, base, size);
+                if (!grid) NoteGridGuestUse(desc.is_written ? 1 : 0, stage.pgm_hash, base, size); // LOCAL DIAG
+            }
+            if (grid) {
+                info = {grid->first, grid->second, size};
+                b.writes_buffers |= desc.is_written;
+                if (desc.is_written) {
+                    SnapshotLease::MarkUnsafe(base, size, 16);
+                    b.gpu_writes.emplace_back(base, size); // NAT-119
+                }
+            }
+            if (bindable && size != 0 && !grid) {
 #if !defined(NDEBUG)
                 // FIX-174 (diagnosis, SHADGT_NATIVE_WATCH_BUFFER=<hex address>+<hex size>): the
                 // shaders that bind a buffer over that range (the first ones, then now and then).
@@ -13089,8 +15292,16 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 }();
                 if (watch_buffer.first != 0 && base < watch_buffer.second &&
                     base + size > watch_buffer.first) {
-                    static std::atomic<u32> watch_logged{};
-                    if (Sample(watch_logged)) {
+                    static std::mutex watch_seen_mutex; // LOCAL DIAG: each shader/access/size once
+                    static std::set<std::tuple<u64, bool, VAddr, u64, bool>> watch_seen;
+                    bool watch_new;
+                    {
+                        std::scoped_lock lock{watch_seen_mutex};
+                        watch_new = watch_seen.emplace(stage.pgm_hash, desc.is_written, base, size,
+                                                       stage.sw_stage == Shader::SwStage::Compute)
+                                        .second && watch_seen.size() < 2000;
+                    }
+                    if (watch_new) {
                         LOG_WARNING(Render_Vulkan,
                                     "FIX-174 watch: {} shader {:#x} binds buffer {} {:#x}+{:#x} "
                                     "(frame {})",
@@ -13114,10 +15325,11 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                                                         std::min<u64>(size, sizeof(head)));
                     LOG_WARNING(Render_Vulkan,
                                 "DIAG-150: frame {} native shader {:#x} use {} buffer {} {} "
-                                "{:#x}+{:#x} stride {} records {:#x}: {}; memory {}",
+                                "{:#x}+{:#x} stride {} records {:#x}: {} (mirror miss {}); memory {}",
                                 frame, stage.pgm_hash, watched_bind, buffer_index,
                                 desc.is_written ? "write" : "read", base, size, vsharp.GetStride(),
-                                vsharp.num_records, how,
+                                vsharp.num_records, how, u32(g_mirror_miss), // LOCAL DIAG
+
                                 read ? fmt::format("{:08x} {:08x} {:08x} {:08x}", head[0], head[1],
                                                    head[2], head[3])
                                      : std::string{"unreadable"});
@@ -13175,6 +15387,27 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
 #if !defined(NDEBUG)
                 if (mirror_bound) note_path(2); // DIAG-GTS-456: bound from the mirror
 #endif
+                // PERF-SGT-287 (SHADGT_SPAN_MIRROR): such a read-only slot binds a video-memory
+                // mirror of its range (the GPU read host memory over PCIe through the span alias
+                // below); until the mirror is made, and over 64 MB, it reads in place as before.
+                if (SpanMirrorMode() != 0 && !freeze_fill_args && !mirror_bound && !in_view &&
+                    !desc.is_written && readable_direct && desc.IsDirectCandidate() &&
+                    desc.NoDirect() && !descriptor_postprocess && size < (u64{1} << 32) &&
+                    size > SnapshotBelow()) {
+                    const bool on = SpanMirrorArmOn();
+                    bool tried = false;
+                    std::optional<std::pair<vk::Buffer, u64>> mirrored;
+                    if (on && size <= 64_MB && !RegionOver(base, size)) {
+                        tried = true;
+                        mirrored = MirrorBuffer(base, size);
+                        if (mirrored) {
+                            in_view = mirrored;
+                            Ctx().last_bound = Bound::Mirror;
+                        }
+                    }
+                    NoteSpanMirror(on, base, size, vsharp.num_records == UINT32_MAX,
+                                   mirrored.has_value(), tried ? g_mirror_miss : 7); // LOCAL DIAG
+                }
                 // PERF-SGT-257: a slot translated without the direct path (PERF-GTS-479's learned
                 // flag, or SHADGT_FRAGMENT_IN_PLACE) is read in place through its storage descriptor
                 // where the page table would have read it: the imported view holding the range,
@@ -13332,14 +15565,28 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                         if (mirrored_read) ++c[7];
                     }
 #endif
-                    log_buffer("in place through the page table (D3)");
+                    DiagHostBind(frame, stage.pgm_hash, stage.hw_stage == Shader::HwStage::Compute,
+                                 desc.is_written ? 2 : direct_entries[buffer_index][3] > 1 ? 1 : 0,
+                                 base, size); // LOCAL DIAG
+                    log_buffer(direct_entries[buffer_index][3] > 1 // LOCAL DIAG
+                                   ? "in place through the page table (D3), prefix snapshotted"
+                                   : "in place through the page table (D3)");
                 } else if (const auto found = freeze_fill_args
                                                   ? SnapshotRange(base, 12)
                                                   : (in_view ? in_view : GuestBuffer(
                                                         base, size, desc.is_written, mirror_bound))) {
                     log_buffer(Ctx().last_bound == Bound::Region   ? "region"
                                : Ctx().last_bound == Bound::Mirror ? "mirror"
-                                                             : "in place");
+                               : freeze_fill_args                  ? "CPU snapshot" // LOCAL DIAG
+                               : in_view ? "in place (imported host view)"
+                               : Ctx().last_bound == Bound::InPlace ? "in place (GuestBuffer, host)"
+                                                             : "GuestBuffer copy/other");
+                    if (!freeze_fill_args && Ctx().last_bound == Bound::InPlace) { // LOCAL DIAG
+                        DiagHostBind(frame, stage.pgm_hash,
+                                     stage.hw_stage == Shader::HwStage::Compute,
+                                     in_view ? (desc.is_written ? 4 : 3) : (desc.is_written ? 6 : 5),
+                                     base, size);
+                    }
                     // A transfer fill may only use the exact CPU-owned argument snapshot
                     // already bound to this dispatch, never a later read of guest memory.
                     if (stage.pgm_hash == 0x8aa6e00c && !desc.is_written && size >= 12) {
@@ -20267,8 +22514,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         };
         const auto issue = [&] {
         const CmdBuf cmdbuf{Ctx().stream.cmd}; // GT7-UW: the HUD list's when it is swapped in
+        DiagLabelBegin(cmdbuf, "gfx", fs ? fs->pgm_hash : 0, vs_info.pgm_hash); // LOCAL DIAG
+        DiagPgmStamp(Ctx().stream, 1, fs ? fs->pgm_hash : 0, vs_info.pgm_hash); // LOCAL DIAG
         if (indirect) {
             RecordIndirect(*indirect, *arguments, is_indexed); // NAT-161
+            DiagLabelEnd(cmdbuf); // LOCAL DIAG
             return;
         }
         if (quad_triangles) {
@@ -20282,6 +22532,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         } else {
             cmdbuf.draw(regs.num_indices, instances, vertex_offset, instance_offset);
         }
+        DiagLabelEnd(cmdbuf); // LOCAL DIAG
         };
         const auto record_draw = [&] {
             prepare_draw();
@@ -22558,6 +24809,9 @@ bool NativeRenderer::PrepareBuffers(const Shader::Info& stage, const AmdGpu::Reg
             }();
             auto* readable_direct = r.buffer_cache.GetDirectMemory();
             g_bind_hash = stage.pgm_hash; // DIAG-SGT-003
+            if (bindable && std::ranges::find(GridPrograms, stage.pgm_hash) != std::end(GridPrograms)) {
+                GridGuardReleaseOver(base, size); // LOCAL DIAG grid guard: only for the grid pass
+            }
             if (bindable) size = Native::ReadableBindingSize(base, size, desc.is_written,
                 readable_cut, readable_direct != nullptr,
                 [&](u64 a, u64 n) { std::shared_lock lock{buffer_map_mutex}; return RegionOver(a, n) != nullptr; },
@@ -22589,6 +24843,8 @@ bool NativeRenderer::PrepareBuffers(const Shader::Info& stage, const AmdGpu::Reg
                     desc.IsDirectEligible() && size < (u64{1} << 32) && !region_over &&
                     direct->EnsureImported(base, size)) {
                     direct_entries[buffer_index] = {u32(base), u32(base >> 32), u32(size), 1u};
+                    DiagHostBind(frame, stage.pgm_hash, stage.hw_stage == Shader::HwStage::Compute,
+                                 7, base, size); // LOCAL DIAG
                     if (desc.is_written) {
                         NoteGpuWrite(frame, base, size); // PERF-SGT-247
                         DropGathers(base, size);         // FIX-SGT-282
@@ -23385,6 +25641,7 @@ bool NativeRenderer::CommitPrepared(PreparedDraw& p, const GraphicsPipeline& pip
 
 void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* pattern,
                               bool exact) {
+    DropGatherCache(address, size); // PERF-SGT-286: fills and copies write guest memory
     const u64 clock = ++write_clock; // NAT-148: when the memory was rewritten
     // A private region can contain GPU-only bytes that a CPU partial write must merge.
     // Remember only a complete directly imported range with no overlapping region.
@@ -24324,7 +26581,15 @@ void NativeRenderer::DispatchDirect() {
             });
         }
         ProbeDispatch(pipeline->GetStage(Shader::SwStage::Compute), b, false); // DIAG-175
+        DiagLabelBegin(cmdbuf, "cs", cs.pgm_hash, u64(cs_program.dim_x) * cs_program.dim_y * cs_program.dim_z); // LOCAL DIAG
+        DiagPgmStamp(Ctx().stream, 2, cs.pgm_hash, u64(cs_program.dim_x) * cs_program.dim_y * cs_program.dim_z); // LOCAL DIAG
+        DiagBlockSnap(cs.pgm_hash, 0); // LOCAL DIAG
         cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+        DiagBlockSnap(cs.pgm_hash, 1); // LOCAL DIAG
+        DiagLabelEnd(cmdbuf); // LOCAL DIAG
+        if (cs.pgm_hash == GridLastProgram) {
+            GridScratch(nullptr, 0, 0); // PERF-SGT-284
+        }
         if (GpuSegment* seg = GpuSeg()) { // DIAG-GT7-001
             ++seg->dispatches;
             const u64 groups = u64(cs_program.dim_x) * cs_program.dim_y * cs_program.dim_z;
@@ -24465,7 +26730,15 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         } else r.FrameDumpEvent(fmt::format("scene-indirect-snapshot id={} skipped=allocation",SceneTrace::Id()));
     }else if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-indirect-snapshot id={} skipped=capacity",SceneTrace::Id()));
     SceneTrace::GpuBegin(s.cmd);
+    DiagLabelBegin(cmdbuf, "csi", pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, 0); // LOCAL DIAG
+    DiagPgmStamp(Ctx().stream, 3, pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, 0); // LOCAL DIAG
+    DiagBlockSnap(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, 0); // LOCAL DIAG
     cmdbuf.dispatchIndirect(args->first, args->second);
+    DiagBlockSnap(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, 1); // LOCAL DIAG
+    DiagLabelEnd(cmdbuf); // LOCAL DIAG
+    if (pipeline->GetStage(Shader::SwStage::Compute).pgm_hash == GridLastProgram) {
+        GridScratch(nullptr, 0, 0); // PERF-SGT-284
+    }
     if (GpuSegment* seg = GpuSeg()) { // DIAG-GT7-001 (groups unknown here)
         ++seg->dispatches;
     }
@@ -24927,6 +27200,7 @@ bool NativeRenderer::InlineWrite(VAddr address, std::span<const u8> data) {
     YieldToMappingChanges(); // PERF-GTS-368
     std::scoped_lock lock{mutex};
     SnapshotLease::MarkUnsafe(address, data.size(), 16);
+    DropGatherCache(address, data.size()); // PERF-SGT-286
     auto* direct = r.buffer_cache.GetDirectMemory();
     if (!direct || !direct->EnsureImported(address, data.size())) {
         return false;
@@ -26390,6 +28664,7 @@ void NativeRenderer::Splice(std::source_location where) {
     s.upload_incarnation=s.upload_incarnation && s.upload_incarnation!=UINT64_MAX ? s.upload_incarnation+1 : 0;
     const u64 boundary_signal=ActiveSubmitSignal()?ActiveSubmitSignal():r.scheduler.CurrentTick();
     EndRendering();
+    GridScratch(nullptr, 0, 0); // PERF-SGT-284: the occlusion block back before the list ends
     if (!writebacks.empty()) {
         GlobalBarrier(); // NAT-112: written back in this submission
     }
@@ -26399,6 +28674,7 @@ void NativeRenderer::Splice(std::source_location where) {
         s.list->End();
     }
     r.scheduler.EndRendering();
+    u64 diag_drained = 0; // LOCAL DIAG
     if (auto* sidecar=FindParallelRuntime(this); sidecar) {
         const u64 signal=boundary_signal;
         ASSERT_MSG(sidecar->sync_pins.AssignPending(signal),"parallel synchronous pin epoch mismatch");
@@ -26414,6 +28690,8 @@ void NativeRenderer::Splice(std::source_location where) {
             [&](Native::Rhi::CommandList* list,Native::Parallel::PassCoordinator::JobPtr,
                 Native::Parallel::PassCoordinator::PrefixPtr) noexcept {
                 // PERF-GTS-399: a recorder list (raw or ring-recorded) or a worker's raw one.
+                DiagSpliceStamp(r.instance.GetDevice(), r.scheduler.CommandBuffer(), 8,
+                                diag_drained++); // LOCAL DIAG
                 r.scheduler.CommandBuffer().executeCommands(StreamCmdOf(*list));
                 device->MarkExecuted(list,{timeline.get(),signal});
             });
@@ -26425,7 +28703,10 @@ void NativeRenderer::Splice(std::source_location where) {
         }
     }
     if (!wrapped) {
+        DiagSpliceStamp(r.instance.GetDevice(), r.scheduler.CommandBuffer(), 9, diag_drained); // LOCAL DIAG
         r.scheduler.CommandBuffer().executeCommands(s.cmd);
+        DiagSpliceStamp(r.instance.GetDevice(), r.scheduler.CommandBuffer(), 10, diag_drained); // LOCAL DIAG
+        DiagSpliceClose(); // LOCAL DIAG
     }
     // PERF-GTS-398: every pass of the list has been recorded: its packets' prepared draws go
     // (at the next draw: a draw that is being recorded may have asked for this splice).

@@ -168,6 +168,7 @@ u64 ReadablePrefix(const void* address, u64 size) {
             return size;
         }
     }
+    if (noaccess_hook) noaccess_hook(reinterpret_cast<u64>(address), size); // LOCAL PROTOTYPE
     const u8* const start = static_cast<const u8*>(address);
     const u8* p = start;
     const u8* const end = start + size;
@@ -210,6 +211,7 @@ bool Readable(const void* address, size_t size) {
             return true;
         }
     }
+    if (noaccess_hook) noaccess_hook(reinterpret_cast<u64>(address), size); // LOCAL PROTOTYPE
     // The range may span several regions (separate mappings, or pages protected differently).
     const u8* p = static_cast<const u8*>(address);
     const u8* const end = p + size;

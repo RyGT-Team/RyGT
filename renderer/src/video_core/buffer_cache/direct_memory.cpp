@@ -21,6 +21,7 @@
 #include <string>
 #ifdef _WIN32
 #include <windows.h>
+#include <intrin.h> // LOCAL DIAG grid guard: _ReturnAddress
 #endif
 
 #include "common/thread.h"
@@ -237,6 +238,7 @@ bool DirectMemory::Covered(VAddr address, u64 size) const {
 
 std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindBuffer(VAddr address,
                                                                      u64 size) const {
+    if (find_hook) find_hook(address, size, _ReturnAddress()); // LOCAL DIAG grid guard
     // PERF-GT7-127 (SHADGT_DIRECT_FIND_RECENT=0 off): in a 20-car race the recorder asked for a
     // view ~10,000 times a frame, each time under the lock and down the map (2.5% of its busy
     // time in the map walk alone), almost always for one of a few dozen views. The thread's
@@ -345,6 +347,7 @@ const std::vector<std::pair<VAddr, VAddr>>& ListedInPlaceRanges();
 
 std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAddr address,
                                                                            u64 size) {
+    if (find_hook) find_hook(address, size, _ReturnAddress()); // LOCAL DIAG grid guard
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Import}; // DIAG-SGT-023
 #ifdef _WIN32
     static const bool enabled = [] {
@@ -1088,7 +1091,17 @@ bool DirectMemory::EnsureImported(VAddr address, u64 size) {
     return true;
 }
 
+void* DirectMemory::AliasFor(VAddr address, u64 size) const { // LOCAL PROTOTYPE lazy grid
+    std::scoped_lock lk{mutex};
+    auto it = views.upper_bound(address);
+    if (it == views.begin()) return nullptr;
+    const View& view = std::prev(it)->second;
+    if (address < view.begin || size > view.end - address || !view.alias) return nullptr;
+    return static_cast<u8*>(view.alias) + (address - view.begin);
+}
+
 void DirectMemory::OnUnmap(VAddr address, u64 size) {
+    if (unmap_hook) unmap_hook(address, size); // LOCAL PROTOTYPE lazy grid
     std::unique_lock lk{mutex};
     imported_view_epoch.fetch_add(1, std::memory_order_acq_rel);
     {

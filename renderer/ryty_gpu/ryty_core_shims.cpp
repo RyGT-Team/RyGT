@@ -970,6 +970,15 @@ AddressSpace::AddressSpace() {
 AddressSpace::~AddressSpace() = default;
 
 void AddressSpace::Protect(VAddr virtual_addr, u64 size, MemoryPermission perms) {
+    // LOCAL PROTOTYPE lazy grid: told after every protection change, whatever the path.
+    struct AfterProtect {
+        VAddr a;
+        u64 n;
+        ~AfterProtect() {
+            ++protect_calls;
+            if (protect_hook) protect_hook(a, n);
+        }
+    } after_protect{virtual_addr, size};
     const bool read = True(perms & MemoryPermission::Read);
     const bool write = True(perms & MemoryPermission::Write);
     const bool execute = True(perms & MemoryPermission::Execute);

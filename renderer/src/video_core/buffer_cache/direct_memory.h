@@ -76,6 +76,12 @@ public:
     /// D6: the imported buffer holding the whole range and the range's offset in it, when one
     /// view holds it (call EnsureImported first).
     std::optional<std::pair<const Buffer*, u64>> FindBuffer(VAddr address, u64 size) const;
+    /// LOCAL DIAG grid guard: told of every lookup (address, size, caller).
+    inline static void (*find_hook)(VAddr, u64, const void*) = nullptr;
+    /// LOCAL PROTOTYPE lazy grid: the writable alias of [address, address + size) when one view
+    /// holds it, and a hook told of every unmap before it happens.
+    void* AliasFor(VAddr address, u64 size) const;
+    inline static void (*unmap_hook)(VAddr, u64) = nullptr;
 
     /// FIX-SGT-014: one imported buffer over the whole range when no view holds it, for reads
     /// that must stay in guest memory (they overlap a listed in-place range). A separate alias
