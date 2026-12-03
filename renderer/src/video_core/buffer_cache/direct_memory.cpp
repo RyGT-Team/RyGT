@@ -420,7 +420,11 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
     void* alias = nullptr;
     if (Shader::DirectLearning::AnyInPlace()) {
         for (const auto& [listed_begin, listed_end] : ListedInPlaceRanges()) {
-            if (base < listed_begin || end > listed_end) continue;
+            // FIX-SGT-282: a read that starts in the range and ends past it grows too. GT7's
+            // per-frame reads end at 0x208600000, past the listed 0x200000000+128 MiB: none
+            // grew, each start took a span view, and once 32 were taken the reads were gathered
+            // (17 GB at a race's results, then the device was lost).
+            if (base < listed_begin || base >= listed_end) continue;
             VAddr lo = GuestViewBase(base);
             if (lo == 0 || lo < listed_begin || GuestViewEnd(lo, base - lo) < base) lo = base;
             for (int step = 0; step < 256 && lo > listed_begin; ++step) {
@@ -435,7 +439,7 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
                 hi = more;
             }
             lo = (lo + Granularity - 1) & ~(Granularity - 1);
-            hi = std::min(hi, listed_end) & ~(Granularity - 1);
+            hi = std::max(std::min(hi, listed_end) & ~(Granularity - 1), end); // FIX-SGT-282
             if (lo <= base && end <= hi && hi - lo <= MaxSpan && (lo != base || hi != end)) {
                 alias = map_alias(lo, hi - lo);
                 if (alias) {

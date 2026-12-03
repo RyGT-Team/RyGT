@@ -6,18 +6,28 @@
 #include "common/diagnostics.h"
 #include "common/types.h"
 
+#include <atomic>
 #include <cstdlib>
 
 namespace Shader {
 
-/// PERF-SGT-263 (on by default since PERF-SGT-269; SHADGT_RELAXED_FLOAT=0 turns it off): float operations are translated without NoContraction
+/// FIX-SGT-289 (RyGT #220): relaxed float's default when SHADGT_RELAXED_FLOAT is not set. The
+/// pipeline cache sets it from the GPU before any shader is translated: off on NVIDIA drivers
+/// 600 and newer, where GT7's tyres drew black with it; on everywhere else.
+inline std::atomic<bool> relaxed_float_default{true};
+
+/// PERF-SGT-263 (on by default since PERF-SGT-269, except on NVIDIA drivers 600+ since
+/// FIX-SGT-289; SHADGT_RELAXED_FLOAT=0 turns it off, =1 on): float operations are translated without NoContraction
 /// and without the denorm-preserve and signed-zero/inf/NaN-preserve modes, so the driver may fuse
 /// and reorder them. GT7's median pixel shaders compiled 9.9% faster on an RTX 4070 (566.36);
 /// results may differ in the last bits. Flush-to-zero and rounding modes stay. Own shader store.
 inline bool RelaxedFloat() {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_RELAXED_FLOAT");
-        return !(env && env[0] == '0'); // PERF-SGT-269
+        if (env && (env[0] == '0' || env[0] == '1')) {
+            return env[0] == '1';
+        }
+        return relaxed_float_default.load(std::memory_order_relaxed); // FIX-SGT-289
     }();
     return on;
 }
