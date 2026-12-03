@@ -3316,6 +3316,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     PipelineUses::Preload(); // FIX-SGT-192: the use counts are read here, not by a draw
     g_tess_lds_off_by_default.store(instance.GetDriverID() == vk::DriverId::eAmdProprietary,
                                     std::memory_order_relaxed); // PERF-SGT-155
+    // FIX-SGT-289 (RyGT #220): no relaxed float by default on NVIDIA drivers 600+ (black GT7 tyres).
+    Shader::relaxed_float_default.store(
+        !(instance.GetVendorID() == 0x10DE && ((instance.GetDriverVersion() >> 22) & 0x3ff) >= 600),
+        std::memory_order_relaxed);
+    LOG_INFO(Render_Vulkan, "FIX-SGT-289: relaxed float {}", Shader::RelaxedFloat() ? "on" : "off");
     const auto& vk12_props = instance.GetVk12Properties();
     profile = Shader::Profile{
         .max_viewport_width = instance.GetMaxViewportWidth(),
