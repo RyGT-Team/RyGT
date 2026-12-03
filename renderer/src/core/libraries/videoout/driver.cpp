@@ -608,9 +608,13 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     // the next vblank, so a 25 ms frame shows after 25 ms rather than 33 ms (GT Sport's races
     // otherwise snap to 30 fps). Enqueue wakes the thread between four scheduled ticks per
     // vblank; the game's vblank events and status still come once per vblank.
-    // The native renderer defaults to this path without frame generation; an explicit
+    // The native renderer defaults to this path without FSR frame generation; an explicit
     // GPU.fast_flips setting or SHADGT_FAST_FLIPS overrides that default. The elapsed-time
     // limit still honors the guest flip rate and the configured FPS lock.
+    // FIX-SGT-290: DLSS frame generation takes this path too. Held to the vblank, a game under
+    // 60 FPS flipped 16.7, 16.7 then 33.3 ms apart, and DLSS-G spread its generated frames over
+    // that uneven cadence (GT7 Tokyo replay at ~55 FPS: displayed-frame stdev 4.8 -> 2.6 ms,
+    // p99 28.2 -> 15.4 ms).
     static const u32 ticks_per_vblank = [] {
         std::optional<bool> configured;
         bool native = false;
@@ -618,9 +622,10 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         configured = Ryty::ConfigBool("fast_flips");
         native = Vulkan::NativeModeRequested();
 #endif
+        const bool fsr_frame_generation =
+            EmulatorSettings.IsFrameGenEnabled() && !EmulatorSettings.IsDlssgEnabled();
         const bool fast = FastFlipsEnabled(std::getenv("SHADGT_FAST_FLIPS"), configured, native,
-                                           EmulatorSettings.IsFrameGenEnabled() ||
-                                               EmulatorSettings.IsDlssgEnabled());
+                                           fsr_frame_generation);
         if (fast) {
             LOG_INFO(Lib_VideoOut, "FAST-FLIP: frames flip when ready, between vblanks");
         }
