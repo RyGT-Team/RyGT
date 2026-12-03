@@ -40,6 +40,11 @@ struct SharedShaderObjects {
 /// DIAG-243 (SHADGT_DEVICE_FAULT=1): the renderer's recent draws, logged when the device is lost.
 void NoteDrawForFault(u64 pipeline_hash, u32 info);
 
+/// FIX-SGT-291 (VRAM-SHARED-001): whether GPU resources go to the shared memory heap because the
+/// GPU is an integrated one with a small device-local carve-out (see gpu_memory_placement.h).
+/// Set once from the memory heaps when the device is created; SHADGT_GPU_SHARED_MEMORY overrides it.
+bool GpuMemoryIsShared();
+
 class Instance {
 public:
     explicit Instance(bool validation = false, bool crash_diagnostic = false);

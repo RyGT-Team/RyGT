@@ -20,6 +20,7 @@
 #include "core/libraries/kernel/process.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/gpu_memory_placement.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/renderer_vulkan/sample_locations.h"
@@ -1582,6 +1583,15 @@ void Instance::CollectDeviceParameters() {
     LOG_INFO(Render_Vulkan, "GPU_Vulkan_Extensions: {}", extensions);
 }
 
+namespace {
+// FIX-SGT-291 (VRAM-SHARED-001): decided once from the heaps below, read by every allocation.
+std::atomic<bool> g_gpu_memory_is_shared{false};
+} // Anonymous namespace
+
+bool GpuMemoryIsShared() {
+    return g_gpu_memory_is_shared.load(std::memory_order_relaxed);
+}
+
 void Instance::CollectPhysicalMemoryInfo() {
     vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
     vk::PhysicalDeviceMemoryProperties2 props = {
@@ -1612,6 +1622,22 @@ void Instance::CollectPhysicalMemoryInfo() {
         }
         // If memory budget is not supported, use the size of the heap as the budget.
         total_memory_budget += memory_props.memoryHeaps[i].size;
+    }
+    // FIX-SGT-291 (VRAM-SHARED-001): where GPU resources go, decided from the heaps themselves
+    // and before the 8 GB the system keeps comes off the budget. On an integrated GPU whose
+    // device-local heaps are a small part of what the driver allows the process, they are a
+    // carve-out: the shared heap is where the GPU's memory really is, and filling the carve-out
+    // is what made the driver refuse 60 KB allocations with 13 GB of that heap unused.
+    bool shared_heaps = UsesSharedMemoryHeaps(IsIntegrated(), local_memory, total_memory_budget);
+    if (const char* env = std::getenv("SHADGT_GPU_SHARED_MEMORY"); env && *env) {
+        shared_heaps = env[0] == '1';
+    }
+    g_gpu_memory_is_shared.store(shared_heaps, std::memory_order_relaxed);
+    if (shared_heaps) {
+        LOG_WARNING(Render_Vulkan,
+                    "VRAM-SHARED-001: {} MB of video memory of {} MB in total: GPU resources are "
+                    "allocated from the shared memory heap",
+                    local_memory >> 20, total_memory_budget >> 20);
     }
     if (!IsIntegrated()) {
         // We reserve some memory for the system.

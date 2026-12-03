@@ -1045,3 +1045,9 @@ add_executable(shadps4_ryty_app0_test test_ryty_app0.cpp ${CMAKE_SOURCE_DIR}/ryt
 target_include_directories(shadps4_ryty_app0_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(shadps4_ryty_app0_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_ryty_app0_test)
+
+# FIX-SGT-291 (VRAM-SHARED-001): which heap GPU resources go to on an integrated GPU.
+add_executable(gpu_memory_placement_test test_gpu_memory_placement.cpp)
+target_include_directories(gpu_memory_placement_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(gpu_memory_placement_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(gpu_memory_placement_test)

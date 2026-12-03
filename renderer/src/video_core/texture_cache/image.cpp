@@ -441,9 +441,12 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
         size_bytes = recycled->size_bytes;
         return;
     }
+    // FIX-SGT-291 (VRAM-SHARED-001): on a unified-memory GPU the device-local heaps are a small
+    // carve-out, and images are the memory that filled it until the driver refused allocations.
     VmaAllocationCreateInfo alloc_ci = {
         .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
-        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+        .usage = Vulkan::GpuMemoryIsShared() ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
+                                            : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
         .requiredFlags = 0,
         .preferredFlags = 0,
         .pool = VK_NULL_HANDLE,
