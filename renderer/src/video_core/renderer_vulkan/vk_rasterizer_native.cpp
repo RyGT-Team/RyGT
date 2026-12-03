@@ -6200,6 +6200,16 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shad
         Ctx().stream.cmd.copyBuffer(
             view->first, vk::Buffer{Handle<VkBuffer_T>(entry.buffer->NativeHandle())},
             vk::BufferCopy{.srcOffset = view->second, .dstOffset = 0, .size = GridBlockSize});
+        if (entry.before) {
+            // LOCAL PROTOTYPE diff write-back: guest memory now equals the working copy, so the
+            // next write-back can be by changed words instead of whole.
+            Ctx().stream.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeTransfer);
+            Ctx().stream.cmd.copyBuffer(
+                vk::Buffer{Handle<VkBuffer_T>(entry.buffer->NativeHandle())},
+                vk::Buffer{Handle<VkBuffer_T>(entry.before->NativeHandle())},
+                vk::BufferCopy{.srcOffset = 0, .dstOffset = 0, .size = GridBlockSize});
+            entry.before_valid = true;
+        }
         Ctx().stream.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeAll);
         if (places.size() > 4) { // GT7 moved its frame memory on: drop the oldest
             auto oldest = places.begin();
