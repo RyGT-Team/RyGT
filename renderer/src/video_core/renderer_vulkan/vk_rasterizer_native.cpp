@@ -6318,7 +6318,11 @@ void NativeRenderer::DiagCopyHook(const void* cmdbuf, u32 op, u64 bytes) {
     if (!self || !g_pgm_time_active.load(std::memory_order_relaxed)) return;
     Stream& s = self->Ctx().stream;
     namespace OT = Native::OrderedTiming;
+#ifdef SHADGT_DIAGNOSTICS
     const u64 site = OT::g_site_depth ? OT::g_site_stack[OT::g_site_depth - 1] : 63;
+#else
+    const u64 site = 63; // the site stack is built only in diagnostics builds
+#endif
     // Copies through the list's own wrapper (registry downloads/uploads) are another CmdBuf
     // object for the same command buffer: stamp them too; op | 0x80 marks them.
     if (s.list && cmdbuf != &s.cmd) op |= 0x80;
@@ -6338,7 +6342,9 @@ void NativeRenderer::GpuTimeCollect() {
     DiagPgmTick(r.instance.GetDevice(), r.instance.GetImageLimits().timestampPeriod); // LOCAL DIAG
     if (g_pgm_time_active.load(std::memory_order_relaxed) && !g_diag_copy_hook) {
         diag_site_renderer = this; // LOCAL DIAG
+#ifdef SHADGT_DIAGNOSTICS
         Native::OrderedTiming::g_site_track = true;
+#endif
         g_diag_copy_hook = &NativeRenderer::DiagCopyHook;
     }
     if (gpu_timing_pending.empty()) {
