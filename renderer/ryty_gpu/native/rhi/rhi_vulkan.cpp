@@ -1453,10 +1453,16 @@ std::unique_ptr<Image> VulkanDevice::CreateImageFrom(const VkImageCreateInfo& im
     const auto allocation_start = std::chrono::steady_clock::now();
 #endif
     // FIX-SGT-291 (VRAM-SHARED-001): on a unified-memory GPU the device-local heaps are a small
-    // carve-out; images come from the shared heap instead of filling it.
+    // carve-out; textures come from the shared heap instead of filling it. Depth buffers and pure
+    // colour targets stay in the carve-out, the GPU's fast path on an APU.
+    const bool depth_target =
+        (image_ci.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    const bool pure_target = (image_ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+                             (image_ci.usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0;
     VmaAllocationCreateInfo alloc_ci{
-        .usage = Vulkan::GpuMemoryIsShared() ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
-                                            : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        .usage = Vulkan::GpuMemoryIsShared() && !depth_target && !pure_target
+                     ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
+                     : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     alloc_ci.pool = Vulkan::SmallImageAllocationPool(allocator, image_ci, alloc_ci);
     VkImage image{};
     VmaAllocation allocation{};
