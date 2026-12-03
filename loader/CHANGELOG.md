@@ -9,6 +9,10 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+## 0.4.1 - 2026-12-03
+
+* No launcher changes: released with the rygt-2026-12-03 hotfix (AMD GPU losses, GT7 tyres on NVIDIA 600+ drivers, first Scapes photo).
+
 ## 0.4.0 - 2026-12-01
 
 * FIX-RT-084: Discord finds the game when Play starts it. As the launcher's child, Discord showed RyGTLauncher.exe as
