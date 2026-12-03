@@ -4,6 +4,7 @@
 #include <limits>
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
+#include "video_core/renderer_vulkan/vk_swapchain.h"
 
 #include "common/assert.h"
 
@@ -65,7 +66,11 @@ void Semaphore::Wait(u64 tick) {
         .pValues = &tick,
     };
 
-    while (instance.GetDevice().waitSemaphores(&wait_info, WAIT_TIMEOUT) != vk::Result::eSuccess) {
+    {
+        const DeviceWaitWatch watched{"wait for GPU work", true}; // FIX-SGT-292
+        while (instance.GetDevice().waitSemaphores(&wait_info, WAIT_TIMEOUT) !=
+               vk::Result::eSuccess) {
+        }
     }
     Refresh();
 }

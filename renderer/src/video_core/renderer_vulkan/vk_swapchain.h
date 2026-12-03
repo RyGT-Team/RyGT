@@ -21,10 +21,29 @@ namespace Vulkan {
 class Instance;
 class Scheduler;
 
+/// FIX-SGT-292: marks a driver call the present watchdog watches while it runs: one that does not
+/// return for 5 s makes the watchdog check the device, and a lost device ends the game. gpu_work:
+/// the call waits for submitted GPU work only (a fence or timeline), so past SHADGT_GPU_WAIT_LIMIT
+/// that work counts as lost too; acquire and present also wait for the window and are not.
+class DeviceWaitWatch {
+public:
+    explicit DeviceWaitWatch(const char* name, bool gpu_work);
+    ~DeviceWaitWatch();
+    DeviceWaitWatch(const DeviceWaitWatch&) = delete;
+    DeviceWaitWatch& operator=(const DeviceWaitWatch&) = delete;
+
+private:
+    int slot = -1;
+};
+
 class Swapchain {
 public:
     explicit Swapchain(const Instance& instance, const Frontend::WindowSDL& window);
     ~Swapchain();
+
+    /// FIX-SGT-292: the GPU timelines and per-frame fences the present watchdog checks for a lost
+    /// device while an acquire or present does not return.
+    static void WatchDevice(std::vector<vk::Semaphore> timelines, std::vector<vk::Fence> fences);
 
     /// Creates (or recreates) the swapchain with a given size.
     void Create(u32 width, u32 height);
