@@ -5122,6 +5122,22 @@ void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
         const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_EACH");
         return env && env[0] == '1';
     }();
+    // PERF-GT7-205: GT7's CPU reads back only its R16G16B16A16 float and R32 float small pictures
+    // (exposure-like: 16x16, 64x32). The rest (~7k a second at Tokyo, 64 KB tiles each, most of
+    // them 128x128 and 64x64 B10G11R11) were read back only by this renderer: region refreshes
+    // and texture hashes, which have the GPU's copy already. Not writing them back saved
+    // 121 +- 15 MB/s from the GPU over PCIe (RTX 4070, Tokyo replay, in-run A/B), picture the same.
+    // Pictures in CPU-mapped memory (0xe0'0000'0000 and up: photos, thumbnails) still go back.
+    static const bool gt7_cpu_formats_only = [] {
+        const char* env = std::getenv("SHADGT_GT7_WRITEBACK_ALL");
+        return Common::IsGt7() && !(env && env[0] == '1');
+    }();
+    if (gt7_cpu_formats_only && entry->info.guest_size <= 256_KB &&
+        entry->info.guest_address < 0xe000000000ULL &&
+        entry->info.pixel_format != vk::Format::eR16G16B16A16Sfloat &&
+        entry->info.pixel_format != vk::Format::eR32Sfloat) {
+        return;
+    }
     if (each || entry->info.guest_size > 64_KB || GtsCpuWritebackNow(entry)) {
         if (std::ranges::find(writebacks, entry) == writebacks.end()) {
             writebacks.push_back(const_cast<Native::ImageEntry*>(entry));
