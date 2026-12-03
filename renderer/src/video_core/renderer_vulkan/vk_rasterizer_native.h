@@ -822,6 +822,10 @@ private:
     std::mutex polled_mutex;
     std::vector<std::pair<VAddr, u64>> polled_textures;
     Region* RegionOver(VAddr address, u64 size);
+    /// PERF-SGT-284: GT7's occlusion-pass binding redirected to its video-memory copy (buffer,
+    /// offset); a null stage writes the pending pass back to guest memory.
+    std::optional<std::pair<vk::Buffer, u64>> GridScratch(const Shader::Info* stage, VAddr base,
+                                                          u64 size);
     /// FIX-GT7-184: no committed page, no region and no picture of the GPU's in the texture's
     /// guest range.
     bool NothingToRead(const VideoCore::ImageInfo& info);

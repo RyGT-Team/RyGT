@@ -2349,6 +2349,9 @@ static bool InPlaceStorageWritesRequested() {
     return !(value && std::strcmp(value, "0") == 0);
 }
 
+static const Native::Rhi::Buffer* GridUploadSource(VAddr address, u64 size,
+                                                   u64 frame); // PERF-SGT-284, below
+
 NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     : r{rasterizer}, in_place_storage_writes{InPlaceStorageWritesRequested()} {
     const char* dedup = std::getenv("SHADGT_DEDUP_DOWNLOAD_PAGES"); // PERF-SGT-231
@@ -2470,6 +2473,18 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
         };
         trace.Next(0, address, size);
         if (!direct || size == 0) {
+            return source;
+        }
+        // PERF-SGT-284: GT7's occlusion grid from its video-memory copy.
+        if (const auto* grid = GridUploadSource(address, size, frame)) {
+            list.Barrier(Native::Rhi::ScopeAll,
+                         Native::Rhi::ScopeTransfer | Native::Rhi::ScopeCompute);
+            auto wrapped = device->WrapBuffer(grid->NativeHandle(), grid->Size());
+            source.buffer = wrapped.get();
+            source.offset = 0;
+            source.kind = 1;
+            source.guest_writes_tracked = true;
+            source.keep.push_back(std::move(wrapped));
             return source;
         }
         // NAT-146: the GPU's bytes there are in a region (shader-written memory lives in video
@@ -4399,6 +4414,245 @@ NativeRenderer::Stream& NativeRenderer::Begin() {
     GlobalBarrier();
     MakePendingMirrors(); // NAT-150: behind the barrier the list starts with anyway
     return s;
+}
+
+// PERF-SGT-284 (GT7; SHADGT_GT7_GRID_VRAM=0 turns it off): GT7's occlusion pass works on one
+// 855 KB block of its per-frame memory (two places, used every other frame). Eight compute
+// programs use it in a row: 0x5ddb85fd clears the depth grid at its start, 0x1efca59c rasterizes
+// triangles into it with atomicMin/Max, 0x02fd4648 reduces it into the upper part, three write a
+// few hundred bytes at its end and 0xebdbf166 copies the block out. In host memory every atomic
+// crossed PCIe: 0x1efca59c alone took 7% of the GPU's PCIe reads at 4 GB/s. Nothing else writes
+// the block between its uses, so the programs bind a video-memory copy, filled from guest memory
+// when a place is first used, and the block goes back to guest memory once after 0xebdbf166 (or
+// when the list ends, or another place starts).
+// PERF-SGT-288: the write-back sends only the 16-byte words that changed since the last one
+// (FIX-203's write-back shader against a copy of what guest memory holds), not all 855 KB.
+static void NoteGpuWrite(u64 frame, VAddr address, u64 size); // PERF-SGT-247
+namespace {
+constexpr u64 GridBlockSize = 0xd5c00;
+constexpr u64 GridPrograms[] = {0x5ddb85fd, 0x1efca59c, 0x02fd4648, 0x1efe03c4,
+                                0x929a4548, 0x580bb020, 0x496e23e1, 0xebdbf166};
+constexpr u64 GridLastProgram = 0xebdbf166;
+/// GT7's 512x256 depth grid and its mips, at the block's start.
+constexpr u64 GridTextureSize = 0xaae00;
+/// 0 off, 1 on with changed-word write-backs (GT7's default), 2 on with whole-block write-backs.
+int GridVramMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_GT7_GRID_VRAM");
+        if (env && *env) return std::atoi(env);
+        return Common::IsGt7() ? 1 : 0;
+    }();
+    return mode;
+}
+/// The copies, by the guest address of the block they hold (recorder thread only).
+struct GridState {
+    struct Entry {
+        std::unique_ptr<Native::Rhi::Buffer> buffer;
+        u64 used_frame = 0;
+        /// PERF-SGT-288: what guest memory holds (the block as last written back or filled).
+        std::unique_ptr<Native::Rhi::Buffer> before;
+        bool before_valid = false;
+    };
+    std::unordered_map<VAddr, Entry> places;
+    VAddr pending = 0; ///< written in video memory, not yet in guest memory
+};
+GridState& Grid() {
+    static GridState state;
+    return state;
+}
+} // namespace
+
+/// PERF-SGT-284: the grid texture (GT7 samples its depth grid and mips) is uploaded from the copy
+/// while that holds the newest bytes, not from guest memory over PCIe. Only the grid texture
+/// itself, at the block's start: other textures over a place are other data (GT7's post-race
+/// rewards screen keeps CPU-written textures in memory a place used before; from the copy, which
+/// can be frames old, the driver's lighting flickered).
+static const Native::Rhi::Buffer* GridUploadSource(VAddr address, u64 size, u64 frame) {
+    if (GridVramMode() == 0) return nullptr;
+    const auto& places = Grid().places;
+    const auto it = places.find(address);
+    if (it == places.end() || size > GridTextureSize || !it->second.buffer ||
+        frame - it->second.used_frame > 1) {
+        return nullptr;
+    }
+    return it->second.buffer.get();
+}
+
+std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shader::Info* stage,
+                                                                      VAddr base, u64 size) {
+    if (GridVramMode() == 0) return std::nullopt;
+    auto& places = Grid().places;
+    auto& pending = Grid().pending;
+    auto* direct = r.buffer_cache.GetDirectMemory();
+    const auto guest_view = [&](VAddr at) -> std::optional<std::pair<vk::Buffer, u64>> {
+        if (!direct || !direct->EnsureImported(at, GridBlockSize)) return std::nullopt;
+        const auto found = direct->FindBuffer(at, GridBlockSize);
+        if (!found) return std::nullopt;
+        return std::pair{found->first->Handle(), found->second};
+    };
+    const auto write_back = [&] {
+        const auto it = places.find(pending);
+        const auto view = it == places.end() ? std::nullopt : guest_view(pending);
+        if (!view) {
+            static std::atomic<u32> logged{};
+            if (Sample(logged)) {
+                LOG_ERROR(Render_Vulkan, "PERF-SGT-284: no guest view to write {:#x} back to",
+                          pending);
+            }
+            pending = 0;
+            return;
+        }
+        auto& e = it->second;
+        EndRendering();
+        Ctx().stream.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeTransfer);
+        const vk::Buffer src{Handle<VkBuffer_T>(e.buffer->NativeHandle())};
+        if (GridVramMode() == 1 && !e.before) {
+            e.before = device->CreateBuffer({.size = GridBlockSize,
+                                             .usage = Native::Rhi::BufferUsageStorage |
+                                                      Native::Rhi::BufferUsageTransferDst,
+                                             .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                                             .name = "GT7 grid written back"});
+            e.before_valid = false;
+        }
+        const bool diff = e.before && e.before_valid && writeback_pipeline &&
+                          view->second % r.instance.StorageMinAlignment() == 0;
+        if (diff) {
+            // PERF-SGT-288: the changed 16-byte words only.
+            auto guest = device->WrapBuffer(reinterpret_cast<u64>(static_cast<VkBuffer>(view->first)),
+                                            view->second + GridBlockSize);
+            const std::array<Native::Rhi::Binding, 3> inputs{{
+                {.slot = 0, .type = Native::Rhi::BindingType::StorageBuffer,
+                 .buffer = e.buffer.get(), .offset = 0, .size = GridBlockSize},
+                {.slot = 1, .type = Native::Rhi::BindingType::StorageBuffer,
+                 .buffer = e.before.get(), .offset = 0, .size = GridBlockSize},
+                {.slot = 2, .type = Native::Rhi::BindingType::StorageBuffer,
+                 .buffer = guest.get(), .offset = view->second, .size = GridBlockSize}}};
+            const u32 count = static_cast<u32>(GridBlockSize / 16);
+            Ctx().stream.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeAll);
+            Ctx().stream.list->BindPipeline(writeback_pipeline.get());
+            Ctx().stream.list->PushBindings(inputs);
+            Ctx().stream.list->PushConstants(
+                0, std::span<const u8>{reinterpret_cast<const u8*>(&count), sizeof(count)});
+            Ctx().stream.list->Dispatch((count + 63) / 64, 1, 1);
+            Ctx().stream.pipelines.Invalidate();
+            Ctx().stream.keep.push_back(std::move(guest));
+            Ctx().stream.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeTransfer);
+        } else {
+            Ctx().stream.cmd.copyBuffer(src, view->first,
+                                        vk::BufferCopy{.srcOffset = 0,
+                                                       .dstOffset = view->second,
+                                                       .size = GridBlockSize});
+        }
+        if (e.before) {
+            Ctx().stream.cmd.copyBuffer(src, vk::Buffer{Handle<VkBuffer_T>(e.before->NativeHandle())},
+                                        vk::BufferCopy{.srcOffset = 0, .dstOffset = 0,
+                                                       .size = GridBlockSize});
+            e.before_valid = true;
+        }
+        Ctx().stream.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeAll);
+        NoteGpuWrite(frame, pending, GridBlockSize); // PERF-SGT-247
+        pending = 0;
+    };
+    if (!stage) {
+        if (pending) write_back();
+        return std::nullopt;
+    }
+    if (size == 0 || stage->hw_stage != Shader::HwStage::Compute ||
+        std::ranges::find(GridPrograms, stage->pgm_hash) == std::end(GridPrograms)) {
+        return std::nullopt;
+    }
+    // A binding inside a known place uses the copy at its offset: 0x5ddb85fd clears and
+    // 0x02fd4648 reads only the grid (the first 512 KB), the others bind the whole block.
+    VAddr place = 0;
+    for (const auto& [at, known] : places) {
+        if (base >= at && base + size <= at + GridBlockSize) {
+            place = at;
+            break;
+        }
+    }
+    if (place && (base - place) % r.instance.StorageMinAlignment() != 0) {
+        static std::atomic<u32> logged{};
+        if (Sample(logged)) {
+            LOG_ERROR(Render_Vulkan, "PERF-SGT-284: {:#x} binds {:#x}+{:#x} at an offset the "
+                      "copy cannot be bound at; guest memory used",
+                      stage->pgm_hash, base, size);
+        }
+        return std::nullopt;
+    }
+    if (!place) {
+        // A new place starts where the block (or its grid, for the clear that opens the pass)
+        // is bound; not in a region, which is video memory already (0x5ddb85fd's second
+        // dispatch).
+        const bool opens = size == GridBlockSize ||
+                           (size == 0x80000 && stage->pgm_hash == GridPrograms[0]);
+        if (!opens || (base & 0xff) != 0 || RegionOver(base, GridBlockSize)) {
+            return std::nullopt;
+        }
+        place = base;
+        if (pending && pending != place) write_back();
+        // A place the block moved off (by a few hundred bytes) is not used again.
+        std::erase_if(places, [&](auto& known) {
+            if (known.first + GridBlockSize <= place || known.first >= place + GridBlockSize) {
+                return false;
+            }
+            Ctx().stream.keep.push_back(std::move(known.second.buffer));
+            if (known.second.before) Ctx().stream.keep.push_back(std::move(known.second.before));
+            return true;
+        });
+    }
+    if (pending && pending != place) write_back();
+    auto& entry = places[place];
+    if (!entry.buffer || frame - entry.used_frame > 4) {
+        // New, or not used for a while: guest memory may have moved on without the copy.
+        entry.before_valid = false;
+        const auto view = guest_view(place);
+        if (!entry.buffer) {
+            entry.buffer = device->CreateBuffer({.size = GridBlockSize,
+                                                 .usage = Native::Rhi::BufferUsageStorage |
+                                                          Native::Rhi::BufferUsageTransferSrc |
+                                                          Native::Rhi::BufferUsageTransferDst,
+                                                 .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                                                 .name = "GT7 occlusion block"});
+        }
+        if (!view || !entry.buffer) {
+            if (entry.buffer) Ctx().stream.keep.push_back(std::move(entry.buffer));
+            if (entry.before) Ctx().stream.keep.push_back(std::move(entry.before));
+            places.erase(place);
+            return std::nullopt;
+        }
+        EndRendering();
+        Ctx().stream.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeTransfer);
+        Ctx().stream.cmd.copyBuffer(
+            view->first, vk::Buffer{Handle<VkBuffer_T>(entry.buffer->NativeHandle())},
+            vk::BufferCopy{.srcOffset = view->second, .dstOffset = 0, .size = GridBlockSize});
+        if (entry.before) {
+            // Guest memory now equals the copy, so the next write-back can be by changed words.
+            Ctx().stream.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeTransfer);
+            Ctx().stream.cmd.copyBuffer(
+                vk::Buffer{Handle<VkBuffer_T>(entry.buffer->NativeHandle())},
+                vk::Buffer{Handle<VkBuffer_T>(entry.before->NativeHandle())},
+                vk::BufferCopy{.srcOffset = 0, .dstOffset = 0, .size = GridBlockSize});
+            entry.before_valid = true;
+        }
+        Ctx().stream.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeAll);
+        if (places.size() > 4) { // GT7 moved its frame memory on: drop the oldest
+            auto oldest = places.end();
+            for (auto it = places.begin(); it != places.end(); ++it) {
+                if (it->first != place &&
+                    (oldest == places.end() || it->second.used_frame < oldest->second.used_frame)) {
+                    oldest = it;
+                }
+            }
+            if (oldest != places.end()) {
+                if (oldest->second.before) Ctx().stream.keep.push_back(std::move(oldest->second.before));
+                Ctx().stream.keep.push_back(std::move(oldest->second.buffer));
+                places.erase(oldest);
+            }
+        }
+    }
+    entry.used_frame = frame;
+    pending = place;
+    return std::pair{vk::Buffer{Handle<VkBuffer_T>(entry.buffer->NativeHandle())}, base - place};
 }
 
 bool NativeRenderer::GpuTimeOn() {
@@ -13118,7 +13372,18 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             if (bindable) size = PerFrameReadCut(base, size, desc.is_written); // FIX-GT7-195
             if (bindable) size = PerFrameWriteCut(base, size, desc.is_written); // FIX-SGT-191
             if (bindable) size = ListedReadCut(base, size, desc.is_written); // FIX-GT7-196
-            if (bindable && size != 0) {
+            // PERF-SGT-284: GT7's occlusion block from video memory.
+            std::optional<std::pair<vk::Buffer, u64>> grid;
+            if (bindable && size != 0) grid = GridScratch(&stage, base, size);
+            if (grid) {
+                info = {grid->first, grid->second, size};
+                b.writes_buffers |= desc.is_written;
+                if (desc.is_written) {
+                    SnapshotLease::MarkUnsafe(base, size, 16);
+                    b.gpu_writes.emplace_back(base, size); // NAT-119
+                }
+            }
+            if (bindable && size != 0 && !grid) {
 #if !defined(NDEBUG)
                 // FIX-174 (diagnosis, SHADGT_NATIVE_WATCH_BUFFER=<hex address>+<hex size>): the
                 // shaders that bind a buffer over that range (the first ones, then now and then).
@@ -24346,6 +24611,9 @@ void NativeRenderer::DispatchDirect() {
         }
         ProbeDispatch(pipeline->GetStage(Shader::SwStage::Compute), b, false); // DIAG-175
         cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+        if (pipeline->GetStage(Shader::SwStage::Compute).pgm_hash == GridLastProgram) {
+            GridScratch(nullptr, 0, 0); // PERF-SGT-284: the pass is done
+        }
         if (GpuSegment* seg = GpuSeg()) { // DIAG-GT7-001
             ++seg->dispatches;
             const u64 groups = u64(cs_program.dim_x) * cs_program.dim_y * cs_program.dim_z;
@@ -24491,6 +24759,9 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         ++seg->dispatches;
     }
     SceneTrace::GpuEnd(s.cmd);
+    if (pipeline->GetStage(Shader::SwStage::Compute).pgm_hash == GridLastProgram) {
+        GridScratch(nullptr, 0, 0); // PERF-SGT-284: the pass is done
+    }
     NoteWrites(nullptr, b);
     StripDispatch(b); // DIAG-173 (diagnosis)
     s.buffers_written = true;
@@ -26411,6 +26682,7 @@ void NativeRenderer::Splice(std::source_location where) {
     s.upload_incarnation=s.upload_incarnation && s.upload_incarnation!=UINT64_MAX ? s.upload_incarnation+1 : 0;
     const u64 boundary_signal=ActiveSubmitSignal()?ActiveSubmitSignal():r.scheduler.CurrentTick();
     EndRendering();
+    GridScratch(nullptr, 0, 0); // PERF-SGT-284: the occlusion block back before the list ends
     if (!writebacks.empty()) {
         GlobalBarrier(); // NAT-112: written back in this submission
     }
