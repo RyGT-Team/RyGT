@@ -14,6 +14,10 @@
 #include <type_traits>
 #include <utility>
 
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && !defined(__arm64ec__)
+#include <xmmintrin.h>
+#endif
+
 #include "common/assert.h"
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -132,6 +136,10 @@ public:
 
     u64 FinishJob() noexcept {
         if (PublishesAtJobEnd()) {
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && !defined(__arm64ec__)
+            // FIX-SGT-285: order earlier host stores before the batched release publication.
+            _mm_sfence();
+#endif
             head.store(head_local, std::memory_order_release);
         }
         return head_local;
