@@ -5813,6 +5813,11 @@ static std::atomic<u64> g_grid_redirects[6]{};
 /// mips, 0xaae00 bytes from the block's start) is uploaded from the copy while that holds the
 /// newest bytes, not from guest memory over PCIe (and not from guest memory the pass has not
 /// been written back to yet).
+/// Only the grid texture itself, at the block's start: other textures over a place are other
+/// data. GT7's post-race rewards screen keeps CPU-written textures (0x1000-0x22000 bytes at
+/// +0x1b00 to +0x58000) in memory a place used before; from the copy, which can be frames old,
+/// the driver's lighting flickered.
+constexpr u64 GridTextureSize = 0xaae00;
 static std::optional<std::pair<const Native::Rhi::Buffer*, u64>> GridUploadSource(
     VAddr address, u64 size, u64 frame) {
     if (GridVramMode() == 0) return std::nullopt;
@@ -5820,7 +5825,7 @@ static std::optional<std::pair<const Native::Rhi::Buffer*, u64>> GridUploadSourc
     if (!g.was_on) return std::nullopt;
     const u64 fresh_frames = GridLazyRedirectOn() ? 4 : 1; // LOCAL PROTOTYPE lazy grid
     for (const auto& [at, known] : g.places) {
-        if (address >= at && address + size <= at + GridBlockSize && known.buffer &&
+        if (address == at && size <= GridTextureSize && known.buffer &&
             frame - known.used_frame <= fresh_frames) {
             if (GridLazyRedirectOn()) ++g_grid_redirects[4];
             return std::pair{known.buffer.get(), address - at};
