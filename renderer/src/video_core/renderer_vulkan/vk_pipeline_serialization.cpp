@@ -652,9 +652,9 @@ bool GraphicsPipelineKey::Deserialize(Serialization::Archive& ar) {
 void GraphicsPipeline::SerializationSupport::Serialize(Serialization::Archive& ar) const {
     Serialization::Writer sdata{ar};
 
-    sdata.Write(&vertex_attributes, sizeof(vertex_attributes));
-    sdata.Write(&vertex_bindings, sizeof(vertex_bindings));
-    sdata.Write(&divisors, sizeof(divisors));
+    sdata.WriteInlineList(vertex_attributes);
+    sdata.WriteInlineList(vertex_bindings);
+    sdata.WriteInlineList(divisors);
     sdata.Write(multisampling);
     sdata.Write(tcs);
     sdata.Write(tes);

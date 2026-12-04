@@ -287,6 +287,12 @@ target_compile_features(shadps4_shader_store_policy_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_shader_store_policy_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_shader_store_policy_test)
 
+add_executable(shadps4_serdes_inline_list_test test_serdes_inline_list.cpp)
+target_include_directories(shadps4_serdes_inline_list_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadps4_serdes_inline_list_test PRIVATE cxx_std_23)
+target_link_libraries(shadps4_serdes_inline_list_test PRIVATE GTest::gtest_main fmt::fmt Boost::headers)
+gtest_discover_tests(shadps4_serdes_inline_list_test)
+
 add_executable(shadps4_shader_store_readers_test test_shader_store_readers.cpp)
 target_include_directories(shadps4_shader_store_readers_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(shadps4_shader_store_readers_test PRIVATE cxx_std_23)
