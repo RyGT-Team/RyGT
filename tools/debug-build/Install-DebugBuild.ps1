@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-FEAT-RT-040: build a developer Debug renderer (shadGT) and runtime (this repository) and install them
+FEAT-RT-040: build a developer Debug renderer and runtime from this repository and install them
 into a GT Sport/GT7 test folder, or put the folder's own files back.
 
 .DESCRIPTION
-Renderer: shadGT's CMake preset x64-Clang-Debug-RyGT (FEAT-SGT-196). It uses /Od /Ob0 /Zi /Oy-, the debug CRT
+Renderer: renderer\CMakePresets.json's preset x64-Clang-Debug-RyGT (FEAT-SGT-196). It uses /Od /Ob0 /Zi /Oy-, the debug CRT
 (/MDd, so _DEBUG, DEBUG_ASSERT and the STL's checked iterators are on), and a matching libSceVideoOut.pdb.
 -Light builds x64-Clang-Debug-RyGT-Light instead (/O1 /Ob1) for when /Od is too slow to reach a race.
 Runtime: libs\*.prx built with the pinned MinGW GCC at -O0 -g (CMAKE_BUILD_TYPE=Debug). Its symbols are
@@ -14,9 +14,10 @@ Install backs up every file it replaces to <folder>\libs\.rygt-debug-backup\ (on
 the first backup) and lists what it added. -Restore puts all of that back and deletes the backup.
 -LogLevel sets stdout_level= in both games' <serial>.RyGT.ini (the launcher's About > Logging setting);
 -Restore sets it back.
+-Renderer and -Runtime default to this checkout's renderer\ folder and root (FEAT-RT-058: one repository).
 
 .EXAMPLE
-tools\debug-build\Install-DebugBuild.ps1 -GameFolder D:\GTSport-test -Renderer D:\shadGT -LogLevel Debug
+tools\debug-build\Install-DebugBuild.ps1 -GameFolder D:\GTSport-test -LogLevel Debug
 .EXAMPLE
 tools\debug-build\Install-DebugBuild.ps1 -GameFolder D:\GTSport-test -Restore
 #>
@@ -102,8 +103,10 @@ $rendererLibraries = @('libSceAjm.prx', 'libSceNgs2.prx', 'libSceAudio3d.prx', '
 $install = [ordered]@{}   # file name in libs\ -> built file
 
 if (!$SkipRenderer) {
-    if (!$Renderer) { throw 'Pass -Renderer <shadGT checkout> (or -SkipRenderer)' }
+    # FEAT-RT-058: the renderer is this repository's renderer\ folder.
+    if (!$Renderer) { $Renderer = Join-Path $Runtime 'renderer' }
     $Renderer = (Resolve-Path $Renderer).Path
+    if (!(Test-Path (Join-Path $Renderer 'CMakePresets.json'))) { throw "$Renderer is not the renderer's source folder" }
     $preset = if ($Light) { 'x64-Clang-Debug-RyGT-Light' } else { 'x64-Clang-Debug-RyGT' }
     $build = Join-Path $Renderer "Build/$preset"
     if (!$NoBuild) {
@@ -115,6 +118,8 @@ if (!$SkipRenderer) {
         if ($builtins) { $env:LIB = "$($builtins.DirectoryName);$env:LIB" }
         Push-Location $Renderer
         try {
+            # As ci/prepare-renderer.py does: the renderer's own submodules (renderer/externals).
+            Invoke-Checked 'git' @('-c', 'core.longpaths=true', '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--recursive', '--jobs', '4', '--', '.')
             Invoke-Checked 'cmake' @('--preset', $preset)
             Invoke-Checked 'cmake' @('--build', $build, '--target', 'ryty_gpu')
         } finally { Pop-Location }

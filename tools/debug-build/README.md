@@ -5,21 +5,24 @@ It is not for players: it needs the debug CRT, which only a Visual Studio instal
 
 | Part | Build | Symbols | Debugger |
 |---|---|---|---|
-| Renderer `libs\libSceVideoOut.prx` | shadGT preset `x64-Clang-Debug-RyGT`: `/Od /Ob0 /Zi /Oy-`, debug CRT `/MDd` (`_DEBUG`, `DEBUG_ASSERT`, STL checked iterators, debug heap), no `NDEBUG` | `libs\libSceVideoOut.pdb`, built with it | x64dbg, Visual Studio, WinDbg |
+| Renderer `libs\libSceVideoOut.prx` | preset `x64-Clang-Debug-RyGT` in `renderer\CMakePresets.json`: `/Od /Ob0 /Zi /Oy-`, debug CRT `/MDd` (`_DEBUG`, `DEBUG_ASSERT`, STL checked iterators, debug heap), no `NDEBUG` | `libs\libSceVideoOut.pdb`, built with it | x64dbg, Visual Studio, WinDbg |
 | Renderer, light | preset `x64-Clang-Debug-RyGT-Light`: as above at `/O1 /Ob1` | the same | the same; some locals optimized out |
 | Runtime `libs\*.prx` | MinGW GCC, `CMAKE_BUILD_TYPE=Debug` (`-g`, `-O0`), asserts on | DWARF inside each `.prx` | gdb (x64dbg and VS do not read DWARF) |
 
-The launcher, the MinGW DLLs and the renderer repository's other libraries (`libSceAjm`, `libSceNgs2`, ...)
+The launcher, the MinGW DLLs and the renderer's other libraries (`libSceAjm`, `libSceNgs2`, ...)
 stay as they are in the folder.
 
 ## Build and install
 
-Close the game first. Run from a RyGT checkout. `-Renderer` is a shadGT checkout with its submodules.
+Close the game first. Run from a RyGT checkout: the renderer is built from its `renderer\` folder (its
+submodules are fetched first) and the runtime from the checkout itself.
 
 ```powershell
 $env:LLVM_ROOT = 'C:\path\to\clang+llvm-23.1.3-x86_64-pc-windows-msvc'
-tools\debug-build\Install-DebugBuild.ps1 -GameFolder <test folder> -Renderer <shadGT checkout> -LogLevel Debug
+tools\debug-build\Install-DebugBuild.ps1 -GameFolder <test folder> -LogLevel Debug
 ```
+
+- `-Renderer <folder>` builds the renderer from another `renderer\` folder (another worktree, say).
 
 - `-Light` builds the `/O1` renderer, for when the `/Od` one is too slow to reach a race.
 - `-SkipRuntime` or `-SkipRenderer` installs one half. `-NoBuild` installs what was built last.
