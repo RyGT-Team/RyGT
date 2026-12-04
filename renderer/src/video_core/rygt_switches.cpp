@@ -320,6 +320,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_STAGE_WORKERS|choice|Native recorder & sync|1|1..4|Number of buffer stage worker threads (1-4); above 1 the recorder also obtains buffers under a shared lock. Only with the buffer stage.",
     "RYGTSW1|SHADGT_WRITE_THROUGH|flag|Native recorder & sync|off|exactly 1 = on; -DisablePerf 103 keeps it off|CPU stores to pages with GPU-written bytes go through without waiting for the GPU (FIX-079). Opt-in: froze some sessions at scene changes.",
     // Memory & VRAM
+    "RYGTSW1|SHADGT_UNMAPPED_QUERY_CACHE|flag|Memory & VRAM|on|0 = off|Remembers which guest memory is not mapped instead of asking the system again (much faster under Wine/Proton when a GT7 replay starts).",
     "RYGTSW1|SHADGT_GT7_GRID_VRAM|choice|Memory & VRAM|1 in GT7|0 = off; 1 = on, changed words written back; 2 = on, whole block written back|GT7: the occlusion pass works on a video-memory copy of its 855 KB block instead of host memory over PCIe (PERF-SGT-284, PERF-SGT-288).",
     "RYGTSW1|SHADGT_GATHER_LIST_MB|int|Memory & VRAM|512|0 = no limit|Most video memory, in MB, one command list may use for copies of guest ranges split over imported views; past it those draws are skipped instead of running out of memory (FIX-SGT-282).",
     "RYGTSW1|SHADGT_REUSE_FULL_DOWNLOAD|flag|Memory & VRAM|on|0 = off|Skip staging snapshots covered by a full download.",
