@@ -37,6 +37,7 @@ RYGT_SWITCH_EXPORT extern const std::size_t RyGT_SwitchDescriptionCount;
 
 RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     // Shader objects & caches
+    "RYGTSW1|SHADGT_STORE_NAME_INDEX|flag|Shader objects & caches|on|0 = off|Lists the shader store's file names once at start instead of asking the disk for each missing one (slow under Wine/Proton).",
     "RYGTSW1|SHADGT_REUSE_FETCH_LAYOUT|flag|Shader objects & caches|on|0 = off|Checks the live words of the last vertex fetch program before reusing its decoded attributes.",
     "RYGTSW1|SHADGT_REUSE_SHADER_FIX_CHECKS|flag|Shader objects & caches|on|0 = off|Remembers each program object's first shader-fix check and skips looking up applied fixes when the stage requires none.",
     "RYGTSW1|SHADGT_COMPARE_FRAGMENT_INPUTS|flag|Shader objects & caches|on|0 = off|Checks packed fragment inputs using fixed storage and a format lookup table.",

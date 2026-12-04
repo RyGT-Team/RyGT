@@ -293,6 +293,12 @@ target_compile_features(shadps4_shader_store_readers_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_shader_store_readers_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_shader_store_readers_test)
 
+add_executable(shadgt_shader_store_names_test test_shader_store_names.cpp) # FIX-SGT-311
+target_include_directories(shadgt_shader_store_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_shader_store_names_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_shader_store_names_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_shader_store_names_test)
+
 if(WIN32)
     add_executable(shadps4_compile_thread_policy_test test_compile_thread_policy.cpp
         test_compile_thread_stubs.cpp ${CMAKE_SOURCE_DIR}/src/common/thread.cpp)
