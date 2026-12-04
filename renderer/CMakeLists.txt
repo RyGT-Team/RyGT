@@ -1219,6 +1219,21 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vk_instance.cpp
                src/video_core/renderer_vulkan/vk_instance.h
                src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_runtime_info.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_manifest.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_driver_cache.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_builds.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_replay.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_waits.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_lookup.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_keys.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_stored.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_prewarm.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_modules.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_translation.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_programs.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_retention.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_internal.h
                src/video_core/renderer_vulkan/vk_pipeline_cache.h
                src/video_core/renderer_vulkan/vk_shader_program.h
                src/video_core/renderer_vulkan/vk_pipeline_common.cpp
@@ -1232,6 +1247,17 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vk_presenter.cpp
                src/video_core/renderer_vulkan/vk_presenter.h
                src/video_core/renderer_vulkan/vk_rasterizer.cpp
+               src/video_core/renderer_vulkan/vk_rasterizer_ahead.cpp
+               src/video_core/renderer_vulkan/vk_rasterizer_pipelines.cpp
+               src/video_core/renderer_vulkan/vk_rasterizer_diagnostics.cpp
+               src/video_core/renderer_vulkan/vk_rasterizer_draw.cpp
+               src/video_core/renderer_vulkan/vk_rasterizer_fences.cpp
+               src/video_core/renderer_vulkan/vk_rasterizer_frame_dump.cpp
+               src/video_core/renderer_vulkan/vk_rasterizer_buffers.cpp
+               src/video_core/renderer_vulkan/vk_rasterizer_textures.cpp
+               src/video_core/renderer_vulkan/vk_rasterizer_rendering.cpp
+               src/video_core/renderer_vulkan/vk_rasterizer_state.cpp
+               src/video_core/renderer_vulkan/vk_rasterizer_internal.h
                src/video_core/renderer_vulkan/vk_rasterizer.h
                src/video_core/renderer_vulkan/vk_resource_pool.cpp
                src/video_core/renderer_vulkan/vk_resource_pool.h
