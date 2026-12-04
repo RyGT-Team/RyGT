@@ -26,6 +26,7 @@
 
 #include <miniz.h>
 
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -108,6 +109,17 @@ constexpr std::string GetBlobFileExtension(BlobType type) {
     default:
         UNREACHABLE();
     }
+}
+
+// FIX-SGT-295: only DataBase writes these two kinds into a directory store (ImportForeignPipelines
+// writes .key files itself), so every one on disk is in DataBase::blob_names.
+bool NameListed(BlobType type) {
+    return type == BlobType::ShaderMeta || type == BlobType::ShaderBinary;
+}
+
+/// The name a blob has in the folder, as Exists and LoadVector build it.
+std::string BlobFileName(BlobType type, const std::string& name) {
+    return std::filesystem::path{name}.replace_extension(GetBlobFileExtension(type)).string();
 }
 
 void DataBase::Open() {
@@ -282,8 +294,47 @@ void DataBase::Open() {
                      original.string(), cache_path.string());
     }
 
+    if (!archived) {
+        ListBlobNames(); // FIX-SGT-295
+    }
     io_worker = std::jthread{ProcessIO};
     opened = true;
+}
+
+void DataBase::ListBlobNames() {
+    blob_names.Clear();
+    if (const char* env = std::getenv("SHADGT_STORE_NAME_INDEX"); env && env[0] == '0') {
+        return;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    const std::array<std::filesystem::path, 2> extensions{
+        "." + GetBlobFileExtension(BlobType::ShaderMeta),
+        "." + GetBlobFileExtension(BlobType::ShaderBinary)};
+    if (const auto ec = blob_names.List(cache_path, extensions)) {
+        LOG_WARNING(Render,
+                    "FIX-SGT-295: could not list the shader store {} ({}); each probe "
+                    "asks the file system",
+                    cache_path.string(), ec.message());
+        return;
+    }
+    // A warning, so the default log shows whether the list is in use (and what it cost).
+    LOG_WARNING(Render, "FIX-SGT-295: {} stored translation files listed in {} ms",
+                blob_names.Size(),
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - started)
+                    .count());
+}
+
+bool DataBase::MayExist(BlobType type, const std::string& name) const {
+    // The list holds the folder's own files: a name with a folder in it is asked of the disk.
+    return !NameListed(type) || name.find_first_of("/\\") != std::string::npos ||
+           blob_names.MayHold(BlobFileName(type, name));
+}
+
+void DataBase::NoteBlobName(BlobType type, const std::string& name) {
+    if (NameListed(type)) {
+        blob_names.Note(BlobFileName(type, name));
+    }
 }
 
 void DataBase::OpenLegacy() {
@@ -296,6 +347,9 @@ void DataBase::OpenLegacy() {
     opened = std::filesystem::is_directory(cache_path, ec);
     LOG_INFO(Render, "D10: old renderer's shader store {} at {}", opened ? "found" : "not found",
              cache_path.string());
+    if (opened) {
+        ListBlobNames(); // FIX-SGT-295
+    }
 }
 
 void DataBase::Close() {
@@ -316,6 +370,7 @@ void DataBase::Close() {
     }
 
     opened = false;
+    blob_names.Clear();
     LOG_INFO(Render, "Cache dumped");
 }
 
@@ -397,6 +452,10 @@ bool DataBase::Save(BlobType type, const std::string& name, std::vector<u8>&& da
     if (!opened) {
         return false;
     }
+    if (!archived) {
+        // FIX-SGT-295: listed before the file is written; Exists still asks the file system then.
+        NoteBlobName(type, name);
+    }
 
     auto path = archived ? std::filesystem::path{name}
                                                            : cache_path / name;
@@ -406,6 +465,10 @@ bool DataBase::Save(BlobType type, const std::string& name, std::vector<u8>&& da
 bool DataBase::Save(BlobType type, const std::string& name, std::vector<u32>&& data, bool now) {
     if (!opened) {
         return false;
+    }
+    if (!archived) {
+        // FIX-SGT-295: listed before the file is written; Exists still asks the file system then.
+        NoteBlobName(type, name);
     }
 
     auto path = archived ? std::filesystem::path{name}
@@ -441,6 +504,9 @@ bool DataBase::Exists(BlobType type, const std::string& name) const {
         std::filesystem::path path{name};
         path.replace_extension(GetBlobFileExtension(type));
         return mz_zip_reader_locate_file(&zip_ar, path.string().c_str(), nullptr, 0) >= 0;
+    }
+    if (!MayExist(type, name)) { // FIX-SGT-295
+        return false;
     }
     auto path = cache_path / name;
     path.replace_extension(GetBlobFileExtension(type));

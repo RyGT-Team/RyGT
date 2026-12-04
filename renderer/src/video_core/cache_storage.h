@@ -8,8 +8,11 @@
 #include "common/types.h"
 
 #include <functional>
+#include <string>
 #include <thread>
 #include <vector>
+
+#include "video_core/shader_store_names.h"
 
 namespace Storage {
 
@@ -66,6 +69,16 @@ public:
         BlobType type) const;
 
 private:
+    /// FIX-SGT-295: the .meta and .spv names of a directory store, listed when it opens and noted
+    /// by Save. A probe for an absent blob (8 after each program's stored permutations) then asks
+    /// no file system: under Wine each one read the whole folder of ~20,000 files.
+    /// SHADGT_STORE_NAME_INDEX=0: every probe asks the file system, as before.
+    void ListBlobNames();
+    [[nodiscard]] bool MayExist(BlobType type, const std::string& name) const;
+    void NoteBlobName(BlobType type, const std::string& name);
+
+    StoreNames blob_names;
+
     std::jthread io_worker{};
     std::jthread tidy_worker{}; // FIX-GT7-056, FIX-GT7-057
     std::filesystem::path cache_path{};
