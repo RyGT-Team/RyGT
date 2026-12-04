@@ -32,7 +32,6 @@ public:
 
     bool Reserve(void* address, std::size_t bytes) {
         Lock lock(*this);
-        carve_next = carve_end = 0; // PERF-GT7-093: placeholders may change
         return reserve(reinterpret_cast<std::uintptr_t>(address), bytes);
     }
 
@@ -40,7 +39,6 @@ public:
     // Existing foreign mappings remain foreign and cannot be reset or replaced.
     bool ReserveAvailable(std::uintptr_t first, std::uintptr_t end) {
         Lock lock(*this);
-        carve_next = carve_end = 0; // PERF-GT7-093: placeholders may change
         for (auto cursor = first; cursor < end;) {
             const auto memory = query(cursor);
             const auto stop = std::min(end, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
@@ -53,7 +51,6 @@ public:
     // Search both guest-owned placeholders and currently free host ranges.
     void* FindAndReserve(std::uintptr_t first, std::uintptr_t end, std::size_t bytes, std::size_t alignment) {
         Lock lock(*this);
-        carve_next = carve_end = 0; // PERF-GT7-093: placeholders may change
         if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) return nullptr;
         unsigned retries = 0;
         auto candidate = alignUp(first, alignment);
@@ -174,7 +171,6 @@ public:
 
     void SetProtection(std::uintptr_t address, std::size_t bytes, DWORD protection) {
         Lock lock(*this);
-        carve_next = carve_end = 0; // PERF-GT7-093: placeholders may change
         for (auto it = views.lower_bound(address); it != views.end() && it->first < address + bytes; ++it) {
             it->second.protection = protection;
             it->second.armed = false;
@@ -184,7 +180,6 @@ public:
 
     bool HandleWrite(std::uintptr_t address) {
         Lock lock(*this);
-        carve_next = carve_end = 0; // PERF-GT7-093: placeholders may change
         const auto base = address & ~(pageBytes - 1);
         const auto found = views.find(base);
         if (found == views.end() || !writable(found->second.protection)) return false;
@@ -221,7 +216,6 @@ public:
 
     void* MapAlias(std::uintptr_t address, std::size_t bytes) {
         Lock lock(*this);
-        carve_next = carve_end = 0; // PERF-GT7-093: placeholders may change
         const auto refuse = [&](const char* reason) {
             char text[192];
             std::snprintf(text, sizeof(text), "read-write alias of shared guest memory 0x%llx+0x%llx: %s", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), reason);
@@ -275,9 +269,14 @@ public:
         if (!MappingDiagnostics::Measure(MappingDiagnostics::UnmapView, [&] { return unmap(GetCurrentProcess(), reinterpret_cast<void*>(base), 0); })) fail("unmap shared guest alias");
     }
 
+    /// PERF-GT7-093: the maps carved from the placeholder the previous map left, without a query.
+    unsigned long long CarveHits() {
+        Lock lock(*this);
+        return carve_hits;
+    }
+
     bool Protection(std::uintptr_t address, std::uint32_t* protection) {
         Lock lock(*this);
-        carve_next = carve_end = 0; // PERF-GT7-093: placeholders may change
         const auto found = views.find(address & ~(pageBytes - 1));
         if (found == views.end()) return false;
         *protection = found->second.protection;
@@ -286,7 +285,6 @@ public:
 
     bool Collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear) {
         Lock lock(*this);
-        carve_next = carve_end = 0; // PERF-GT7-093: placeholders may change
         const auto capacity = *count;
         *count = 0;
         const auto end = address + bytes;
@@ -631,9 +629,15 @@ private:
         requireOwned(address, bytes);
         const auto end = address + bytes;
         // PERF-GT7-093 (RYGT_PLACEHOLDER_CACHE=0 off): what is left of the placeholder the previous map
-        // was carved from starts where that map ended, and stays a placeholder until another call
-        // under this lock (they all forget it). GT7 maps its streaming runs page after page there:
-        // the next page needs no query, only its suffix split.
+        // was carved from starts where that map ended, and stays a placeholder until a call that
+        // changes guest placeholders (Commit, Reset or another map) forgets it. GT7 maps its
+        // streaming runs page after page there: the next page needs no query, only its suffix split.
+        // PERF-RT-094: the other calls keep it. They add placeholders (and FIX-RT-086's guards) in
+        // free host space only (Reserve, ReserveAvailable, FindAndReserve), protect or read mapped
+        // pages, or map aliases into placeholders of their own. Each fixed map makes its range used in the arena first (a
+        // Reserve of space the arena already holds), which forgot the cache before every map: GT
+        // Sport's track loads queried for each of their 2,000 consecutive 64 KB pages, about 10 ms
+        // a query under Wine (it scans the hundreds of GB left of the guest window's placeholder).
         if (placeholder_cache && carve_end != 0 && address == carve_next && end <= carve_end) {
             if (end != carve_end && !MappingDiagnostics::Measure(MappingDiagnostics::Placeholder, [&] { return VirtualFree(reinterpret_cast<void*>(address), bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER); })) fail("split guest placeholder suffix");
             forgetClean(address, end);
