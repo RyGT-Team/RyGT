@@ -8439,21 +8439,51 @@ static u64 SwitchesHash() {
 #else
     for (char** entry = environ; entry && *entry; ++entry) switches.emplace_back(*entry);
 #endif
-    // Switches that only say whether, how long or how much the precompile runs, not what a
-    // pipeline is (SHADGT_PREWARM_WHOLE_PIPELINES, SHADGT_PRECOMPILE_LIBRARIES_ONLY and the like
-    // change what is built, so they stay in).
-    static constexpr std::array<std::string_view, 6> ignored{
-        "SHADGT_PREWARM",        "SHADGT_PREWARM_LIMIT",         "SHADGT_PRECOMPILE_ONCE",
-        "SHADGT_PRECOMPILE_KEEP", "SHADGT_PRECOMPILE_HOLD_MAX_S", "SHADGT_PRECOMPILE_START_GATE"};
+    // Switches that don't change what a stored pipeline compiles to, by name after SHADGT_ or
+    // SHARED_ (in GT7 an old RYGT_ name is read as both, SWITCH-001). A stored pipeline is built
+    // from its stored key and SPIR-V; these act on the game, on draws or on the picture, so at
+    // most they make the game ask for other pipelines, which the precompile builds as new ones.
+    // PERF-SGT-310: the launcher sets most of them from its pages and test scripts don't, so
+    // every start from the other one built all stored pipelines again.
+    // - whether, how long or how much the precompile runs (SHADGT_PREWARM_WHOLE_PIPELINES,
+    //   SHADGT_PRECOMPILE_LIBRARIES_ONLY and the like change what is built, so they stay in);
+    // - game code and scripts, frame pacing and latency, the game language, guest memory;
+    // - the scene's size and shape, the PS4 Pro mode (the game's programs, which are new keys);
+    // - upscaling and frame generation, and the samplers' LOD bias (samplers are not part of a
+    //   pipeline: game pipelines have no immutable samplers);
+    // - the shader manifest's recording and pre-translation (when translations are made, not
+    //   what they are: the store's version covers that), and the driver cache's size budget.
+    static constexpr std::string_view ignored[]{
+        "PREWARM", "PREWARM_LIMIT", "PRECOMPILE_ONCE", "PRECOMPILE_KEEP", "PRECOMPILE_HOLD_MAX_S",
+        "PRECOMPILE_START_GATE",
+        "PATCH", "SCRIPTS", "FPS_LOCK", "ANTI_LAG", "SYSTEM_LANGUAGE", "NATIVE_INPLACE_RANGES",
+        "NATIVE_INPLACE_FROM",
+        "ASPECT", "WIDE_SCENE", "UI_HIRES", "SCENE_WIDTH", "SCENE_HEIGHT",
+        "EXPERIMENTAL_SCENE_VIEWPORT", "LOW_RES_COMPOSITION", "NEO", "NEO_TV", "PS4_PRO",
+        "UPSCALE_QUALITY", "DLSS_QUALITY", "DLSS_TEMPORAL", "DLSS_STREAMLINE",
+        "DLSS_TEMPORAL_MIP_BIAS", "DLSS_TEMPORAL_MIP_EXTRA", "FSR_TEMPORAL", "DLSSG_FRAMES",
+        "TEXTURE_LOD_BIAS",
+        "MANIFEST_RECORD", "MANIFEST_PRETRANSLATE", "DRIVER_CACHE_MAX_MB"};
     std::erase_if(switches, [](const std::string& s) {
-        const std::string_view name = std::string_view{s}.substr(0, s.find('='));
-        return !(name.starts_with("SHADGT_") || name.starts_with("SHARED_")) ||
-               name.starts_with("SHADGT_DIAG_") || name.starts_with("SHARED_DIAG") ||
-               std::ranges::find(ignored, name) != ignored.end();
+        std::string_view name = std::string_view{s}.substr(0, s.find('='));
+        if (!(name.starts_with("SHADGT_") || name.starts_with("SHARED_")) ||
+            name.starts_with("SHADGT_DIAG_") || name.starts_with("SHARED_DIAG")) {
+            return true;
+        }
+        name.remove_prefix(7); // both prefixes are 7 characters
+        return std::ranges::find(ignored, name) != std::end(ignored);
     });
     std::ranges::sort(switches);
     std::string joined;
     for (const auto& s : switches) joined += s + '\n';
+    // Which switches count, so a log shows why a start built everything again.
+    static std::once_flag logged;
+    std::call_once(logged, [&] {
+        std::string names;
+        for (const auto& s : switches) names += (names.empty() ? "" : ", ") + s;
+        LOG_INFO(Render_Vulkan, "PERF-SGT-310: switches in the precompile record: {}",
+                 names.empty() ? "none" : names);
+    });
     return XXH3_64bits(joined.data(), joined.size());
 }
 
