@@ -235,16 +235,109 @@ namespace RyGT
         public static readonly Color DimText = Color.FromArgb(132, 138, 150);
         public const int Radius = 4;
 
-        static readonly bool HasBahnschrift = FontFamily.Families.Any(f => f.Name == "Bahnschrift SemiBold");
+        // FIX-RT-095: the launcher's fonts are Windows ones. Wine and Proton have no Segoe UI, Bahnschrift,
+        // Consolas or Segoe MDL2 Assets, and Proton's prefixes replace Segoe UI with Times New Roman
+        // (HKCU\Software\Wine\Fonts\Replacements): GDI+ lists it, but its text comes out in a serif font.
+        // A family counts only if the font made from it has its name; otherwise the launcher takes
+        // Tahoma, which Wine and Proton always have (Windows too).
+        public const string Fallback = "Tahoma";
+        static readonly Dictionary<string, bool> installed = new Dictionary<string, bool>();
         static readonly Dictionary<float, Font> caps = new Dictionary<float, Font>();
 
-        /// The capitals font of headings and buttons: Bahnschrift SemiBold (Windows 10 and later).
+        /// Whether this font family is installed under its own name (not missing, not replaced by another).
+        public static bool Installed(string family)
+        {
+            lock (installed)
+            {
+                bool found;
+                if (!installed.TryGetValue(family, out found))
+                    using (var font = new Font(family, 9f))
+                        installed[family] = found = IsFamily(font.Name, family);
+                return found;
+            }
+        }
+
+        /// Whether the font GDI+ made (its name) is the family asked for.
+        public static bool IsFamily(string made, string family)
+        {
+            return string.Equals(made, family, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// The first of these families that is installed, or Tahoma.
+        public static string FamilyOf(params string[] families)
+        {
+            foreach (var family in families) if (Installed(family)) return family;
+            return Fallback;
+        }
+
+        /// The launcher's text: Segoe UI, or Tahoma.
+        public static string UiFamily { get { return FamilyOf("Segoe UI"); } }
+
+        /// Text in the launcher's font.
+        public static Font Ui(float size, FontStyle style = FontStyle.Regular)
+        {
+            return new Font(UiFamily, size, style);
+        }
+
+        /// Segoe UI Semibold, or Tahoma in bold.
+        public static Font Semibold(float size, FontStyle style = FontStyle.Regular, GraphicsUnit unit = GraphicsUnit.Point)
+        {
+            return Installed("Segoe UI Semibold") ? new Font("Segoe UI Semibold", size, style, unit)
+                                                  : new Font(Fallback, size, style | FontStyle.Bold, unit);
+        }
+
+        /// The pages' titles: Segoe UI Light, or the launcher's text font.
+        public static Font Light(float size)
+        {
+            return new Font(FamilyOf("Segoe UI Light", "Segoe UI"), size);
+        }
+
+        /// Switch names, paths and codes: Consolas, else Courier New (Proton has it), else the system's monospace font.
+        public static Font Mono(float size, FontStyle style = FontStyle.Regular)
+        {
+            foreach (var family in new[] { "Consolas", "Courier New" })
+                if (Installed(family)) return new Font(family, size, style);
+            return new Font(FontFamily.GenericMonospace, size, style);
+        }
+
+        /// The capitals font of headings and buttons: Bahnschrift SemiBold (Windows 10 and later), or semibold text.
         public static Font Caps(float size)
         {
             Font font;
             if (!caps.TryGetValue(size, out font))
-                caps[size] = font = HasBahnschrift ? new Font("Bahnschrift SemiBold", size) : new Font("Segoe UI Semibold", size);
+                caps[size] = font = Installed("Bahnschrift SemiBold") ? new Font("Bahnschrift SemiBold", size) : Semibold(size);
             return font;
+        }
+
+        /// The icon font of the settings button (Windows 10 and later); without it the gear is drawn (PaintGear).
+        public const string Icons = "Segoe MDL2 Assets";
+
+        /// FIX-RT-095: the settings gear where Segoe MDL2 Assets is missing: an outlined wheel of eight
+        /// teeth around a hole, as large as the font's glyph would be at this size.
+        public static void PaintGear(Graphics g, Rectangle area, Color color, float size)
+        {
+            const int teeth = 8;
+            float em = size * g.DpiY / 72f;
+            float tip = em * 0.45f, root = em * 0.34f, hole = em * 0.15f;
+            float cx = area.X + area.Width / 2f, cy = area.Y + area.Height / 2f;
+            // Each tooth: its sides lean in a little, then the gap to the next one touches the root circle.
+            float[] radius = { root, tip, tip, root, root };
+            double[] angle = { -0.24, -0.15, 0.15, 0.24, Math.PI / teeth };
+            var points = new List<PointF>();
+            for (int i = 0; i < teeth; ++i)
+                for (int k = 0; k < radius.Length; ++k)
+                {
+                    double a = i * 2 * Math.PI / teeth + angle[k];
+                    points.Add(new PointF(cx + radius[k] * (float)Math.Cos(a), cy + radius[k] * (float)Math.Sin(a)));
+                }
+            var smoothing = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var pen = new Pen(color, Math.Max(1f, em * 0.07f)) { LineJoin = LineJoin.Round })
+            {
+                g.DrawPolygon(pen, points.ToArray());
+                g.DrawEllipse(pen, cx - hole, cy - hole, hole * 2, hole * 2);
+            }
+            g.SmoothingMode = smoothing;
         }
 
         /// The text with a hair space between its letters (spaced capitals).
@@ -384,7 +477,7 @@ namespace RyGT
             button.UseVisualStyleBackColor = false;
             button.Cursor = Cursors.Hand;
             if (button.Padding == Padding.Empty) button.Padding = new Padding(18, 7, 18, 7);
-            if (button.Font.Name == "Segoe UI" && !(button.Tag is string && (string)button.Tag == "icon")) button.Font = Caps(9f);
+            if (button.Font.Name == UiFamily && !(button.Tag is string && (string)button.Tag == "icon")) button.Font = Caps(9f);
             bool hover = false, down = false;
             button.MouseEnter += delegate { hover = true; button.Invalidate(); };
             button.MouseLeave += delegate { hover = false; down = false; button.Invalidate(); };
@@ -882,7 +975,7 @@ namespace RyGT
             Text = text;
             Height = 38;
             Cursor = Cursors.Hand;
-            Font = new Font("Segoe UI", 10.5f);
+            Font = Dark.Ui(10.5f);
             TabStop = true;
         }
 
@@ -958,7 +1051,8 @@ namespace RyGT
         float hot;
         int version;
         bool over, pressing;
-        /// The text is a Segoe MDL2 Assets glyph (the settings button), not a word in capitals.
+        /// The text is a Segoe MDL2 Assets glyph (the settings button's gear), not a word in capitals.
+        /// FIX-RT-095: without that font (Wine, Proton) the gear is drawn.
         public bool Glyph;
         static readonly int sweepStart = Environment.TickCount;
 
@@ -1036,6 +1130,11 @@ namespace RyGT
                     }
                 }
                 using (var pen = new Pen(edge)) g.DrawPath(pen, path);
+            }
+            if (Glyph && !Dark.Installed(Dark.Icons))
+            {
+                Dark.PaintGear(g, ClientRectangle, text, Font.SizeInPoints);
+                return;
             }
             string label = Glyph ? Text : Dark.Spaced(Text.ToUpperInvariant());
             TextRenderer.DrawText(g, label, Font, ClientRectangle, text,
@@ -2050,7 +2149,7 @@ namespace RyGT
             MinimizeBox = false;
             ClientSize = new Size(760, 560);
             MinimumSize = new Size(420, 300);
-            Font = new Font("Segoe UI", 9.5f);
+            Font = Dark.Ui(9.5f);
             Padding = new Padding(12);
             var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Dark.Field };
             var view = new NotesView(release.Changes(), Font) { BackColor = Dark.Field, Location = new Point(0, 0) };
@@ -2234,7 +2333,7 @@ namespace RyGT
             target = state.Last;
             MigrateGt7Serial(); // GAME-004, FEAT-GTS-291: before anything reads either game's settings
             SetAccent(info.Accent, info.AccentHover, info.AccentText);
-            Font = new Font("Segoe UI", 9.5f);
+            Font = Dark.Ui(9.5f);
             ClientSize = new Size(1280, 760);
             MinimumSize = new Size(1040, 640);
             StartPosition = FormStartPosition.CenterScreen;
@@ -2254,7 +2353,7 @@ namespace RyGT
                 if (pagesStale) BuildPages(); // GT7's online play uses its pages' fields
                 if (target == GameKind.GT7) PlayFromSwitch(); else Play();
             };
-            var gear = new GlowButton { Text = ((char)0xE713).ToString(), Glyph = true, Size = new Size(46, 46), Font = new Font("Segoe MDL2 Assets", 13f) };
+            var gear = new GlowButton { Text = ((char)0xE713).ToString(), Glyph = true, Size = new Size(46, 46), Font = new Font(Dark.Icons, 13f) };
             gear.Click += delegate { ShowSettings(lastPage); };
             home = new HomeView(pictures, (GlowButton)play, gear) { Dock = DockStyle.Fill, Title = "GRAN TURISMO" };
             // FEAT-GTS-290: the target game, at the top left of the home view. Changing it fades the
@@ -2641,7 +2740,7 @@ namespace RyGT
             log = new TextBox
             {
                 Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill, BorderStyle = BorderStyle.None,
-                Font = new Font("Consolas", 8.5f), Margin = new Padding(0)
+                Font = Dark.Mono(8.5f), Margin = new Padding(0)
             };
             logBox.Controls.Add(log);
             logSection.Controls.Add(logBox);
@@ -3407,7 +3506,7 @@ namespace RyGT
         static Control PageTitle(string title, string subtitle)
         {
             var panel = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = new Padding(0, 0, 0, 10) };
-            panel.Controls.Add(new Label { Text = title, AutoSize = true, Font = new Font("Segoe UI Light", 22f), Margin = new Padding(0, 0, 0, 2) });
+            panel.Controls.Add(new Label { Text = title, AutoSize = true, Font = Dark.Light(22f), Margin = new Padding(0, 0, 0, 2) });
             panel.Controls.Add(new Label { Text = subtitle, AutoSize = true, MaximumSize = new Size(900, 0), ForeColor = Dark.DimText, Tag = "heading", Margin = new Padding(2, 0, 0, 0) });
             return panel;
         }

@@ -474,7 +474,7 @@ namespace RyGT
             {
                 Text = "Save profile", FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
                 ShowInTaskbar = false, StartPosition = FormStartPosition.CenterParent, ClientSize = new Size(380, 128),
-                Font = new Font("Segoe UI", 9f)
+                Font = Dark.Ui(9f)
             })
             {
                 var label = new Label { Text = "Profile name", AutoSize = true, Location = new Point(16, 16) };
@@ -671,7 +671,7 @@ namespace RyGT
             var clearSearch = new Label
             {
                 Text = "\u2715", AutoSize = false, Size = new Size(18, 17), TextAlign = ContentAlignment.MiddleCenter,
-                Font = new Font("Segoe UI Symbol", 8f), ForeColor = Dark.DimText, BackColor = Dark.Field, Tag = "heading",
+                Font = new Font(Dark.FamilyOf("Segoe UI Symbol", "Segoe UI"), 8f), ForeColor = Dark.DimText, BackColor = Dark.Field, Tag = "heading",
                 Cursor = Cursors.Hand, Margin = new Padding(4, 0, 0, 0), Visible = false,
                 AccessibleName = "Clear search", AccessibleRole = AccessibleRole.PushButton
             };
@@ -727,7 +727,7 @@ namespace RyGT
             grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "setting", HeaderText = "Setting", FillWeight = 22, AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, SortMode = DataGridViewColumnSortMode.Programmatic });
             grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "default", HeaderText = "When not set", ReadOnly = true, FillWeight = 38, AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, SortMode = DataGridViewColumnSortMode.Programmatic });
             grid.Columns[2].DefaultCellStyle.ForeColor = Dark.DimText;
-            grid.Columns[0].DefaultCellStyle.Font = new Font("Consolas", 9f);
+            grid.Columns[0].DefaultCellStyle.Font = Dark.Mono(9f);
             // The section headers stick out to the left of the groups and switches under them.
             grid.Columns[0].DefaultCellStyle.Padding = new Padding(SwitchIndent, 0, 0, 0);
             grid.Columns[1].DefaultCellStyle.Padding = new Padding(9, 5, 9, 5); // the editor inside the drawn box
@@ -736,7 +736,7 @@ namespace RyGT
             {
                 Padding = new Padding(SectionIndent, 0, 0, 0), // between the section header and its switches
                 BackColor = Dark.Button, SelectionBackColor = Dark.Button, ForeColor = Dark.Text, SelectionForeColor = Dark.Text,
-                Font = new Font("Segoe UI Semibold", 9f)
+                Font = Dark.Semibold(9f)
             };
             var rowSwitch = new Dictionary<DataGridViewRow, RendererSwitch>();
             var headings = new List<KeyValuePair<DataGridViewRow, string>>();
@@ -746,7 +746,7 @@ namespace RyGT
             var sectionStyle = new DataGridViewCellStyle
             {
                 BackColor = Dark.Field, SelectionBackColor = Dark.Field, ForeColor = Color.White, SelectionForeColor = Color.White,
-                Font = new Font("Segoe UI Semibold", 10f, FontStyle.Italic),
+                Font = Dark.Semibold(10f, FontStyle.Italic),
                 Padding = new Padding(1, 0, 0, 0) // not Empty, which would take the column's indent
             };
             // FEAT-GTS-274: switches of a group whose names share their first two words (SHADGT_PARALLEL_*) are
@@ -1206,7 +1206,7 @@ namespace RyGT
 
             // Any other variable: names the table does not list.
             var otherCard = new Card(cardFill) { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(16, 12, 16, 14), Margin = new Padding(0) };
-            otherCard.Controls.Add(new Label { Text = "Other environment variables", AutoSize = true, Font = new Font("Segoe UI Semibold", 11f), Margin = new Padding(0, 0, 0, 8) });
+            otherCard.Controls.Add(new Label { Text = "Other environment variables", AutoSize = true, Font = Dark.Semibold(11f), Margin = new Padding(0, 0, 0, 8) });
             Control otherEditor;
             otherCard.Controls.Add(otherEditor = CustomEnvironment.Editor(others, list =>
             {
