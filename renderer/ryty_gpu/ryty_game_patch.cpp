@@ -4426,6 +4426,32 @@ void Install(u8* base) {
 
 } // namespace GtsProOptions
 
+// NEO-GTS-532: GT Sport's own Pro output option (its first-start question and the Screen setting:
+// prioritise quality or frame rate) switched the output the launcher chose. On a "1080p TV" its
+// quality choice (GameOptionLocal::Pro2K_OutputMode, "4K_Downsample") turns the 4K byte on after
+// the save loads: 3200x1800 checkerboard pictures brought down to 1080p, and the game's 4K rules,
+// such as replays at 30 fps (a frame every two vblanks, seen in play 12-04). The launcher's Pro
+// mode is the TV now: the option's one setter (0x1418454b0 in Ghidra, GT Sport 1.69: it asks the
+// flip thread to switch the output, applied at 0x141c6e9c0) returns at once, so the output stays
+// the one the video port gave at start (ryty_pro_mode.h). Not in the base mode (the setter does
+// nothing there). SHADGT_NEO_OUTPUT_LOCK=0: the game's option switches the output, as on a PS4 Pro.
+void InstallGtsProOutputLock(u8* base) {
+    if (Common::IsGt7() || Ryty::GetProMode() == Ryty::ProMode::Base) {
+        return;
+    }
+    const char* env = std::getenv("SHADGT_NEO_OUTPUT_LOCK");
+    if (env && env[0] == '0') {
+        std::fprintf(stderr, "[patch] NEO-GTS-532: off (SHADGT_NEO_OUTPUT_LOCK=0), the game's "
+                             "Pro output option applies\n");
+        return;
+    }
+    // cmp byte [Pro], 0 -> ret; the rest of the instruction is never reached.
+    Apply(base, Patch{0x18454b0, {0x80, 0x3d, 0xbb, 0x40, 0x98, 0x01, 0x00},
+                      {0xc3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90},
+                      "NEO-GTS-532 the launcher's TV keeps the Pro output (the game's quality or "
+                      "frame-rate option no longer switches it)"});
+}
+
 // FIX-GT7-201 (RyGT #83): GT7 crashed mid-race on Windows 11 kernels that drop AVX state from an
 // exception's context (FIX-SGT-194, JDK-8365196). Four frame-job producers (two per function, at
 // GT7.exe+0x220f22b, +0x220f522, +0x239b2eb, +0x239b54b) copy a 48-byte block from their frame
@@ -5244,6 +5270,7 @@ void RytyApplyGamePatches() {
     Gt7HdrStatus::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     Gt7Presets::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // NEO-GT7-014
     GtsProOptions::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // NEO-GTS-506
+    InstallGtsProOutputLock(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // NEO-GTS-532
     InstallWideCamera(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallTriggerTelemetry(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallTriggerTelemetryGt7(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
