@@ -17233,11 +17233,17 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
     // FIX-GTS-006: untiled targets in the CPU-mapped range (0xf0'0000'0000 and up) up to 16 MB:
     // GT Sport draws a Scapes photo into 1920x540 linear targets (8 MB) and its preview into a
     // 320x167 one there, then its CPU JPEG-encodes them; not written back, photos saved black.
+    // FIX-SGT-309: GT7's Used Cars card photo is a 360x203 colour target (292,320 B at RGBA8) that
+    // the game renders once, reads back and JPEG-encodes into used.jpg; neither 64 KB (tiled) nor
+    // 256 KB (linear) let a picture that size go back, so the game read empty memory, saw no
+    // thumbnail and every card kept its grey 128,128,128 plate. Pictures up to this size are
+    // written back; larger ones keep the old limits.
+    constexpr u64 kCarThumbnailWriteback = 512_KB;
     const auto writeback_size = [](const Native::ImageEntry& entry) -> u64 {
         if (entry.info.props.is_tiled) {
-            return 64_KB;
+            return entry.info.guest_size <= kCarThumbnailWriteback ? kCarThumbnailWriteback : 64_KB;
         }
-        return entry.info.guest_address >= 0xf000000000ULL ? 16_MB : 256_KB;
+        return entry.info.guest_address >= 0xf000000000ULL ? 16_MB : kCarThumbnailWriteback;
     };
     static const bool extra_cpu_writebacks = [] {
         const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_CPU");
