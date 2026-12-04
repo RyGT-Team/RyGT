@@ -13,7 +13,7 @@
 
 namespace Storage {
 
-/// FIX-SGT-295: the names of a folder's files with some extensions, listed once, so that a lookup
+/// FIX-SGT-311: the names of a folder's files with some extensions, listed once, so that a lookup
 /// of a missing file needs no file system. Under Wine a missing name makes the file system read the
 /// whole folder, to rule the name out in another case. Names are compared without case, as Windows
 /// does. Holds every such file of the folder only while nothing but its owner adds files there:

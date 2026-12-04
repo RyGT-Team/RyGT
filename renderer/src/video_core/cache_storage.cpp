@@ -111,7 +111,7 @@ constexpr std::string GetBlobFileExtension(BlobType type) {
     }
 }
 
-// FIX-SGT-295: only DataBase writes these two kinds into a directory store (ImportForeignPipelines
+// FIX-SGT-311: only DataBase writes these two kinds into a directory store (ImportForeignPipelines
 // writes .key files itself), so every one on disk is in DataBase::blob_names.
 bool NameListed(BlobType type) {
     return type == BlobType::ShaderMeta || type == BlobType::ShaderBinary;
@@ -295,7 +295,7 @@ void DataBase::Open() {
     }
 
     if (!archived) {
-        ListBlobNames(); // FIX-SGT-295
+        ListBlobNames(); // FIX-SGT-311
     }
     io_worker = std::jthread{ProcessIO};
     opened = true;
@@ -312,13 +312,13 @@ void DataBase::ListBlobNames() {
         "." + GetBlobFileExtension(BlobType::ShaderBinary)};
     if (const auto ec = blob_names.List(cache_path, extensions)) {
         LOG_WARNING(Render,
-                    "FIX-SGT-295: could not list the shader store {} ({}); each probe "
+                    "FIX-SGT-311: could not list the shader store {} ({}); each probe "
                     "asks the file system",
                     cache_path.string(), ec.message());
         return;
     }
     // A warning, so the default log shows whether the list is in use (and what it cost).
-    LOG_WARNING(Render, "FIX-SGT-295: {} stored translation files listed in {} ms",
+    LOG_WARNING(Render, "FIX-SGT-311: {} stored translation files listed in {} ms",
                 blob_names.Size(),
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - started)
@@ -348,7 +348,7 @@ void DataBase::OpenLegacy() {
     LOG_INFO(Render, "D10: old renderer's shader store {} at {}", opened ? "found" : "not found",
              cache_path.string());
     if (opened) {
-        ListBlobNames(); // FIX-SGT-295
+        ListBlobNames(); // FIX-SGT-311
     }
 }
 
@@ -453,7 +453,7 @@ bool DataBase::Save(BlobType type, const std::string& name, std::vector<u8>&& da
         return false;
     }
     if (!archived) {
-        // FIX-SGT-295: listed before the file is written; Exists still asks the file system then.
+        // FIX-SGT-311: listed before the file is written; Exists still asks the file system then.
         NoteBlobName(type, name);
     }
 
@@ -467,7 +467,7 @@ bool DataBase::Save(BlobType type, const std::string& name, std::vector<u32>&& d
         return false;
     }
     if (!archived) {
-        // FIX-SGT-295: listed before the file is written; Exists still asks the file system then.
+        // FIX-SGT-311: listed before the file is written; Exists still asks the file system then.
         NoteBlobName(type, name);
     }
 
@@ -505,7 +505,7 @@ bool DataBase::Exists(BlobType type, const std::string& name) const {
         path.replace_extension(GetBlobFileExtension(type));
         return mz_zip_reader_locate_file(&zip_ar, path.string().c_str(), nullptr, 0) >= 0;
     }
-    if (!MayExist(type, name)) { // FIX-SGT-295
+    if (!MayExist(type, name)) { // FIX-SGT-311
         return false;
     }
     auto path = cache_path / name;

@@ -69,7 +69,7 @@ public:
         BlobType type) const;
 
 private:
-    /// FIX-SGT-295: the .meta and .spv names of a directory store, listed when it opens and noted
+    /// FIX-SGT-311: the .meta and .spv names of a directory store, listed when it opens and noted
     /// by Save. A probe for an absent blob (8 after each program's stored permutations) then asks
     /// no file system: under Wine each one read the whole folder of ~20,000 files.
     /// SHADGT_STORE_NAME_INDEX=0: every probe asks the file system, as before.

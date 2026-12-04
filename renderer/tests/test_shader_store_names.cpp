@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 RyGT Team
 // SPDX-License-Identifier: GPL-2.0-or-later
-// FIX-SGT-295: the shader store's list of file names.
+// FIX-SGT-311: the shader store's list of file names.
 #include <array>
 #include <atomic>
 #include <chrono>
