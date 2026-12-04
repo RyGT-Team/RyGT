@@ -86,9 +86,14 @@ void Scheduler::StartPerfMonitor() {
         std::mutex mutex;
         std::condition_variable_any cv;
         std::unique_lock lock{mutex};
-        while (!stop.stop_requested()) {
-            cv.wait_for(lock, stop, std::chrono::seconds{10}, [] { return false; });
-            if (!stop.stop_requested()) Common::ConfineDriverCompileThreads();
+        // PERF-SGT-301: the threads that start meanwhile leave the renderer's cores within 2 s.
+        for (u32 pass = 1; !stop.stop_requested(); ++pass) {
+            cv.wait_for(lock, stop, std::chrono::seconds{2}, [] { return false; });
+            if (stop.stop_requested())
+                break;
+            Common::KeepOffRendererCores();
+            if (pass % 5 == 0)
+                Common::ConfineDriverCompileThreads();
         }
         Common::ReleaseDriverCompileThreads();
     }); } catch (const std::exception& e) {
@@ -249,6 +254,7 @@ void Scheduler::CommandThread(std::stop_token stoken) {
     SCOPE_EXIT { Common::UpdateCoreOwner(2, false); };
     Common::SetCurrentThreadName("shadGT:VkCommands");
     Common::PreferPerformanceCores(); // PERF-088
+    Common::ClaimRendererCore(Common::RendererCore::VulkanCommands); // PERF-SGT-301
     auto& commands = *ring;
     u64 position = commands.Replayed();
 #ifndef NDEBUG

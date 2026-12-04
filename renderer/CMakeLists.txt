@@ -907,6 +907,7 @@ set(COMMON src/common/logging/classes.cpp
            src/common/frame_queue_trace.h
            src/common/perf_monitor.cpp
            src/common/perf_monitor.h
+           src/common/renderer_cores.h
            src/common/thread.cpp
            src/common/thread.h
            src/common/types.h

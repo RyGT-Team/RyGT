@@ -1068,3 +1068,10 @@ add_executable(gpu_memory_placement_test test_gpu_memory_placement.cpp)
 target_include_directories(gpu_memory_placement_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(gpu_memory_placement_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(gpu_memory_placement_test)
+
+# PERF-SGT-301: the cores the renderer's busiest threads get.
+add_executable(shadgt_renderer_cores_test test_renderer_cores.cpp)
+target_include_directories(shadgt_renderer_cores_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_renderer_cores_test PRIVATE cxx_std_20)
+target_link_libraries(shadgt_renderer_cores_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_renderer_cores_test)
