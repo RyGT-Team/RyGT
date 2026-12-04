@@ -8465,9 +8465,11 @@ std::string PipelineCache::PrecompiledFingerprint() {
         version.assign(std::istreambuf_iterator<char>{in}, {});
     }
     const auto props = instance.GetPhysicalDevice().getProperties();
-    const char* mode = PipelineBinaryStore::StoresEverything(instance)
-                           ? (PipelineCacheFiles::On(instance) ? "files" : "binaries")
-                           : "single";
+    const std::string mode = PipelineBinaryStore::StoresEverything(instance)
+                                 ? (PipelineCacheFiles::On(instance)
+                                        ? fmt::format("files{}", PipelineCacheFiles::KeyVersion)
+                                        : "binaries")
+                                 : "single";
     return fmt::format("{}|{:04x}-{:04x}-{:08x}|{:016x}|{:016x}|{}", RendererIdentity(),
                        props.vendorID, props.deviceID, props.driverVersion,
                        XXH3_64bits(version.data(), version.size()), SwitchesHash(), mode);
