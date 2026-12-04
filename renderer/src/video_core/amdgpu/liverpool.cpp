@@ -937,6 +937,8 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         Native::ShadowCheckPipeline(selected ? selected->pipeline : nullptr, selected != nullptr);
     }
 #endif
+    // PERF-SGT-299: the pipeline selected ahead is built; read-ahead would only find it again.
+    const bool built_ahead = selected && !selected->is_compute && selected->pipeline != nullptr;
     // PERF-062: the upload epoch this draw is decoded in; its pages are hashed now, on this
     // thread, and the recorder uses those hashes for this draw.
     const u32 decode_epoch = VideoCore::g_upload_epoch.load(std::memory_order_acquire);
@@ -1089,7 +1091,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     job.SetPrefetchHint(1, delta_hint, delta_hint_bytes);
     draw_pipe->Push(std::move(job), kind, std::move(prepare), std::move(order));
     if (read_ahead_states && !compute) {
-        OfferDrawState(ahead_sequence
+        OfferDrawState(ahead_sequence, built_ahead
 #ifndef NDEBUG
             , ReadAheadPair::Metadata{pair_token, indirect != nullptr}
 #endif
@@ -1119,7 +1121,19 @@ static bool FilteredDraw(const Regs& state) {
            mode == OperationMode::Resolve;
 }
 
-void Liverpool::OfferDrawState(u64 sequence
+// PERF-SGT-299 (SHADGT_READ_AHEAD_SKIP_BUILT=0: off): a draw whose pipeline the command thread
+// selected ahead and found built is not queued for read-ahead. Its state was copied (about 8 KB of
+// registers) and hashed three times to be looked up again and found: ~0.75 ms of decoding per GT7
+// submission (pre-race, Proton), for nothing once its pipelines are built.
+static bool ReadAheadSkipBuilt() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_READ_AHEAD_SKIP_BUILT");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+void Liverpool::OfferDrawState(u64 sequence, bool built
 #ifndef NDEBUG
     , ReadAheadPair::Metadata metadata
 #endif
@@ -1128,7 +1142,7 @@ void Liverpool::OfferDrawState(u64 sequence
     // register its pipeline key comes from was written since the previous draw.
     if (pipeline_regs_written && read_ahead_states->Space() > 0) {
         pipeline_regs_written = false;
-        if (!FilteredDraw(regs)) {
+        if (!(built && ReadAheadSkipBuilt()) && !FilteredDraw(regs)) {
             read_ahead_states->Offer(regs.reg_array, sequence
 #ifndef NDEBUG
                                      , metadata
