@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <mutex>
 #include <map>
+#include <set>
 #include <memory>
 #include <limits>
 #include <utility>
@@ -535,6 +536,30 @@ private:
         return it->second > address ? it->second : address;
     }
 
+    static bool UnderWine() {
+        static const bool wine = [] {
+            const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+            return kernel && GetProcAddress(kernel, "wine_get_unix_file_name");
+        }();
+        return wine;
+    }
+
+    // FIX-RT-086: Wine's free_ranges_remove_view misorders its free list when a placeholder starts where a free range ends and is then split; Windows is unaffected.
+    void guardBelow(std::uintptr_t address) {
+        if (!UnderWine() || address < 2 * static_cast<std::uintptr_t>(allocationGranularity)) return;
+        const auto below = address - allocationGranularity;
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<void*>(below), &info, sizeof(info)) || info.State != MEM_FREE) return;
+        if (VirtualAlloc(reinterpret_cast<void*>(below), allocationGranularity, MEM_RESERVE, PAGE_NOACCESS)) guards.insert(below);
+    }
+
+    void releaseGuards(std::uintptr_t begin, std::uintptr_t end) {
+        for (auto it = guards.lower_bound(begin); it != guards.end() && *it < end;) {
+            VirtualFree(reinterpret_cast<void*>(*it), 0, MEM_RELEASE);
+            it = guards.erase(it);
+        }
+    }
+
     bool reserve(std::uintptr_t address, std::size_t bytes) {
         if (bytes == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - address) return false;
         const auto first = address & ~(static_cast<std::uintptr_t>(allocationGranularity) - 1);
@@ -550,6 +575,8 @@ private:
             }
             const auto next = reservations.lower_bound(cursor);
             const auto stop = next == reservations.end() ? end : std::min(end, next->first);
+            releaseGuards(cursor, stop);
+            guardBelow(cursor);
             if (!allocate(GetCurrentProcess(), reinterpret_cast<void*>(cursor), stop - cursor,
                           MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0)) {
                 for (const auto& [base, limit] : added) MappingDiagnostics::Measure(MappingDiagnostics::Placeholder, [&] { return VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE); });
@@ -863,6 +890,7 @@ private:
     HANDLE recent_source = nullptr;
     std::weak_ptr<Section> recent_section;
     std::map<std::uintptr_t, std::uintptr_t> reservations;
+    std::set<std::uintptr_t> guards;
     std::size_t viewChunk = ViewChunkFromEnvironment(); // FIX-GT7-105
     std::size_t allocationGranularity = 0;
     std::map<std::uintptr_t, std::uintptr_t> cleanRanges;

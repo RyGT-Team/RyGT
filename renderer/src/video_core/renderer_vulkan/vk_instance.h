@@ -87,6 +87,9 @@ public:
     bool IsExternalMemoryHostSupported() const {
         return external_memory_host;
     }
+    bool IsExternalMemoryDmaBufSupported() const {
+        return external_memory_dma_buf;
+    }
 
     vk::Device GetDevice() const {
         return *device;
@@ -822,6 +825,7 @@ private:
     bool image_load_store_lod{};
     bool amd_gcn_shader{};
     bool external_memory_host{}; // P1
+    bool external_memory_dma_buf{};
     bool amd_shader_trinary_minmax{};
     bool nv_framebuffer_mixed_samples{};
     bool amd_mixed_attachment_samples{};
