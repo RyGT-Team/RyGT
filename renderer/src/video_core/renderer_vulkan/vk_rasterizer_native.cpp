@@ -6268,6 +6268,29 @@ NativeRenderer::Chunk NativeRenderer::TakeChunk(u64 size, bool may_fail) {
     }
     Chunk chunk;
     trace.Next(5);
+    // DIAG-SGT-276: a cold-compile run held 7.2 GB of upload chunks (renderer 16 GB of Vulkan
+    // memory on an 8 GB GPU). Chunks come back only once the GPU passes the tick of the list
+    // that used them; this says how many wait and how far the GPU is behind. Only on this path
+    // (no free chunk fits), at most every 5 s, and only past 512 MB waiting.
+    {
+        u64 waiting = 0;
+        for (const auto& retired : retiring_chunks) waiting += retired.buffer->Size();
+        static std::atomic<s64> last_ns{0};
+        const s64 now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+        if (waiting >= (512ull << 20) && now_ns - last_ns.load(std::memory_order_relaxed) >= 5'000'000'000ll) {
+            last_ns.store(now_ns, std::memory_order_relaxed);
+            u64 free_bytes = 0;
+            for (const auto& c : free_chunks) free_bytes += c.buffer->Size();
+            const u64 oldest = retiring_chunks.empty() ? 0 : retiring_chunks.front().retire_tick;
+            LOG_WARNING(Render_Vulkan,
+                        "DIAG-SGT-276: upload chunks waiting for the GPU: {} ({} MB), oldest at tick {}; "
+                        "GPU done to tick {}, recording tick {} ({} ticks behind); {} free ({} MB); "
+                        "{} MB more asked",
+                        retiring_chunks.size(), waiting >> 20, oldest, known,
+                        r.scheduler.CurrentTick(), r.scheduler.CurrentTick() - known,
+                        free_chunks.size(), free_bytes >> 20, size >> 20);
+        }
+    }
     const bool forced_failure = may_fail && DiagForcedOutOfMemory(); // FIX-SGT-140 (diagnosis)
     const auto create = [&](u64 capacity, bool recycle = true) {
         Chunk result;
