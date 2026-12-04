@@ -504,6 +504,7 @@ bool CompilationInProgress() {
 bool RytyGtsInRace(); // FIX-110, ryty_game_patch.cpp
 bool RytyRaceRunning();     // GAME-006, ryty_game_patch.cpp
 bool RytyRaceStartSignal(); // GAME-006
+bool RytyReplayPlaying();   // FIX-GTS-531, ryty_game_patch.cpp
 bool RytyGtsProjectHooks(); // FIX-GT7-140
 bool RytyGtsMenuCaptureCanContinue();
 bool RytyGtsMenuCaptureAvailable();
@@ -4612,6 +4613,8 @@ void PipelineCache::BuildOnScreen() {
 // race's state applies in a race session only (RytyGtsInRace: its loading and pre-race screen stay
 // out of play, as PERF-GTS-494 wants); elsewhere the frame-time measure. SHADGT_MENU_PLAY_MEASURE=0:
 // the race's state everywhere, as before.
+// FIX-GTS-531: a GT Sport replay that plays is in play too (its loading is not): out of play, the
+// pipelines its first seconds lacked were waited for one draw at a time (10-17 s at 1-9 fps).
 static std::optional<bool> RacePlayState() {
 #ifdef RYTY_GPU
     static const bool menu_measure = [] {
@@ -4619,7 +4622,7 @@ static std::optional<bool> RacePlayState() {
         return !(env && env[0] == '0');
     }();
     if (RytyRaceStartSignal() && (!menu_measure || RytyGtsInRace())) {
-        return RytyRaceRunning();
+        return RytyRaceRunning() || RytyReplayPlaying();
     }
 #endif
     return std::nullopt; // FIX-SGT-070: No applicable game signal: use the measured frame time.
