@@ -71,6 +71,8 @@ public:
 
     /// Best-effort worker warm-up: never waits for the view mutex, imports at most
     /// eight small views per visit, and does not run pending-release callbacks.
+    /// PERF-SGT-300: an allocation found too large to warm is not looked at again until the
+    /// guest mappings change.
     void WarmImported(VAddr address, u64 size);
 
     /// D6: the imported buffer holding the whole range and the range's offset in it, when one
@@ -185,6 +187,10 @@ private:
     std::vector<std::shared_ptr<void>> held_native_releases;
     std::map<VAddr, VAddr> failed; // failed view base -> committed end; invalidated on unmap
     u64 failed_generation{};
+    /// PERF-SGT-300: allocations WarmImported leaves to the normal path (begin -> end looked at),
+    /// with the mapping generation they were found in.
+    std::map<VAddr, VAddr> warm_refused;
+    u64 warm_refused_generation{};
     std::unique_ptr<Buffer> l1;
     std::unique_ptr<Buffer> l2_pool;
     std::unique_ptr<Buffer> zero_page;

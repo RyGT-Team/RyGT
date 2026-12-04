@@ -1298,6 +1298,23 @@ bool DirectMemory::TryForEachPart(
     return true;
 }
 
+// PERF-SGT-300 (SHADGT_WARM_SKIP_REFUSED=0: off): the mirror worker warms a mirror's range before
+// copying it. A range in an allocation over 4 MiB was looked over with VirtualQuery up to 4 MiB
+// (one call per run of equal page protections, each one scanning Wine's page table under its
+// global virtual memory lock) and then left to the normal path, but nothing remembered it: the
+// mirror stayed unready and the same walk ran again at every frame. In about two of five GT7
+// replay passes under Proton, that thread spent 0.1-0.2 of a core in Wine's page table on the
+// pre-replay screen or in the replay, and that part ran slower: 49-51 FPS instead of 54-60 on
+// the screen, 34-39 instead of 39-45 in the replay. Such an allocation is now skipped until the
+// guest mappings change.
+static bool WarmSkipsRefused() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_WARM_SKIP_REFUSED");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
 void DirectMemory::WarmImported(VAddr address, u64 size) {
     // Speculative preparation must not wait behind another worker or the recorder.
     // Bound both driver calls and time spent holding the shared view mutex. Large
@@ -1318,6 +1335,10 @@ void DirectMemory::WarmImported(VAddr address, u64 size) {
     if (failed_generation != mapping_generation) {
         failed.clear();
         failed_generation = mapping_generation;
+    }
+    if (warm_refused_generation != mapping_generation) {
+        warm_refused.clear();
+        warm_refused_generation = mapping_generation;
     }
 #endif
     const VAddr end = address + size;
@@ -1351,10 +1372,22 @@ void DirectMemory::WarmImported(VAddr address, u64 size) {
             if (started < declined->second) return;
             warm_declined.erase(declined);
         }
+        if (WarmSkipsRefused()) {
+            const auto refused = warm_refused.upper_bound(page);
+            if (refused != warm_refused.begin() && page < std::prev(refused)->second) {
+                return;
+            }
+        }
         const VAddr base = GuestViewBase(page);
         const VAddr view_end = base ? GuestViewEnd(base, MaxWarmViewBytes) : 0;
         if (!base || view_end <= page || view_end - base > MaxWarmViewBytes) {
             decline(page);
+            // PERF-SGT-300: the next visit stops here at once (a page past the view as well).
+            if (base && view_end > page) {
+                warm_refused[base] = view_end;
+            } else {
+                warm_refused[page] = page + PageSize;
+            }
             return;
         }
         if (!ImportView(page, end)) {
