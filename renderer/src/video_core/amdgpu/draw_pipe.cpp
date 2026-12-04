@@ -545,6 +545,7 @@ void DrawPipe::Run(std::stop_token stop) {
         thread_init();
     }
     Common::PreferPerformanceCores(); // PERF-088
+    Common::ClaimRendererCore(Common::RendererCore::Recorder); // PERF-SGT-301
     recorder_id.store(std::this_thread::get_id(), std::memory_order_release);
     // PERF-088: on which kind of core the recorder ran its jobs, every 10 s.
     std::array<u64, 2> core_jobs{};

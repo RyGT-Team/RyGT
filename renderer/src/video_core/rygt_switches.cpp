@@ -38,6 +38,7 @@ RYGT_SWITCH_EXPORT extern const std::size_t RyGT_SwitchDescriptionCount;
 RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     // Shader objects & caches
     "RYGTSW1|SHADGT_STORE_NAME_INDEX|flag|Shader objects & caches|on|0 = off|Lists the shader store's file names once at start instead of asking the disk for each missing one (slow under Wine/Proton).",
+    "RYGTSW1|SHADGT_STORE_REFRESH_SAME|flag|Shader objects & caches|on|0 = off|A shader store file saved again with the same contents only gets a new date instead of being written again (much faster under Wine/Proton).",
     "RYGTSW1|SHADGT_REUSE_FETCH_LAYOUT|flag|Shader objects & caches|on|0 = off|Checks the live words of the last vertex fetch program before reusing its decoded attributes.",
     "RYGTSW1|SHADGT_REUSE_SHADER_FIX_CHECKS|flag|Shader objects & caches|on|0 = off|Remembers each program object's first shader-fix check and skips looking up applied fixes when the stage requires none.",
     "RYGTSW1|SHADGT_COMPARE_FRAGMENT_INPUTS|flag|Shader objects & caches|on|0 = off|Checks packed fragment inputs using fixed storage and a format lookup table.",
@@ -162,6 +163,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_PLAY_HOLD_DRAWS|float|Shader compiling|1000|draws per frame; 0 = judge 'in play' by frame time only|Once in play, a scene with at least this many draws a frame keeps background compiles paused (FIX-GT7-120); 0 uses frame time only.",
     "RYGTSW1|SHADGT_PREWARM_WHOLE_PIPELINES|flag|Shader compiling|on with an RDNA2 Radeon (RX 6000, Radeon 610M/660M/680M) when SHADGT_AMD_WHOLE_BINARIES is on, off otherwise|1 = whole pipelines while preloading, 0 = libraries|During preloading, builds whole pipelines instead of using pipeline libraries.",
     "RYGTSW1|SHADGT_READ_AHEAD_SKIP_BUILT|flag|Shader compiling|on|0 = off|Doesn't hand pipeline read-ahead the draws whose pipeline is already built, which saves the command processor work at every draw.",
+    "RYGTSW1|SHADGT_WARM_SKIP_REFUSED|flag|Native recorder & sync|on|0 = off|Stops checking an allocation too large to keep warm until the game's memory map changes, instead of at every frame (faster under Proton).",
     "RYGTSW1|SHADGT_READ_AHEAD_DROP_REACHED|flag|Shader compiling|on (RyGT build)|0 = off, any other value = on|Drops queued read-ahead states the recorder has already reached instead of processing them; 0 keeps them.",
     "RYGTSW1|SHADGT_READ_AHEAD_NEW_SHADERS|flag|Shader compiling|off (RyGT build)|exactly 1 = on|Lets pipeline read-ahead start translations of shaders not seen before; off in the RyGT build.",
     "RYGTSW1|SHADGT_READ_AHEAD_OWN_MATCH|flag|Shader compiling|on|0 = off|Read-ahead shader matching keeps its own search memo apart from the draws' (PERF-044); 0 shares one.",
@@ -233,6 +235,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_DIRECT_NESTED_RESUME|flag|Native recorder & sync|on in native mode|unset = on in native mode, 1 = on, any other value = off|After a pause, the command decoder resumes the innermost nested command buffer itself instead of re-entering every buffer that called it (PERF-GTS-383). Experimental.",
     "RYGTSW1|SHADGT_ASYNC_DESCRIPTOR_UPDATES|flag|Native recorder & sync|off|1 = on|The command thread writes new descriptor sets instead of the recorder, which made about two such driver calls per race draw (PERF-GTS-371). Experimental.",
     "RYGTSW1|SHADGT_CORE_OWNERS|int|Native recorder & sync|0 (none)|bitmask: 1 command processor, 2 recorder, 4 Vulkan commands, 0 none|Gives renderer threads a CPU core each; the game keeps only the cores left. Try 2 on 8+ cores with SMT; much slower on 6; ignored on hybrid CPUs.",
+    "RYGTSW1|SHADGT_RENDERER_CORES|flag|Native recorder & sync|on (Wine and Proton only)|0 = off|Under Wine or Proton, gives four busy renderer threads a CPU core each and keeps the game's other threads off them; needs SMT and 6+ cores.",
     "RYGTSW1|SHADGT_DIRECT_FIND_RECENT|flag|Native recorder & sync|on|0 = off|Each thread remembers recently found direct-memory views to skip the locked map lookup (PERF-GT7-127); 0 turns it off.",
     "RYGTSW1|SHADGT_FLAT_PREFETCH|flag|Native recorder & sync|on|0 = off|Prefetches each stage's shader user data into cache before binding buffers (PERF-GT7-122); 0 turns it off.",
     "RYGTSW1|SHADGT_GFX_YIELD_PACKETS|int|Native recorder & sync|32|graphics packets between yields; 0 = never yield|Lets compute submissions decode after every N graphics packets (PERF-GT7-052); 0 never yields.",
@@ -319,6 +322,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_STAGE_WORKERS|choice|Native recorder & sync|1|1..4|Number of buffer stage worker threads (1-4); above 1 the recorder also obtains buffers under a shared lock. Only with the buffer stage.",
     "RYGTSW1|SHADGT_WRITE_THROUGH|flag|Native recorder & sync|off|exactly 1 = on; -DisablePerf 103 keeps it off|CPU stores to pages with GPU-written bytes go through without waiting for the GPU (FIX-079). Opt-in: froze some sessions at scene changes.",
     // Memory & VRAM
+    "RYGTSW1|SHADGT_UNMAPPED_QUERY_CACHE|flag|Memory & VRAM|on|0 = off|Remembers which guest memory is not mapped instead of asking the system again (much faster under Wine/Proton when a GT7 replay starts).",
     "RYGTSW1|SHADGT_GT7_GRID_VRAM|choice|Memory & VRAM|1 in GT7|0 = off; 1 = on, changed words written back; 2 = on, whole block written back|GT7: the occlusion pass works on a video-memory copy of its 855 KB block instead of host memory over PCIe (PERF-SGT-284, PERF-SGT-288).",
     "RYGTSW1|SHADGT_GATHER_LIST_MB|int|Memory & VRAM|512|0 = no limit|Most video memory, in MB, one command list may use for copies of guest ranges split over imported views; past it those draws are skipped instead of running out of memory (FIX-SGT-282).",
     "RYGTSW1|SHADGT_REUSE_FULL_DOWNLOAD|flag|Memory & VRAM|on|0 = off|Skip staging snapshots covered by a full download.",

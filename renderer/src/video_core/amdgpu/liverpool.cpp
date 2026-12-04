@@ -1581,6 +1581,7 @@ void Liverpool::Process(std::stop_token stoken) {
 #endif
     Common::SetCurrentThreadName("shadGT:GpuCommandProcessor");
     Common::PreferPerformanceCores(); // PERF-088
+    Common::ClaimRendererCore(Common::RendererCore::CommandProcessor); // PERF-SGT-301
     Common::GuestClock::MarkGpuCommandThread(); // FIX-044
     Common::SamplingProfiler::RegisterCurrentThread("GpuCommandProcessor"); // DIAG-048
     gpu_id = std::this_thread::get_id();
