@@ -905,6 +905,7 @@ set(COMMON src/common/logging/classes.cpp
            src/common/sampling_profiler.h
            src/common/frame_queue_trace.cpp
            src/common/frame_queue_trace.h
+           src/common/lean_mutex.h
            src/common/perf_monitor.cpp
            src/common/perf_monitor.h
            src/common/renderer_cores.h

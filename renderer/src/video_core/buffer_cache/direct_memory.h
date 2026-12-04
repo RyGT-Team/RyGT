@@ -13,6 +13,7 @@
 #include <mutex>
 #include <vector>
 
+#include "common/lean_mutex.h"
 #include "common/types.h"
 #include "video_core/buffer_cache/imported_page_coverage.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -175,7 +176,7 @@ private:
 
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
-    mutable std::mutex mutex;
+    mutable Common::LeanMutex mutex; // PERF-SGT-302: taken at every draw
     ImportedPageCoverage<> imported_coverage;
     std::map<VAddr, View> views; // by begin
     // FIX-SGT-014: by begin; may overlap `views` and each other. PERF-SGT-257: a multimap, so a

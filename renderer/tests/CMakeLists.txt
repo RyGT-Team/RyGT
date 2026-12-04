@@ -1075,3 +1075,10 @@ target_include_directories(shadgt_renderer_cores_test PRIVATE ${CMAKE_SOURCE_DIR
 target_compile_features(shadgt_renderer_cores_test PRIVATE cxx_std_20)
 target_link_libraries(shadgt_renderer_cores_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadgt_renderer_cores_test)
+
+# PERF-SGT-302: the mutex whose unlock wakes a thread only when one waits.
+add_executable(shadgt_lean_mutex_test test_lean_mutex.cpp)
+target_include_directories(shadgt_lean_mutex_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_lean_mutex_test PRIVATE cxx_std_20)
+target_link_libraries(shadgt_lean_mutex_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_lean_mutex_test)
