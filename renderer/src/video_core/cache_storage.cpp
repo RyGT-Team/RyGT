@@ -374,11 +374,24 @@ void DataBase::Close() {
     LOG_INFO(Render, "Cache dumped");
 }
 
+/// PERF-SGT-306: whether a blob stored again unchanged only gets a new write time
+/// (SHADGT_STORE_REFRESH_SAME=0: written anew, as before).
+bool RefreshSameBlobs() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_STORE_REFRESH_SAME");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
 /// One blob of a directory store, published at once. True: it is on disk.
 template <typename T>
 bool PublishBlob(const std::filesystem::path& path, const std::vector<T>& data) {
     if (directory_writes_paused.load(std::memory_order_relaxed)) {
         return false;
+    }
+    if (RefreshSameBlobs() && RefreshUnchangedBlob(path, data.data(), data.size() * sizeof(T))) {
+        return true;
     }
     const auto error = PublishShaderBlob(path, [&](std::FILE* file) {
         return data.empty() || std::fwrite(data.data(), sizeof(T), data.size(), file) == data.size();

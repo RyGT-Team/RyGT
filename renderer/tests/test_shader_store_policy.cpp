@@ -57,6 +57,37 @@ TEST(ShaderStorePolicy, FailedPublicationPreservesOldBlobAndAllowsRetry) {
     std::filesystem::remove(dir);
 }
 
+TEST(ShaderStorePolicy, UnchangedBlobIsOnlyTouched) {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("ryty-refresh-" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
+    const auto blob = dir / "g_0x0123456789abcdef.key";
+    const std::string bytes = "pipeline key";
+    ASSERT_FALSE(Storage::PublishShaderBlob(blob, [&](std::FILE* file) {
+        return std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+    }));
+    const auto old_time = std::filesystem::file_time_type::clock::now() - std::chrono::hours{24};
+    std::filesystem::last_write_time(blob, old_time);
+
+    EXPECT_TRUE(Storage::RefreshUnchangedBlob(blob, bytes.data(), bytes.size()));
+    EXPECT_GT(std::filesystem::last_write_time(blob), old_time + std::chrono::hours{1});
+    const auto entries = std::distance(std::filesystem::directory_iterator{dir},
+                                       std::filesystem::directory_iterator{});
+    EXPECT_EQ(entries, 1); // no temporary left behind: nothing was written
+
+    const std::string other = "pipeline kez";
+    EXPECT_FALSE(Storage::RefreshUnchangedBlob(blob, other.data(), other.size()));
+    const std::string longer = "pipeline key, longer";
+    EXPECT_FALSE(Storage::RefreshUnchangedBlob(blob, longer.data(), longer.size()));
+    EXPECT_FALSE(Storage::RefreshUnchangedBlob(dir / "missing.key", bytes.data(), bytes.size()));
+
+    std::string contents;
+    std::getline(std::ifstream{blob, std::ios::binary}, contents);
+    EXPECT_EQ(contents, bytes);
+    std::filesystem::remove_all(dir);
+}
+
 TEST(ShaderStorePolicy, ProgramFixScansAreReusedAndComputeScansAreLazy) {
     Vulkan::ShaderFixScanCache cache;
     unsigned base_calls = 0, compute_calls = 0;
