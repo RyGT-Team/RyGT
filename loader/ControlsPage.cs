@@ -47,10 +47,10 @@ namespace RyGT
                 case "lpaddle_low": return "Paddle 3";
                 case "rpaddle_low": return "Paddle 4";
                 case "qam": return xbox ? "Guide" : "PS button";
-                case "axis_left_x": return "Left stick " + (char)0x2194;
-                case "axis_left_y": return "Left stick " + (char)0x2195;
-                case "axis_right_x": return "Right stick " + (char)0x2194;
-                case "axis_right_y": return "Right stick " + (char)0x2195;
+                case "axis_left_x": return "Left stick " + Dark.Or("\u2194", "X");
+                case "axis_left_y": return "Left stick " + Dark.Or("\u2195", "Y");
+                case "axis_right_x": return "Right stick " + Dark.Or("\u2194", "X");
+                case "axis_right_y": return "Right stick " + Dark.Or("\u2195", "Y");
             }
             return input;
         }
@@ -63,19 +63,19 @@ namespace RyGT
                 case null: return "-";
                 case "l3": return xbox ? "LS" : "L3";
                 case "r3": return xbox ? "RS" : "R3";
-                case "pad_up": return ((char)0x2191).ToString();
-                case "pad_down": return ((char)0x2193).ToString();
-                case "pad_left": return ((char)0x2190).ToString();
-                case "pad_right": return ((char)0x2192).ToString();
+                case "pad_up": return Dark.Or("\u2191", "Up");
+                case "pad_down": return Dark.Or("\u2193", "Down");
+                case "pad_left": return Dark.Or("\u2190", "Left");
+                case "pad_right": return Dark.Or("\u2192", "Right");
                 case "lpaddle_high": return "P1";
                 case "rpaddle_high": return "P2";
                 case "lpaddle_low": return "P3";
                 case "rpaddle_low": return "P4";
                 case "qam": return xbox ? "Guide" : "PS";
-                case "axis_left_x": return "LS " + (char)0x2194;
-                case "axis_left_y": return "LS " + (char)0x2195;
-                case "axis_right_x": return "RS " + (char)0x2194;
-                case "axis_right_y": return "RS " + (char)0x2195;
+                case "axis_left_x": return "LS " + Dark.Or("\u2194", "X");
+                case "axis_left_y": return "LS " + Dark.Or("\u2195", "Y");
+                case "axis_right_x": return "RS " + Dark.Or("\u2194", "X");
+                case "axis_right_y": return "RS " + Dark.Or("\u2195", "Y");
             }
             return Pad(input, xbox);
         }
@@ -103,10 +103,10 @@ namespace RyGT
                 case "rctrl": return "Right Ctrl";
                 case "lalt": return "Left Alt";
                 case "ralt": return "Right Alt";
-                case "up": return ((char)0x2191).ToString();
-                case "down": return ((char)0x2193).ToString();
-                case "left": return ((char)0x2190).ToString();
-                case "right": return ((char)0x2192).ToString();
+                case "up": return Dark.Or("\u2191", "Up");
+                case "down": return Dark.Or("\u2193", "Down");
+                case "left": return Dark.Or("\u2190", "Left");
+                case "right": return Dark.Or("\u2192", "Right");
                 case "pgup": return "Page Up";
                 case "pgdown": return "Page Down";
                 case "grave": return "`";

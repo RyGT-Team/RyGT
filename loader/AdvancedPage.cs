@@ -670,7 +670,7 @@ namespace RyGT
             // in the box clears it too.
             var clearSearch = new Label
             {
-                Text = "\u2715", AutoSize = false, Size = new Size(18, 17), TextAlign = ContentAlignment.MiddleCenter,
+                Text = Dark.Or("\u2715", "\u00D7"), AutoSize = false, Size = new Size(18, 17), TextAlign = ContentAlignment.MiddleCenter,
                 Font = new Font(Dark.FamilyOf("Segoe UI Symbol", "Segoe UI"), 8f), ForeColor = Dark.DimText, BackColor = Dark.Field, Tag = "heading",
                 Cursor = Cursors.Hand, Margin = new Padding(4, 0, 0, 0), Visible = false,
                 AccessibleName = "Clear search", AccessibleRole = AccessibleRole.PushButton
@@ -999,7 +999,7 @@ namespace RyGT
                     string raw = Convert.ToString(e.Value) ?? "";
                     text = raw.Length == 0 ? "" : s.ChoiceText(raw);
                     var arrow = new Rectangle(box.Right - 18, box.Y, 14, box.Height);
-                    TextRenderer.DrawText(g, "\u25BE", grid.Font, arrow, Dark.DimText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                    Dark.DrawTriangle(g, true, grid.Font, arrow, Dark.DimText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                     textArea.Width -= 16;
                 }
                 if (text.Length == 0)
@@ -1023,7 +1023,7 @@ namespace RyGT
                 var b = e.CellBounds;
                 const TextFormatFlags line = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
                                              TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
-                TextRenderer.DrawText(g, isOpen(family) ? "\u25BE" : "\u25B8", grid.Font, new Rectangle(b.X + SwitchIndent + 3, b.Y, 14, b.Height), Dark.DimText, line);
+                Dark.DrawTriangle(g, isOpen(family), grid.Font, new Rectangle(b.X + SwitchIndent + 3, b.Y, 14, b.Height), Dark.DimText, line);
                 string name = family.Switch != null ? family.Switch.Name : family.Prefix;
                 int x = b.X + SwitchIndent + 19;
                 var nameArea = new Rectangle(x, b.Y, Math.Max(0, b.Right - x - 4), b.Height);
