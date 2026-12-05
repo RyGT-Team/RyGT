@@ -2768,6 +2768,62 @@ void PrepareWatch() {
     }
 }
 
+// DIAG-SGT-320: SHADGT_LOG_SCENE_COMMANDS=<file> writes each scene command's argument text with the
+// handler that read it, once per distinct pair (20,000 at most), to learn the commands' syntax from
+// the game's own use, its command files included. Each handler hands its argument text to a shared
+// setup (eboot 1.71 0x3028e20), which copies it into a string with one call (at 0x3028e29, to
+// 0xbc8d40: (string*, const char*)); that call is redirected here. The handler is the setup's return
+// address, four words above this call's own on the stack; the log names it by its GT7.exe address,
+// as the command list does. Only the text is read.
+constexpr u64 kGt7ArgsCopyCall = 0x3028e29;
+constexpr u64 kGt7ArgsCopy = 0xbc8d40;
+constexpr size_t kSceneCommandLogMax = 20000;
+using ArgsCopyFn = void(PS4_SYSV_ABI*)(void*, const char*);
+ArgsCopyFn g_args_copy = nullptr;
+FILE* g_scene_command_log = nullptr;
+std::mutex g_scene_command_mutex;
+std::unordered_set<u64> g_scene_command_seen;
+u64 g_scene_command_base = 0;
+
+__attribute__((noinline)) void PS4_SYSV_ABI SceneArgsCopyHook(void* str, const char* text) {
+    // Above our return address, the setup's three pushes (rbp, rbx, rax), then its own return
+    // address, into the handler.
+    void* const* back = static_cast<void* const*>(_AddressOfReturnAddress());
+    const u64 handler = reinterpret_cast<u64>(back[4]) - g_scene_command_base + 0x140000000ull;
+    if (text) {
+        const std::string_view args{text, strnlen(text, 512)};
+        const u64 key = std::hash<std::string_view>{}(args) ^ (handler * 0x9e3779b97f4a7c15ull);
+        std::scoped_lock lock{g_scene_command_mutex};
+        if (g_scene_command_seen.size() < kSceneCommandLogMax && g_scene_command_seen.insert(key).second) {
+            std::fprintf(g_scene_command_log, "%#llx\t%.*s\n", static_cast<unsigned long long>(handler),
+                         static_cast<int>(args.size()), args.data());
+            std::fflush(g_scene_command_log);
+        }
+    }
+    g_args_copy(str, text);
+}
+
+void InstallSceneCommandLog(u8* base) {
+    const char* path = std::getenv("SHADGT_LOG_SCENE_COMMANDS");
+    if (!path || !path[0] || !Common::IsGt7()) {
+        return;
+    }
+    g_scene_command_log = std::fopen(path, "ab");
+    if (!g_scene_command_log) {
+        std::fprintf(stderr, "[patch] DIAG-SGT-320: can't open %s\n", path);
+        return;
+    }
+    g_scene_command_base = reinterpret_cast<u64>(base);
+    g_args_copy = reinterpret_cast<ArgsCopyFn>(base + kGt7ArgsCopy + kTextRvaShift);
+    u8* stub = AllocNear(base);
+    if (!stub || !RedirectCall(base, stub, kGt7ArgsCopyCall, kGt7ArgsCopy,
+                               reinterpret_cast<void*>(&SceneArgsCopyHook),
+                               "DIAG-SGT-320 scene command log")) {
+        std::fclose(g_scene_command_log);
+        g_scene_command_log = nullptr;
+    }
+}
+
 // After InstallGt7ScriptDump, before the game reads its scripts: the tour stays on only if every
 // load hook went in, or it would run with no scan and no hold. Without the crowd's hook, the courses
 // load without their crowd.
@@ -6450,6 +6506,7 @@ void RytyApplyGamePatches() {
     InstallScriptPatches(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7ScriptDump(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // DIAG-GT7-043
     InstallPrepareTour(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));   // FEAT-SGT-127
+    InstallSceneCommandLog(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // DIAG-SGT-320
     InstallGt7RaceSignal(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-002
     InstallGtsRaceStartSignal(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-006
     InstallGt7CpuOcclusion(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-003
