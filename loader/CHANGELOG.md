@@ -9,6 +9,8 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FIX-RT-147: GT7 Set up no longer refuses a 1.71 game whose param.sfo has the update in APP_VER and 01.00 in VERSION
+  (RyGT #259). Set up and the home page now take the higher of the two.
 * FIX-RT-095: under Proton the launcher's text is no longer in a serif font and the settings button no longer shows an
   empty box. Proton replaces Segoe UI with Times New Roman and has no Bahnschrift, Consolas or Segoe MDL2 Assets, so the
   launcher now takes a font only if it is really installed, else Tahoma, and draws the gear itself. Buttons get their

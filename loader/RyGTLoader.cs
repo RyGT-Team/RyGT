@@ -2703,15 +2703,14 @@ namespace RyGT
             home.PlayerLogo = null;
             if (target == GameKind.GT7)
             {
-                // FIX-RT-011: GT7's update, the VERSION in the game's param.sfo (01.71 -> UPDATE 1.71; APP_VER
-                // stays 01.00 in a merged dump), else PS4.
+                // FIX-RT-011: GT7's update from the game's param.sfo (01.71 -> UPDATE 1.71), else PS4.
+                // FIX-RT-147: the higher of VERSION and APP_VER, as Set up reads it.
                 string update = null;
                 try
                 {
                     string sfo = ready ? GameFile("sce_sys\\param.sfo") : null;
-                    string value;
-                    if (sfo != null && GameLayout.ReadSfo(sfo).TryGetValue("VERSION", out value) && value.Trim().Length > 0)
-                        update = value.Trim().TrimStart('0');
+                    string value = sfo != null ? GameLayout.UpdateLevel(GameLayout.ReadSfo(sfo)) : null;
+                    if (value != null) update = value.TrimStart('0');
                 }
                 catch { }
                 home.Caption = Dark.Spaced("CUSA24769   " + (char)183 + "   " + (update != null ? "UPDATE " + update : "PS4"));
