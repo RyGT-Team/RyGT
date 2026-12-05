@@ -23,6 +23,8 @@
 #include "video_core/deferred_task_queue.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "video_core/renderer_vulkan/shader_capture.h" // FEAT-SGT-324
+#include <xxhash.h>                                    // FEAT-SGT-324
 
 #include <miniz.h>
 
@@ -39,6 +41,7 @@ namespace {
 Storage::DeferredTaskQueue<std::packaged_task<void()>> requests;
 std::atomic_bool directory_writes_paused{};
 std::atomic_bool reported_blob_error{}; // FIX-SGT-097: not only the I/O worker writes blobs.
+std::atomic<u64> blob_write_failures{};  // FEAT-SGT-324
 
 mz_zip_archive zip_ar{};
 bool ar_is_read_only{true};
@@ -384,10 +387,17 @@ bool RefreshSameBlobs() {
     return on;
 }
 
+// FEAT-SGT-324
+u64 Storage::BlobWriteFailures() {
+    return blob_write_failures.load(std::memory_order_relaxed);
+}
+
 /// One blob of a directory store, published at once. True: it is on disk.
 template <typename T>
 bool PublishBlob(const std::filesystem::path& path, const std::vector<T>& data) {
     if (directory_writes_paused.load(std::memory_order_relaxed)) {
+        blob_write_failures.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-324: not written either
+        Vulkan::ShaderCapture::NoteTourFailure();
         return false;
     }
     if (RefreshSameBlobs() && RefreshUnchangedBlob(path, data.data(), data.size() * sizeof(T))) {
@@ -396,6 +406,22 @@ bool PublishBlob(const std::filesystem::path& path, const std::vector<T>& data) 
     const auto error = PublishShaderBlob(path, [&](std::FILE* file) {
         return data.empty() || std::fwrite(data.data(), sizeof(T), data.size(), file) == data.size();
     });
+    if (error) {
+        blob_write_failures.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-324
+        Vulkan::ShaderCapture::NoteTourFailure();
+    } else {
+        // FEAT-SGT-324: the read-back: the file holds what was written (its size and XXH3).
+        const u64 size = data.size() * sizeof(T);
+        const u64 hash = Vulkan::ShaderCapture::TourWriting() ? XXH3_64bits(data.data(), size) : 0;
+        Vulkan::ShaderCapture::NoteTourWrite(path, [path, size, hash] {
+            std::ifstream file{path, std::ios::binary | std::ios::ate};
+            if (!file || static_cast<u64>(file.tellg()) != size) return false;
+            std::vector<char> bytes(size);
+            file.seekg(0);
+            return (size == 0 || file.read(bytes.data(), static_cast<std::streamsize>(size))) &&
+                   XXH3_64bits(bytes.data(), size) == hash;
+        });
+    }
     if (error == std::errc::no_space_on_device) {
         directory_writes_paused = true;
         LOG_WARNING(Render, "Shader cache write failed for {} ({}); pausing cache "
@@ -413,6 +439,8 @@ template <typename T>
 bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector<T>&& v, bool archived,
                  bool now) {
     if (!archived && directory_writes_paused.load(std::memory_order_relaxed)) {
+        blob_write_failures.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-324: not written
+        Vulkan::ShaderCapture::NoteTourFailure();
         return false;
     }
     if (now && !archived) { // FIX-SGT-097 (the archive has one writer: always queued)
@@ -420,7 +448,8 @@ bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector
         return PublishBlob(path_, v);
     }
     {
-        auto request = std::packaged_task<void()>{[type, path=std::move(path_), data=std::move(v), archived]() mutable {
+        // FEAT-SGT-324: written later, for the tour step that asked for it.
+        auto request = std::packaged_task<void()>{Vulkan::ShaderCapture::WithTourStep([type, path=std::move(path_), data=std::move(v), archived]() mutable {
             path.replace_extension(GetBlobFileExtension(type));
             if (archived) {
                 ASSERT_MSG(!ar_is_read_only,
@@ -432,7 +461,7 @@ bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector
             } else {
                 PublishBlob(path, data);
             }
-        }};
+        })}; // FEAT-SGT-324
         requests.Push(std::move(request));
     }
 

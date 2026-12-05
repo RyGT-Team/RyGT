@@ -2,6 +2,7 @@
 #include "video_core/renderer_vulkan/shared_pipeline_policy.h"
 #include "common/geometry_trace.h"
 #include "video_core/renderer_vulkan/oneshot_shader.h"
+#include "video_core/renderer_vulkan/shader_capture.h"
 #include "video_core/renderer_vulkan/ordered_parallel_read.h"
 #include "video_core/renderer_vulkan/bounded_read_cache.h"
 #include "video_core/renderer_vulkan/driver_cache_snapshot.h"
@@ -1406,11 +1407,15 @@ public:
         queue.NotifyAll();
     }
 
+    // FEAT-SGT-324: a job runs for the tour step it was queued in (its files and failures are that
+    // step's, however late it runs).
+    // FEAT-SGT-327: a job of a tour step yields to the others in a race (BuildQueue::Push).
     void Push(std::function<void()>&& job, BuildQueue::Kind kind, bool heavy = false) {
-        queue.Push(std::move(job), kind, heavy);
+        const bool tour = ShaderCapture::TourStep().has_value();
+        queue.Push(ShaderCapture::WithTourStep(std::move(job)), kind, heavy, tour);
     }
     void PushBackground(std::function<void()>&& job, bool heavy = false) {
-        queue.Push(std::move(job), BuildQueue::Kind::Background, heavy);
+        queue.Push(ShaderCapture::WithTourStep(std::move(job)), BuildQueue::Kind::Background, heavy);
     }
     void PauseBackground(BuildQueue::Clock::time_point until) {
         queue.PauseBackground(until);
@@ -1605,6 +1610,7 @@ private:
 // PERF-019: what a worker needs to build one graphics pipeline. The shader infos are copied
 // (with their user data) because the command thread keeps changing the cached ones.
 struct PipelineCache::PipelineBuild {
+    std::optional<u32> tour_step = ShaderCapture::TourStep(); // FEAT-SGT-324: the draw's
     GraphicsPipelineKey key{};
     std::array<Shader::Info, MaxShaderStages> info_copies{};
     std::array<std::vector<u32>, MaxShaderStages> user_data{};
@@ -1743,6 +1749,27 @@ static Shader::PsColorBuffer TranslationColorBuffer(const Shader::PsColorBuffer&
             AmdGpu::CompSwizzle(u32(AmdGpu::CompSwizzle::Red) + cb.swizzle.Map(i));
     }
     return out;
+}
+
+// FIX-SGT-319: notes a pixel shader's exports to the depth target: EXP (0b111110 in bits 31:26)
+// with target MRTZ (8, bits 9:4), its enabled components (en, bits 3:0) and compression (bit 10).
+// Every code word is read as if it began an instruction, so a constant that looks like one only
+// adds an export to compare.
+static void NoteDepthExport(const AmdGpu::ShaderProgram& program) {
+    const auto params = AmdGpu::GetParams(program);
+    if (Shader::DepthExportNotes::Known(params.hash)) {
+        return;
+    }
+    u32 exports = 0;
+    for (const u32 word : params.code) {
+        if ((word >> 26) == 0b111110 && ((word >> 4) & 0x3f) == 8) {
+            exports |= 1u << (word & 0xf);
+            if ((word >> 10) & 1) {
+                exports |= Shader::DepthExportNotes::Compressed;
+            }
+        }
+    }
+    Shader::DepthExportNotes::Note(params.hash, exports);
 }
 
 bool PipelineCache::ReadsVertexValues(const AmdGpu::ShaderProgram& program) {
@@ -1923,6 +1950,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
                                (stencil_ref_export_enable << 1) |
                                (regs.depth_shader_control.mask_export_enable << 2) |
                                (regs.depth_shader_control.coverage_to_mask_enable << 3);
+        NoteDepthExport(regs.ps_program); // FIX-SGT-319
         // NEO-GT7-005: in the PS4 Pro mode, a draw rasterizing more samples (its depth's) than
         // one of its colour targets has fragments runs its pixel shader once per pixel, where
         // Vulkan requires it: VK_NV_framebuffer_mixed_samples (per-sample shading with fewer
@@ -3571,6 +3599,24 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                 LOG_WARNING(Render_Vulkan, "PERF-GT7-111: verification unavailable: {}", e.what());
             }
         }
+        // FEAT-SGT-316: a recording part of the tour compiles on every core: the splash's boost
+        // (every startup worker, SetCompileCoresWide) while it runs. Its builds are made after
+        // the splash, so the workers are there.
+        ShaderCapture::SetTourBoost([this](bool on) {
+            if (build_workers) {
+                build_workers->SetBoost(on);
+                LOG_INFO(Render_Vulkan, "FEAT-SGT-316: preparation tour part {}: compiles on {}",
+                         on ? "started" : "ended", on ? "every core" : "the usual cores");
+            }
+        });
+        // FEAT-SGT-324: whether the tour's pipelines are all built, and whether any file failed.
+        ShaderCapture::SetTourStoreCheck([this] {
+            return ShaderCapture::TourStore{
+                .building = build_workers && !build_workers->ForegroundIdle(),
+                .failed_writes =
+                    PipelineCacheFiles::detail::GetStats().write_failed.load(std::memory_order_relaxed) +
+                    Storage::BlobWriteFailures()};
+        });
     }
     // PERF-032: the shader store is used again, without the startup precompile Lance had removed:
     // a program's stored translations are read when a draw first uses it, and new translations
@@ -3701,6 +3747,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             }
         }
     }
+    // FEAT-SGT-117: a preparation run captures the recorded programs' code, into the folder
+    // pre-translation reads. FEAT-SGT-322: once the store is open, which decides whether it runs.
+    ShaderCapture::Start(g_programs_dir, g_manifest_dir, g_capture_dir,
+                         Storage::DataBase::Instance().IsOpened() ? Storage::DataBase::Instance().StorePath()
+                                                                  : std::filesystem::path{});
     if (CompileMode() == 1 && AsyncPipelines()) {
         static std::jthread slow_motion{SlowMotionThread}; // PERF-103
     }
@@ -3719,7 +3770,10 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 #endif
     // PERF-GT7-028: up to half the logical CPUs translate shaders; the
     // independent heavy-driver-compile admission limit remains in force.
-    if (const u32 count = std::clamp(std::thread::hardware_concurrency() / 2, 2u, 8u);
+    // FEAT-SGT-316: a preparation run (SHADGT_PREPARE_SHADERS=1) translates on every logical CPU.
+    if (const u32 count = ShaderCapture::Enabled()
+                              ? std::max(2u, std::thread::hardware_concurrency())
+                              : std::clamp(std::thread::hardware_concurrency() / 2, 2u, 8u);
         Common::PerfFeatureEnabled(102)) {
         translate_workers =
             std::make_unique<TranslateWorkers>(profile, instance.GetDevice(), count,
@@ -3768,6 +3822,8 @@ PipelineCache::~PipelineCache() {
     // heap are still alive. Do not serialize the driver cache concurrently with teardown.
     prewarm_reader.request_stop();
     if (prewarm_reader.joinable()) prewarm_reader.join();
+    ShaderCapture::SetTourBoost({}); // FEAT-SGT-316
+    ShaderCapture::SetTourStoreCheck({}); // FEAT-SGT-324
     translate_workers.reset();
     build_workers.reset();
     // Shutdown only: deliver all GPU-complete handoffs and drain before device teardown.
@@ -4434,6 +4490,7 @@ static std::atomic<u64> g_diag_built{}, g_diag_build_us{}, g_diag_installed{}, g
 
 void PipelineCache::FinishBuild(PipelineBuild& build) {
     if (!build.started.exchange(true)) {
+      ShaderCapture::TourStepScope tour_step{build.tour_step}; // FEAT-SGT-324
       const bool diag = DiagPrecompile();
       const auto diag_start = std::chrono::steady_clock::now();
       if (diag) ++g_diag_in_flight;
@@ -8442,8 +8499,13 @@ static u64 SwitchesHash() {
     // - upscaling and frame generation, and the samplers' LOD bias (samplers are not part of a
     //   pipeline: game pipelines have no immutable samplers);
     // - the shader manifest's recording and pre-translation (when translations are made, not
-    //   what they are: the store's version covers that), and the driver cache's size budget.
+    //   what they are: the store's version covers that), and the driver cache's size budget;
+    // - FEAT-SGT-327: the preparation tour and its scene command log (what the game loads, and
+    //   when, not how a pipeline compiles).
     static constexpr std::string_view ignored[]{
+        "PREPARE_SHADERS", "PREPARE_RECORD", "PREPARE_MIRROR", "PREPARE_ONE_RUN", "PREPARE_LEAVE_OUT",
+        "LOG_SCENE_COMMANDS",
+        "GT7_OCCLUSION", "GT7_LEARN_CULLING", // GT7's culling and its memory, not compiles
         "PREWARM", "PREWARM_LIMIT", "PRECOMPILE_ONCE", "PRECOMPILE_KEEP", "PRECOMPILE_HOLD_MAX_S",
         "PRECOMPILE_START_GATE",
         "PATCH", "SCRIPTS", "FPS_LOCK", "ANTI_LAG", "SYSTEM_LANGUAGE", "NATIVE_INPLACE_RANGES",
@@ -10273,6 +10335,7 @@ bool PipelineCache::WalkerTranslationAllowed(u64 pgm_hash, HwStage hw_stage) {
                     walker_refused.size(), walker_refused_entries, null_draws);
         walker_report = now;
     }
+    ShaderCapture::NoteRefusedTranslation(); // FEAT-SGT-314: a recording tour part misses it
     return false;
 }
 
@@ -10307,6 +10370,7 @@ bool PipelineCache::QueueTranslation(HwStage hw_stage, SwStage sw_stage,
     // FIX-SGT-094: first, before translate_jobs gets an entry for this program (the queue cap
     // below walks the whole map).
     if (!WalkerTranslationAllowed(params.hash, hw_stage)) return false;
+    if (ShaderCapture::HoldsTranslations()) return false; // FEAT-SGT-127: a preparation tour runs
     auto& jobs = translate_jobs[params.hash];
     const auto now = std::chrono::steady_clock::now();
     std::erase_if(jobs, [&](const auto& job) {
@@ -11584,6 +11648,11 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
         // queued for it, so it sets no deferred_miss: with one, the key builder looked each such
         // draw up again up to 8 times, with a read-ahead (094b's race at the wall: 13.5 fps).
         if (!WalkerTranslationAllowed(params.hash, hw_stage)) {
+            return std::make_tuple(nullptr, vk::ShaderModule{}, u64{0});
+        }
+        // FEAT-SGT-127: while a preparation tour runs, nothing new is translated, so nothing is
+        // stored and no menu pipeline is built for what it loads; the draw is skipped.
+        if (ShaderCapture::HoldsTranslations()) {
             return std::make_tuple(nullptr, vk::ShaderModule{}, u64{0});
         }
         const bool unlocked = t_required_lookup_lock && UnlockedShadersEnabled() && !read_ahead &&
