@@ -9163,20 +9163,19 @@ bool PipelineCache::PreservesDepthOutput() const {
         const char* env = std::getenv("SHADGT_RACE_DEPTH_WAIT");
         return env && env[0] == '1';
     }();
-    if (!race_depth_wait && CompileMode() == 2 && RytyGtsInRace()) {
-        return false;
-    }
-    // FIX-GTS-514 (test switch, SHADGT_MENU_DEPTH_WAIT=0): out of races too, a depth-only draw
-    // does not wait here for its new pipeline, as on shadgt7 (which never had this rule): at a
-    // car selection or GT7's dealership every new car's shadow and depth passes waited, the menu
-    // crawled and D-pad presses were lost while the guest clocks were held. The native renderer's
-    // one-off rule (FIX-198, DrawMustNotSkip) still makes a draw into a depth picture not drawn
-    // lately wait, within its frame's budget. Default: waits, as before.
+    // FIX-SGT-331: out of races too, a depth-only draw does not wait here for its new pipeline,
+    // as on shadgt7 (which never had this rule). FIX-GTS-514 made that a test switch: at a car
+    // selection or GT7's dealership every new car's shadow and depth passes waited, the menu
+    // crawled and D-pad presses were lost while the guest clocks were held; buying a tuning part
+    // in GT7 froze the picture for 100 to 226 ms. The native renderer's one-off rule (FIX-198,
+    // DrawMustNotSkip) still makes a draw into a depth picture not drawn lately wait, within its
+    // frame's budget. SHADGT_MENU_DEPTH_WAIT=1 waits out of races as before.
     static const bool menu_depth_wait = [] {
         const char* env = std::getenv("SHADGT_MENU_DEPTH_WAIT");
-        return !(env && env[0] == '0');
+        return env && env[0] == '1';
     }();
-    if (!menu_depth_wait && CompileMode() == 2) {
+    if (const unsigned mode = CompileMode();
+        mode == 2 && !Native::DepthOnlyDrawWaits(mode, RytyGtsInRace(), race_depth_wait, menu_depth_wait)) {
         return false;
     }
 #endif
