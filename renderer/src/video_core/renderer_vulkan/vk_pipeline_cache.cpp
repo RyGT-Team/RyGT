@@ -66,7 +66,6 @@ extern char** environ; // FIX-SGT-255
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
 #endif
 #include "common/read_capture.h"
-#include "common/scm_rev.h"
 #include "common/scope_exit.h"
 #include "video_core/title_defaults.h"
 #include "common/singleton.h"
@@ -8383,16 +8382,23 @@ void PipelineCache::ExportPipelineRecipes(std::stop_token stop) {
 // starts again); a later start whose fingerprint matches builds the PrecompileKeep() most used
 // as before and, of the rest, only what the record doesn't name: new stored pipelines.
 //
-// The fingerprint: the renderer (commit and the file's size and time), the driver (in the file
-// name and the text), the store's version and switches, every SHADGT_ and SHARED_ switch but
-// the diagnostic ones, and where the driver's cache lives. With a cache file per pipeline the
-// folder must still hold at least the files it had; with one cache file, the file must have
-// loaded at least the bytes it held, so a lost or rotated file (FIX-SGT-010) builds everything.
+// The fingerprint: the driver (in the file name and the text), the store's version and switches,
+// every SHADGT_ and SHARED_ switch but the diagnostic ones, and where the driver's cache lives.
+// PERF-SGT-307: not the renderer. Its commit and the file's size and time were in it, so every
+// new or swapped renderer built all of GT7's 29,255 stored pipelines again on the splash screen
+// (minutes). What a stored pipeline is comes from its stored SPIR-V, whose translations the
+// store's version covers (raised when they change), and from its stored key; a renderer that
+// builds a known key differently gets that pipeline at its first draw instead, as before
+// FIX-SGT-255. RYGTPRECOMPILED2: a record with the renderer in it is another format.
+//
+// With a cache file per pipeline the folder must still hold at least the files it had; with one
+// cache file, the file must have loaded at least the bytes it held, so a lost or rotated file
+// (FIX-SGT-010) builds everything.
 // Written whole to a temporary and renamed, with a checksum; a record that fails it is ignored.
 // SHADGT_PRECOMPILE_ONCE=0: every start builds everything, as before; 1: on AMD too (off there by
 // default: unmeasured, and its driver cache did not serve every library from whole binaries,
 // PERF-SGT-147).
-static constexpr std::string_view PrecompiledMagic = "RYGTPRECOMPILED1";
+static constexpr std::string_view PrecompiledMagic = "RYGTPRECOMPILED2";
 static u64 PrecompileKeep();
 
 static bool PrecompileOnceOn(u32 vendor_id) {
@@ -8406,25 +8412,6 @@ static std::filesystem::path PrecompiledPath(const std::filesystem::path& driver
     auto path = driver_cache;
     path.replace_extension(".precompiled");
     return path;
-}
-
-static std::string RendererIdentity() {
-    std::string identity{Common::g_scm_rev};
-#ifdef _WIN32
-    HMODULE module = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(&RendererIdentity), &module)) {
-        std::wstring name(MAX_PATH, L'\0');
-        name.resize(GetModuleFileNameW(module, name.data(), static_cast<DWORD>(name.size())));
-        std::error_code ec;
-        const std::filesystem::path file{name};
-        const auto size = std::filesystem::file_size(file, ec);
-        const auto time = std::filesystem::last_write_time(file, ec).time_since_epoch().count();
-        identity += fmt::format(" {} {}", ec ? 0 : size, ec ? 0 : time);
-    }
-#endif
-    return identity;
 }
 
 // The switches that can change what a pipeline is; diagnostics and the prewarm's own are left out.
@@ -8503,9 +8490,9 @@ std::string PipelineCache::PrecompiledFingerprint() {
                                         ? fmt::format("files{}", PipelineCacheFiles::KeyVersion)
                                         : "binaries")
                                  : "single";
-    return fmt::format("{}|{:04x}-{:04x}-{:08x}|{:016x}|{:016x}|{}", RendererIdentity(),
-                       props.vendorID, props.deviceID, props.driverVersion,
-                       XXH3_64bits(version.data(), version.size()), SwitchesHash(), mode);
+    return fmt::format("{:04x}-{:04x}-{:08x}|{:016x}|{:016x}|{}", props.vendorID, props.deviceID,
+                       props.driverVersion, XXH3_64bits(version.data(), version.size()),
+                       SwitchesHash(), mode);
 }
 
 // How much of the driver's cache is there: per-pipeline files, or the bytes of the one file.
@@ -8557,7 +8544,7 @@ void PipelineCache::LoadPrecompiled() {
     const u64 now_holding = DriverCacheHolding(instance, instance.GetDevice(), *pipeline_cache);
     const std::string current = PrecompiledFingerprint();
     const char* why = magic != PrecompiledMagic   ? "another format"
-                      : fingerprint != current    ? "renderer, driver, store or switches changed"
+                      : fingerprint != current    ? "driver, store or switches changed"
                       : now_holding * 20 < holding * 19 ? "the driver's cache lost entries"
                                                   : nullptr;
     if (why) {
