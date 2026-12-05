@@ -193,7 +193,7 @@ namespace RyGT
                     qualityNote.Text = q == 1 ? "FSR 3.1 anti-aliases the scene at the full render resolution."
                                               : DlssModeGuide(q).Replace("DLAA", "FSR 3.1 native anti-aliasing");
                 else if (q == 0)
-                    qualityNote.Text = "Auto targets the window size (1920 × 1080 → 3840 × 2160 in a 4K window).";
+                    qualityNote.Text = "Auto targets the window size (1920 × 1080 " + Dark.Arrow + " 3840 × 2160 in a 4K window).";
                 else
                 {
                     int w = (int)Math.Round(1920 * qualityScales[q]), h = (int)Math.Round(1080 * qualityScales[q]);

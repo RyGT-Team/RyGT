@@ -18,6 +18,11 @@ release here and `Version.cs` disagree.
   car; in GT7 it sets the race view's field of view (FEAT-GT7-258, FEAT-SGT-316).
 * FEAT-GT7-259: in GT7 the Display page's Camera section also names the camera menu's driving cameras: the field of
   view, height and distance of the cockpit, chase, bumper and bonnet views.
+* FIX-RT-097: under plain Wine (not Proton) the launcher no longer shows boxes between the letters of its spaced
+  capitals ("P□L□A□Y") or in place of its arrows and triangles. Tahoma has none of these characters, and Wine takes a
+  missing character only from the fonts linked to Tahoma, which Proton's prefixes have and a plain Wine prefix does
+  not. Under Wine the launcher now writes a symbol only where a font draws it: capitals without the hair space,
+  "Up" or "X" for an arrow, » and × for → and ✕, and drawn triangles. Windows and Proton are unchanged.
 
 ## 0.4.1 - 2026-12-03
 

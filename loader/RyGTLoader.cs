@@ -340,10 +340,128 @@ namespace RyGT
             g.SmoothingMode = smoothing;
         }
 
-        /// The text with a hair space between its letters (spaced capitals).
+        /// The text with a hair space between its letters (spaced capitals), where the fonts draw it.
         public static string Spaced(string text)
         {
-            return string.Join(((char)0x200A).ToString(), text.Select(c => c.ToString()).ToArray());
+            string space = Or("\u200A", "");
+            return space.Length == 0 ? text : string.Join(space, text.Select(c => c.ToString()).ToArray());
+        }
+
+        // FIX-RT-097: Windows draws a character its font lacks with another font. Wine only uses the
+        // fonts linked to that font (FontLink\SystemLink, which gives Tahoma CJK fonts): Proton's
+        // prefixes have them, a plain Wine prefix has none, and there a missing character is a box.
+        // Under Wine the launcher writes a symbol only if its fonts or the fonts linked to them have it.
+        static readonly Dictionary<char, bool> drawn = new Dictionary<char, bool>();
+
+        [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
+        static extern uint GetGlyphIndices(IntPtr dc, string text, int count, [Out] ushort[] glyphs, uint flags);
+
+        [DllImport("gdi32.dll")]
+        static extern IntPtr SelectObject(IntPtr dc, IntPtr gdiObject);
+
+        [DllImport("gdi32.dll")]
+        static extern bool DeleteObject(IntPtr gdiObject);
+
+        const uint MarkMissingGlyphs = 1; // GGI_MARK_NONEXISTING_GLYPHS: a missing character's index is 0xFFFF
+
+        /// The symbol where the launcher's fonts draw all its characters, else the fallback.
+        public static string Or(string symbol, string fallback)
+        {
+            return symbol.All(Draws) ? symbol : fallback;
+        }
+
+        /// The arrow of "Display → Render resolution", or "»".
+        public static string Arrow { get { return Or("\u2192", "\u00BB"); } }
+
+        /// Whether the launcher's text and capitals fonts draw this character (always on Windows).
+        public static bool Draws(char c)
+        {
+            if (!Wine.Detected) return true;
+            lock (drawn)
+            {
+                bool found;
+                if (!drawn.TryGetValue(c, out found))
+                    using (var ui = Ui(9f))
+                        drawn[c] = found = FontDraws(ui, c) && FontDraws(Caps(9f), c);
+                return found;
+            }
+        }
+
+        static bool FontDraws(Font font, char c)
+        {
+            if (HasGlyph(font, c)) return true;
+            foreach (var family in LinkedFamilies(font.Name))
+            {
+                if (!Installed(family)) continue;
+                using (var linked = new Font(family, font.Size, font.Style)) if (HasGlyph(linked, c)) return true;
+            }
+            return false;
+        }
+
+        static bool HasGlyph(Font font, char c)
+        {
+            IntPtr handle = font.ToHfont();
+            try
+            {
+                using (var bitmap = new Bitmap(1, 1))
+                using (var g = Graphics.FromImage(bitmap))
+                {
+                    IntPtr dc = g.GetHdc();
+                    try
+                    {
+                        IntPtr previous = SelectObject(dc, handle);
+                        var glyphs = new ushort[1];
+                        bool found = GetGlyphIndices(dc, c.ToString(), 1, glyphs, MarkMissingGlyphs) == 1 && glyphs[0] != 0xFFFF;
+                        SelectObject(dc, previous);
+                        return found;
+                    }
+                    finally { g.ReleaseHdc(dc); }
+                }
+            }
+            finally { DeleteObject(handle); }
+        }
+
+        /// The families the system links to this one for the characters it lacks (none if it has no link).
+        static IEnumerable<string> LinkedFamilies(string family)
+        {
+            string[] links = null;
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                           @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\FontLink\SystemLink"))
+                    if (key != null) links = key.GetValue(family) as string[];
+            }
+            catch { }
+            return (links ?? new string[0]).Select(LinkedFamily).Where(name => name != null).ToArray();
+        }
+
+        /// The family of a SystemLink entry ("MSGOTHIC.TTC,MS UI Gothic" or "SIMSUN.TTC,SimSun,128,96"),
+        /// or null for one that gives only a file.
+        public static string LinkedFamily(string link)
+        {
+            var parts = (link ?? "").Split(',');
+            return parts.Length > 1 && parts[1].Trim().Length > 0 ? parts[1].Trim() : null;
+        }
+
+        /// The ▾ or ▸ of a list's folding rows: the character where the fonts draw it, else a drawn triangle.
+        public static void DrawTriangle(Graphics g, bool down, Font font, Rectangle area, Color color, TextFormatFlags flags)
+        {
+            string glyph = down ? "\u25BE" : "\u25B8";
+            if (Or(glyph, "").Length > 0)
+            {
+                TextRenderer.DrawText(g, glyph, font, area, color, flags);
+                return;
+            }
+            float size = font.SizeInPoints * g.DpiY / 72f * 0.42f;
+            float cx = (flags & TextFormatFlags.HorizontalCenter) != 0 ? area.X + area.Width / 2f : area.X + size * 0.6f;
+            float cy = area.Y + area.Height / 2f;
+            var points = down
+                ? new[] { new PointF(cx - size / 2, cy - size / 4), new PointF(cx + size / 2, cy - size / 4), new PointF(cx, cy + size / 4) }
+                : new[] { new PointF(cx - size / 4, cy - size / 2), new PointF(cx + size / 4, cy), new PointF(cx - size / 4, cy + size / 2) };
+            var smoothing = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var brush = new SolidBrush(color)) g.FillPolygon(brush, points);
+            g.SmoothingMode = smoothing;
         }
 
         public static void Apply(Control control)
@@ -4566,13 +4684,13 @@ namespace RyGT
                     string preset = RenderResolution.SavedDlssMode(gts, k => saved.ContainsKey(k) ? saved[k] : null);
                     var dlssOutput = plan.Scene ?? RenderResolution.NativeSize(RenderResolution.Auto, output).Value;
                     var input = RenderResolution.DlssScene(dlssOutput, RenderResolution.ResolveDlssMode(preset, dlssOutput));
-                    effective.Text = "Scene " + input.Width + " × " + input.Height + "  →  " +
+                    effective.Text = "Scene " + input.Width + " × " + input.Height + "  " + Dark.Arrow + "  " +
                         (previewFsr ? (preset == "native" ? "FSR 3.1 Native AA " : "FSR 3.1 ") :
                          preset == "native" ? "DLAA " : "DLSS ") + dlssOutput.Width + " × " + dlssOutput.Height +
-                        "  →  " + displayed;
+                        "  " + Dark.Arrow + "  " + displayed;
                 } else
                     effective.Text = (plan.Scene.HasValue ? "Rendered at " + plan.Scene.Value.Width + " × " + plan.Scene.Value.Height
-                                                          : "Game default render resolution") + "  →  " + displayed;
+                                                          : "Game default render resolution") + "  " + Dark.Arrow + "  " + displayed;
                 if (plan.Kind == "stretched")
                     effective.Text += " Old method: the game's 16:9 picture is stretched over the " + place +
                                       (gts ? ", menus kept 16:9 and the race HUD unstretched" : "") +
