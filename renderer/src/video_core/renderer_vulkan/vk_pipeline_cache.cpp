@@ -1408,11 +1408,13 @@ public:
         queue.NotifyAll();
     }
 
+    // FEAT-SGT-324: a job runs for the tour step it was queued in (its files and failures are that
+    // step's, however late it runs).
     void Push(std::function<void()>&& job, BuildQueue::Kind kind, bool heavy = false) {
-        queue.Push(std::move(job), kind, heavy);
+        queue.Push(ShaderCapture::WithTourStep(std::move(job)), kind, heavy);
     }
     void PushBackground(std::function<void()>&& job, bool heavy = false) {
-        queue.Push(std::move(job), BuildQueue::Kind::Background, heavy);
+        queue.Push(ShaderCapture::WithTourStep(std::move(job)), BuildQueue::Kind::Background, heavy);
     }
     void PauseBackground(BuildQueue::Clock::time_point until) {
         queue.PauseBackground(until);
@@ -1607,6 +1609,7 @@ private:
 // PERF-019: what a worker needs to build one graphics pipeline. The shader infos are copied
 // (with their user data) because the command thread keeps changing the cached ones.
 struct PipelineCache::PipelineBuild {
+    std::optional<u32> tour_step = ShaderCapture::TourStep(); // FEAT-SGT-324: the draw's
     GraphicsPipelineKey key{};
     std::array<Shader::Info, MaxShaderStages> info_copies{};
     std::array<std::vector<u32>, MaxShaderStages> user_data{};
@@ -3595,9 +3598,6 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                 LOG_WARNING(Render_Vulkan, "PERF-GT7-111: verification unavailable: {}", e.what());
             }
         }
-        // FEAT-SGT-117: a preparation run captures the recorded programs' code, into the folder
-        // pre-translation reads.
-        ShaderCapture::Start(g_programs_dir, g_manifest_dir, g_capture_dir);
         // FEAT-SGT-316: a recording part of the tour compiles on every core: the splash's boost
         // (every startup worker, SetCompileCoresWide) while it runs. Its builds are made after
         // the splash, so the workers are there.
@@ -3607,6 +3607,14 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                 LOG_INFO(Render_Vulkan, "FEAT-SGT-316: preparation tour part {}: compiles on {}",
                          on ? "started" : "ended", on ? "every core" : "the usual cores");
             }
+        });
+        // FEAT-SGT-324: whether the tour's pipelines are all built, and whether any file failed.
+        ShaderCapture::SetTourStoreCheck([this] {
+            return ShaderCapture::TourStore{
+                .building = build_workers && !build_workers->ForegroundIdle(),
+                .failed_writes =
+                    PipelineCacheFiles::detail::GetStats().write_failed.load(std::memory_order_relaxed) +
+                    Storage::BlobWriteFailures()};
         });
     }
     // PERF-032: the shader store is used again, without the startup precompile Lance had removed:
@@ -3738,6 +3746,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             }
         }
     }
+    // FEAT-SGT-117: a preparation run captures the recorded programs' code, into the folder
+    // pre-translation reads. FEAT-SGT-322: once the store is open, which decides whether it runs.
+    ShaderCapture::Start(g_programs_dir, g_manifest_dir, g_capture_dir,
+                         Storage::DataBase::Instance().IsOpened() ? Storage::DataBase::Instance().StorePath()
+                                                                  : std::filesystem::path{});
     if (CompileMode() == 1 && AsyncPipelines()) {
         static std::jthread slow_motion{SlowMotionThread}; // PERF-103
     }
@@ -3809,6 +3822,7 @@ PipelineCache::~PipelineCache() {
     prewarm_reader.request_stop();
     if (prewarm_reader.joinable()) prewarm_reader.join();
     ShaderCapture::SetTourBoost({}); // FEAT-SGT-316
+    ShaderCapture::SetTourStoreCheck({}); // FEAT-SGT-324
     translate_workers.reset();
     build_workers.reset();
     // Shutdown only: deliver all GPU-complete handoffs and drain before device teardown.
@@ -4475,6 +4489,7 @@ static std::atomic<u64> g_diag_built{}, g_diag_build_us{}, g_diag_installed{}, g
 
 void PipelineCache::FinishBuild(PipelineBuild& build) {
     if (!build.started.exchange(true)) {
+      ShaderCapture::TourStepScope tour_step{build.tour_step}; // FEAT-SGT-324
       const bool diag = DiagPrecompile();
       const auto diag_start = std::chrono::steady_clock::now();
       if (diag) ++g_diag_in_flight;

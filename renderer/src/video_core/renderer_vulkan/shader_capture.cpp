@@ -8,11 +8,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -276,16 +278,174 @@ void Loop() {
 
 } // namespace
 
-bool Enabled() {
-    static const bool on = [] {
+namespace {
+// FEAT-SGT-322: SHADGT_PREPARE_SHADERS: 1 on, 0 off, unset: on a fresh store (Start).
+enum class TourMode { Off, On, Auto };
+TourMode Mode() {
+    static const TourMode mode = [] {
         const char* env = std::getenv("SHADGT_PREPARE_SHADERS");
-        return env && env[0] == '1';
+        return !env || !env[0] ? TourMode::Auto : env[0] == '1' ? TourMode::On : TourMode::Off;
     }();
-    return on;
+    return mode;
+}
+constexpr size_t FreshStorePipelines = 500;
+constexpr const char* TourStateFile = "rygt-prepare.txt";
+std::atomic<bool> g_enabled{Mode() == TourMode::On};
+std::mutex g_decision_mutex;
+std::optional<std::pair<bool, bool>> g_decision; // allowed, fresh
+std::function<void(bool, bool)> g_on_decided;
+std::filesystem::path g_tour_state; // a pending store's state file, once Start found or wrote it
+TourResumePoint g_tour_progress; // FEAT-SGT-324, under g_decision_mutex
+std::mutex g_store_check_mutex;
+std::function<TourStore()> g_store_check;
+
+std::string ReadTourState(const std::filesystem::path& path) {
+    std::string text;
+    if (std::FILE* f = _wfopen(path.c_str(), L"rb")) {
+        char buffer[32]{};
+        text.assign(buffer, std::fread(buffer, 1, sizeof(buffer) - 1, f));
+        std::fclose(f);
+    }
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.pop_back();
+    return text;
+}
+
+bool WriteTourState(const std::filesystem::path& path, const char* state) {
+    std::FILE* f = _wfopen(path.c_str(), L"wb");
+    if (!f) return false;
+    const bool ok = std::fputs(state, f) >= 0;
+    return std::fclose(f) == 0 && ok;
+}
+
+// Under no lock: reads the store's folder. Returns allowed, fresh.
+std::pair<bool, bool> DecideTour(const std::filesystem::path& store_dir) {
+    if (Mode() == TourMode::On) return {true, false};
+    if (Mode() == TourMode::Off || store_dir.empty()) return {false, false};
+    const auto state_path = store_dir / TourStateFile;
+    const std::string state = ReadTourState(state_path);
+    if (state == "done") {
+        LOG_INFO(Render_Vulkan, "FEAT-SGT-322: this shader store's preparation has run: no tour");
+        return {false, false};
+    }
+    if (state.starts_with("pending")) {
+        g_tour_state = state_path;
+        // FEAT-SGT-324: "pending <upto> of <steps> missed <step> <step>..."
+        const char* text = state.c_str() + 7;
+        char* after = nullptr;
+        g_tour_progress.upto = static_cast<u32>(std::strtoul(text, &after, 10));
+        if (const char* of = std::strstr(after, " of ")) {
+            g_tour_progress.steps = static_cast<u32>(std::strtoul(of + 4, &after, 10));
+        }
+        if (const char* missed = std::strstr(after, "missed")) {
+            text = missed + 6;
+            for (;;) {
+                const unsigned long step = std::strtoul(text, &after, 10);
+                if (after == text) break;
+                g_tour_progress.missed.push_back(static_cast<u32>(step));
+                text = after;
+            }
+        }
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-322: this shader store's preparation hasn't run whole: the tour "
+                                   "runs in the menus");
+        return {true, false};
+    }
+    size_t pipelines = 0;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it{store_dir, ec}, end; !ec && it != end; it.increment(ec)) {
+        const auto name = it->path().filename().string();
+        if (name.starts_with("g_") && it->path().extension() == ".key" && ++pipelines >= FreshStorePipelines) {
+            LOG_INFO(Render_Vulkan, "FEAT-SGT-322: the shader store isn't fresh ({} pipelines or more): no tour "
+                                    "(SHADGT_PREPARE_SHADERS=1 runs it)", FreshStorePipelines);
+            return {false, false};
+        }
+    }
+    if (!WriteTourState(state_path, "pending")) {
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-322: can't write {}: no tour", state_path.string());
+        return {false, false};
+    }
+    g_tour_state = state_path;
+    LOG_WARNING(Render_Vulkan, "FEAT-SGT-322: a fresh shader store ({} pipelines): the tour runs in the menus",
+                pipelines);
+    return {true, true};
+}
+} // namespace
+
+bool Enabled() {
+    return g_enabled.load(std::memory_order_relaxed);
+}
+
+bool Wanted() {
+    return Mode() != TourMode::Off;
+}
+
+void OnTourDecided(std::function<void(bool, bool)> decided) {
+    std::unique_lock lock{g_decision_mutex};
+    if (g_decision) {
+        const auto [allowed, fresh] = *g_decision;
+        lock.unlock();
+        if (decided) decided(allowed, fresh);
+        return;
+    }
+    g_on_decided = std::move(decided);
+}
+
+void NoteTourDone() {
+    std::scoped_lock lock{g_decision_mutex};
+    if (g_tour_state.empty()) return;
+    if (WriteTourState(g_tour_state, "done")) {
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-322: the preparation has run: {} says done", g_tour_state.string());
+    }
+    g_tour_state.clear();
+    g_tour_progress = {};
+}
+
+TourResumePoint TourResume() {
+    std::scoped_lock lock{g_decision_mutex};
+    return g_tour_progress;
+}
+
+void NoteTourProgress(u32 upto, u32 steps, const std::vector<u32>& missed) {
+    std::scoped_lock lock{g_decision_mutex};
+    if (g_tour_state.empty() || (g_tour_progress.upto == upto && g_tour_progress.steps == steps &&
+                                 g_tour_progress.missed == missed)) {
+        return;
+    }
+    g_tour_progress = {upto, steps, missed};
+    std::string text = fmt::format("pending {} of {}", upto, steps);
+    if (!missed.empty()) {
+        text += " missed";
+        for (const u32 step : missed) text += fmt::format(" {}", step);
+    }
+    WriteTourState(g_tour_state, text.c_str());
+}
+
+void SetTourStoreCheck(std::function<TourStore()> check) {
+    std::scoped_lock lock{g_store_check_mutex};
+    g_store_check = std::move(check);
+}
+
+std::optional<TourStore> CheckTourStore() {
+    std::scoped_lock lock{g_store_check_mutex};
+    if (!g_store_check) return std::nullopt;
+    return g_store_check();
 }
 
 void Start(const std::filesystem::path& programs_dir, const std::filesystem::path& manifest_dir,
-           const std::filesystem::path& capture_dir) {
+           const std::filesystem::path& capture_dir, const std::filesystem::path& store_dir) {
+    {
+        static std::once_flag decide;
+        std::call_once(decide, [&] {
+            const auto [allowed, fresh] = DecideTour(store_dir);
+            g_enabled.store(allowed, std::memory_order_relaxed);
+            std::function<void(bool, bool)> decided;
+            {
+                std::scoped_lock lock{g_decision_mutex};
+                g_decision = std::pair{allowed, fresh};
+                decided = std::move(g_on_decided);
+            }
+            if (decided) decided(allowed, fresh);
+        });
+    }
     if (!Enabled()) return;
     static std::once_flag once;
     std::call_once(once, [&] {
@@ -297,17 +457,24 @@ void Start(const std::filesystem::path& programs_dir, const std::filesystem::pat
     });
 }
 
-bool ScanNowAndWait() {
+bool ScanNowAndWait(const std::function<bool()>& give_up) {
     if (!g_running.load(std::memory_order_acquire)) return false;
     // As long as the last scans took, with a margin: a slow PC scans slower, and waits longer.
     const double limit = std::max(5.0, 4.0 * g_last_scan_seconds.load(std::memory_order_relaxed));
     std::unique_lock lk{g_request_mutex};
     const u64 ticket = ++g_requested;
     g_request_cv.notify_all();
-    if (!g_request_cv.wait_for(lk, std::chrono::duration<double>(limit),
-                               [ticket] { return g_served >= ticket; })) {
-        g_unserved.fetch_add(1, std::memory_order_relaxed);
-        return false;
+    // FEAT-SGT-323: in slices, so the caller can stop waiting (the game has commands to run).
+    const auto deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(
+                                             std::chrono::duration<double>(limit));
+    while (g_served < ticket) {
+        const auto slice = std::min<Clock::time_point>(deadline, Clock::now() + std::chrono::milliseconds(100));
+        g_request_cv.wait_until(lk, slice, [ticket] { return g_served >= ticket; });
+        if (g_served >= ticket) break;
+        if (Clock::now() >= deadline || (give_up && give_up())) {
+            g_unserved.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
     }
     return g_last_scanned;
 }
@@ -356,6 +523,7 @@ void HoldTranslations(bool on) {
 void NoteRefusedTranslation() {
     if (g_tour_part.load(std::memory_order_relaxed)) {
         g_tour_refused.fetch_add(1, std::memory_order_relaxed);
+        NoteTourFailure(true); // FEAT-SGT-324: the draw's step
     }
 }
 
@@ -383,14 +551,30 @@ namespace Vulkan::ShaderCapture {
 bool Enabled() {
     return false;
 }
-void Start(const std::filesystem::path&, const std::filesystem::path&, const std::filesystem::path&) {
+bool Wanted() {
+    return false;
+}
+void OnTourDecided(std::function<void(bool, bool)> decided) {
+    if (decided) decided(false, false);
+}
+void NoteTourDone() {}
+TourResumePoint TourResume() {
+    return {};
+}
+void NoteTourProgress(u32, u32, const std::vector<u32>&) {}
+void SetTourStoreCheck(std::function<TourStore()>) {}
+std::optional<TourStore> CheckTourStore() {
+    return std::nullopt;
+}
+void Start(const std::filesystem::path&, const std::filesystem::path&, const std::filesystem::path&,
+           const std::filesystem::path&) {
     const char* env = std::getenv("SHADGT_PREPARE_SHADERS");
     if (env && env[0] == '1') {
         LOG_WARNING(Render_Vulkan, "FEAT-SGT-117: the preparation's capture runs only under Ryty on "
                                    "Windows; nothing is captured");
     }
 }
-bool ScanNowAndWait() {
+bool ScanNowAndWait(const std::function<bool()>&) {
     return false;
 }
 void HoldTranslations(bool) {}
@@ -411,3 +595,129 @@ void SetTourBoost(std::function<void(bool)>) {}
 } // namespace Vulkan::ShaderCapture
 
 #endif
+
+// FEAT-SGT-324: the tour's steps, its store's failures and the read-back's list (any platform: the
+// writers call them; only Ryty's host sets a step).
+#include <algorithm>
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace Vulkan::ShaderCapture {
+namespace {
+constexpr s64 NoStep = -1;
+constexpr s64 HostStep = -2; // a thread out of any job: the host's step
+std::atomic<s64> g_tour_step{NoStep};
+thread_local s64 t_tour_step = HostStep;
+
+struct TourWrite {
+    u32 step;
+    std::function<bool()> read_back;
+};
+std::mutex g_tour_writes_mutex;
+std::vector<TourWrite> g_tour_writes;
+std::vector<u32> g_tour_failed_steps; // under g_tour_writes_mutex
+bool g_tour_failed_refused = false;
+
+s64 CurrentStep() {
+    return t_tour_step != HostStep ? t_tour_step : g_tour_step.load(std::memory_order_relaxed);
+}
+
+void AddOnce(std::vector<u32>& steps, u32 step) {
+    if (std::find(steps.begin(), steps.end(), step) == steps.end()) steps.push_back(step);
+}
+} // namespace
+
+void SetTourStep(std::optional<u32> step) {
+    g_tour_step.store(step ? s64{*step} : NoStep, std::memory_order_relaxed);
+}
+
+std::optional<u32> TourStep() {
+    const s64 step = CurrentStep();
+    if (step < 0) return std::nullopt;
+    return static_cast<u32>(step);
+}
+
+TourStepScope::TourStepScope(std::optional<u32> step) : previous{t_tour_step} {
+    t_tour_step = step ? s64{*step} : NoStep;
+}
+
+TourStepScope::~TourStepScope() {
+    t_tour_step = previous;
+}
+
+namespace {
+std::mutex g_busy_mutex;
+std::unordered_map<u32, u32> g_busy; // jobs alive, by step
+} // namespace
+
+std::shared_ptr<void> HoldTourStep(std::optional<u32> step) {
+    if (!step) return nullptr;
+    {
+        std::scoped_lock lock{g_busy_mutex};
+        ++g_busy[*step];
+    }
+    return std::shared_ptr<void>(nullptr, [step = *step](void*) {
+        std::scoped_lock lock{g_busy_mutex};
+        if (const auto it = g_busy.find(step); it != g_busy.end() && --it->second == 0) g_busy.erase(it);
+    });
+}
+
+bool TourStepIdle(u32 step) {
+    std::scoped_lock lock{g_busy_mutex};
+    return !g_busy.contains(step);
+}
+
+void NoteTourFailure(bool refused) {
+    const s64 step = CurrentStep();
+    if (step < 0) return;
+    std::scoped_lock lock{g_tour_writes_mutex};
+    AddOnce(g_tour_failed_steps, static_cast<u32>(step));
+    g_tour_failed_refused = g_tour_failed_refused || refused;
+}
+
+TourFailures TakeTourFailures() {
+    std::scoped_lock lock{g_tour_writes_mutex};
+    TourFailures failures{std::exchange(g_tour_failed_steps, {}), std::exchange(g_tour_failed_refused, false)};
+    std::sort(failures.steps.begin(), failures.steps.end());
+    return failures;
+}
+
+bool TourWriting() {
+    return CurrentStep() >= 0;
+}
+
+void NoteTourWrite(std::function<bool()> read_back) {
+    const s64 step = CurrentStep();
+    if (step < 0) return;
+    std::scoped_lock lock{g_tour_writes_mutex};
+    g_tour_writes.push_back({static_cast<u32>(step), std::move(read_back)});
+}
+
+TourReadBack ReadBackTourWrites() {
+    std::vector<TourWrite> writes;
+    {
+        std::scoped_lock lock{g_tour_writes_mutex};
+        writes.swap(g_tour_writes);
+    }
+    TourReadBack result;
+    for (const auto& write : writes) {
+        ++result.files;
+        if (write.read_back()) continue;
+        ++result.bad;
+        AddOnce(result.steps, write.step);
+    }
+    std::sort(result.steps.begin(), result.steps.end());
+    return result;
+}
+
+void ForgetTourWrites() {
+    std::scoped_lock lock{g_tour_writes_mutex};
+    g_tour_writes.clear();
+    g_tour_failed_steps.clear();
+    g_tour_failed_refused = false;
+}
+} // namespace Vulkan::ShaderCapture

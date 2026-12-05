@@ -44,6 +44,7 @@
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/renderer_vulkan/shader_capture.h" // FEAT-SGT-324
 
 namespace Vulkan::PipelineCacheFiles {
 
@@ -525,6 +526,35 @@ inline bool ReadFile(const std::filesystem::path& path, std::vector<u8>& data) {
     return data.size() == size && XXH3_64bits(data.data(), data.size()) == hash;
 }
 
+// FEAT-SGT-324: the tour's read-back: whether the file and its chunks on the disk (not the memo's)
+// put together `size` bytes whose XXH3 is `hash`.
+inline bool ReadBackFile(const std::filesystem::path& path, u64 size, u64 hash) {
+    std::vector<u8> index;
+    if (!ReadWhole(path, index) || index.size() < 24) return false;
+    u32 magic, count;
+    u64 file_size, file_hash;
+    std::memcpy(&magic, index.data(), 4);
+    std::memcpy(&file_size, index.data() + 4, 8);
+    std::memcpy(&file_hash, index.data() + 12, 8);
+    std::memcpy(&count, index.data() + 20, 4);
+    if (magic != chunk::Magic || file_size != size || file_hash != hash ||
+        index.size() != 24 + std::size_t{count} * 12) {
+        return false;
+    }
+    std::vector<u8> data, piece;
+    data.reserve(size);
+    for (u32 i = 0; i < count; ++i) {
+        chunk::Ref ref;
+        std::memcpy(&ref.hash, index.data() + 24 + i * 12, 8);
+        std::memcpy(&ref.size, index.data() + 32 + i * 12, 4);
+        if (!ReadWhole(chunk::PathOf(path.parent_path(), ref), piece) || piece.size() != ref.size) {
+            return false;
+        }
+        data.insert(data.end(), piece.begin(), piece.end());
+    }
+    return data.size() == size && XXH3_64bits(data.data(), data.size()) == hash;
+}
+
 inline bool WriteFile(const std::filesystem::path& path, const std::vector<u8>& data) {
     const auto folder = path.parent_path();
     std::error_code error;
@@ -707,6 +737,15 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
                     out.resize(size);
                     const bool wrote = WriteFile(path, out);
                     ++(wrote ? GetStats().written : GetStats().write_failed);
+                    // FEAT-SGT-324: for the tour step that drew it: failed, or read back at the end.
+                    if (!wrote) {
+                        ShaderCapture::NoteTourFailure();
+                    } else if (ShaderCapture::TourWriting()) {
+                        ShaderCapture::NoteTourWrite(
+                            [path, size = u64{out.size()}, hash = XXH3_64bits(out.data(), out.size())] {
+                                return ReadBackFile(path, size, hash);
+                            });
+                    }
                     // A file that was there and still missed: the key named another pipeline,
                     // or the driver gave no feedback.
                     if (wrote && had_file) ++GetStats().rewritten;

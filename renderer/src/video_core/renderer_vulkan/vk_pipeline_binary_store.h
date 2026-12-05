@@ -29,6 +29,7 @@
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_files.h" // FIX-SGT-192
+#include "video_core/renderer_vulkan/shader_capture.h" // FEAT-SGT-324
 
 namespace Vulkan::PipelineBinaryStore {
 
@@ -398,6 +399,22 @@ vk::ResultValue<vk::Pipeline> Create(const Instance& instance, vk::Device device
             if (!complete) Note(GetStats().capture_failed, "reading binaries out failed", VK_SUCCESS);
             stored = complete && Write(path, entries);
             if (complete && !stored) Note(GetStats().write_failed, "writing binaries failed", VK_SUCCESS);
+            // FEAT-SGT-324: for the tour step that drew it: failed, or read back at the end.
+            if (complete && !stored) {
+                ShaderCapture::NoteTourFailure();
+            } else if (stored && ShaderCapture::TourWriting()) {
+                const auto digest = [](const std::vector<Entry>& all) {
+                    u64 hash = all.size();
+                    for (const auto& entry : all) {
+                        hash = XXH3_64bits_withSeed(entry.data.data(), entry.data.size(), hash);
+                    }
+                    return hash;
+                };
+                ShaderCapture::NoteTourWrite([path, count = entries.size(), hash = digest(entries), digest] {
+                    std::vector<Entry> back;
+                    return Read(path, back) && back.size() == count && digest(back) == hash;
+                });
+            }
         }
     }
     Destroy(device, binaries);

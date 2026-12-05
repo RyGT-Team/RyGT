@@ -1170,6 +1170,9 @@ struct ArcadeSite {
     u32 after; // what follows the code once it found what it wanted
     // What the added code needs on top of the function's own (FEAT-SGT-127 needs more statics).
     u32 extra_stack = 8, extra_locals = 4, extra_statics = 2;
+    // The op of the instruction at `at`, checked before the code goes in: a variable's evaluation
+    // (38), or FEAT-SGT-322 the function's end (56).
+    u8 at_op = 38;
 };
 
 // if (!courseInfo_.nickName_) { <here> list = GetCourseList(); ... }
@@ -1326,6 +1329,9 @@ constexpr s32 kPrepareWheelsMax = 300;
 constexpr s32 kPrepareWheelSearch = 60;
 constexpr const char* kPrepareCountFile = "/APP_DATA/rygt_prepare.count";
 constexpr const char* kPrepareRewardMarker = "/APP_DATA/rygt_prepare_reward.done";
+// FEAT-SGT-322: while this file is there, the tour's code does nothing (the host writes it when the
+// shader store says no tour, and until the store has said).
+constexpr const char* kPrepareOffFile = "/APP_DATA/rygt_prepare.off";
 constexpr const char* kPrepareDrivers[] = {"loadDefaultDriver 2000 true", "loadSpecifiedDriver initialdriver false",
                                            "loadSpecifiedDriver initialdriver true"};
 static_assert(kPrepareDriverSlot == 2000 && kPrepareExtrasSlot == 2998, "the commands' text names them");
@@ -1338,6 +1344,38 @@ PrepareTour::Choices g_prepare_choices; // FEAT-SGT-129: read with the tour's sw
 // queue a few at a time while the scene loads (PrepareFeedFrom). Off when the queue's hook can't go
 // in (InstallPrepareTour); 0: a part per car change, as before.
 bool g_prepare_one_run = false;
+// FEAT-SGT-322: SHADGT_PREPARE_SHADERS unset: the tour a fresh store runs by itself.
+bool PrepareAuto() {
+    const char* prepare = std::getenv("SHADGT_PREPARE_SHADERS");
+    return !prepare || !prepare[0];
+}
+// FEAT-SGT-324: the loads the one run left out, a pending store's tour having started them before.
+std::atomic<u32> g_prepare_skipped{0};
+// FEAT-SGT-324: the steps that failed in this game. Their pipelines and translations stay in memory,
+// so drawing them again here writes nothing: they run again in the next game, not in this one.
+struct FailedSteps {
+    std::mutex mutex;
+    std::vector<u32> steps;
+    bool Has(u32 step) {
+        std::scoped_lock lock{mutex};
+        return std::find(steps.begin(), steps.end(), step) != steps.end();
+    }
+    void Add(u32 step) {
+        std::scoped_lock lock{mutex};
+        if (std::find(steps.begin(), steps.end(), step) == steps.end()) {
+            steps.push_back(step);
+        }
+    }
+};
+FailedSteps g_failed_steps;
+// FEAT-SGT-324: the end's check has had the steps that never ran made again once in this game.
+bool g_prepare_rerun = false;
+// FEAT-SGT-324: the scene's load commands the host hooks (the ones a part counts).
+bool IsHookedLoad(std::string_view line) {
+    return line.starts_with("loadLodCar ") || line.starts_with("loadLodCarWithInterior ") ||
+           line.starts_with("loadInteriorWithLodCar ") || line.starts_with("loadCourse ") ||
+           line.starts_with("loadCourseWithCrowd ");
+}
 constexpr const char* kPrepareBeginCommand = "rygt_tour_begin"; // not scene commands: the host's marks
 constexpr const char* kPrepareEndCommand = "rygt_tour_end";
 
@@ -1840,6 +1878,11 @@ void MakePrepareTour(AdhocCode& code, const ArcadeSite& site) {
     const PrepareFrame f = MakePrepareFrame(site);
     const auto parts = PrepareParts();
     std::vector<size_t> to_cars, to_extras, to_courses, to_all, to_reward, to_end;
+    // FEAT-SGT-322: if (pdistd::Exist(kPrepareOffFile)) nothing
+    code.Eval({"pdistd", "Exist", "pdistd::Exist"}, f.exist);
+    code.Text(kPrepareOffFile);
+    code.Call(1);
+    to_end.push_back(code.Jump(14)); // JUMP_IF_TRUE
     const auto take = [&](const char* marker) {
         code.Eval({"pdistd", "Exist", "pdistd::Exist"}, f.exist);
         code.Text(marker);
@@ -1901,9 +1944,18 @@ void MakePrepareTour(AdhocCode& code, const ArcadeSite& site) {
 // ExecChangeCarCommand(changeCarCommand): sf = Widget(); ...; sf.execCommand(changeCarCommand);
 // <here> sf.execCommand("sendSignal 0 CHANGE_CAR_COMPLATED"). Locals self, changeCarCommand,
 // sf_306_19, sf; one static (System::OptionalCast).
+// FEAT-SGT-322: the tour also starts without a car change, where a menu's scene has loaded:
+// LoadStage(commandFilePath, cp, loadCompletedCB) of the menus with a stage (sf = Widget(); ...;
+// sf.loadCommandFile(commandFilePath); <here> return), and the world map's MapFaceEvent.loadScene,
+// the first menu after the start (sf = Widget(); ...; sf.loadCommandFile(path);
+// waitLoadingScene(renderContext); <here> return), once its scene has loaded.
 const ArcadeSite kPrepareTourSites[] = {
     {"gt7/menu/common_events/SceneFaceEvent.swift", "ExecChangeCarCommand", 33, 4, 1, 26, MakePrepareTour,
      3, 0, 12, kPrepareLocals, kPrepareStatics},
+    {"gt7/menu/common_events/SceneFaceEvent.swift", "LoadStage", 113, 9, 3, 111, MakePrepareTour,
+     6, 0, 12, kPrepareLocals, kPrepareStatics, 56},
+    {"gt7/menu/app/mapview/events/MapFaceEvent.swift", "loadScene", 94, 8, 5, 92, MakePrepareTour,
+     5, 0, 12, kPrepareLocals, kPrepareStatics, 56},
 };
 
 // Copies a script file, changing the symbol indices and jumps that the added code moves.
@@ -1926,6 +1978,7 @@ public:
             root_ = RootSource();
             write_ = std::any_of(sites_.begin(), sites_.end(),
                                  [this](const ArcadeSite& s) { return s.root == root_; });
+            seen_ = seen_ || write_;
             Frame({}, true);
             if (!ok_ || pos_ + 16 > in_.size()) {
                 return false;
@@ -1944,6 +1997,9 @@ public:
     }
 
     u32 Placed() const { return placed_; }
+    // FEAT-SGT-322: whether the script holds a site's source file at all, so a site that didn't go
+    // in is told too, not only one after another that did.
+    bool Seen() const { return seen_; }
 
 private:
     u8 U8() {
@@ -2101,8 +2157,8 @@ private:
         Out32(count + code.Count());
         for (u32 i = 0; i < count && ok_; ++i) {
             if (site && i == site->at) {
-                // Each site's first instruction is a variable's evaluation.
-                if (pos_ + 5 > in_.size() || in_[pos_ + 4] != 38) {
+                // Each site's first instruction is the one it names (at_op).
+                if (pos_ + 5 > in_.size() || in_[pos_ + 4] != site->at_op) {
                     ok_ = false;
                     return;
                 }
@@ -2170,6 +2226,7 @@ private:
     std::vector<u32> map_;
     u32 mapped_{};
     u32 placed_{};
+    bool seen_{};
 };
 
 // The game reads its scripts in small pieces through this stream: the first read takes the whole
@@ -2257,8 +2314,8 @@ u64 ReadScriptCopy(ScriptCopy& copy, u8* to, u64 size) {
                              g_prepare_choices.drivers ? "on" : "off", g_prepare_choices.crowds ? "on" : "off",
                              g_prepare_choices.wheels ? "on" : "off", g_prepare_choices.reward ? "on" : "off");
                 data.swap(changed);
-            } else if (patch.Placed() != 0) {
-                std::fprintf(stderr, "[patch] FEAT-SGT-127: the menus' car change differs, no "
+            } else if (patch.Placed() != 0 || patch.Seen()) {
+                std::fprintf(stderr, "[patch] FEAT-SGT-127: the menus' car change or stage load differs, no "
                                      "preparation tour\n");
             }
         }
@@ -2315,8 +2372,9 @@ void InstallGt7ScriptDump(u8* base) {
     }
     g_arcade_memory = !(memory && memory[0] == '0');
     // FEAT-SGT-127: wanted with the preparation's capture; InstallPrepareTour keeps it only if its
-    // load hooks go in.
-    g_prepare_tour = Vulkan::ShaderCapture::Enabled();
+    // load hooks go in. FEAT-SGT-322: SHADGT_PREPARE_SHADERS unset, the hooks and the script's code go
+    // in too, and the store decides later whether the tour runs (kPrepareOffFile).
+    g_prepare_tour = Vulkan::ShaderCapture::Wanted();
     if (g_prepare_tour) { // FEAT-SGT-129
         const char* one_run = std::getenv("SHADGT_PREPARE_ONE_RUN"); // FEAT-SGT-318
         g_prepare_one_run = !(one_run && one_run[0] == '0');
@@ -2326,6 +2384,11 @@ void InstallGt7ScriptDump(u8* base) {
             std::fprintf(stderr, "[patch] FEAT-SGT-129: SHADGT_PREPARE_LEAVE_OUT has %u word(s) it doesn't know; "
                          "it knows drivers, crowds, wheels, reward\n",
                          g_prepare_choices.unknown);
+        }
+        // FEAT-SGT-322: the tour a fresh store runs by itself has no reward screen, which would
+        // take over whatever menu the player is in.
+        if (PrepareAuto()) {
+            g_prepare_choices.reward = false;
         }
     }
     if (!dump && !AnyScriptPatch()) {
@@ -2405,7 +2468,10 @@ constexpr u64 kGt7SceneQueuePush = 0x2179500;
 constexpr u64 kGt7SceneQueueOwner = 0x238;
 constexpr u64 kGt7SceneQueueOffset = 0x38;
 constexpr u64 kGt7SceneQueueCount = 0x20;
-constexpr u64 kPrepareFeedDepth = 160; // commands the host keeps waiting in the scene's queue
+// FEAT-SGT-323: commands the host keeps waiting in the scene's queue: about one load's (a car's
+// clear, load and driver), so a menu's own commands wait for one load at most, not 160 commands.
+// The host always keeps one load among them (FeedLocked), so the tour never runs dry.
+constexpr u64 kPrepareFeedDepth = 4;
 using QueuePushFn = void(PS4_SYSV_ABI*)(void*, u32, const char*, void*, s32);
 QueuePushFn g_queue_push = nullptr;
 using CarCommandFn = void(PS4_SYSV_ABI*)(void*, void*, u32, u8, u8);
@@ -2518,10 +2584,11 @@ void ShowPrepareStatus() {
         }
         title = fmt::format("Shader preparation  -  part {} of {}: {}", state.marker->part + 1,
                             parts.size(), parts[state.marker->part].name);
-        detail = g_prepare_queued ? fmt::format("{} of {} loaded", state.slice.loads, *g_prepare_queued)
-                                  : fmt::format("{} loaded", state.slice.loads);
+        const u32 loads = state.slice.loads + g_prepare_skipped.load(); // FEAT-SGT-324: with earlier runs'
+        detail = g_prepare_queued ? fmt::format("{} of {} loaded", loads, *g_prepare_queued)
+                                  : fmt::format("{} loaded", loads);
         if (g_prepare_queued && *g_prepare_queued != 0) {
-            fraction = std::min(1.0f, float(state.slice.loads) / float(*g_prepare_queued));
+            fraction = std::min(1.0f, float(loads) / float(*g_prepare_queued));
         }
         if (Vulkan::ShaderCapture::RecordsDuringTour()) {
             detail += "  -  recording";
@@ -2543,6 +2610,126 @@ void ShowPrepareStatus() {
     g_prepare_shown.fraction = fraction;
 }
 
+void SetPrepareOff(bool off); // FEAT-SGT-322, with InstallPrepareTour
+
+// FEAT-SGT-324: the one run's end is checked before its store says done: once no pipeline a draw
+// asked for is still being built (for 5 s in a row), every step must have passed, and every file
+// written for it read back as it was written. Under g_prepare.mutex.
+struct PrepareVerify {
+    std::optional<double> idle_since;
+    std::optional<u32> stuck; // a load that never finished (twice): left out
+};
+std::optional<PrepareVerify> g_prepare_verify;
+u64 g_prepare_failed_writes = 0; // when the part started
+constexpr double kPrepareVerifyIdleSeconds = 5.0;
+
+// FEAT-SGT-324: each step of the one run (a load, numbered through the whole tour) passes once its
+// load is over (the next one started) and all that was queued for it is made (TourStepIdle: its
+// pipeline builds and shader writes, however late they run), with no file of it failed to be written
+// and no translation of it refused (TakeTourFailures: charged to the step that drew it, not to the one
+// running then). One that failed stays failed for the game (g_failed_steps); the store keeps the
+// steps that haven't passed (missed), and each later game makes those again, until they pass.
+// Under g_prepare.mutex.
+struct PrepareSteps {
+    std::vector<u8> passed;  // by step; those an earlier game passed start passed
+    std::vector<u8> checked; // by step: its load ran and is over
+    std::vector<u32> waiting; // load over, what it queued not all made yet
+};
+PrepareSteps g_prepare_steps;
+std::optional<u32> PreviousTourStep(); // with the feed below
+std::optional<u32> StartedTourStep();
+u32 TourStepCount();
+std::vector<u8> TourStepsPassedBefore();
+
+// The steps below `upto` that haven't passed, but `except`.
+std::vector<u32> MissedSteps(u32 upto, std::optional<u32> except = std::nullopt) {
+    std::vector<u32> missed;
+    for (u32 k = 0; k < upto; ++k) {
+        if ((k >= g_prepare_steps.passed.size() || !g_prepare_steps.passed[k]) && k != except) {
+            missed.push_back(k);
+        }
+    }
+    return missed;
+}
+
+// What the store keeps while the tour runs: up to the last step that passed, and those before it
+// that haven't (a game that stops here makes them, and the rest, in the next one).
+void NoteTourSteps() {
+    const auto& passed = g_prepare_steps.passed;
+    u32 upto = static_cast<u32>(passed.size());
+    while (upto > 0 && !passed[upto - 1]) {
+        --upto;
+    }
+    Vulkan::ShaderCapture::NoteTourProgress(upto, static_cast<u32>(passed.size()), MissedSteps(upto));
+}
+
+void GrowTourSteps(u32 k) {
+    auto& steps = g_prepare_steps;
+    if (k >= steps.passed.size()) {
+        steps.passed.resize(k + 1, 0);
+        steps.checked.resize(k + 1, 0);
+    }
+}
+
+// Step `k` failed (`why`): not passed, in this game.
+void FailTourStep(u32 k, const char* why) {
+    GrowTourSteps(k);
+    g_prepare_steps.passed[k] = 0;
+    if (!g_failed_steps.Has(k)) {
+        g_failed_steps.Add(k);
+        std::fprintf(stderr, "[prepare] FEAT-SGT-324: step %u failed (%s): it runs again in the next game\n", k,
+                     why);
+    }
+}
+
+// The failures charged since the last call, then the waiting steps whose work is all made pass.
+// `end`: the tour's builds are over; a step still waiting is left missed. True when a step changed.
+bool SettleTourSteps(bool end) {
+    auto& steps = g_prepare_steps;
+    const auto failures = Vulkan::ShaderCapture::TakeTourFailures();
+    for (const u32 k : failures.steps) {
+        FailTourStep(k, failures.refused ? "files not written or translations refused" : "files not written");
+    }
+    bool changed = !failures.steps.empty();
+    std::erase_if(steps.waiting, [&](u32 k) {
+        if (!Vulkan::ShaderCapture::TourStepIdle(k)) {
+            if (end) {
+                std::fprintf(stderr, "[prepare] FEAT-SGT-324: step %u: what it queued wasn't all made: missed\n", k);
+                return true;
+            }
+            return false;
+        }
+        GrowTourSteps(k);
+        if (!g_failed_steps.Has(k)) {
+            steps.passed[k] = 1;
+        }
+        changed = true;
+        return true;
+    });
+    if (changed) {
+        NoteTourSteps();
+    }
+    return changed;
+}
+
+// Step `k`'s load is over: it waits for what it queued (SettleTourSteps).
+void EndTourStep(u32 k) {
+    auto& steps = g_prepare_steps;
+    GrowTourSteps(k);
+    if (!steps.checked[k]) {
+        steps.checked[k] = 1;
+        steps.waiting.push_back(k);
+    }
+}
+
+// At each load of the one run but its first: the step before it is over.
+void CheckTourStep() {
+    if (const auto step = PreviousTourStep()) {
+        EndTourStep(*step);
+    }
+    SettleTourSteps(false);
+}
+
 // Under g_prepare.mutex. `cut`: another part was queued meanwhile, this one can't have run whole.
 void EndPrepareSlice(bool cut) {
     auto& state = g_prepare;
@@ -2559,7 +2746,10 @@ void EndPrepareSlice(bool cut) {
     // FEAT-SGT-314: a recording part whose translations the SRT walker storage refused didn't
     // record all it drew: it runs again, best after a restart (the storage starts empty).
     const u64 refused = Vulkan::ShaderCapture::TakeTourRefusals();
-    const bool whole = PrepareTour::RanWhole(state.slice.loads, queued) && refused == 0;
+    const u32 skipped = g_prepare_skipped.load(); // FEAT-SGT-324
+    // FEAT-SGT-324: the one run's refusals are its steps' (CheckTourStep): it still ends whole.
+    const bool stepped = parts[marker.part].kind == PreparePart::All;
+    const bool whole = PrepareTour::RanWhole(state.slice.loads + skipped, queued) && (refused == 0 || stepped);
     const auto end = PrepareTour::HowItEnds(whole, cut, std::filesystem::exists(stopped, ec));
     if (refused != 0) {
         std::fprintf(stderr, "[prepare] FEAT-SGT-314: part %zu (%s): %llu translations refused for the "
@@ -2595,14 +2785,35 @@ void EndPrepareSlice(bool cut) {
         }
         g_prepare_next = fmt::format("part {} of {} ({}) {}{}", marker.part + 1, parts.size(), name,
                                      end == PrepareTour::End::Done ? "done" : "left as it is", next);
+        if (last && !g_prepare_choices.reward) {
+            // FEAT-SGT-324: done once what it drew is built and stored (PrepareWatch). One left as it
+            // is (a load that never finished, twice) stays pending, past that load.
+            // The load that never finished (twice) is left out; the rest is checked the same way.
+            g_prepare_verify = PrepareVerify{};
+            if (end != PrepareTour::End::Done) {
+                g_prepare_verify->stuck = StartedTourStep();
+            }
+        }
         PrepareBeeps();
     }
+    // FEAT-SGT-324: the one run's last load is over (but one that never finished); the menus' draws
+    // from here are no step's.
+    if (stepped) {
+        if (const auto last = StartedTourStep();
+            last && !(g_prepare_verify && g_prepare_verify->stuck == last)) {
+            EndTourStep(*last);
+        }
+    }
+    Vulkan::ShaderCapture::SetTourStep(std::nullopt);
     state.slice.open = false;
     state.marker.reset();
     g_prepare_queued.reset();
     Vulkan::ShaderCapture::HoldTranslations(false);
+    SetPrepareOff(!Vulkan::ShaderCapture::Enabled()); // FEAT-SGT-322: the next part may start
     ShowPrepareStatus();
 }
+
+bool GameCommandsWaiting(); // FEAT-SGT-323, with the feed below
 
 void PrepareLoad() {
     if (!g_prepare_tour) {
@@ -2626,6 +2837,18 @@ void PrepareLoad() {
                 std::fclose(f);
             }
             Vulkan::ShaderCapture::HoldTranslations(true);
+            // FEAT-SGT-322: a menu that loads its scene meanwhile doesn't start the next part.
+            SetPrepareOff(true);
+            const auto store = Vulkan::ShaderCapture::CheckTourStore(); // FEAT-SGT-324
+            g_prepare_failed_writes = store ? store->failed_writes : 0;
+            g_prepare_verify.reset();
+            g_prepare_steps = PrepareSteps{.passed = TourStepsPassedBefore()};
+            g_prepare_steps.checked.assign(g_prepare_steps.passed.size(), 0);
+            Vulkan::ShaderCapture::ForgetTourWrites();
+            // What the one run's draws queue from here is its first step's (an earlier part's: none).
+            const bool all = newest->part < PrepareParts().size() &&
+                             PrepareParts()[newest->part].kind == PreparePart::All;
+            Vulkan::ShaderCapture::SetTourStep(all ? StartedTourStep() : std::nullopt);
             g_prepare_queued.reset();
             std::fprintf(stderr, "[prepare] FEAT-SGT-127: part %zu of %zu (%s) started\n", newest->part + 1,
                          PrepareParts().size(), PrepareParts()[newest->part].name);
@@ -2638,6 +2861,10 @@ void PrepareLoad() {
                                  parts[state.marker->part].kind == PreparePart::Courses;
             const bool all = state.marker && state.marker->part < parts.size() &&
                              parts[state.marker->part].kind == PreparePart::All;
+            if (all) {
+                CheckTourStep(); // FEAT-SGT-324
+                Vulkan::ShaderCapture::SetTourStep(StartedTourStep()); // what's drawn from here is its
+            }
             if (courses || state.slice.loads % (all ? 25 : 50) == 0) {
                 std::fprintf(stderr, "[prepare] FEAT-SGT-127: %u loads\n", state.slice.loads);
                 std::fflush(stderr);
@@ -2645,7 +2872,9 @@ void PrepareLoad() {
         }
     }
     if (scan) {
-        Vulkan::ShaderCapture::ScanNowAndWait(); // the part's previous car or course, whole and in memory
+        // The part's previous car or course, whole and in memory. FEAT-SGT-323: the wait ends when
+        // a menu has commands of its own waiting behind this load, so the tour doesn't hold them.
+        Vulkan::ShaderCapture::ScanNowAndWait(GameCommandsWaiting);
     }
 }
 
@@ -2657,6 +2886,17 @@ struct PrepareFeed {
     std::vector<std::string> lines;
     size_t next = 0;
     void* queue = nullptr; // the queue the script's commands went to; compared, never read
+    // FEAT-SGT-323: the lines that are loads, and how many of them have started (the load hooks):
+    // the tour's commands still waiting are those handed over past the last load that started.
+    std::vector<size_t> load_lines;
+    size_t loads_handed = 0, loads_started = 0;
+    // FEAT-SGT-324: the tour's steps (its loads, numbered through the whole tour, those an earlier
+    // game made included): each line's (-1: not a load), each handed load's, and by step, whether an
+    // earlier game passed it.
+    std::vector<s32> line_step;
+    std::vector<u32> load_steps;
+    std::vector<u8> passed_before;
+    bool all_handed = false;
     u32 a = 0;             // the call's other values, given back as they were
     void* c = nullptr;
     s32 d = -1;
@@ -2664,22 +2904,128 @@ struct PrepareFeed {
 };
 PrepareFeed g_feed;
 
+void FeedLocked(void* queue);
+
+// FEAT-SGT-324: numbers the tour's steps (its loads, in order through the whole one run). A pending
+// store's tour makes only what hasn't passed: the groups of commands (from one clearEntity of a tour
+// entity to the next) whose steps all passed in an earlier game (below the store's `upto` and not
+// among its `missed`), or failed in this one, are left out. The groups without a load (the clears and
+// settings at a part's start) stay. A store whose tour had another number of steps runs it whole.
+void PlanSteps(PrepareFeed& feed) {
+    const u32 total = static_cast<u32>(
+        std::count_if(feed.lines.begin(), feed.lines.end(), [](const auto& l) { return IsHookedLoad(l); }));
+    auto resume = Vulkan::ShaderCapture::TourResume();
+    if (resume.upto != 0 && resume.steps != total) {
+        std::fprintf(stderr, "[prepare] FEAT-SGT-324: the store's tour had %u steps, this one %u: it runs "
+                             "whole\n", resume.steps, total);
+        resume = {};
+    }
+    const auto passed_before = [&](u32 step) {
+        return step < resume.upto &&
+               std::find(resume.missed.begin(), resume.missed.end(), step) == resume.missed.end();
+    };
+    std::vector<std::string> kept;
+    std::vector<s32> kept_step;
+    feed.passed_before.assign(total, 0);
+    const size_t commands = feed.lines.size();
+    u32 step = 0, skipped = 0, before = 0;
+    for (size_t i = 0; i < feed.lines.size();) {
+        size_t end = i + 1;
+        while (end < feed.lines.size() && !feed.lines[end].starts_with("clearEntity rygt")) {
+            ++end;
+        }
+        const u32 first = step;
+        bool leave_out = true;
+        for (size_t k = i; k < end; ++k) {
+            if (IsHookedLoad(feed.lines[k])) {
+                const bool passed = passed_before(step);
+                feed.passed_before[step] = passed ? 1 : 0;
+                before += passed ? 1 : 0;
+                leave_out = leave_out && (passed || g_failed_steps.Has(step));
+                ++step;
+            }
+        }
+        if (step > first && leave_out) {
+            skipped += step - first;
+        } else {
+            u32 numbered = first;
+            for (size_t k = i; k < end; ++k) {
+                kept_step.push_back(IsHookedLoad(feed.lines[k]) ? static_cast<s32>(numbered++) : -1);
+                kept.push_back(std::move(feed.lines[k]));
+            }
+        }
+        i = end;
+    }
+    // Every step passed before (a game that stopped before the end's check): nothing left to make.
+    if (total != 0 && before == total) {
+        std::fprintf(stderr, "[prepare] FEAT-SGT-324: all %u steps passed in an earlier game: the preparation "
+                             "is done\n", total);
+        Vulkan::ShaderCapture::NoteTourDone();
+    }
+    if (skipped == total) {
+        kept.clear(); // nothing to make in this game
+        kept_step.clear();
+    }
+    feed.lines.swap(kept);
+    feed.line_step.swap(kept_step);
+    g_prepare_skipped = skipped;
+    if (skipped != 0) {
+        std::fprintf(stderr, "[prepare] FEAT-SGT-324: %u of %u steps passed before or failed in this game, the "
+                             "tour makes the other %u (%zu of %zu commands)\n",
+                     skipped, total, total - skipped, feed.lines.size(), commands);
+    }
+}
+
+std::optional<u32> PreviousTourStep() {
+    std::scoped_lock lock{g_feed.mutex};
+    const auto& feed = g_feed;
+    if (feed.loads_started < 2 || feed.loads_started - 2 >= feed.load_steps.size()) {
+        return std::nullopt;
+    }
+    return feed.load_steps[feed.loads_started - 2];
+}
+
+// The step of the last load that started.
+std::optional<u32> StartedTourStep() {
+    std::scoped_lock lock{g_feed.mutex};
+    const auto& feed = g_feed;
+    if (feed.loads_started == 0 || feed.loads_started - 1 >= feed.load_steps.size()) {
+        return std::nullopt;
+    }
+    return feed.load_steps[feed.loads_started - 1];
+}
+
+u32 TourStepCount() {
+    std::scoped_lock lock{g_feed.mutex};
+    return static_cast<u32>(g_feed.passed_before.size());
+}
+
+std::vector<u8> TourStepsPassedBefore() {
+    std::scoped_lock lock{g_feed.mutex};
+    return g_feed.passed_before;
+}
+
 // Under g_feed.mutex; `queue` is a live one (the game's call's own, or a loading scene's).
 void FeedLocked(void* queue) {
     auto& feed = g_feed;
     const auto waiting = [&] {
         return *reinterpret_cast<const volatile u64*>(static_cast<const u8*>(queue) + kGt7SceneQueueCount);
     };
-    while (feed.next < feed.lines.size() && waiting() < kPrepareFeedDepth) {
-        g_queue_push(queue, feed.a, feed.lines[feed.next].c_str(), feed.c, feed.d);
+    // FEAT-SGT-323: past the depth only to hand over the next load, if none is waiting yet.
+    while (feed.next < feed.lines.size() &&
+           (waiting() < kPrepareFeedDepth || feed.loads_handed <= feed.loads_started)) {
+        const std::string& line = feed.lines[feed.next];
+        g_queue_push(queue, feed.a, line.c_str(), feed.c, feed.d);
+        if (IsHookedLoad(line)) {
+            feed.load_lines.push_back(feed.next);
+            feed.load_steps.push_back(static_cast<u32>(feed.line_step[feed.next]));
+            ++feed.loads_handed;
+        }
         ++feed.next;
     }
-    if (!feed.lines.empty() && feed.next == feed.lines.size()) {
+    if (!feed.lines.empty() && feed.next == feed.lines.size() && !feed.all_handed) {
+        feed.all_handed = true;
         std::fprintf(stderr, "[prepare] FEAT-SGT-318: all %zu commands handed to the scene\n", feed.lines.size());
-        feed.lines.clear();
-        feed.lines.shrink_to_fit();
-        feed.next = 0;
-        feed.queue = nullptr;
     }
 }
 
@@ -2690,6 +3036,12 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
         if (std::strcmp(text, kPrepareBeginCommand) == 0) {
             feed.lines.clear();
             feed.next = 0;
+            feed.load_lines.clear();
+            feed.loads_handed = feed.loads_started = 0;
+            feed.line_step.clear();
+            feed.load_steps.clear();
+            feed.passed_before.clear();
+            feed.all_handed = false;
             feed.keeping = true;
             return;
         }
@@ -2699,6 +3051,7 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
                 return;
             }
             feed.keeping = false;
+            PlanSteps(feed); // FEAT-SGT-324
             feed.queue = queue;
             feed.a = a;
             feed.c = c;
@@ -2717,6 +3070,21 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
     }
 }
 
+// FEAT-SGT-323: whether the scene's queue holds more than the tour's own waiting commands: a menu's
+// commands, which the tour's wait for the capture's scan then lets run.
+bool GameCommandsWaiting() {
+    std::scoped_lock lock{g_feed.mutex};
+    const auto& feed = g_feed;
+    if (!feed.queue || feed.keeping) {
+        return false;
+    }
+    const size_t consumed = feed.loads_started == 0 ? 0 : feed.load_lines[feed.loads_started - 1] + 1;
+    const u64 tour = feed.next > consumed ? feed.next - consumed : 0;
+    const u64 waiting =
+        *reinterpret_cast<const volatile u64*>(static_cast<const u8*>(feed.queue) + kGt7SceneQueueCount);
+    return waiting > tour;
+}
+
 // At each load of a scene, before it: tops the tour's queue up, if the loading scene's is it.
 void PrepareFeedFrom(void* scene) {
     std::scoped_lock lock{g_feed.mutex};
@@ -2733,6 +3101,9 @@ void PrepareFeedFrom(void* scene) {
                          scene, queue, feed.queue);
         }
         return;
+    }
+    if (feed.loads_started < feed.loads_handed) {
+        ++feed.loads_started; // FEAT-SGT-323: loads start in the order they were handed over
     }
     FeedLocked(queue);
 }
@@ -2767,7 +3138,96 @@ void WatchPrepareReward() {
         std::fprintf(stderr, "[prepare] FEAT-SGT-129: the reward screen had a minute: the preparation is "
                              "over, close the game\n");
         g_prepare_next = "the preparation is over: close the game";
+        Vulkan::ShaderCapture::NoteTourDone(); // FEAT-SGT-322
         PrepareBeeps();
+    }
+}
+
+// FEAT-SGT-324: under g_prepare.mutex, every second while the one run's end is checked. True once
+// its builds are over: then the read-back runs (out of the lock) and FinishPrepareVerify.
+bool WatchPrepareVerify() {
+    auto& verify = *g_prepare_verify;
+    const auto store = Vulkan::ShaderCapture::CheckTourStore();
+    if (!store) {
+        std::fprintf(stderr, "[prepare] FEAT-SGT-324: the store can't be checked; the tour counts as done\n");
+        Vulkan::ShaderCapture::NoteTourDone();
+        g_prepare_verify.reset();
+        return false;
+    }
+    const double now = PrepareNow();
+    if (store->building) {
+        verify.idle_since.reset();
+        g_prepare_next = "the tour ran: its last pipelines are being built";
+        return false;
+    }
+    if (!verify.idle_since) {
+        verify.idle_since = now;
+    }
+    if (now - *verify.idle_since < kPrepareVerifyIdleSeconds) {
+        return false;
+    }
+    g_prepare_next = "the tour ran: what it stored is read back";
+    return true;
+}
+
+// Under g_prepare.mutex, after the read-back.
+void FinishPrepareVerify(const Vulkan::ShaderCapture::TourReadBack& back) {
+    const auto stuck = g_prepare_verify->stuck;
+    g_prepare_verify.reset();
+    const auto store = Vulkan::ShaderCapture::CheckTourStore();
+    const u64 failed =
+        store ? store->failed_writes - std::min(store->failed_writes, g_prepare_failed_writes) : 0;
+    // The steps' last failures, and those whose work is all made pass; one still waiting is missed.
+    SettleTourSteps(true);
+    // A file that doesn't read back as it was written fails its step.
+    for (const u32 k : back.steps) {
+        FailTourStep(k, "a file didn't read back as it was written");
+    }
+    // Then what the store holds must match what the tour was to make: every step passed (but a
+    // load that never finished, twice). The missed ones are kept in the store for the next game to
+    // make again. Those whose load never ran (its command dropped) are made again once in this game
+    // too, at the next menu; those that failed only in the next game, their pipelines being in memory.
+    auto& steps = g_prepare_steps;
+    const u32 count = TourStepCount();
+    steps.passed.resize(count, 0);
+    steps.checked.resize(count, 0);
+    const auto missed = MissedSteps(count, stuck);
+    const auto never_ran = std::count_if(missed.begin(), missed.end(), [&](u32 k) {
+        return !steps.checked[k] && !g_failed_steps.Has(k);
+    });
+    std::fprintf(stderr, "[prepare] FEAT-SGT-324: read back %llu files the tour wrote: %llu not as written\n",
+                 static_cast<unsigned long long>(back.files), static_cast<unsigned long long>(back.bad));
+    if (missed.empty()) {
+        std::fprintf(stderr, "[prepare] FEAT-SGT-324: all %u steps passed%s, every file the tour wrote read back: "
+                             "the preparation is done\n",
+                     count, stuck ? " (but a load that never finished)" : "");
+        g_prepare_next = "done: every pipeline the tour drew is built and stored";
+        Vulkan::ShaderCapture::NoteTourDone();
+        return;
+    }
+    std::string list;
+    for (size_t k = 0; k < missed.size() && k < 24; ++k) {
+        list += fmt::format(" {}", missed[k]);
+    }
+    const bool rerun = never_ran != 0 && !g_prepare_rerun;
+    std::fprintf(stderr, "[prepare] FEAT-SGT-324: %zu of %u steps missed (%lld never ran, %llu files failed, "
+                         "%llu didn't read back):%s%s; the store keeps them for the next game%s\n",
+                 missed.size(), count, static_cast<long long>(never_ran), static_cast<unsigned long long>(failed),
+                 static_cast<unsigned long long>(back.bad), list.c_str(), missed.size() > 24 ? " ..." : "",
+                 rerun ? ", and those that never ran run again at the next menu" : "");
+    g_prepare_next = rerun ? fmt::format("{} of {} steps missed: some run again at the next menu, the rest "
+                                         "in the next game", missed.size(), count)
+                           : fmt::format("{} of {} steps missed: they run again in the next game",
+                                         missed.size(), count);
+    Vulkan::ShaderCapture::NoteTourProgress(count, count, missed);
+    if (rerun) {
+        g_prepare_rerun = true;
+        // The one run's marker goes: the next menu that loads its scene runs it again; the steps
+        // that passed, or failed in this game, are left out (PlanSteps).
+        for (const auto& folder : PrepareFolders()) {
+            std::error_code ec;
+            std::filesystem::remove(PrepareFile(folder, PrepareParts().front().marker), ec);
+        }
     }
 }
 
@@ -2775,14 +3235,32 @@ void PrepareWatch() {
     Common::SetCurrentThreadName("shadGT:PrepareTour");
     for (;;) {
         Sleep(1000);
-        std::scoped_lock lock{g_prepare.mutex};
-        if (PrepareTour::WentQuiet(g_prepare.slice, PrepareNow())) {
-            EndPrepareSlice(false);
+        bool read_back = false;
+        {
+            std::scoped_lock lock{g_prepare.mutex};
+            if (PrepareTour::WentQuiet(g_prepare.slice, PrepareNow())) {
+                EndPrepareSlice(false);
+            }
+            if (g_prepare_choices.reward) {
+                WatchPrepareReward();
+            }
+            if (!g_prepare_steps.waiting.empty()) {
+                SettleTourSteps(false); // FEAT-SGT-324
+            }
+            if (g_prepare_verify) {
+                read_back = WatchPrepareVerify(); // FEAT-SGT-324
+            }
+            ShowPrepareStatus(); // FEAT-SGT-315
         }
-        if (g_prepare_choices.reward) {
-            WatchPrepareReward();
+        if (read_back) {
+            // FEAT-SGT-324: the disk is read out of the lock (the loads' hooks take it).
+            const auto back = Vulkan::ShaderCapture::ReadBackTourWrites();
+            std::scoped_lock lock{g_prepare.mutex};
+            if (g_prepare_verify) {
+                FinishPrepareVerify(back);
+            }
+            ShowPrepareStatus();
         }
-        ShowPrepareStatus(); // FEAT-SGT-315
     }
 }
 
@@ -2845,6 +3323,41 @@ void InstallSceneCommandLog(u8* base) {
 // After InstallGt7ScriptDump, before the game reads its scripts: the tour stays on only if every
 // load hook went in, or it would run with no scan and no hold. Without the crowd's hook, the courses
 // load without their crowd.
+// FEAT-SGT-322: writes or removes kPrepareOffFile in the game's /APP_DATA (made if it isn't there).
+void SetPrepareOff(bool off) {
+    const auto folders = PrepareFolders();
+    for (size_t k = 0; k < folders.size(); ++k) {
+        std::error_code ec;
+        const auto path = PrepareFile(folders[k], kPrepareOffFile);
+        if (!off) {
+            std::filesystem::remove(path, ec);
+            continue;
+        }
+        if (k == 0) {
+            std::filesystem::create_directories(folders[k], ec);
+        }
+        if (std::filesystem::exists(folders[k], ec)) {
+            if (std::FILE* f = _wfopen(path.c_str(), L"wb")) {
+                std::fclose(f);
+            }
+        }
+    }
+}
+
+// FEAT-SGT-322: the markers, counts and stops of an earlier tour, which a fresh store runs again.
+void ForgetPrepareMarkers() {
+    for (const auto& folder : PrepareFolders()) {
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator{folder, ec}) {
+            const auto name = entry.path().filename().wstring();
+            if (name.starts_with(L"rygt_prepare") && name != L"rygt_prepare.off") {
+                std::filesystem::remove(entry.path(), ec);
+            }
+        }
+    }
+    std::fprintf(stderr, "[prepare] FEAT-SGT-322: a fresh shader store: the tour runs from the start\n");
+}
+
 void InstallPrepareTour(u8* base) {
     if (!g_prepare_tour) {
         return;
@@ -2901,6 +3414,19 @@ void InstallPrepareTour(u8* base) {
         }
     }
     g_prepare.reward_done = RewardMarkerWritten(); // a reward screen of an earlier game: no beeps
+    // FEAT-SGT-322: off until the shader store has decided; then on, or left off. A fresh store
+    // starts the tour over: the markers of an earlier store's tour go.
+    SetPrepareOff(true);
+    Vulkan::ShaderCapture::OnTourDecided([](bool allowed, bool fresh) {
+        std::scoped_lock lock{g_prepare.mutex};
+        // FEAT-SGT-324: a pending store's tour runs again, the steps it didn't pass (PlanSteps),
+        // whatever markers an earlier run left.
+        if (fresh || (allowed && PrepareAuto())) {
+            ForgetPrepareMarkers();
+            g_prepare.reward_done.reset();
+        }
+        SetPrepareOff(!allowed);
+    });
     g_prepare_tour = true;
     std::thread(PrepareWatch).detach();
 }
@@ -3559,7 +4085,7 @@ namespace Vulkan {
 // FEAT-SGT-315: the preparation tour's progress, for the overlay (DrawPrepareProgress). False when
 // no tour runs in this game, or before its first status.
 bool RytyPrepareStatus(std::string& title, std::string& detail, float& fraction) {
-    if (!g_prepare_tour) {
+    if (!g_prepare_tour || !Vulkan::ShaderCapture::Enabled()) { // FEAT-SGT-322: not while the store says no
         return false;
     }
     std::unique_lock lock{g_prepare_shown.mutex, std::try_to_lock};
