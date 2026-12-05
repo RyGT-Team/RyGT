@@ -302,8 +302,11 @@ std::function<TourStore()> g_store_check;
 std::string ReadTourState(const std::filesystem::path& path) {
     std::string text;
     if (std::FILE* f = _wfopen(path.c_str(), L"rb")) {
-        char buffer[32]{};
-        text.assign(buffer, std::fread(buffer, 1, sizeof(buffer) - 1, f));
+        // FEAT-SGT-324: the whole file: a pending store's missed steps can make it long.
+        char buffer[4096];
+        for (size_t read; text.size() < (size_t{1} << 20) && (read = std::fread(buffer, 1, sizeof(buffer), f)) != 0;) {
+            text.append(buffer, read);
+        }
         std::fclose(f);
     }
     while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.pop_back();
@@ -618,7 +621,7 @@ struct TourWrite {
     std::function<bool()> read_back;
 };
 std::mutex g_tour_writes_mutex;
-std::vector<TourWrite> g_tour_writes;
+std::unordered_map<std::filesystem::path::string_type, TourWrite> g_tour_writes; // by path
 std::vector<u32> g_tour_failed_steps; // under g_tour_writes_mutex
 bool g_tour_failed_refused = false;
 
@@ -690,21 +693,24 @@ bool TourWriting() {
     return CurrentStep() >= 0;
 }
 
-void NoteTourWrite(std::function<bool()> read_back) {
+void NoteTourWrite(const std::filesystem::path& path, std::function<bool()> read_back) {
     const s64 step = CurrentStep();
-    if (step < 0) return;
     std::scoped_lock lock{g_tour_writes_mutex};
-    g_tour_writes.push_back({static_cast<u32>(step), std::move(read_back)});
+    if (step < 0) {
+        g_tour_writes.erase(path.native());
+        return;
+    }
+    g_tour_writes.insert_or_assign(path.native(), TourWrite{static_cast<u32>(step), std::move(read_back)});
 }
 
 TourReadBack ReadBackTourWrites() {
-    std::vector<TourWrite> writes;
+    std::unordered_map<std::filesystem::path::string_type, TourWrite> writes;
     {
         std::scoped_lock lock{g_tour_writes_mutex};
         writes.swap(g_tour_writes);
     }
     TourReadBack result;
-    for (const auto& write : writes) {
+    for (const auto& [path, write] : writes) {
         ++result.files;
         if (write.read_back()) continue;
         ++result.bad;

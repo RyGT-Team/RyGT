@@ -740,9 +740,10 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
                     // FEAT-SGT-324: for the tour step that drew it: failed, or read back at the end.
                     if (!wrote) {
                         ShaderCapture::NoteTourFailure();
-                    } else if (ShaderCapture::TourWriting()) {
+                    } else {
                         ShaderCapture::NoteTourWrite(
-                            [path, size = u64{out.size()}, hash = XXH3_64bits(out.data(), out.size())] {
+                            path, [path, size = u64{out.size()},
+                                   hash = ShaderCapture::TourWriting() ? XXH3_64bits(out.data(), out.size()) : 0] {
                                 return ReadBackFile(path, size, hash);
                             });
                     }

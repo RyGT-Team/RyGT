@@ -409,11 +409,11 @@ bool PublishBlob(const std::filesystem::path& path, const std::vector<T>& data) 
     if (error) {
         blob_write_failures.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-324
         Vulkan::ShaderCapture::NoteTourFailure();
-    } else if (Vulkan::ShaderCapture::TourWriting()) {
+    } else {
         // FEAT-SGT-324: the read-back: the file holds what was written (its size and XXH3).
         const u64 size = data.size() * sizeof(T);
-        const u64 hash = XXH3_64bits(data.data(), size);
-        Vulkan::ShaderCapture::NoteTourWrite([path, size, hash] {
+        const u64 hash = Vulkan::ShaderCapture::TourWriting() ? XXH3_64bits(data.data(), size) : 0;
+        Vulkan::ShaderCapture::NoteTourWrite(path, [path, size, hash] {
             std::ifstream file{path, std::ios::binary | std::ios::ate};
             if (!file || static_cast<u64>(file.tellg()) != size) return false;
             std::vector<char> bytes(size);

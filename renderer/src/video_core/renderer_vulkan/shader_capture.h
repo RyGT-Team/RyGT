@@ -104,7 +104,10 @@ TourFailures TakeTourFailures();
 /// written); at the end, ReadBackTourWrites reads them all back and gives the steps whose files
 /// didn't (each once), with how many files it read and how many didn't read back.
 bool TourWriting(); // whether a write now would be noted
-void NoteTourWrite(std::function<bool()> read_back);
+/// FEAT-SGT-327: keyed by the file's path: each file is read back once, against its last write.
+/// Called for every write that succeeded, the tour's or not: out of a step (TourWriting false) it
+/// only drops an earlier note of that file, which the new contents would fail.
+void NoteTourWrite(const std::filesystem::path& path, std::function<bool()> read_back);
 struct TourReadBack {
     std::vector<u32> steps;
     u64 files = 0, bad = 0;

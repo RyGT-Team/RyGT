@@ -390,8 +390,8 @@ void DrawCompileNotice() {
     draw->AddText(at, IM_COL32(255, 255, 255, 235), text);
 }
 
-// FEAT-SGT-315: a preparation run's tour (SHADGT_PREPARE_SHADERS=1), top centre: the part that
-// runs and how many of its loads started, or what to do next (change car, restart the game).
+// FEAT-SGT-315: a preparation run's tour, its progress. FEAT-SGT-327: bottom left, one line
+// ("Preparing Shaders, this is only done once.") and the bar; a detail line only if one is given.
 void DrawPrepareProgress() {
     static std::string title, detail;
     static float fraction = -1.0f;
@@ -401,26 +401,31 @@ void DrawPrepareProgress() {
     auto* draw = ImGui::GetForegroundDrawList();
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImFont* font = ImGui::GetFont();
-    const float title_px = std::max(viewport->Size.y / 45.0f, 16.0f);
+    const float title_px = std::max(viewport->Size.y / 50.0f, 15.0f);
     const float detail_px = title_px * 0.8f;
     const ImVec2 title_size = font->CalcTextSizeA(title_px, FLT_MAX, 0.0f, title.c_str());
-    const ImVec2 detail_size = font->CalcTextSizeA(detail_px, FLT_MAX, 0.0f, detail.c_str());
+    const ImVec2 detail_size = detail.empty() ? ImVec2{0.0f, 0.0f}
+                                              : font->CalcTextSizeA(detail_px, FLT_MAX, 0.0f, detail.c_str());
     const float pad = title_px * 0.6f;
-    const float bar_height = fraction >= 0.0f ? title_px * 0.3f : 0.0f;
-    const float width = std::max({title_size.x, detail_size.x, viewport->Size.x * 0.25f}) + 2.0f * pad;
-    const float height = title_size.y + detail_size.y + 2.0f * pad +
-                         (bar_height > 0.0f ? bar_height + pad * 0.6f : 0.0f) + pad * 0.3f;
-    const ImVec2 box_min{viewport->Pos.x + (viewport->Size.x - width) * 0.5f,
-                         viewport->Pos.y + viewport->Size.y * 0.04f};
+    const float bar_height = fraction >= 0.0f ? title_px * 0.25f : 0.0f;
+    const float width = std::max(title_size.x, detail_size.x) + 2.0f * pad;
+    const float height = title_size.y + (detail.empty() ? 0.0f : detail_size.y + pad * 0.3f) + 2.0f * pad +
+                         (bar_height > 0.0f ? bar_height + pad * 0.6f : 0.0f);
+    // Above the bottom-left corner's compile notice (DrawCompileNotice: its text and bar).
+    const float margin = 18.0f;
+    const float above = margin + ImGui::GetTextLineHeight() + 4.0f + 14.0f;
+    const ImVec2 box_min{viewport->Pos.x + margin, viewport->Pos.y + viewport->Size.y - above - height};
     const ImVec2 box_max{box_min.x + width, box_min.y + height};
     draw->AddRectFilled(box_min, box_max, IM_COL32(15, 15, 20, 190), pad * 0.5f);
     float y = box_min.y + pad;
-    draw->AddText(font, title_px, {box_min.x + (width - title_size.x) * 0.5f, y},
-                  IM_COL32(255, 255, 255, 240), title.c_str());
-    y += title_size.y + pad * 0.3f;
-    draw->AddText(font, detail_px, {box_min.x + (width - detail_size.x) * 0.5f, y},
-                  IM_COL32(210, 220, 235, 230), detail.c_str());
-    y += detail_size.y + pad * 0.6f;
+    draw->AddText(font, title_px, {box_min.x + pad, y}, IM_COL32(255, 255, 255, 240), title.c_str());
+    y += title_size.y;
+    if (!detail.empty()) {
+        y += pad * 0.3f;
+        draw->AddText(font, detail_px, {box_min.x + pad, y}, IM_COL32(210, 220, 235, 230), detail.c_str());
+        y += detail_size.y;
+    }
+    y += pad * 0.6f;
     if (bar_height > 0.0f) {
         const ImVec2 bar_min{box_min.x + pad, y};
         const ImVec2 bar_max{box_max.x - pad, y + bar_height};

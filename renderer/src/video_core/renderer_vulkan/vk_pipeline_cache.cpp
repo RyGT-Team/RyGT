@@ -1410,8 +1410,10 @@ public:
 
     // FEAT-SGT-324: a job runs for the tour step it was queued in (its files and failures are that
     // step's, however late it runs).
+    // FEAT-SGT-327: a job of a tour step yields to the others in a race (BuildQueue::Push).
     void Push(std::function<void()>&& job, BuildQueue::Kind kind, bool heavy = false) {
-        queue.Push(ShaderCapture::WithTourStep(std::move(job)), kind, heavy);
+        const bool tour = ShaderCapture::TourStep().has_value();
+        queue.Push(ShaderCapture::WithTourStep(std::move(job)), kind, heavy, tour);
     }
     void PushBackground(std::function<void()>&& job, bool heavy = false) {
         queue.Push(ShaderCapture::WithTourStep(std::move(job)), BuildQueue::Kind::Background, heavy);

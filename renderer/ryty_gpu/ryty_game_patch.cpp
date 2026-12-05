@@ -1089,6 +1089,10 @@ public:
         Op(12);
         U32(static_cast<u32>(value));
     }
+    void Bool(bool value) {
+        Op(65);
+        bytes_.push_back(value ? 1 : 0);
+    }
     void Binary(std::string_view name) {
         Op(5);
         Sym(name);
@@ -1408,19 +1412,21 @@ std::vector<PreparePartInfo> PrepareParts() {
 // The tour's slots past ExecChangeCarCommand's own (kPrepareTourSites): one name per local.
 struct PrepareFrame {
     u32 sf;
-    u32 it, index, loads, cp, from, dp, wl, wit, item, prev, search, nick, rw, cit;            // locals
-    u32 labels, car, code, exist, write, layouts, nickname, driver, gt_auto, uint, none, alias; // statics
+    u32 it, index, loads, cp, from, dp, wl, wit, item, prev, search, nick, rw, cit, tsf, scene; // locals
+    u32 labels, car, code, exist, write, layouts, nickname, driver, gt_auto, uint, none, alias, // statics
+        optional, conditional, proto, projects;
 };
-constexpr u32 kPrepareLocals = 14;
-constexpr u32 kPrepareStatics = 12;
+constexpr u32 kPrepareLocals = 16;
+constexpr u32 kPrepareStatics = 16;
 
 PrepareFrame MakePrepareFrame(const ArcadeSite& site) {
     PrepareFrame f{};
     f.sf = site.local;
-    const std::array locals{&f.it,   &f.index, &f.loads, &f.cp,     &f.from, &f.dp, &f.wl,
-                            &f.wit,  &f.item,  &f.prev,  &f.search, &f.nick, &f.rw, &f.cit};
+    const std::array locals{&f.it,   &f.index, &f.loads, &f.cp,     &f.from, &f.dp, &f.wl,  &f.wit,
+                            &f.item, &f.prev,  &f.search, &f.nick, &f.rw,   &f.cit, &f.tsf, &f.scene};
     const std::array statics{&f.labels,  &f.car,     &f.code, &f.exist, &f.write, &f.layouts,
-                             &f.nickname, &f.driver, &f.gt_auto, &f.uint, &f.none, &f.alias};
+                             &f.nickname, &f.driver, &f.gt_auto, &f.uint, &f.none, &f.alias,
+                             &f.optional, &f.conditional, &f.proto, &f.projects};
     static_assert(locals.size() == kPrepareLocals && statics.size() == kPrepareStatics);
     u32 next = site.locals;
     for (u32* slot : locals) {
@@ -1430,6 +1436,9 @@ PrepareFrame MakePrepareFrame(const ArcadeSite& site) {
     for (u32* slot : statics) {
         *slot = next++;
     }
+    // FEAT-SGT-327: the tour's commands go to its own scene (PrepareTakeTourScene), in a local of
+    // its own: the menu's `sf` stays the menu's (ExecChangeCarCommand signals its car change after).
+    f.sf = f.scene;
     return f;
 }
 
@@ -1873,12 +1882,749 @@ void MakePrepareAll(AdhocCode& code, const PrepareFrame& f) {
     PrepareCommand(code, f.sf, kPrepareEndCommand);
 }
 
+// FEAT-SGT-327: the tour's own scene, so that no menu's scene is used and no menu stops it: the
+// tour runs in the background, while the player goes on (GT7's shader preparation as a PC game's,
+// its stutter aside). Only GT Auto's project has the thumbnail page a scene the player doesn't see
+// needs (ThumbnailRenderRoot; the world map's and home's don't). So each app without a thumbnail
+// renderer of its own, at the end of Projects::ServiceBase.Initialize (which every app's service
+// runs), loads GT Auto's project as the game's photo mode loads its own
+// (manager.loadProject("/" + PROJECT_ROOT_DIR + "/gtauto/gtauto")), and binds a
+// CommonServices::ThumbnailRenderService of the tour's (not the game's shared one, which is left
+// alone) to that project's page, pushed on the app's render context and stood by as GT Auto's is.
+// The service and the render context are kept on the loaded project (kPrepareSceneHolder), and at
+// the start of ServiceBase.Finalize the page is released, the service finalized and the project unloaded
+// (MakeTourSceneRelease): GT Auto, and the livery editors (renderers of their own: never touched),
+// load theirs as before. Each step is checked first; kPrepareSceneFile tells how far the last app got.
+constexpr const char* kPrepareSceneFile = "/APP_DATA/rygt_prepare_scene.txt";
+constexpr const char* kPrepareSceneTourFile = "/APP_DATA/rygt_prepare_scene_tour.txt";
+constexpr const char* kPrepareSceneReleaseFile = "/APP_DATA/rygt_prepare_scene_release.txt";
+constexpr const char* kPrepareSceneContextFile = "/APP_DATA/rygt_prepare_scene_context.txt";
+// While the tour may run (from OnTourDecided, until it's done): unlike kPrepareOffFile,
+// it stays while a part runs, so each app the player goes to meanwhile makes its scene.
+constexpr const char* kPrepareSceneOnFile = "/APP_DATA/rygt_scene.on";
+// The host's mark (not a scene command): the script pushes it into the tour's scene at each menu
+// load, so the feed takes the scene of the app the player went to (PrepareQueuePush).
+constexpr const char* kPrepareSceneCommand = "rygt_tour_scene";
+// The project with the page, by its name in main::__projects__ and its folder.
+constexpr const char* kPrepareSceneProject = "GTAutoProject";
+constexpr const char* kPrepareSceneProjectPath = "/gtauto/gtauto";
+// What the tour keeps on the loaded project: an array (defined once: a static stays, even through
+// removeStatic and the project's unload) of its service, the render context and the app's service
+// that made it (only its own Finalize releases it: a project opened over the app, photo mode's or an
+// overlay's, finalizes its service too, while the app goes on); emptied at the release.
+constexpr const char* kPrepareSceneHolder = "rygt_tour";
+// Written once the scene stands by, removed at its release: GT Auto's project stays in
+// main::__projects__ once unloaded, so this, not the registry, tells a live scene from a leftover.
+constexpr const char* kPrepareSceneLiveFile = "/APP_DATA/rygt_scene.live";
+// The release's mark (not a scene command): the feed stops handing commands to the scene's queue.
+constexpr const char* kPrepareSceneGoneCommand = "rygt_tour_scene_gone";
+// What a released scene's holder holds alone while its project stays loaded for the next app.
+constexpr const char* kPrepareSceneKept = "kept";
+// FEAT-SGT-327: there while a race's app runs (the host makes it at the app's kPrepareSceneCommand):
+// the tour's scene is hidden then, so the race draws its own world.
+constexpr const char* kPrepareSceneRaceFile = "/APP_DATA/rygt_scene.race";
+
+void PrepareMark(AdhocCode& code, u32 write, const char* file, std::string_view text) {
+    code.Eval({"pdistd", "WriteFile", "pdistd::WriteFile"}, write);
+    code.Text(file);
+    code.Text(text);
+    code.Call(2);
+    code.Op(54);
+}
+
+// OptionalCast(ConditionalCast(<what the caller pushed first>, CommonServices::ThumbnailRenderServiceProtocol))
+// != nil: the caller pushes OptionalCast, ConditionalCast and the service, then this.
+void PrepareThumbnailProtocol(AdhocCode& code, u32 proto) {
+    code.Eval({"CommonServices", "ThumbnailRenderServiceProtocol", "CommonServices::ThumbnailRenderServiceProtocol"},
+              proto);
+    code.Call(2);
+    code.Call(1);
+    code.Op(22); // nil
+    code.Binary("__ne__");
+}
+
+// Pushes main::__projects__.defined(kPrepareSceneProject).
+void PrepareSceneProjectDefined(AdhocCode& code, u32 projects) {
+    code.Eval({"main", "__projects__", "main::__projects__"}, projects);
+    code.Get("defined");
+    code.Text(kPrepareSceneProject);
+    code.Call(1);
+}
+
+// Pushes main::__projects__[kPrepareSceneProject].
+void PrepareSceneProject(AdhocCode& code, u32 projects) {
+    code.Eval({"main", "__projects__", "main::__projects__"}, projects);
+    code.Text(kPrepareSceneProject);
+    code.Op(62);
+}
+
+// Pushes pdistd::Exist(kPrepareSceneLiveFile).
+void PrepareSceneLive(AdhocCode& code, u32 exist) {
+    code.Eval({"pdistd", "Exist", "pdistd::Exist"}, exist);
+    code.Text(kPrepareSceneLiveFile);
+    code.Call(1);
+}
+
+// Projects::ServiceBase.Initialize(renderContext, project, sequenceContext, app, dm), at its end
+// (the app is bound). Locals self 0, renderContext 1, project 2, sequenceContext 3; the service at
+// 20, the loaded project at 21, its holder at 22. Statics from 1: Exist, WriteFile, the service's
+// class, OptionalCast, ConditionalCast, the protocol, main, PROJECT_ROOT_DIR, __projects__.
+void PrepareSceneLetGo(AdhocCode& code, u32 write, const char* file, u32 p, u32 holder, u32 scene);
+
+// GT Auto takes the tour's scene over, a load of the tour's maybe still running in it: nothing is
+// torn down (the scene freed under a load crashes), the feed is told (kPrepareSceneGoneCommand) and
+// the scene hidden, as GT Auto's renders leave it. Locals: p (the project), scene (any).
+// if (p.defined("alias_ThumbnailRenderRoot")) { scene = p.alias_ThumbnailRenderRoot;
+//     if (scene.defined("alias_SceneFace")) { scene = scene.alias_SceneFace;
+//         scene.execCommand(kPrepareSceneGoneCommand); scene.visible = false } }
+void PrepareSceneHandOver(AdhocCode& code, u32 p, u32 scene) {
+    std::vector<size_t> no_scene;
+    code.Eval({"rygt_tour_p"}, p);
+    code.Get("defined");
+    code.Text("alias_ThumbnailRenderRoot");
+    code.Call(1);
+    no_scene.push_back(code.Jump(15));
+    code.Eval({"rygt_tour_p"}, p);
+    code.Get("alias_ThumbnailRenderRoot");
+    code.Store("rygt_tour_scene", scene);
+    code.Eval({"rygt_tour_scene"}, scene);
+    code.Get("defined");
+    code.Text("alias_SceneFace");
+    code.Call(1);
+    no_scene.push_back(code.Jump(15));
+    code.Eval({"rygt_tour_scene"}, scene);
+    code.Get("alias_SceneFace");
+    code.Store("rygt_tour_scene", scene);
+    code.Eval({"rygt_tour_scene"}, scene);
+    code.Get("execCommand");
+    code.Text(kPrepareSceneGoneCommand);
+    code.Call(1);
+    code.Op(54);
+    code.Bool(false);
+    code.Eval({"rygt_tour_scene"}, scene);
+    code.Attr(3, "visible");
+    code.Op(57);
+    for (const size_t jump : no_scene) {
+        code.Land(jump, code.Here());
+    }
+}
+
+void MakeTourScene(AdhocCode& code, const ArcadeSite& site) {
+    const u32 exist = site.statics, write = site.statics + 1, klass = site.statics + 2;
+    const u32 optional = site.statics + 3, conditional = site.statics + 4, proto = site.statics + 5;
+    const u32 main = site.statics + 6, root = site.statics + 7, projects = site.statics + 8;
+    const u32 service = site.locals, host = site.locals + 1, holder = site.locals + 2;
+    std::vector<size_t> to_end;
+    // if (!pdistd::Exist(kPrepareSceneOnFile)) nothing
+    code.Eval({"pdistd", "Exist", "pdistd::Exist"}, exist);
+    code.Text(kPrepareSceneOnFile);
+    code.Call(1);
+    to_end.push_back(code.Jump(15));
+    // if (__projects__.defined(kPrepareSceneProject) && __projects__[...] == project): the app is GT
+    // Auto's (its top menu has no renderer; it unloads the project when the player leaves): as one
+    // with a renderer of its own, the tour's scene is handed over and none made
+    std::vector<size_t> to_hand_over;
+    PrepareSceneProjectDefined(code, projects);
+    const size_t not_gt_auto = code.Jump(15);
+    PrepareSceneProject(code, projects);
+    code.Eval({"project"}, 2);
+    code.Binary("__eq__");
+    to_hand_over.push_back(code.Jump(14));
+    code.Land(not_gt_auto, code.Here());
+    // if (the app's service has a thumbnail renderer of its own: GT Auto, a livery editor) nothing
+    code.Eval({"System", "OptionalCast", "System::OptionalCast"}, optional);
+    code.Eval({"System", "ConditionalCast", "System::ConditionalCast"}, conditional);
+    code.Eval({"self"}, 0);
+    PrepareThumbnailProtocol(code, proto);
+    const size_t no_renderer = code.Jump(15);
+    for (const size_t jump : to_hand_over) {
+        code.Land(jump, code.Here());
+    }
+    PrepareMark(code, write, kPrepareSceneFile, "0 the app has its own renderer, or is GT Auto's");
+    // GT Auto's menu reuses a loaded GT Auto project (MenuSystem.standbyProject), the tour's too
+    // (live, or kept loaded): it's GT Auto's from now on, and GT Auto unloads it.
+    // if (__projects__.defined(kPrepareSceneProject)) { host = __projects__[...];
+    //     if (host == project && host.defined(kPrepareSceneHolder)) { holder = host.rygt_tour;
+    //         if (holder.size > 2 && pdistd::Exist(kPrepareSceneLiveFile)) let go; holder.resize(0) } }
+    PrepareSceneProjectDefined(code, projects);
+    to_end.push_back(code.Jump(15));
+    PrepareSceneProject(code, projects);
+    code.Store("rygt_tour_host", host);
+    code.Eval({"rygt_tour_host"}, host);
+    code.Eval({"project"}, 2);
+    code.Binary("__eq__");
+    to_end.push_back(code.Jump(15));
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get("defined");
+    code.Text(kPrepareSceneHolder);
+    code.Call(1);
+    to_end.push_back(code.Jump(15));
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get(kPrepareSceneHolder);
+    code.Store("rygt_tour_holder", holder);
+    std::vector<size_t> no_let_go;
+    code.Eval({"rygt_tour_holder"}, holder);
+    code.Get("size");
+    code.Int(2);
+    code.Binary("__gt__");
+    no_let_go.push_back(code.Jump(15));
+    PrepareSceneLive(code, exist);
+    no_let_go.push_back(code.Jump(15));
+    PrepareMark(code, write, kPrepareSceneFile, "0 the app has its own renderer: the tour's scene handed over");
+    PrepareSceneHandOver(code, host, service);
+    PrepareMark(code, write, kPrepareSceneFile, "0 the app has its own renderer: the tour's scene handed over, done");
+    for (const size_t jump : no_let_go) {
+        code.Land(jump, code.Here());
+    }
+    code.Eval({"rygt_tour_holder"}, holder);
+    code.Get("resize");
+    code.Int(0);
+    code.Call(1);
+    code.Op(54);
+    to_end.push_back(code.Jump(13));
+    code.Land(no_renderer, code.Here());
+    // if (GT Auto's project is registered): the tour's scene, live (an overlay's service, the app
+    // going on): nothing; someone's: nothing; a released scene's leftover: loaded again.
+    PrepareSceneProjectDefined(code, projects);
+    const size_t unregistered = code.Jump(15);
+    PrepareSceneLive(code, exist);
+    const size_t not_live = code.Jump(15);
+    PrepareMark(code, write, kPrepareSceneFile, "0 the tour's scene is live already");
+    // How it stands with this app (kPrepareSceneContextFile): whether its render context is the one
+    // the page was stood by on (holder[1]), and whether the page is still in that one.
+    // host = __projects__[...]; if (host.defined(kPrepareSceneHolder) && host.rygt_tour.size > 2) {
+    //     holder = host.rygt_tour; mark(holder[1] == renderContext);
+    //     mark(holder[1].getPageList().indexOf(host.alias_ThumbnailRenderRoot) < 0) }
+    PrepareSceneProject(code, projects);
+    code.Store("rygt_tour_host", host);
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get("defined");
+    code.Text(kPrepareSceneHolder);
+    code.Call(1);
+    to_end.push_back(code.Jump(15));
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get(kPrepareSceneHolder);
+    code.Store("rygt_tour_holder", holder);
+    code.Eval({"rygt_tour_holder"}, holder);
+    code.Get("size");
+    code.Int(2);
+    code.Binary("__gt__");
+    to_end.push_back(code.Jump(15));
+    code.Element(1, "rygt_tour_holder", holder);
+    code.Eval({"renderContext"}, 1);
+    code.Binary("__eq__");
+    const size_t other_context = code.Jump(15);
+    PrepareMark(code, write, kPrepareSceneContextFile, "the same render context");
+    const size_t same_context = code.Jump(13);
+    code.Land(other_context, code.Here());
+    PrepareMark(code, write, kPrepareSceneContextFile, "another render context");
+    code.Land(same_context, code.Here());
+    // host.alias_ThumbnailRenderRoot.alias_SceneFace.execCommand(kPrepareSceneCommand): the host
+    // hears of this app at the tour's own scene (a race's: it lets go of its cars and courses).
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get("alias_ThumbnailRenderRoot");
+    code.Get("alias_SceneFace");
+    code.Get("execCommand");
+    code.Text(kPrepareSceneCommand);
+    code.Call(1);
+    code.Op(54);
+    // scene.visible = !pdistd::Exist(kPrepareSceneRaceFile): hidden in a race, shown again after it
+    code.Eval({"pdistd", "Exist", "pdistd::Exist"}, exist);
+    code.Text(kPrepareSceneRaceFile);
+    code.Call(1);
+    const size_t not_race = code.Jump(15);
+    code.Bool(false);
+    const size_t set_visible = code.Jump(13);
+    code.Land(not_race, code.Here());
+    code.Bool(true);
+    code.Land(set_visible, code.Here());
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get("alias_ThumbnailRenderRoot");
+    code.Get("alias_SceneFace");
+    code.Attr(3, "visible");
+    code.Op(57);
+    // A hidden scene isn't enough: while its page is in the race's render context the race draws
+    // its world but doesn't show it. if (pdistd::Exist(kPrepareSceneRaceFile) &&
+    // holder[1].getPageList().indexOf(root) >= 0) holder[1].closePage(root), as MenuSystem.popPage
+    // closes a page; the next menu's PrepareTakeTourScene pushes it again.
+    {
+        std::vector<size_t> keep_page;
+        code.Eval({"pdistd", "Exist", "pdistd::Exist"}, exist);
+        code.Text(kPrepareSceneRaceFile);
+        code.Call(1);
+        keep_page.push_back(code.Jump(15));
+        code.Element(1, "rygt_tour_holder", holder);
+        code.Get("getPageList");
+        code.Call(0);
+        code.Get("indexOf");
+        code.Eval({"rygt_tour_host"}, host);
+        code.Get("alias_ThumbnailRenderRoot");
+        code.Call(1);
+        code.Int(0);
+        code.Binary("__ge__");
+        keep_page.push_back(code.Jump(15));
+        // scene.execCommand(kPrepareSceneGoneCommand) while its page is still in: a closed page's
+        // scene pushes nothing
+        code.Eval({"rygt_tour_host"}, host);
+        code.Get("alias_ThumbnailRenderRoot");
+        code.Get("alias_SceneFace");
+        code.Get("execCommand");
+        code.Text(kPrepareSceneGoneCommand);
+        code.Call(1);
+        code.Op(54);
+        code.Element(1, "rygt_tour_holder", holder);
+        code.Get("closePage");
+        code.Eval({"rygt_tour_host"}, host);
+        code.Get("alias_ThumbnailRenderRoot");
+        code.Call(1);
+        code.Op(54);
+        PrepareMark(code, write, kPrepareSceneContextFile, "a race: its page closed in this context");
+        // Its scene doesn't outlive that (a command pushed into its queue after the race throws in
+        // the game): it's marked gone (the host hands it nothing more, and the live file goes) and
+        // the project is kept as a release keeps it: the next menu makes the scene again in it.
+        // holder.resize(0); holder.push(kPrepareSceneKept) (the gone mark went before the page closed)
+        code.Eval({"rygt_tour_holder"}, holder);
+        code.Get("resize");
+        code.Int(0);
+        code.Call(1);
+        code.Op(54);
+        code.Eval({"rygt_tour_holder"}, holder);
+        code.Get("push");
+        code.Text(kPrepareSceneKept);
+        code.Call(1);
+        code.Op(54);
+        PrepareMark(code, write, kPrepareSceneReleaseFile, "a race: the scene let go, project kept loaded");
+        to_end.push_back(code.Jump(13));
+        for (const size_t jump : keep_page) {
+            code.Land(jump, code.Here());
+        }
+    }
+    code.Element(1, "rygt_tour_holder", holder);
+    code.Get("getPageList");
+    code.Call(0);
+    code.Get("indexOf");
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get("alias_ThumbnailRenderRoot");
+    code.Call(1);
+    code.Int(0);
+    code.Binary("__lt__");
+    to_end.push_back(code.Jump(15));
+    PrepareMark(code, write, kPrepareSceneContextFile, "its page isn't in the context it was stood by on");
+    to_end.push_back(code.Jump(13));
+    code.Land(not_live, code.Here());
+    PrepareSceneProject(code, projects);
+    code.Store("rygt_tour_host", host);
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get("defined");
+    code.Text(kPrepareSceneHolder);
+    code.Call(1);
+    const size_t leftover = code.Jump(14);
+    PrepareMark(code, write, kPrepareSceneFile, "0 GT Auto's project is someone's");
+    to_end.push_back(code.Jump(13));
+    code.Land(leftover, code.Here());
+    // if (host.rygt_tour.size == 1) it's kept loaded (MakeTourSceneRelease): used again
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get(kPrepareSceneHolder);
+    code.Get("size");
+    code.Int(1);
+    code.Binary("__eq__");
+    const size_t not_kept = code.Jump(15);
+    PrepareMark(code, write, kPrepareSceneFile, "1 the tour's project, kept loaded: used again");
+    const size_t kept = code.Jump(13);
+    code.Land(not_kept, code.Here());
+    PrepareMark(code, write, kPrepareSceneFile, "1 a released scene's leftover: loading again");
+    const size_t to_load = code.Jump(13);
+    code.Land(unregistered, code.Here());
+    PrepareMark(code, write, kPrepareSceneFile, "1 loading the project");
+    code.Land(to_load, code.Here());
+    // host = main.manager.loadProject("/" + PROJECT_ROOT_DIR + kPrepareSceneProjectPath)
+    code.Eval({"main", "main"}, main);
+    code.Get("manager");
+    code.Get("loadProject");
+    code.Text("/");
+    code.Eval({"main", "PROJECT_ROOT_DIR", "main::PROJECT_ROOT_DIR"}, root);
+    code.Text(kPrepareSceneProjectPath);
+    code.Op(30); // STRING_PUSH 3
+    code.U32(3);
+    code.Call(1);
+    code.Store("rygt_tour_host", host);
+    // if (host == nil) nothing
+    code.Eval({"rygt_tour_host"}, host);
+    code.Op(22);
+    code.Binary("__eq__");
+    const size_t loaded = code.Jump(15);
+    PrepareMark(code, write, kPrepareSceneFile, "1 not loaded");
+    to_end.push_back(code.Jump(13));
+    code.Land(loaded, code.Here());
+    code.Land(kept, code.Here());
+    PrepareMark(code, write, kPrepareSceneFile, "2 project loaded");
+    // if (!host.defined("ThumbnailRenderRoot") || !__projects__.defined(kPrepareSceneProject)):
+    // it's unloaded again, nothing
+    std::vector<size_t> to_unload;
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get("defined");
+    code.Text("ThumbnailRenderRoot");
+    code.Call(1);
+    to_unload.push_back(code.Jump(15));
+    PrepareMark(code, write, kPrepareSceneFile, "2a page there");
+    PrepareSceneProjectDefined(code, projects);
+    to_unload.push_back(code.Jump(15));
+    PrepareMark(code, write, kPrepareSceneFile, "3 project registered");
+    // service = CommonServices::ThumbnailRenderService.new([binding_, bindDelegates_, bindData_])
+    code.Eval({"CommonServices", "ThumbnailRenderService", "CommonServices::ThumbnailRenderService"}, klass);
+    code.Get("new");
+    code.Op(50);
+    code.U32(3);
+    for (const char* binding : {"binding_", "bindDelegates_", "bindData_"}) {
+        code.Eval({"self"}, 0);
+        code.Get(binding);
+        code.Op(51);
+    }
+    code.Call(1);
+    code.Store("rygt_tour_service", service);
+    // if (!host.defined(kPrepareSceneHolder)) host.defineStatic(kPrepareSceneHolder, []);
+    // holder = host.rygt_tour; holder.resize(0); holder.push(service), push(renderContext), push(self)
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get("defined");
+    code.Text(kPrepareSceneHolder);
+    code.Call(1);
+    const size_t has_holder = code.Jump(14);
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get("defineStatic");
+    code.Text(kPrepareSceneHolder);
+    code.Op(50);
+    code.U32(0);
+    code.Call(2);
+    code.Op(54);
+    code.Land(has_holder, code.Here());
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get(kPrepareSceneHolder);
+    code.Store("rygt_tour_holder", holder);
+    code.Eval({"rygt_tour_holder"}, holder);
+    code.Get("resize");
+    code.Int(0);
+    code.Call(1);
+    code.Op(54);
+    for (const auto& [name, slot] : {std::pair{"rygt_tour_service", service}, std::pair{"renderContext", 1u},
+                                      std::pair{"self", 0u}}) {
+        code.Eval({"rygt_tour_holder"}, holder);
+        code.Get("push");
+        code.Eval({name}, slot);
+        code.Call(1);
+        code.Op(54);
+    }
+    PrepareMark(code, write, kPrepareSceneFile, "4 service made");
+    // service.Initialize(renderContext, host, sequenceContext)
+    code.Eval({"rygt_tour_service"}, service);
+    code.Get("Initialize");
+    code.Eval({"renderContext"}, 1);
+    code.Eval({"rygt_tour_host"}, host);
+    code.Eval({"sequenceContext"}, 3);
+    code.Call(3);
+    code.Op(54);
+    PrepareMark(code, write, kPrepareSceneFile, "5 service initialized");
+    // service.ThumnailRenderStandBy(renderContext); it's live
+    code.Eval({"rygt_tour_service"}, service);
+    code.Get("ThumnailRenderStandBy");
+    code.Eval({"renderContext"}, 1);
+    code.Call(1);
+    code.Op(54);
+    PrepareMark(code, write, kPrepareSceneLiveFile, "1");
+    // Whether the page is in the render context now (standbyPage pushes it, unless the service
+    // had no app or root event to stand by with): renderContext.getPageList().indexOf(root) < 0
+    code.Eval({"renderContext"}, 1);
+    code.Get("getPageList");
+    code.Call(0);
+    code.Get("indexOf");
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get("alias_ThumbnailRenderRoot");
+    code.Call(1);
+    code.Int(0);
+    code.Binary("__lt__");
+    const size_t in_context = code.Jump(15);
+    PrepareMark(code, write, kPrepareSceneFile, "6 stood by, but its page isn't in the context");
+    const size_t stood_by = code.Jump(13);
+    code.Land(in_context, code.Here());
+    PrepareMark(code, write, kPrepareSceneFile, "6 stood by");
+    code.Land(stood_by, code.Here());
+    // The tour moves in at once, not at the next menu's scene load (PrepareTakeTourScene does the
+    // same): if (root.defined("alias_SceneFace")) { scene = root.alias_SceneFace; scene.visible = true;
+    // scene.execCommand(kPrepareSceneCommand) }
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get("alias_ThumbnailRenderRoot");
+    code.Store("rygt_tour_service", service);
+    code.Eval({"rygt_tour_service"}, service);
+    code.Get("defined");
+    code.Text("alias_SceneFace");
+    code.Call(1);
+    to_end.push_back(code.Jump(15));
+    code.Eval({"rygt_tour_service"}, service);
+    code.Get("alias_SceneFace");
+    code.Store("rygt_tour_service", service);
+    code.Bool(true);
+    code.Eval({"rygt_tour_service"}, service);
+    code.Attr(3, "visible");
+    code.Op(57);
+    code.Eval({"rygt_tour_service"}, service);
+    code.Get("execCommand");
+    code.Text(kPrepareSceneCommand);
+    code.Call(1);
+    code.Op(54);
+    PrepareMark(code, write, kPrepareSceneFile, "7 the tour moved in");
+    to_end.push_back(code.Jump(13));
+    for (const size_t jump : to_unload) {
+        code.Land(jump, code.Here());
+    }
+    PrepareMark(code, write, kPrepareSceneFile, "no page there: unloaded");
+    code.Eval({"main", "main"}, main);
+    code.Get("manager");
+    code.Get("unloadProject");
+    code.Eval({"rygt_tour_host"}, host);
+    code.Call(1);
+    code.Op(54);
+    for (const size_t jump : to_end) {
+        code.Land(jump, code.Here());
+    }
+}
+
+// The tour lets its live scene go: in the scene (p.alias_ThumbnailRenderRoot.alias_SceneFace, if
+// there) kPrepareSceneGoneCommand, then as a thumbnail render ends; holder[0].ThumnailRenderRelease(
+// holder[1]); holder[0].Finalize(); holder.resize(0). Locals: p (GT Auto's project), holder (the
+// tour's, 3 long), scene (any). `file` gets the marks.
+void PrepareSceneLetGo(AdhocCode& code, u32 write, const char* file, u32 p, u32 holder, u32 scene) {
+    // if (p.defined("alias_ThumbnailRenderRoot") && root.defined("alias_SceneFace"))
+    //     root.alias_SceneFace.execCommand(kPrepareSceneGoneCommand)
+    std::vector<size_t> no_scene;
+    code.Eval({"rygt_tour_p"}, p);
+    code.Get("defined");
+    code.Text("alias_ThumbnailRenderRoot");
+    code.Call(1);
+    no_scene.push_back(code.Jump(15));
+    code.Eval({"rygt_tour_p"}, p);
+    code.Get("alias_ThumbnailRenderRoot");
+    code.Store("rygt_tour_scene", scene);
+    code.Eval({"rygt_tour_scene"}, scene);
+    code.Get("defined");
+    code.Text("alias_SceneFace");
+    code.Call(1);
+    no_scene.push_back(code.Jump(15));
+    code.Eval({"rygt_tour_scene"}, scene);
+    code.Get("alias_SceneFace");
+    code.Store("rygt_tour_scene", scene);
+    code.Eval({"rygt_tour_scene"}, scene);
+    code.Get("execCommand");
+    code.Text(kPrepareSceneGoneCommand);
+    code.Call(1);
+    code.Op(54);
+    // As a thumbnail render ends: scene.resetCommandQueue(); scene.cancelCommandFile(); scene.visible = false
+    for (const char* name : {"resetCommandQueue", "cancelCommandFile"}) {
+        code.Eval({"rygt_tour_scene"}, scene);
+        code.Method(name);
+        code.Op(54);
+    }
+    code.Bool(false);
+    code.Eval({"rygt_tour_scene"}, scene);
+    code.Attr(3, "visible");
+    code.Op(57);
+    for (const size_t jump : no_scene) {
+        code.Land(jump, code.Here());
+    }
+    // holder[0].ThumnailRenderRelease(holder[1]); holder[0].Finalize(); holder.resize(0)
+    code.Element(0, "rygt_tour_holder", holder);
+    code.Get("ThumnailRenderRelease");
+    code.Element(1, "rygt_tour_holder", holder);
+    code.Call(1);
+    code.Op(54);
+    PrepareMark(code, write, file, "2 page released");
+    code.Element(0, "rygt_tour_holder", holder);
+    code.Method("Finalize");
+    code.Op(54);
+    PrepareMark(code, write, file, "3 service finalized");
+    code.Eval({"rygt_tour_holder"}, holder);
+    code.Get("resize");
+    code.Int(0);
+    code.Call(1);
+    code.Op(54);
+}
+
+// Projects::ServiceBase.Finalize(), at its start: in the app the tour's live scene was made for,
+// the feed is told (kPrepareSceneGoneCommand), the page released, the service finalized, the holder
+// emptied, kPrepareSceneLiveFile removed and GT Auto's project unbound and unloaded, as the menu
+// system unloads a project (MenuSystem.unloadProject). Locals self 0; p at 1, the holder at 2, the
+// scene at 3. Statics from 2: OptionalCast, ConditionalCast, the protocol, __projects__, main,
+// WriteFile, WidgetBind::unbindingProject, Exist, RemoveFile.
+void MakeTourSceneRelease(AdhocCode& code, const ArcadeSite& site) {
+    const u32 optional = site.statics, conditional = site.statics + 1, proto = site.statics + 2;
+    const u32 projects = site.statics + 3, main = site.statics + 4, write = site.statics + 5;
+    const u32 unbind = site.statics + 6, exist = site.statics + 7, remove = site.statics + 8;
+    const u32 p = site.locals, holder = site.locals + 1, scene = site.locals + 2;
+    std::vector<size_t> to_end;
+    // if (!pdistd::Exist(kPrepareSceneLiveFile)) nothing: no live scene of the tour's
+    PrepareSceneLive(code, exist);
+    to_end.push_back(code.Jump(15));
+    // if (the app has a renderer of its own: the project, if loaded, is its own) nothing
+    code.Eval({"System", "OptionalCast", "System::OptionalCast"}, optional);
+    code.Eval({"System", "ConditionalCast", "System::ConditionalCast"}, conditional);
+    code.Eval({"self"}, 0);
+    PrepareThumbnailProtocol(code, proto);
+    to_end.push_back(code.Jump(14));
+    // if (!__projects__.defined(kPrepareSceneProject)) nothing; p = __projects__[...]
+    PrepareSceneProjectDefined(code, projects);
+    to_end.push_back(code.Jump(15));
+    PrepareSceneProject(code, projects);
+    code.Store("rygt_tour_p", p);
+    // if (!p.defined(kPrepareSceneHolder)) nothing: not the tour's; holder = p.rygt_tour
+    code.Eval({"rygt_tour_p"}, p);
+    code.Get("defined");
+    code.Text(kPrepareSceneHolder);
+    code.Call(1);
+    to_end.push_back(code.Jump(15));
+    code.Eval({"rygt_tour_p"}, p);
+    code.Get(kPrepareSceneHolder);
+    code.Store("rygt_tour_holder", holder);
+    // if (holder.size <= 2) nothing: emptied, or kept (a race let the scene go)
+    code.Eval({"rygt_tour_holder"}, holder);
+    code.Get("size");
+    code.Int(2);
+    code.Binary("__gt__");
+    to_end.push_back(code.Jump(15));
+    // if (holder[2] != self) nothing: another project's service closing over the app
+    code.Element(2, "rygt_tour_holder", holder);
+    code.Eval({"self"}, 0);
+    code.Binary("__eq__");
+    to_end.push_back(code.Jump(15));
+    // While the tour may run, nothing is torn down: a scene released under a load it still runs (a
+    // course's takes up to a minute) crashes the worker that frees it. The scene, its page and the
+    // tour's service stay, live, and the next app finds them so (MakeTourScene: "live already").
+    // if (pdistd::Exist(kPrepareSceneOnFile)) nothing
+    code.Eval({"pdistd", "Exist", "pdistd::Exist"}, exist);
+    code.Text(kPrepareSceneOnFile);
+    code.Call(1);
+    const size_t tour_on = code.Jump(15);
+    PrepareMark(code, write, kPrepareSceneReleaseFile, "0 the tour goes on: its scene stays");
+    to_end.push_back(code.Jump(13));
+    code.Land(tour_on, code.Here());
+    PrepareMark(code, write, kPrepareSceneReleaseFile, "1 releasing");
+    PrepareSceneLetGo(code, write, kPrepareSceneReleaseFile, p, holder, scene);
+    code.Eval({"pdistd", "RemoveFile", "pdistd::RemoveFile"}, remove);
+    code.Text(kPrepareSceneLiveFile);
+    code.Call(1);
+    code.Op(54);
+    // While the tour may run, the project stays loaded: unloading it under a load the scene still
+    // runs crashes a worker that tears the scene down. The holder then holds kPrepareSceneKept, and
+    // the next app's MakeTourScene uses the project again. Once the tour is over (no load left):
+    // if (!pdistd::Exist(kPrepareSceneOnFile)) { main::WidgetBind::unbindingProject(p);
+    // main.manager.unloadProject(p) } else holder.push(kPrepareSceneKept)
+    code.Eval({"pdistd", "Exist", "pdistd::Exist"}, exist);
+    code.Text(kPrepareSceneOnFile);
+    code.Call(1);
+    const size_t tour_over = code.Jump(15);
+    code.Eval({"rygt_tour_holder"}, holder);
+    code.Get("push");
+    code.Text(kPrepareSceneKept);
+    code.Call(1);
+    code.Op(54);
+    PrepareMark(code, write, kPrepareSceneReleaseFile, "4 project kept loaded");
+    to_end.push_back(code.Jump(13));
+    code.Land(tour_over, code.Here());
+    code.Eval({"main", "WidgetBind", "unbindingProject", "main::WidgetBind::unbindingProject"}, unbind);
+    code.Eval({"rygt_tour_p"}, p);
+    code.Call(1);
+    code.Op(54);
+    code.Eval({"main", "main"}, main);
+    code.Get("manager");
+    code.Get("unloadProject");
+    code.Eval({"rygt_tour_p"}, p);
+    code.Call(1);
+    code.Op(54);
+    PrepareMark(code, write, kPrepareSceneReleaseFile, "4 project unloaded");
+    for (const size_t jump : to_end) {
+        code.Land(jump, code.Here());
+    }
+}
+
+// At a menu's scene load: the tour's scene, or nothing (the tour never uses a menu's scene).
+// Only with kPrepareSceneOnFile and kPrepareSceneLiveFile (GT Auto's project stays registered once
+// unloaded, its statics with it): if (!__projects__.defined(kPrepareSceneProject)) nothing;
+// p = __projects__[...]; if (!p.defined(kPrepareSceneHolder)) nothing (GT Auto's own);
+// if (!p.defined("alias_ThumbnailRenderRoot")) nothing; r = p.alias_ThumbnailRenderRoot;
+// if (!r.defined("alias_SceneFace")) nothing; scene = r.alias_SceneFace;
+// scene.execCommand(kPrepareSceneCommand). The jumps to nothing go to `to_end`.
+void PrepareTakeTourScene(AdhocCode& code, const PrepareFrame& f, std::vector<size_t>& to_end) {
+    for (const char* file : {kPrepareSceneOnFile, kPrepareSceneLiveFile}) {
+        code.Eval({"pdistd", "Exist", "pdistd::Exist"}, f.exist);
+        code.Text(file);
+        code.Call(1);
+        to_end.push_back(code.Jump(15));
+    }
+    PrepareSceneProjectDefined(code, f.projects);
+    to_end.push_back(code.Jump(15));
+    PrepareSceneProject(code, f.projects);
+    code.Store("rygt_tour_tsf", f.tsf);
+    for (const char* name : {kPrepareSceneHolder, "alias_ThumbnailRenderRoot"}) {
+        code.Eval({"rygt_tour_tsf"}, f.tsf);
+        code.Get("defined");
+        code.Text(name);
+        code.Call(1);
+        to_end.push_back(code.Jump(15));
+    }
+    // The render context the page was stood by on (the holder's second), in the scene's local for now
+    code.Eval({"rygt_tour_tsf"}, f.tsf);
+    code.Get(kPrepareSceneHolder);
+    code.Store("rygt_tour_scene", f.sf);
+    code.Element(1, "rygt_tour_scene", f.sf);
+    code.Store("rygt_tour_scene", f.sf);
+    code.Eval({"rygt_tour_tsf"}, f.tsf);
+    code.Get("alias_ThumbnailRenderRoot");
+    code.Store("rygt_tour_tsf", f.tsf);
+    code.Eval({"rygt_tour_tsf"}, f.tsf);
+    code.Get("defined");
+    code.Text("alias_SceneFace");
+    code.Call(1);
+    to_end.push_back(code.Jump(15));
+    // The app's first page start clears the context's pages (MenuSystem._start_page, clearPage), the
+    // page stood by at the app's Initialize with them: if (rc.getPageList().indexOf(root) < 0)
+    // rc.pushPage(root), as standbyPage pushes it.
+    code.Eval({"rygt_tour_scene"}, f.sf);
+    code.Get("getPageList");
+    code.Call(0);
+    code.Get("indexOf");
+    code.Eval({"rygt_tour_tsf"}, f.tsf);
+    code.Call(1);
+    code.Int(0);
+    code.Binary("__lt__");
+    const size_t in_context = code.Jump(15);
+    code.Eval({"rygt_tour_scene"}, f.sf);
+    code.Get("pushPage");
+    code.Eval({"rygt_tour_tsf"}, f.tsf);
+    code.Call(1);
+    code.Op(54);
+    PrepareMark(code, f.write, kPrepareSceneTourFile, "the tour's scene taken, its page pushed again");
+    const size_t taken = code.Jump(13);
+    code.Land(in_context, code.Here());
+    PrepareMark(code, f.write, kPrepareSceneTourFile, "the tour's scene taken, its page in the context");
+    code.Land(taken, code.Here());
+    code.Eval({"rygt_tour_tsf"}, f.tsf);
+    code.Get("alias_SceneFace");
+    code.Store("rygt_tour_scene", f.sf);
+    // scene.visible = true: the thumbnail scene runs its commands only while visible, which GT7's
+    // thumbnail renders set for their length (and back to false at their end); the tour keeps it so
+    // until its release (MakeTourSceneRelease).
+    code.Bool(true);
+    code.Eval({"rygt_tour_scene"}, f.sf);
+    code.Attr(3, "visible");
+    code.Op(57);
+    PrepareCommand(code, f.sf, kPrepareSceneCommand);
+}
+
 // The part chooser: the first part whose marker is missing, `if (!pdistd::Exist(marker)) {
 // pdistd::WriteFile(marker, "1"); part }`; once they are all there, the reward screen the same way.
 void MakePrepareTour(AdhocCode& code, const ArcadeSite& site) {
     const PrepareFrame f = MakePrepareFrame(site);
     const auto parts = PrepareParts();
     std::vector<size_t> to_cars, to_extras, to_courses, to_all, to_reward, to_end;
+    // FEAT-SGT-327: the tour's own scene, taken (and the feed told) even while a part runs.
+    PrepareTakeTourScene(code, f, to_end);
     // FEAT-SGT-322: if (pdistd::Exist(kPrepareOffFile)) nothing
     code.Eval({"pdistd", "Exist", "pdistd::Exist"}, f.exist);
     code.Text(kPrepareOffFile);
@@ -1957,6 +2703,9 @@ const ArcadeSite kPrepareTourSites[] = {
      6, 0, 12, kPrepareLocals, kPrepareStatics, 56},
     {"gt7/menu/app/mapview/events/MapFaceEvent.swift", "loadScene", 94, 8, 5, 92, MakePrepareTour,
      5, 0, 12, kPrepareLocals, kPrepareStatics, 56},
+    // FEAT-SGT-327: Projects::ServiceBase.Initialize at its end, and Finalize at its start.
+    {"gt7/menu/system/projects.swift", "Initialize", 130, 20, 1, 128, MakeTourScene, 0, 0, 12, 3, 9, 56},
+    {"gt7/menu/system/projects.swift", "Finalize", 35, 1, 2, 0, MakeTourSceneRelease, 0, 0, 12, 3, 9, 38},
 };
 
 // Copies a script file, changing the symbol indices and jumps that the added code moves.
@@ -2583,45 +3332,54 @@ void PrepareBeeps() {
     MessageBeep(MB_ICONEXCLAMATION);
 }
 
+// FEAT-SGT-327: once this game's tour is over (done, or what it missed left for the next game),
+// nothing is shown any more. Under g_prepare.mutex.
+bool g_prepare_shown_off = false;
+
 // FEAT-SGT-315: under g_prepare.mutex, at each event and every second (PrepareWatch).
+// FEAT-SGT-327: one line for the player, and the bar; the details go to the log.
 void ShowPrepareStatus() {
     auto& state = g_prepare;
     const auto parts = PrepareParts();
     std::string title, detail;
     float fraction = -1.0f;
-    if (state.slice.open && state.marker && state.marker->part < parts.size()) {
+    if (!g_prepare_shown_off) {
+        title = "Preparing Shaders, this is only done once.";
+    }
+    if (!g_prepare_shown_off && state.slice.open && state.marker && state.marker->part < parts.size()) {
         if (!g_prepare_queued) {
             g_prepare_queued = ReadPrepareCount(state.marker->path.parent_path());
         }
-        title = fmt::format("Shader preparation  -  part {} of {}: {}", state.marker->part + 1,
-                            parts.size(), parts[state.marker->part].name);
         const u32 loads = state.slice.loads + g_prepare_skipped.load(); // FEAT-SGT-324: with earlier runs'
-        detail = g_prepare_queued ? fmt::format("{} of {} loaded", loads, *g_prepare_queued)
-                                  : fmt::format("{} loaded", loads);
         if (g_prepare_queued && *g_prepare_queued != 0) {
             fraction = std::min(1.0f, float(loads) / float(*g_prepare_queued));
         }
-        if (Vulkan::ShaderCapture::RecordsDuringTour()) {
-            detail += "  -  recording";
-        }
-        if (const u64 refused = Vulkan::ShaderCapture::TourRefusals()) {
-            detail += fmt::format("  -  {} not recorded: restart the game after this part", refused);
-        }
-    } else if (state.reward_since) {
-        title = "Shader preparation  -  reward screen";
-        detail = fmt::format("{:.0f} s left",
-                             std::max(0.0, kPrepareRewardSeconds - (PrepareNow() - *state.reward_since)));
-    } else {
-        title = "Shader preparation";
-        detail = g_prepare_next;
     }
     std::scoped_lock lock{g_prepare_shown.mutex};
+    if (fraction < 0.0f && !title.empty()) {
+        fraction = g_prepare_shown.fraction; // between parts: the bar stays where it was
+    }
+    if (fraction < 0.0f) {
+        title.clear(); // not before the tour's first part runs (the splash, the first menus' loading)
+    } else if (!title.empty()) {
+        title += fmt::format("  {}%", static_cast<int>(fraction * 100.0f));
+    }
     g_prepare_shown.title = std::move(title);
     g_prepare_shown.detail = std::move(detail);
     g_prepare_shown.fraction = fraction;
 }
 
 void SetPrepareOff(bool off); // FEAT-SGT-322, with InstallPrepareTour
+void SetPrepareSceneFile(const char* file, bool on); // FEAT-SGT-327
+void SetPrepareSceneOn(bool on) {
+    SetPrepareSceneFile(kPrepareSceneOnFile, on);
+}
+
+// The tour is done: its store says so, and the next apps make no scene for it (FEAT-SGT-327).
+void NotePrepareDone() {
+    Vulkan::ShaderCapture::NoteTourDone();
+    SetPrepareSceneOn(false);
+}
 
 // FEAT-SGT-324: the one run's end is checked before its store says done: once no pipeline a draw
 // asked for is still being built (for 5 s in a row), every step must have passed, and every file
@@ -2641,6 +3399,7 @@ constexpr double kPrepareVerifyIdleSeconds = 5.0;
 bool g_prepare_racing = false;
 constexpr double kPrepareStallSeconds = 300.0;
 bool TourFeedHasMore(); // with the feed below
+bool TourHasOwnScenes(); // FEAT-SGT-327, with the feed below
 
 // FEAT-SGT-324: each step of the one run (a load, numbered through the whole tour) passes once its
 // load is over (the next one started) and all that was queued for it is made (TourStepIdle: its
@@ -2834,6 +3593,7 @@ void EndPrepareSlice(bool cut) {
 }
 
 bool GameCommandsWaiting(); // FEAT-SGT-323, with the feed below
+u64 GamePushes();           // FEAT-SGT-327, with the feed below
 
 void PrepareLoad(bool from_tour) {
     // FEAT-SGT-325: only the tour's own loads count, never a race's.
@@ -2895,7 +3655,9 @@ void PrepareLoad(bool from_tour) {
     if (scan) {
         // The part's previous car or course, whole and in memory. FEAT-SGT-323: the wait ends when
         // a menu has commands of its own waiting behind this load, so the tour doesn't hold them.
-        Vulkan::ShaderCapture::ScanNowAndWait(GameCommandsWaiting);
+        // FEAT-SGT-327: or as soon as the game pushes a command into any other scene's queue.
+        const u64 pushes = GamePushes();
+        Vulkan::ShaderCapture::ScanNowAndWait([pushes] { return GameCommandsWaiting() || GamePushes() != pushes; });
     }
 }
 
@@ -2940,6 +3702,17 @@ struct PrepareFeed {
     u32 queues_logged = 0;
     u32 second_loads_logged = 0;
     std::unordered_set<void*> load_queues_logged; // the loading scenes' queues logged
+    // FEAT-SGT-327: the queues of the tour's own scenes (kPrepareSceneCommand), one per app.
+    std::unordered_set<void*> tour_queues;
+    // FEAT-SGT-327: the game's own commands into any other queue: a menu at work, which the tour's
+    // wait at each load gives way to (the menus' scenes no longer share the tour's queue).
+    u64 game_pushes = 0;
+    // FEAT-SGT-327: the scene of `queue` was released (kPrepareSceneGoneCommand): nothing more is
+    // handed to it, and the next scene of the tour's is taken, even at the same address.
+    bool queue_gone = false;
+    double queue_logged = 0;
+    // FEAT-SGT-327: during a race the tour's scene holds nothing: its entities were cleared once.
+    bool race_cleared = false;
 };
 PrepareFeed g_feed;
 
@@ -3008,6 +3781,7 @@ void AdoptQueueLocked(void* queue) {
                          "its load %zu (%zu setup commands first)\n",
                  queue, feed.queue, feed.loads_started + 1, setup.size());
     feed.queue = queue;
+    feed.queue_gone = false;
     feed.next = from;
     feed.all_handed = false;
     feed.last_progress = PrepareNow();
@@ -3080,7 +3854,7 @@ void PlanSteps(PrepareFeed& feed) {
     if (total != 0 && before == total) {
         std::fprintf(stderr, "[prepare] FEAT-SGT-324: all %u steps passed in an earlier game: the preparation "
                              "is done\n", total);
-        Vulkan::ShaderCapture::NoteTourDone();
+        NotePrepareDone();
     }
     if (skipped == total) {
         kept.clear(); // nothing to make in this game
@@ -3132,7 +3906,8 @@ void FeedLocked(void* queue) {
         return *reinterpret_cast<const volatile u64*>(static_cast<const u8*>(queue) + kGt7SceneQueueCount);
     };
     // FEAT-SGT-325: nothing is handed over during a race; the tour goes on in the menus after it.
-    if (Vulkan::RytyGtsInRace()) {
+    // FEAT-SGT-327: nor to a released scene.
+    if (Vulkan::RytyGtsInRace() || (feed.queue_gone && queue == feed.queue)) {
         return;
     }
     // FEAT-SGT-323: past the depth only to hand over the next load, if none is waiting yet.
@@ -3153,10 +3928,65 @@ void FeedLocked(void* queue) {
     }
 }
 
+// FEAT-SGT-327: under g_feed.mutex, at any push of the game's. The tour's scene stays through a
+// race, and what it loaded (two courses with their crowds, two cars) would stay with it, beside the
+// race's own: at the first push in a race its entities are cleared, after what was handed to it
+// already (a load in flight ends first: the scene runs its queue in order). Its next group clears
+// and loads again after the race.
+void ClearTourForRaceLocked() {
+    auto& feed = g_feed;
+    if (!Vulkan::RytyGtsInRace()) {
+        feed.race_cleared = false;
+        return;
+    }
+    if (feed.race_cleared || !feed.queue || feed.queue_gone || feed.tour_queues.empty() ||
+        !feed.tour_queues.contains(feed.queue)) {
+        return;
+    }
+    feed.race_cleared = true;
+    for (const char* entity : {"clearEntity rygtc0", "clearEntity rygtc1", "clearEntity rygt0", "clearEntity rygt1"}) {
+        g_queue_push(feed.queue, feed.a, entity, feed.c, feed.d);
+    }
+    std::fprintf(stderr, "[prepare] FEAT-SGT-327: a race: the tour's scene lets go of its cars and courses "
+                         "(queue %p, %llu waiting)\n",
+                 feed.queue, static_cast<unsigned long long>(QueueWaiting(feed.queue)));
+}
+
 void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c, s32 d) {
     if (text) {
         std::scoped_lock lock{g_feed.mutex};
         auto& feed = g_feed;
+        ClearTourForRaceLocked();
+        // FEAT-SGT-327: the script's mark at a menu's load: `queue` is the tour's own scene's, in the
+        // app the player is in (live: the script pushes into it now). A tour with work left goes on
+        // there; the menus' own scenes are never taken (the tour stays out of them).
+        if (std::strcmp(text, kPrepareSceneCommand) == 0) {
+            SetPrepareSceneFile(kPrepareSceneRaceFile, Vulkan::RytyGtsInRace());
+            if (queue && feed.tour_queues.insert(queue).second) {
+                std::fprintf(stderr, "[prepare] FEAT-SGT-327: the tour's own scene has queue %p\n", queue);
+            }
+            const bool more = feed.next < feed.lines.size() || feed.loads_started < feed.loads_handed;
+            if (queue && feed.queue && !feed.keeping && (queue != feed.queue || feed.queue_gone) && more &&
+                !Vulkan::RytyGtsInRace()) {
+                AdoptQueueLocked(queue);
+            }
+            return;
+        }
+        if (std::strcmp(text, kPrepareSceneGoneCommand) == 0) {
+            const bool tours = queue && queue == feed.queue;
+            if (tours) {
+                feed.queue_gone = true;
+            }
+            // The script's pdistd::RemoveFile leaves the file there: the host removes it, so the next
+            // app makes the tour's scene again.
+            for (const auto& folder : PrepareFolders()) {
+                std::error_code ec;
+                std::filesystem::remove(PrepareFile(folder, kPrepareSceneLiveFile), ec);
+            }
+            std::fprintf(stderr, "[prepare] FEAT-SGT-327: the tour's scene of queue %p is released%s\n", queue,
+                         tours ? ": the tour waits for the next one" : "");
+            return;
+        }
         if (std::strcmp(text, kPrepareBeginCommand) == 0) {
             feed.lines.clear();
             feed.next = 0;
@@ -3177,6 +4007,7 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
             feed.keeping = false;
             PlanSteps(feed); // FEAT-SGT-324
             feed.queue = queue;
+            feed.queue_gone = false;
             feed.a = a;
             feed.c = c;
             feed.d = d;
@@ -3192,6 +4023,9 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
     g_queue_push(queue, a, text, c, d);
     std::scoped_lock lock{g_feed.mutex};
     auto& feed = g_feed;
+    if (queue != feed.queue) {
+        ++feed.game_pushes; // FEAT-SGT-327
+    }
     if (queue && (feed.game_queues.contains(queue) || feed.game_queues.size() < 256)) {
         // FEAT-SGT-325: a queue the game pushes into is run if it holds fewer commands than it did
         // after the last push: the game took some meanwhile.
@@ -3216,9 +4050,16 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
         seen->second.after = QueueWaiting(queue);
     }
     if (feed.queue == queue) {
-        FeedLocked(queue); // a menu's own command into the same queue: top it up meanwhile
-    } else if (QueueTakeableLocked(queue) && TourStillLocked()) {
-        AdoptQueueLocked(queue); // FEAT-SGT-325: the player went to a menu that loads
+        FeedLocked(queue); // a command of the game's into the same queue: top it up meanwhile
+    } else if (!feed.tour_queues.empty() && feed.queue && !feed.queue_gone && feed.next < feed.lines.size() &&
+               feed.loads_started >= feed.loads_handed && QueueWaiting(feed.queue) == 0) {
+        // FEAT-SGT-327: the tour's own scene ran dry, nothing of it in flight (a race kept the next
+        // load back, and the game never pushes into that scene): topped up at a push of the game's.
+        FeedLocked(feed.queue);
+    } else if (feed.tour_queues.empty() && QueueTakeableLocked(queue) && TourStillLocked()) {
+        // FEAT-SGT-325: the player went to a menu that loads. FEAT-SGT-327: only while no scene of
+        // the tour's own was seen (a game whose script couldn't make one).
+        AdoptQueueLocked(queue);
     }
 }
 
@@ -3227,6 +4068,7 @@ void PS4_SYSV_ABI PrepareQueuePushSecond(void* queue, u32 a, const char* text, v
     g_queue_push_second(queue, a, text, c, d);
     std::scoped_lock lock{g_feed.mutex};
     auto& feed = g_feed;
+    ++feed.game_pushes; // FEAT-SGT-327
     if (text && IsHookedLoad(text) && feed.second_loads_logged < 16) {
         ++feed.second_loads_logged;
         std::fprintf(stderr, "[prepare] FEAT-SGT-325: the game loads through a scene's second queue %p (\"%.48s\")\n",
@@ -3240,6 +4082,35 @@ bool TourFeedHasMore() {
     const auto& feed = g_feed;
     return feed.queue && !feed.keeping &&
            (feed.next < feed.lines.size() || feed.loads_started < feed.loads_handed);
+}
+
+u64 GamePushes() {
+    std::scoped_lock lock{g_feed.mutex};
+    return g_feed.game_pushes;
+}
+
+// FEAT-SGT-327: every 10 s while the tour has work left, how its queue stands (the scene runs it:
+// its waiting count goes down, and loads start).
+void LogTourQueue() {
+    std::scoped_lock lock{g_feed.mutex};
+    auto& feed = g_feed;
+    const double now = PrepareNow();
+    const bool more = feed.next < feed.lines.size() || feed.loads_started < feed.loads_handed;
+    if (!feed.queue || feed.keeping || !more || now - feed.queue_logged < 10.0) {
+        return;
+    }
+    feed.queue_logged = now;
+    std::fprintf(stderr, "[prepare] FEAT-SGT-327: the tour's queue %p%s: %llu waiting, %zu of %zu commands handed, "
+                         "%zu of %zu loads started\n",
+                 feed.queue, feed.queue_gone ? " (released)" : "",
+                 static_cast<unsigned long long>(feed.queue_gone ? 0 : QueueWaiting(feed.queue)), feed.next,
+                 feed.lines.size(), feed.loads_started, feed.loads_handed);
+}
+
+// FEAT-SGT-327: whether the tour has run in a scene of its own (it goes on only in those).
+bool TourHasOwnScenes() {
+    std::scoped_lock lock{g_feed.mutex};
+    return !g_feed.tour_queues.empty();
 }
 
 // FEAT-SGT-323: whether the scene's queue holds more than the tour's own waiting commands: a menu's
@@ -3369,7 +4240,8 @@ void WatchPrepareReward() {
         std::fprintf(stderr, "[prepare] FEAT-SGT-129: the reward screen had a minute: the preparation is "
                              "over, close the game\n");
         g_prepare_next = "the preparation is over: close the game";
-        Vulkan::ShaderCapture::NoteTourDone(); // FEAT-SGT-322
+        g_prepare_shown_off = true; // FEAT-SGT-327
+        NotePrepareDone(); // FEAT-SGT-322
         PrepareBeeps();
     }
 }
@@ -3381,7 +4253,7 @@ bool WatchPrepareVerify() {
     const auto store = Vulkan::ShaderCapture::CheckTourStore();
     if (!store) {
         std::fprintf(stderr, "[prepare] FEAT-SGT-324: the store can't be checked; the tour counts as done\n");
-        Vulkan::ShaderCapture::NoteTourDone();
+        NotePrepareDone();
         g_prepare_verify.reset();
         return false;
     }
@@ -3433,7 +4305,8 @@ void FinishPrepareVerify(const Vulkan::ShaderCapture::TourReadBack& back) {
                              "the preparation is done\n",
                      count, stuck ? " (but a load that never finished)" : "");
         g_prepare_next = "done: every pipeline the tour drew is built and stored";
-        Vulkan::ShaderCapture::NoteTourDone();
+        g_prepare_shown_off = true; // FEAT-SGT-327
+        NotePrepareDone();
         return;
     }
     std::string list;
@@ -3451,6 +4324,7 @@ void FinishPrepareVerify(const Vulkan::ShaderCapture::TourReadBack& back) {
                            : fmt::format("{} of {} steps missed: they run again in the next game",
                                          missed.size(), count);
     Vulkan::ShaderCapture::NoteTourProgress(count, count, missed);
+    g_prepare_shown_off = !rerun; // FEAT-SGT-327: the rest is the next game's
     if (rerun) {
         g_prepare_rerun = true;
         // The one run's marker goes: the next menu that loads its scene runs it again; the steps
@@ -3489,7 +4363,10 @@ void PrepareWatch() {
             WatchPrepareRace(); // FEAT-SGT-325
             const double now = PrepareNow();
             if (PrepareTour::WentQuiet(g_prepare.slice, now) &&
-                (!TourFeedHasMore() || now - g_prepare.slice.last >= kPrepareStallSeconds)) {
+                (!TourFeedHasMore() ||
+                 // FEAT-SGT-327: a tour with scenes of its own waits for the next app that has one,
+                 // however long the player stays in menus without one.
+                 (!TourHasOwnScenes() && now - g_prepare.slice.last >= kPrepareStallSeconds))) {
                 EndPrepareSlice(false);
             }
             if (g_prepare_choices.reward) {
@@ -3503,6 +4380,7 @@ void PrepareWatch() {
             }
             ShowPrepareStatus(); // FEAT-SGT-315
         }
+        LogTourQueue(); // FEAT-SGT-327
         if (read_back) {
             // FEAT-SGT-324: the disk is read out of the lock (the loads' hooks take it).
             const auto back = Vulkan::ShaderCapture::ReadBackTourWrites();
@@ -3581,6 +4459,27 @@ void SetPrepareOff(bool off) {
         std::error_code ec;
         const auto path = PrepareFile(folders[k], kPrepareOffFile);
         if (!off) {
+            std::filesystem::remove(path, ec);
+            continue;
+        }
+        if (k == 0) {
+            std::filesystem::create_directories(folders[k], ec);
+        }
+        if (std::filesystem::exists(folders[k], ec)) {
+            if (std::FILE* f = _wfopen(path.c_str(), L"wb")) {
+                std::fclose(f);
+            }
+        }
+    }
+}
+
+// FEAT-SGT-327: writes or removes kPrepareSceneOnFile: whether each app makes the tour's scene.
+void SetPrepareSceneFile(const char* file, bool on) {
+    const auto folders = PrepareFolders();
+    for (size_t k = 0; k < folders.size(); ++k) {
+        std::error_code ec;
+        const auto path = PrepareFile(folders[k], file);
+        if (!on) {
             std::filesystem::remove(path, ec);
             continue;
         }
@@ -3696,6 +4595,11 @@ void InstallPrepareTour(u8* base) {
     // FEAT-SGT-322: off until the shader store has decided; then on, or left off. A fresh store
     // starts the tour over: the markers of an earlier store's tour go.
     SetPrepareOff(true);
+    SetPrepareSceneOn(false); // FEAT-SGT-327: until the store decides
+    for (const auto& folder : PrepareFolders()) {
+        std::error_code ec; // and no scene of an earlier game's is live
+        std::filesystem::remove(PrepareFile(folder, kPrepareSceneLiveFile), ec);
+    }
     Vulkan::ShaderCapture::OnTourDecided([](bool allowed, bool fresh) {
         std::scoped_lock lock{g_prepare.mutex};
         // FEAT-SGT-324: a pending store's tour runs again, the steps it didn't pass (PlanSteps),
@@ -3705,6 +4609,7 @@ void InstallPrepareTour(u8* base) {
             g_prepare.reward_done.reset();
         }
         SetPrepareOff(!allowed);
+        SetPrepareSceneOn(allowed);
     });
     g_prepare_tour = true;
     std::thread(PrepareWatch).detach();
