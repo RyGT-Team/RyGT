@@ -16,7 +16,7 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyCompany("RyGT-Team")]
-[assembly: System.Reflection.AssemblyCopyright("Copyright © 2026 RyGT-Team")]
+[assembly: System.Reflection.AssemblyCopyright("Copyright © 2027 RyGT-Team")]
 [assembly: System.Reflection.AssemblyProduct("RyGT Launcher")]
 [assembly: System.Reflection.AssemblyTitle("RyGT Launcher")]
 [assembly: System.Reflection.AssemblyDescription("Gran Turismo Sport and Gran Turismo 7 launcher for Windows")]
@@ -2896,14 +2896,14 @@ namespace RyGT
                     // FIX-RT-009: the same notice as GT Sport's, with the RyGT-Team copyright.
                     ? "RyGT converts your own copy of Gran Turismo 7 to run on Windows. You need your own copy of the game." +
                       Environment.NewLine + Environment.NewLine +
-                      "Copyright © 2026 RyGT-Team." + Environment.NewLine +
+                      "Copyright © 2027 RyGT-Team." + Environment.NewLine +
                       "Gran Turismo is a trademark of Sony Interactive Entertainment. " +
                       "This project is independent of Sony and Polyphony Digital." + Environment.NewLine +
                       // FEAT-GTS-269: the attribution the NVIDIA RTX SDKs License asks for (the DLSS plugin).
                       "This software uses NVIDIA DLSS. NVIDIA, the NVIDIA logo and DLSS are trademarks and/or registered trademarks of NVIDIA Corporation in the U.S. and other countries."
                     : "RyGT converts your own copy of Gran Turismo Sport to run on Windows. You need your own copy of the game." +
                       Environment.NewLine + Environment.NewLine +
-                      "Copyright © 2026 RyGT-Team." + Environment.NewLine +
+                      "Copyright © 2027 RyGT-Team." + Environment.NewLine +
                       "Gran Turismo is a trademark of Sony Interactive Entertainment. " +
                       "This project is independent of Sony and Polyphony Digital." + Environment.NewLine +
                       // FEAT-GTS-287: the attribution the NVIDIA RTX SDKs License asks for (the DLSS plugin).
