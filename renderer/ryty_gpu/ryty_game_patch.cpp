@@ -1310,10 +1310,11 @@ const ArcadeSite kArcadeSites[] = {
 // own scans while the part goes quiet; each part first clears every tour entity.
 // A part is chosen by marker files in /APP_DATA, written when it is queued. The scene's queue drops
 // what goes past about 1,024 commands: a car part queues 3 n + 5, the extras 3 n + 5, the courses
-// 2 n + 5. The script also writes how many loads it queued (kPrepareCountFile), so the host can tell a
-// part that ran whole from one cut short by a car change, a stalled load or a closed game; the host
-// then drops its marker, and the part runs again at a later car change. Layouts whose nickname begins
-// with "test" are skipped: on 11-21, test1_L01 never finished loading.
+// 2 n + 7 (FEAT-SGT-321: the mirror's two). The script also writes how many loads it queued
+// (kPrepareCountFile), so the host can tell a part that ran whole from one cut short by a car change,
+// a stalled load or a closed game; the host then drops its marker, and the part runs again at a later
+// car change. Layouts whose nickname begins with "test" are skipped: on 11-21, test1_L01 never
+// finished loading.
 // Measured on an RTX 4070 PC only: 323 cars with their interior in 5.5 min, 125 layouts in 11 min
 // (without drivers or crowds), 161 rims in under 3 min (DIAG-SGT-128).
 constexpr s32 kPrepareFirstSlot = 1000; // the menus use slots 0..3
@@ -1699,9 +1700,26 @@ void MakePrepareExtras(AdhocCode& code, const PrepareFrame& f) {
     PrepareCount(code, f);
 }
 
+// FEAT-SGT-321: SHADGT_PREPARE_MIRROR (on unless 0): the courses part first turns the scene's mirror
+// on, drawn every frame, and leaves it on for every layout. A race draws its mirror as a pass of its
+// own, one sample per pixel where the main view has two (PS4 Pro mode): a GT7 race on 2026-12-04
+// still made 116 such variants of known pixel shaders. A state command doesn't make the scene wait,
+// as a load does, so it is set once, before the loads, and holds through them.
+constexpr const char* kPrepareMirrorCommands[] = {"setMirrorMode true", "setMirrorRenderRate 1"};
+
+bool PrepareMirror() {
+    const char* mirror = std::getenv("SHADGT_PREPARE_MIRROR");
+    return !(mirror && std::strcmp(mirror, "0") == 0);
+}
+
 // Every layout but the test ones, each with its crowd.
 void MakePrepareCourses(AdhocCode& code, const PrepareFrame& f) {
     PrepareStart(code, f);
+    if (PrepareMirror()) { // FEAT-SGT-321
+        for (const char* command : kPrepareMirrorCommands) {
+            PrepareCommand(code, f.sf, command);
+        }
+    }
     code.Eval({"DMSAccessor", "CourseDataAccessor", "GetCourseLayoutIDListAll",
                "DMSAccessor::CourseDataAccessor::GetCourseLayoutIDListAll"},
               f.layouts);
