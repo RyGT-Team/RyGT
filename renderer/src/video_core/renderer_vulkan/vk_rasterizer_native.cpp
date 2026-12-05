@@ -27213,7 +27213,12 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     display.center_menu = native_panel ? (narrow_flip || finished_title) : finished_wide_menu;
     r.scheduler.EndRendering(); // WIDE-042: TakeFrame may blit
 #ifndef NDEBUG
-    display.capture_format = static_cast<vk::Format>(source->image->Desc().format);
+    // FIX-SGT-315: the bytes as the display's view reads them. An A8R8G8B8 display buffer is
+    // drawn into an R8G8B8A8 picture and shown through a B8G8R8A8 view (GetFrameViewFormat):
+    // read with the picture's own format, game-only screenshots (F1, F8, "shot") had red and blue
+    // swapped.
+    display.capture_format = r.instance.GetSupportedFormat(
+        view_format, vk::FormatFeatureFlags2{source->backend_features});
     display.capture_transfer_src =
         bool(source->image->Desc().usage & Native::Rhi::ImageUsageTransferSrc);
 #endif
