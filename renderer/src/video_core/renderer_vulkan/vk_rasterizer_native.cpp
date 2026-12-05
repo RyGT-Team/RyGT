@@ -4607,6 +4607,9 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shad
             break;
         }
     }
+    // FIX-SGT-329: a known place is learned again too: an unmap forgets it, and GT7 opens the
+    // block at the same place after mapping that memory again.
+    if (place) LearnInplaceRange(place, GridBlockSize, "GT7 occlusion block");
     if (place && (base - place) % r.instance.StorageMinAlignment() != 0) {
         static std::atomic<u32> logged{};
         if (Sample(logged)) {
