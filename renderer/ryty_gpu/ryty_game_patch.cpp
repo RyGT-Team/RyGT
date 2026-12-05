@@ -1923,6 +1923,11 @@ constexpr const char* kPrepareSceneKept = "kept";
 // FEAT-SGT-327: there while a race's app runs (the host makes it at the app's kPrepareSceneCommand):
 // the tour's scene is hidden then, so the race draws its own world.
 constexpr const char* kPrepareSceneRaceFile = "/APP_DATA/rygt_scene.race";
+// FEAT-SGT-327: there once the game pushed into a scene of its own (the host makes it): the tour's
+// scene is made only after that. A scene made at the first app's start took GT7's listed culling
+// block (0x1020000f00) before the race's world did: the race culled in course memory instead, and
+// its first second after the menus drew stale culling (missing scenery).
+constexpr const char* kPrepareSceneReadyFile = "/APP_DATA/rygt_scene.ready";
 
 void PrepareMark(AdhocCode& code, u32 write, const char* file, std::string_view text) {
     code.Eval({"pdistd", "WriteFile", "pdistd::WriteFile"}, write);
@@ -2025,6 +2030,20 @@ void MakeTourScene(AdhocCode& code, const ArcadeSite& site) {
     PrepareSceneLive(code, exist);
     to_end.push_back(code.Jump(15));
     code.Land(tour_on, code.Here());
+    // if (!pdistd::Exist(kPrepareSceneReadyFile) && !pdistd::Exist(kPrepareSceneLiveFile)) nothing:
+    // no scene before the game's own (kPrepareSceneReadyFile)
+    {
+        code.Eval({"pdistd", "Exist", "pdistd::Exist"}, exist);
+        code.Text(kPrepareSceneReadyFile);
+        code.Call(1);
+        const size_t ready = code.Jump(14); // JUMP_IF_TRUE
+        PrepareSceneLive(code, exist);
+        const size_t live = code.Jump(14);
+        PrepareMark(code, write, kPrepareSceneFile, "0 the game has no scene yet: none made before it");
+        to_end.push_back(code.Jump(13));
+        code.Land(ready, code.Here());
+        code.Land(live, code.Here());
+    }
     // if (__projects__.defined(kPrepareSceneProject) && __projects__[...] == project): the app is GT
     // Auto's (its top menu has no renderer; it unloads the project when the player leaves): as one
     // with a renderer of its own, the tour's scene is handed over and none made
@@ -3385,8 +3404,12 @@ void ShowPrepareStatus() {
 
 void SetPrepareOff(bool off); // FEAT-SGT-322, with InstallPrepareTour
 void SetPrepareSceneFile(const char* file, bool on); // FEAT-SGT-327
+std::atomic<bool> g_game_scene_seen{false}; // FEAT-SGT-327: kPrepareSceneReadyFile made
 void SetPrepareSceneOn(bool on) {
     SetPrepareSceneFile(kPrepareSceneOnFile, on);
+    if (on && !g_game_scene_seen.load()) {
+        SetPrepareSceneFile(kPrepareSceneReadyFile, false); // an earlier run's
+    }
 }
 
 // The tour is done: its store says so, and the next apps make no scene for it (FEAT-SGT-327).
@@ -4049,6 +4072,11 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
     auto& feed = g_feed;
     if (queue != feed.queue) {
         ++feed.game_pushes; // FEAT-SGT-327
+        if (queue && !feed.tour_queues.contains(queue) && !g_game_scene_seen.exchange(true)) {
+            SetPrepareSceneFile(kPrepareSceneReadyFile, true);
+            std::fprintf(stderr, "[prepare] FEAT-SGT-327: the game's first scene (queue %p): the tour's "
+                                 "scene may be made from the next app on\n", queue);
+        }
     }
     if (queue && (feed.game_queues.contains(queue) || feed.game_queues.size() < 256)) {
         // FEAT-SGT-325: a queue the game pushes into is run if it holds fewer commands than it did
