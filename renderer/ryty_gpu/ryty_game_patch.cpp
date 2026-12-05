@@ -2015,11 +2015,16 @@ void MakeTourScene(AdhocCode& code, const ArcadeSite& site) {
     const u32 main = site.statics + 6, root = site.statics + 7, projects = site.statics + 8;
     const u32 service = site.locals, host = site.locals + 1, holder = site.locals + 2;
     std::vector<size_t> to_end;
-    // if (!pdistd::Exist(kPrepareSceneOnFile)) nothing
+    // if (!pdistd::Exist(kPrepareSceneOnFile) && !pdistd::Exist(kPrepareSceneLiveFile)) nothing.
+    // FEAT-SGT-327: a tour that ends within an app leaves its page live: the next app (a race) has
+    // to close it all the same (the race was black), it just never makes a scene again.
     code.Eval({"pdistd", "Exist", "pdistd::Exist"}, exist);
     code.Text(kPrepareSceneOnFile);
     code.Call(1);
+    const size_t tour_on = code.Jump(14); // JUMP_IF_TRUE
+    PrepareSceneLive(code, exist);
     to_end.push_back(code.Jump(15));
+    code.Land(tour_on, code.Here());
     // if (__projects__.defined(kPrepareSceneProject) && __projects__[...] == project): the app is GT
     // Auto's (its top menu has no renderer; it unloads the project when the player leaves): as one
     // with a renderer of its own, the tour's scene is handed over and none made
@@ -2212,6 +2217,11 @@ void MakeTourScene(AdhocCode& code, const ArcadeSite& site) {
     PrepareMark(code, write, kPrepareSceneContextFile, "its page isn't in the context it was stood by on");
     to_end.push_back(code.Jump(13));
     code.Land(not_live, code.Here());
+    // FEAT-SGT-327: the tour is over (only a live page let this app in): no scene is made again.
+    code.Eval({"pdistd", "Exist", "pdistd::Exist"}, exist);
+    code.Text(kPrepareSceneOnFile);
+    code.Call(1);
+    to_end.push_back(code.Jump(15));
     PrepareSceneProject(code, projects);
     code.Store("rygt_tour_host", host);
     code.Eval({"rygt_tour_host"}, host);
@@ -2235,6 +2245,10 @@ void MakeTourScene(AdhocCode& code, const ArcadeSite& site) {
     PrepareMark(code, write, kPrepareSceneFile, "1 a released scene's leftover: loading again");
     const size_t to_load = code.Jump(13);
     code.Land(unregistered, code.Here());
+    code.Eval({"pdistd", "Exist", "pdistd::Exist"}, exist);
+    code.Text(kPrepareSceneOnFile);
+    code.Call(1);
+    to_end.push_back(code.Jump(15));
     PrepareMark(code, write, kPrepareSceneFile, "1 loading the project");
     code.Land(to_load, code.Here());
     // host = main.manager.loadProject("/" + PROJECT_ROOT_DIR + kPrepareSceneProjectPath)
