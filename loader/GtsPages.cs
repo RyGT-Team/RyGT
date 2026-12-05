@@ -612,7 +612,8 @@ namespace RyGT
             var section = config.TryGetValue("Vulkan", out found) ? found as Dictionary<string, object> : null;
             if (section == null) { section = new Dictionary<string, object>(); config["Vulkan"] = section; }
             section["gpu_id"] = device.Index;
-            // Extra identity fields are launcher-owned; the renderer consumes gpu_id.
+            // FIX-SGT-328: the renderer picks the device by device_uuid when it names one in the
+            // game's process (the list order can differ there), else by gpu_id.
             section["device_uuid"] = device.Index < 0 ? "" : device.Uuid;
             section["device_name"] = device.Index < 0 ? "" : device.Name;
             Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath));
