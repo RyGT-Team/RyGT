@@ -39,6 +39,10 @@ static int NativeRead(int fd, void* buf, std::size_t n) {
     }
     return ::_read(fd, buf, static_cast<unsigned int>(n));
 }
+static bool NativeIsDiskFile(int fd) {
+    const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(fd));
+    return handle != INVALID_HANDLE_VALUE && ::GetFileType(handle) == FILE_TYPE_DISK;
+}
 static int NativeWrite(int fd, const void* buf, std::size_t n) {
     if (n > static_cast<std::size_t>(std::numeric_limits<unsigned int>::max())) {
         throw std::runtime_error("sceKernelWrite: nbytes exceeds platform limit");
@@ -65,6 +69,7 @@ static int MapFlags(int sceFlags) {
 }
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 static int NativeOpen(const std::filesystem::path& p, int nativeFlags, std::uint16_t mode) {
     return ::open(p.c_str(), nativeFlags, static_cast<mode_t>(mode));
@@ -74,6 +79,10 @@ static std::int64_t NativeLseek(int fd, std::int64_t offset, int whence) {
 }
 static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
     return ::read(fd, buf, n);
+}
+static bool NativeIsDiskFile(int fd) {
+    struct stat status{};
+    return ::fstat(fd, &status) == 0 && S_ISREG(status.st_mode);
 }
 static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
     return ::write(fd, buf, n);
@@ -157,7 +166,7 @@ void PrepareGuestWrite(void* buffer, std::size_t bytes) {
 #endif
 }
 
-std::int64_t ReadIntoGuest(void* buffer, std::size_t bytes, const std::function<std::int64_t(void*)>& read) {
+std::int64_t ReadIntoGuest(void* buffer, std::size_t bytes, const GuestRead& read) {
     if (KernelDiagEnabled()) {
         KernelDiagMark(static_cast<KernelDiagZone>(63), reinterpret_cast<std::uintptr_t>(buffer));
     }
@@ -175,7 +184,8 @@ std::int64_t ReadIntoGuest(void* buffer, std::size_t bytes, const std::function<
             GuestReadTimer timer{phase, size};
             return operation();
         };
-        if (auto result = ReadGuestStaged(storage, buffer, bytes, read, PrepareGuestWrite, observe))
+        const auto whole = [&](void* target) { return read(target, 0, bytes); };
+        if (auto result = ReadGuestStaged(storage, buffer, bytes, whole, PrepareGuestWrite, observe))
             return *result;
     }
 #endif
@@ -185,7 +195,7 @@ std::int64_t ReadIntoGuest(void* buffer, std::size_t bytes, const std::function<
     }
     std::int64_t n = [&] {
         GuestReadTimer timer{GuestReadPhase::Direct, bytes};
-        return read(buffer);
+        return read(buffer, 0, bytes);
     }();
 #ifdef _WIN32
     if (n < 0 && mode == 2 && buffer != nullptr && bytes != 0) {
@@ -200,11 +210,21 @@ std::int64_t ReadIntoGuest(void* buffer, std::size_t bytes, const std::function<
         }
         n = [&] {
             GuestReadTimer timer{GuestReadPhase::DirectAgain, bytes};
-            return read(buffer);
+            return read(buffer, 0, bytes);
         }();
         if (n < 0) errno = error;
     }
 #endif
+    if (n > 0 && static_cast<std::uint64_t>(n) < bytes && buffer != nullptr) {
+        const auto cut = static_cast<std::size_t>(n);
+        const std::size_t completed = CompleteGuestRead(buffer, bytes, cut, read, PrepareGuestWrite);
+        static std::atomic<unsigned> logged{0};
+        if (completed != cut && logged.fetch_add(1) < 10) {
+            std::fprintf(stderr, "[file] FIX-RT-149: read into %p stopped at %zu of %zu bytes; %zu more read through a host buffer\n",
+                         buffer, cut, bytes, completed - cut);
+        }
+        return static_cast<std::int64_t>(completed);
+    }
     if (n >= 0 || buffer == nullptr || bytes == 0) return n;
     const int error = errno;
     std::vector<char> bounce;
@@ -214,7 +234,7 @@ std::int64_t ReadIntoGuest(void* buffer, std::size_t bytes, const std::function<
     }
     const std::int64_t retried = [&] {
         GuestReadTimer timer{GuestReadPhase::Retry, bytes};
-        return read(bounce.data());
+        return read(bounce.data(), 0, bytes);
     }();
     if (retried < 0) {
         errno = error;
@@ -303,7 +323,11 @@ std::int64_t APS5_VABI sceKernelRead(int d, void* buf, std::size_t nbytes) {
         throw std::invalid_argument(std::string(__func__) + ": buf is null");
     }
     KernelDiagScope diag(KernelDiagZone::FileRead, __builtin_return_address(0));
-    auto n = ReadIntoGuest(buf, nbytes, [&](void* target) -> std::int64_t { return NativeRead(d, target, nbytes); });
+    auto n = ReadIntoGuest(buf, nbytes, [&](void* target, std::size_t done, std::size_t count) -> std::int64_t {
+        // Only a disk file's short count is completed: a pipe or a console gives what it has.
+        if (done != 0 && !NativeIsDiskFile(d)) return 0;
+        return NativeRead(d, target, count);
+    });
     if (n < 0) {
         throw std::runtime_error(std::string(__func__) + ": read failed, fd=" + std::to_string(d) + ", errno=" + std::to_string(errno));
     }
