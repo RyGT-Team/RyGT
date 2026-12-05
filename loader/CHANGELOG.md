@@ -9,6 +9,11 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FIX-RT-095: under Proton the launcher's text is no longer in a serif font and the settings button no longer shows an
+  empty box. Proton replaces Segoe UI with Times New Roman and has no Bahnschrift, Consolas or Segoe MDL2 Assets, so the
+  launcher now takes a font only if it is really installed, else Tahoma, and draws the gear itself. Buttons get their
+  spaced capitals again. Windows is unchanged.
+
 ## 0.4.1 - 2026-12-03
 
 * No launcher changes: released with the rygt-2026-12-03 hotfix (AMD GPU losses, GT7 tyres on NVIDIA 600+ drivers, first Scapes photo).

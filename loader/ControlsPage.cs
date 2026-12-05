@@ -321,7 +321,7 @@ namespace RyGT
             var dot = On ? Color.FromArgb(52, 199, 89) : Color.FromArgb(96, 101, 112);
             if (On) using (var glow = new SolidBrush(Color.FromArgb(50, dot))) g.FillEllipse(glow, 13, Height / 2f - 8, 16, 16);
             using (var fill = new SolidBrush(dot)) g.FillEllipse(fill, 17, Height / 2f - 4, 8, 8);
-            using (var bold = new Font("Segoe UI Semibold", 9.5f))
+            using (var bold = Dark.Semibold(9.5f))
                 TextRenderer.DrawText(g, Title, bold, new Rectangle(36, 5, Width - 46, 20), Dark.Text,
                                       TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
             TextRenderer.DrawText(g, Detail, Font, new Rectangle(36, 23, Width - 46, 18), Dark.DimText,
@@ -1092,7 +1092,7 @@ namespace RyGT
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             BackColor = Dark.Panel;
 
-            title = new Label { Text = "Controls", AutoSize = true, Font = new Font("Segoe UI Light", 22f), BackColor = Color.Transparent };
+            title = new Label { Text = "Controls", AutoSize = true, Font = Dark.Light(22f), BackColor = Color.Transparent };
             subtitle = new Label { Text = "Changes save at once.", AutoSize = true, ForeColor = Dark.DimText, Tag = "heading", BackColor = Color.Transparent };
             tabs = new Segmented("CONTROLLER", "KEYBOARD", "WHEEL");
             pill = new DevicePill();
@@ -1214,7 +1214,7 @@ namespace RyGT
             // FEAT-RT-056: the H-shifter is drawn above the pedals. Its positions are WheelDiagram
             // parts, so picking and detecting a gear works exactly like the wheel buttons and pedals.
             wheelExtras.Controls.Add(new Heading("Live input"));
-            rawInput = new Label { AutoSize = true, MaximumSize = new Size(260, 0), ForeColor = Dark.DimText, Tag = "heading", Font = new Font("Consolas", 8f), Margin = new Padding(0, 8, 0, 0) };
+            rawInput = new Label { AutoSize = true, MaximumSize = new Size(260, 0), ForeColor = Dark.DimText, Tag = "heading", Font = Dark.Mono(8f), Margin = new Padding(0, 8, 0, 0) };
             wheelExtras.Controls.Add(rawInput);
 
             tabs.SelectedIndexChanged += delegate { OnTab(); };
@@ -1465,7 +1465,7 @@ namespace RyGT
             Dark.FillRounded(g, Color.FromArgb(20, 22, 27), tile, 8);
             using (var edge = new Pen(Dark.Border)) using (var path = Dark.RoundedRect(tile, 8)) g.DrawPath(edge, path);
             if (Tab == 2) wheelView.PaintIcon(g, tile, wheelTarget); else pad.PaintIcon(g, tile, padTarget);
-            using (var big = new Font("Segoe UI", 15f))
+            using (var big = Dark.Ui(15f))
                 TextRenderer.DrawText(g, TargetName(Target), big, new Rectangle(70, 8, header.Width - 70, 30), Dark.Text,
                                       TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
             string tag;

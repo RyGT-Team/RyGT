@@ -150,6 +150,30 @@ namespace RyGT
             Check(Anim.Mix(red, blue, 0) == Color.FromArgb(red.ToArgb()) && Anim.Mix(red, blue, 1).ToArgb() == blue.ToArgb(), "The fade ends on the colours");
         }
 
+        // FIX-RT-095: Proton replaces Segoe UI with Times New Roman and lacks Bahnschrift, Consolas and the icon font;
+        // the launcher takes only a family that GDI+ really makes, else Tahoma.
+        static void FontChecks()
+        {
+            Check(!Dark.IsFamily("Times New Roman", "Segoe UI") && Dark.IsFamily("Segoe UI", "segoe ui"), "A font made from another family is not the one asked for");
+            Check(Dark.Installed(Dark.Fallback), "Tahoma is installed");
+            Check(!Dark.Installed("RyGT No Such Font") && Dark.FamilyOf("RyGT No Such Font") == Dark.Fallback, "A missing family falls back to Tahoma");
+            using (var ui = Dark.Ui(9f)) Check(ui.Name == Dark.UiFamily && Dark.Installed(ui.Name), "The text font is an installed family");
+            using (var semibold = Dark.Semibold(9f))
+                Check(Dark.Installed("Segoe UI Semibold") ? semibold.Name == "Segoe UI Semibold" : semibold.Bold && semibold.Name == Dark.Fallback,
+                      "Semibold text, or Tahoma in bold");
+            Check(Dark.Installed(Dark.Caps(9f).Name), "The capitals font is an installed family");
+            using (var mono = Dark.Mono(9f))
+                Check(Dark.Installed(mono.Name) || mono.Name == FontFamily.GenericMonospace.Name, "The monospace font is an installed family");
+            using (var bitmap = new Bitmap(46, 46))
+            using (var g = Graphics.FromImage(bitmap))
+            {
+                Dark.PaintGear(g, new Rectangle(0, 0, 46, 46), Color.White, 13f);
+                int lit = 0;
+                for (int y = 0; y < 46; ++y) for (int x = 0; x < 46; ++x) if (bitmap.GetPixel(x, y).A > 0) lit++;
+                Check(lit > 60 && bitmap.GetPixel(23, 23).A == 0 && bitmap.GetPixel(2, 2).A == 0, "The drawn gear is a ring with a hole, inside the button");
+            }
+        }
+
         static List<string> Pages(LoaderForm form)
         {
             var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
@@ -1469,6 +1493,7 @@ namespace RyGT
                 WheelSettingsChecks(root);
                 WheelBindingChecks(root);
                 AccentChecks();
+                FontChecks();
                 FormChecks(root);
                 OldLauncherChecks(root);
                 SerialChecks(root);
