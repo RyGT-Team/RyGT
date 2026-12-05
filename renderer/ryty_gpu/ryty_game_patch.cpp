@@ -33,6 +33,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -2474,6 +2475,13 @@ constexpr u64 kGt7SceneQueueCount = 0x20;
 constexpr u64 kPrepareFeedDepth = 4;
 using QueuePushFn = void(PS4_SYSV_ABI*)(void*, u32, const char*, void*, s32);
 QueuePushFn g_queue_push = nullptr;
+// FEAT-SGT-325: MSceneFace's other command calls: another call of the same push (eboot 0xbbfbec,
+// with a = 2), and one into the scene's second queue (0xbbfd53 to 0x21793b0: (owner + 0x70, 0,
+// text, 0, -1)).
+constexpr u64 kGt7SceneQueueCallOther = 0xbbfbec;
+constexpr u64 kGt7SceneQueueCallSecond = 0xbbfd53;
+constexpr u64 kGt7SceneQueuePushSecond = 0x21793b0;
+QueuePushFn g_queue_push_second = nullptr;
 using CarCommandFn = void(PS4_SYSV_ABI*)(void*, void*, u32, u8, u8);
 using CourseCommandFn = void(PS4_SYSV_ABI*)(void*, void*, s32);
 CarCommandFn g_car_command = nullptr;
@@ -2622,6 +2630,14 @@ struct PrepareVerify {
 std::optional<PrepareVerify> g_prepare_verify;
 u64 g_prepare_failed_writes = 0; // when the part started
 constexpr double kPrepareVerifyIdleSeconds = 5.0;
+
+// FEAT-SGT-325: a running part waits through a race (paused: no translations held, nothing drawn
+// counted as a step's) and goes on in the menus after it; one with commands left doesn't end for
+// going quiet (the player went to another menu: the feed takes its queue), unless it stays still
+// this long out of a race. Under g_prepare.mutex.
+bool g_prepare_racing = false;
+constexpr double kPrepareStallSeconds = 300.0;
+bool TourFeedHasMore(); // with the feed below
 
 // FEAT-SGT-324: each step of the one run (a load, numbered through the whole tour) passes once its
 // load is over (the next one started) and all that was queued for it is made (TourStepIdle: its
@@ -2805,6 +2821,7 @@ void EndPrepareSlice(bool cut) {
         }
     }
     Vulkan::ShaderCapture::SetTourStep(std::nullopt);
+    g_prepare_racing = false;
     state.slice.open = false;
     state.marker.reset();
     g_prepare_queued.reset();
@@ -2815,8 +2832,9 @@ void EndPrepareSlice(bool cut) {
 
 bool GameCommandsWaiting(); // FEAT-SGT-323, with the feed below
 
-void PrepareLoad() {
-    if (!g_prepare_tour) {
+void PrepareLoad(bool from_tour) {
+    // FEAT-SGT-325: only the tour's own loads count, never a race's.
+    if (!g_prepare_tour || !from_tour || Vulkan::RytyGtsInRace()) {
         return;
     }
     bool scan = false;
@@ -2900,11 +2918,110 @@ struct PrepareFeed {
     u32 a = 0;             // the call's other values, given back as they were
     void* c = nullptr;
     s32 d = -1;
-    bool other_queue_logged = false;
+    // FEAT-SGT-325: when the tour last moved on (a load started, or it took a menu's queue), and its
+    // loads that started in the queue it feeds now.
+    double last_progress = 0.0;
+    size_t queue_loads = 0;
+    // The queues the game itself pushed a command into (PrepareQueuePush): whether it was seen to
+    // run them (fewer waiting at a push than after the one before), and whether it pushed a car or
+    // course load into them (their scene loads). Only one that is both is taken, at the game's own
+    // push into it (so it's alive then): a scene's +0x238/+0x38 isn't a queue for every scene (a
+    // push into it faults in the game), and the queue the script first gives may be run by a scene
+    // that loads nothing (the world map's).
+    struct QueueSeen {
+        u64 after = 0; // waiting after the game's last push
+        bool run = false;
+        bool loads = false;
+    };
+    std::unordered_map<void*, QueueSeen> game_queues;
+    u32 queues_logged = 0;
+    u32 second_loads_logged = 0;
+    std::unordered_set<void*> load_queues_logged; // the loading scenes' queues logged
 };
 PrepareFeed g_feed;
 
 void FeedLocked(void* queue);
+
+u64 QueueWaiting(const void* queue) {
+    return *reinterpret_cast<const volatile u64*>(static_cast<const u8*>(queue) + kGt7SceneQueueCount);
+}
+
+// Under g_feed.mutex.
+bool QueueRunLocked(void* queue) {
+    const auto it = g_feed.game_queues.find(queue);
+    return it != g_feed.game_queues.end() && it->second.run;
+}
+
+// Under g_feed.mutex: run by the game, and its scene loads cars or courses.
+bool QueueTakeableLocked(void* queue) {
+    const auto it = g_feed.game_queues.find(queue);
+    return it != g_feed.game_queues.end() && it->second.run && it->second.loads;
+}
+
+// FEAT-SGT-325: the player moves between menus while the tour runs; the scene whose queue the tour
+// fed goes with its menu, and what was handed to it with it (and the queue the script first gave
+// may be run by a scene that loads nothing). The tour takes the queue of a menu scene that loads a
+// car or course (QueueTakeableLocked), at the game's own command into it, once it has been still
+// this long, or a few seconds after it took its queue when no load of the tour started there yet.
+constexpr double kPrepareAdoptSeconds = 20.0;
+constexpr double kPrepareAdoptUnusedSeconds = 3.0;
+
+// Where the group of commands holding line `i` starts (a clearEntity of a tour entity).
+size_t TourGroupStart(const PrepareFeed& feed, size_t i) {
+    while (i > 0 && !feed.lines[i].starts_with("clearEntity rygt")) {
+        --i;
+    }
+    return i;
+}
+
+// Under g_feed.mutex: the tour goes on in `queue` (live: a menu's command just went into it). The
+// last load that started is made again there (what followed it in the old scene may be lost), after
+// the commands that set the tour up (those before its first load's group): the new scene has none
+// of its entities.
+void AdoptQueueLocked(void* queue) {
+    auto& feed = g_feed;
+    const auto first_load =
+        std::find_if(feed.lines.begin(), feed.lines.end(), [](const auto& l) { return IsHookedLoad(l); });
+    const size_t setup_end =
+        first_load == feed.lines.end() ? 0 : TourGroupStart(feed, size_t(first_load - feed.lines.begin()));
+    size_t from = feed.next;
+    if (feed.loads_started != 0 && feed.loads_started - 1 < feed.load_lines.size()) {
+        from = TourGroupStart(feed, feed.load_lines[feed.loads_started - 1]);
+    } else if (!feed.load_lines.empty()) {
+        from = TourGroupStart(feed, feed.load_lines.front());
+    }
+    from = std::max(from, setup_end);
+    while (!feed.load_lines.empty() && feed.load_lines.back() >= from) {
+        feed.load_lines.pop_back();
+        feed.load_steps.pop_back();
+    }
+    feed.loads_handed = feed.load_lines.size();
+    feed.loads_started = std::min(feed.loads_started, feed.loads_handed);
+    // The setup again, just before `from` (its lines are no loads: the indexes before stay).
+    const std::vector<std::string> setup(feed.lines.begin(), feed.lines.begin() + setup_end);
+    feed.lines.insert(feed.lines.begin() + from, setup.begin(), setup.end());
+    feed.line_step.insert(feed.line_step.begin() + from, setup.size(), -1);
+    std::fprintf(stderr, "[prepare] FEAT-SGT-325: the tour goes on in a menu's scene (queue %p, was %p), from "
+                         "its load %zu (%zu setup commands first)\n",
+                 queue, feed.queue, feed.loads_started + 1, setup.size());
+    feed.queue = queue;
+    feed.next = from;
+    feed.all_handed = false;
+    feed.last_progress = PrepareNow();
+    feed.queue_loads = 0;
+    FeedLocked(queue);
+}
+
+// Under g_feed.mutex: whether the tour should take another queue (see kPrepareAdoptSeconds).
+bool TourStillLocked() {
+    const auto& feed = g_feed;
+    if (!feed.queue || feed.keeping ||
+        (feed.next >= feed.lines.size() && feed.loads_started >= feed.loads_handed) || Vulkan::RytyGtsInRace()) {
+        return false;
+    }
+    const double still = PrepareNow() - feed.last_progress;
+    return still >= kPrepareAdoptSeconds || (feed.queue_loads == 0 && still >= kPrepareAdoptUnusedSeconds);
+}
 
 // FEAT-SGT-324: numbers the tour's steps (its loads, in order through the whole one run). A pending
 // store's tour makes only what hasn't passed: the groups of commands (from one clearEntity of a tour
@@ -3011,6 +3128,10 @@ void FeedLocked(void* queue) {
     const auto waiting = [&] {
         return *reinterpret_cast<const volatile u64*>(static_cast<const u8*>(queue) + kGt7SceneQueueCount);
     };
+    // FEAT-SGT-325: nothing is handed over during a race; the tour goes on in the menus after it.
+    if (Vulkan::RytyGtsInRace()) {
+        return;
+    }
     // FEAT-SGT-323: past the depth only to hand over the next load, if none is waiting yet.
     while (feed.next < feed.lines.size() &&
            (waiting() < kPrepareFeedDepth || feed.loads_handed <= feed.loads_started)) {
@@ -3056,18 +3177,66 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
             feed.a = a;
             feed.c = c;
             feed.d = d;
-            feed.other_queue_logged = false;
+            feed.last_progress = PrepareNow(); // FEAT-SGT-325
+            feed.queue_loads = 0;
             std::fprintf(stderr, "[prepare] FEAT-SGT-318: the tour made %zu commands, the host hands them to "
                                  "the scene\n", feed.lines.size());
             FeedLocked(queue);
             return;
         }
     }
+    const u64 before = queue ? QueueWaiting(queue) : 0;
     g_queue_push(queue, a, text, c, d);
     std::scoped_lock lock{g_feed.mutex};
-    if (g_feed.queue == queue) {
-        FeedLocked(queue); // a menu's own command into the same queue: top it up meanwhile
+    auto& feed = g_feed;
+    if (queue && (feed.game_queues.contains(queue) || feed.game_queues.size() < 256)) {
+        // FEAT-SGT-325: a queue the game pushes into is run if it holds fewer commands than it did
+        // after the last push: the game took some meanwhile.
+        auto [seen, fresh] = feed.game_queues.try_emplace(queue);
+        if (fresh && feed.queues_logged < 48) {
+            ++feed.queues_logged;
+            std::fprintf(stderr, "[prepare] FEAT-SGT-325: the game pushes into queue %p (%llu waiting, \"%.48s\"); "
+                                 "the tour's is %p\n",
+                         queue, static_cast<unsigned long long>(before), text ? text : "", feed.queue);
+        }
+        if (!fresh && !seen->second.run && before < seen->second.after) {
+            seen->second.run = true;
+            std::fprintf(stderr, "[prepare] FEAT-SGT-325: queue %p is run by the game (%llu waiting, were %llu)\n",
+                         queue, static_cast<unsigned long long>(before),
+                         static_cast<unsigned long long>(seen->second.after));
+        }
+        if (text && !seen->second.loads && IsHookedLoad(text)) {
+            seen->second.loads = true;
+            std::fprintf(stderr, "[prepare] FEAT-SGT-325: the game loads through queue %p (\"%.48s\")\n", queue,
+                         text);
+        }
+        seen->second.after = QueueWaiting(queue);
     }
+    if (feed.queue == queue) {
+        FeedLocked(queue); // a menu's own command into the same queue: top it up meanwhile
+    } else if (QueueTakeableLocked(queue) && TourStillLocked()) {
+        AdoptQueueLocked(queue); // FEAT-SGT-325: the player went to a menu that loads
+    }
+}
+
+// FEAT-SGT-325: the scene's second queue (owner + 0x70): only seen, for where the game's loads go.
+void PS4_SYSV_ABI PrepareQueuePushSecond(void* queue, u32 a, const char* text, void* c, s32 d) {
+    g_queue_push_second(queue, a, text, c, d);
+    std::scoped_lock lock{g_feed.mutex};
+    auto& feed = g_feed;
+    if (text && IsHookedLoad(text) && feed.second_loads_logged < 16) {
+        ++feed.second_loads_logged;
+        std::fprintf(stderr, "[prepare] FEAT-SGT-325: the game loads through a scene's second queue %p (\"%.48s\")\n",
+                     queue, text);
+    }
+}
+
+// FEAT-SGT-325: the tour has commands left to hand over, or loads handed over that haven't started.
+bool TourFeedHasMore() {
+    std::scoped_lock lock{g_feed.mutex};
+    const auto& feed = g_feed;
+    return feed.queue && !feed.keeping &&
+           (feed.next < feed.lines.size() || feed.loads_started < feed.loads_handed);
 }
 
 // FEAT-SGT-323: whether the scene's queue holds more than the tour's own waiting commands: a menu's
@@ -3086,37 +3255,50 @@ bool GameCommandsWaiting() {
 }
 
 // At each load of a scene, before it: tops the tour's queue up, if the loading scene's is it.
-void PrepareFeedFrom(void* scene) {
+// FEAT-SGT-325: true when the load is the tour's (or no tour feeds a queue): the loads of the
+// player's own menus, or of a race, aren't counted while a part runs.
+bool PrepareFeedFrom(void* scene) {
     std::scoped_lock lock{g_feed.mutex};
     auto& feed = g_feed;
     if (!feed.queue || feed.keeping || !scene) {
-        return;
+        return !feed.queue || feed.keeping;
     }
     u8* owner = *reinterpret_cast<u8* const*>(static_cast<const u8*>(scene) + kGt7SceneQueueOwner);
     void* queue = owner ? owner + kGt7SceneQueueOffset : nullptr;
     if (queue != feed.queue) {
-        if (!feed.other_queue_logged) {
-            feed.other_queue_logged = true;
-            std::fprintf(stderr, "[prepare] FEAT-SGT-318: a load of scene %p, whose queue %p isn't the tour's %p\n",
-                         scene, queue, feed.queue);
+        if (feed.load_queues_logged.size() < 32 && feed.load_queues_logged.insert(queue).second) {
+            std::fprintf(stderr, "[prepare] FEAT-SGT-318: a load of scene %p, whose queue %p isn't the tour's %p "
+                                 "(%s)\n",
+                         scene, queue, feed.queue,
+                         !feed.game_queues.contains(queue) ? "the game pushed no commands into it"
+                         : QueueRunLocked(queue)            ? "the game runs it"
+                                                            : "the game pushes into it, not seen run yet");
         }
-        return;
+        // FEAT-SGT-325: a queue the game pushes into whose scene loads: the tour may take it, but
+        // only at the game's own push into it (PrepareQueuePush), never from here: a scene's
+        // queue found this way may be none, or gone at the next push.
+        if (const auto seen = feed.game_queues.find(queue); seen != feed.game_queues.end() && !seen->second.loads) {
+            seen->second.loads = true;
+            std::fprintf(stderr, "[prepare] FEAT-SGT-325: the scene of queue %p loads a car or course\n", queue);
+        }
+        return false; // the menu's own load
     }
     if (feed.loads_started < feed.loads_handed) {
         ++feed.loads_started; // FEAT-SGT-323: loads start in the order they were handed over
+        ++feed.queue_loads;   // FEAT-SGT-325
+        feed.last_progress = PrepareNow();
     }
     FeedLocked(queue);
+    return true;
 }
 
 void PS4_SYSV_ABI PrepareCarCommand(void* scene, void* args, u32 type, u8 interior, u8 x) {
-    PrepareFeedFrom(scene);
-    PrepareLoad();
+    PrepareLoad(PrepareFeedFrom(scene)); // FEAT-SGT-325
     g_car_command(scene, args, type, interior, x);
 }
 
 void PS4_SYSV_ABI PrepareCourseCommand(void* scene, void* args, s32 crowd) {
-    PrepareFeedFrom(scene);
-    PrepareLoad();
+    PrepareLoad(PrepareFeedFrom(scene)); // FEAT-SGT-325
     g_course_command(scene, args, crowd);
 }
 
@@ -3231,6 +3413,23 @@ void FinishPrepareVerify(const Vulkan::ShaderCapture::TourReadBack& back) {
     }
 }
 
+// FEAT-SGT-325: under g_prepare.mutex, every second: a running part pauses for a race and goes on
+// after it.
+void WatchPrepareRace() {
+    auto& state = g_prepare;
+    const bool racing = state.slice.open && Vulkan::RytyGtsInRace();
+    if (racing != g_prepare_racing) {
+        g_prepare_racing = racing;
+        Vulkan::ShaderCapture::HoldTranslations(!racing);
+        Vulkan::ShaderCapture::SetTourStep(racing ? std::nullopt : StartedTourStep());
+        std::fprintf(stderr, "[prepare] FEAT-SGT-325: %s\n",
+                     racing ? "a race: the tour waits" : "back in the menus: the tour goes on");
+    }
+    if (racing) {
+        state.slice.last = PrepareNow(); // the race's time doesn't count as quiet
+    }
+}
+
 void PrepareWatch() {
     Common::SetCurrentThreadName("shadGT:PrepareTour");
     for (;;) {
@@ -3238,7 +3437,10 @@ void PrepareWatch() {
         bool read_back = false;
         {
             std::scoped_lock lock{g_prepare.mutex};
-            if (PrepareTour::WentQuiet(g_prepare.slice, PrepareNow())) {
+            WatchPrepareRace(); // FEAT-SGT-325
+            const double now = PrepareNow();
+            if (PrepareTour::WentQuiet(g_prepare.slice, now) &&
+                (!TourFeedHasMore() || now - g_prepare.slice.last >= kPrepareStallSeconds)) {
                 EndPrepareSlice(false);
             }
             if (g_prepare_choices.reward) {
@@ -3393,6 +3595,14 @@ void InstallPrepareTour(u8* base) {
                           reinterpret_cast<void*>(&PrepareQueuePush), "FEAT-SGT-318 scene queue")) {
             g_prepare_one_run = false;
             std::fprintf(stderr, "[patch] FEAT-SGT-318: the scene's queue differs, a part per car change\n");
+        } else {
+            // FEAT-SGT-325: the scene's other command calls, seen too: the same push (a = 2), and
+            // the one into the scene's second queue (owner + 0x70, only noted).
+            RedirectCall(base, stub + 96, kGt7SceneQueueCallOther, kGt7SceneQueuePush,
+                         reinterpret_cast<void*>(&PrepareQueuePush), "FEAT-SGT-325 scene queue (other call)");
+            g_queue_push_second = reinterpret_cast<QueuePushFn>(base + kGt7SceneQueuePushSecond + kTextRvaShift);
+            RedirectCall(base, stub + 112, kGt7SceneQueueCallSecond, kGt7SceneQueuePushSecond,
+                         reinterpret_cast<void*>(&PrepareQueuePushSecond), "FEAT-SGT-325 scene's second queue");
         }
     }
     if (g_prepare_choices.crowds &&
@@ -4086,6 +4296,9 @@ namespace Vulkan {
 // no tour runs in this game, or before its first status.
 bool RytyPrepareStatus(std::string& title, std::string& detail, float& fraction) {
     if (!g_prepare_tour || !Vulkan::ShaderCapture::Enabled()) { // FEAT-SGT-322: not while the store says no
+        return false;
+    }
+    if (Vulkan::RytyGtsInRace()) { // FEAT-SGT-325: not in a race; it shows again in the menus
         return false;
     }
     std::unique_lock lock{g_prepare_shown.mutex, std::try_to_lock};
