@@ -87,5 +87,28 @@ int main(int argc, char** argv) {
     writer.join(); reader.join(); check(good, "UI publication and camera callback reads are consistent under concurrency");
     store.RestoreDefaults(0, View::Roof);
     check(store.Effective(999, View::Roof) == Settings{}, "global Restore Defaults preserves native FOV and zero offsets");
+    // FEAT-SGT-316: GT7's race view field of view shares the file with GT Sport's presets.
+    Store race(path.string()+".race");
+    check(race.ReadRaceFov() == RaceFov::Game && Document{}.race_fov == 100, "GT7 field of view starts at the game's own view");
+    race.SetGlobal(View::Chase, global); race.SetCar(2148, View::Roof, custom); race.SetRaceFov(125);
+    check(race.Dirty() && race.ReadRaceFov() == 125, "GT7 field of view is published and marks unsaved changes");
+    Store race_reloaded(path.string()+".race");
+    check(race.Save(error) && race_reloaded.Load(error) && race_reloaded.Read() == race.Read() && race_reloaded.ReadRaceFov() == 125 &&
+          race_reloaded.Effective(2148, View::Roof) == race.Effective(2148, View::Roof),
+          "GT7 field of view survives restart beside GT Sport presets");
+    race.SetRaceFov(10); const float low = race.ReadRaceFov(); race.SetRaceFov(900); const float high = race.ReadRaceFov();
+    race.SetRaceFov(std::numeric_limits<float>::quiet_NaN());
+    check(low == RaceFov::Min && high == RaceFov::Max && race.ReadRaceFov() == RaceFov::Game, "GT7 field of view bounded; not-a-number is the game's view");
+    auto before_gt7 = Encode(race_reloaded.Read()); before_gt7.erase("gt7");
+    Document without_gt7; without_gt7.race_fov = 70;
+    check(Decode(before_gt7, without_gt7, error) && without_gt7.race_fov == RaceFov::Game && without_gt7.cars == race_reloaded.Read().cars,
+          "a file saved before GT7's field of view loads with the game's view");
+    auto edited_gt7 = Encode(race_reloaded.Read()); edited_gt7["gt7"]["fov_percent"] = 400;
+    check(Decode(edited_gt7, without_gt7, error) && without_gt7.race_fov == RaceFov::Max, "hand-edited GT7 field of view bounded");
+    Document kept = race_reloaded.Read(), rejected = kept;
+    edited_gt7["gt7"]["fov_percent"] = "wide";
+    check(!Decode(edited_gt7, rejected, error) && rejected == kept, "malformed GT7 field of view rejects the file without partial changes");
+    edited_gt7["gt7"] = 3;
+    check(!Decode(edited_gt7, rejected, error) && rejected == kept, "malformed GT7 object rejects the file without partial changes");
     return errors ? 1 : 0;
 }

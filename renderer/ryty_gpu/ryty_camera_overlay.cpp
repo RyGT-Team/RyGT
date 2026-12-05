@@ -104,6 +104,35 @@ bool EditSettings(Settings &s, View camera, int &selected, float scale) {
   ImGui::EndTable();
   return changed;
 }
+// FEAT-SGT-316: GT7's one camera setting, the race view's field of view.
+void EditRaceFov(Store &store, RaceFovStatus status, float scale) {
+  ImGui::TextUnformatted("Race view");
+  float fov = store.ReadRaceFov();
+  ImGui::BeginDisabled(status == RaceFovStatus::Unavailable ||
+                       status == RaceFovStatus::NoRuntime);
+  ImGui::SetNextItemWidth(-140 * scale);
+  if (ImGui::SliderFloat("Field of view", &fov, RaceFov::Min, RaceFov::Max,
+                         "%.0f %%", ImGuiSliderFlags_AlwaysClamp))
+    SetRaceFov(fov);
+  ImGui::EndDisabled();
+  ImGui::TextWrapped("100 %% is the game's own view. Higher shows more of the "
+                     "track around the car, lower brings it closer. It applies "
+                     "to every race camera, replays included.");
+  switch (status) {
+  case RaceFovStatus::Waiting:
+    ImGui::TextWrapped("The game is still starting: the value applies once it has.");
+    break;
+  case RaceFovStatus::Unavailable:
+    ImGui::TextWrapped("Not available: RYGT_GT7_FOV=0 is set, or this GT7 "
+                       "version is not supported.");
+    break;
+  case RaceFovStatus::NoRuntime:
+    ImGui::TextWrapped("Not available: libScePad.prx is older than this renderer.");
+    break;
+  case RaceFovStatus::Active:
+    break;
+  }
+}
 } // namespace
 bool OverlayOpen() { return open.load(std::memory_order_relaxed); }
 void ToggleOverlay() { open.store(!OverlayOpen(), std::memory_order_relaxed); }
@@ -117,6 +146,10 @@ void DrawOverlay() {
   static bool suppressing_gamepad_nav = false, saved_gamepad_nav = false;
   static int selected = 0;
   static View last_observed = View::Count;
+  // FEAT-SGT-316: GT7's saved field of view reaches the runtime whether the menu is open or not.
+  const bool race_fov = RaceFovMode();
+  const RaceFovStatus race_fov_status =
+      race_fov ? SyncRaceFov() : RaceFovStatus::Unavailable;
   const bool visible = OverlayOpen();
   if (visible && !was_visible) {
     focus = true;
@@ -294,7 +327,9 @@ void DrawOverlay() {
     const auto car = CurrentCar();
     bool custom_scope = false;
     ImGui::BeginChild("CameraControls", {0, -55 * scale});
-    if (ImGui::BeginTabBar("camera_scopes")) {
+    if (race_fov) {
+      EditRaceFov(store, race_fov_status, scale);
+    } else if (ImGui::BeginTabBar("camera_scopes")) {
       if (ImGui::BeginTabItem("Global Settings")) {
         const auto view = static_cast<View>(selected);
         auto settings = store.ReadGlobal(view);
@@ -344,8 +379,11 @@ void DrawOverlay() {
     ImGui::PopStyleColor(2);
     ImGui::SameLine();
     if (ImGui::Button("Restore Defaults")) {
-      store.RestoreDefaults(custom_scope ? car : 0,
-                            static_cast<View>(selected));
+      if (race_fov)
+        SetRaceFov(RaceFov::Game);
+      else
+        store.RestoreDefaults(custom_scope ? car : 0,
+                              static_cast<View>(selected));
       message = "Original camera restored.";
     }
     if (custom_scope) {

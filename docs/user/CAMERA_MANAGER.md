@@ -1,8 +1,28 @@
-# Camera Manager for the GT Sport PC Port
+# Camera Manager
 
-Camera Manager adds an in-game menu for adjusting the existing Cockpit, Chase,
-Bumper and Roof views while playing. Changes apply live, so players can tune
-their view without restarting the game or using a separate application.
+Camera Manager adds an in-game menu for adjusting the camera while playing.
+Changes apply live, so players can tune their view without restarting the game
+or using a separate application. **F4** opens it in both games.
+
+- **GT Sport**: the existing Cockpit, Chase, Bumper and Roof views, each with
+  its own field of view, position and presets (the sections below).
+- **GT7**: the race view's field of view (the next section).
+
+## GT7: race view field of view
+
+The menu has one slider, **Field of view**, from **50 to 150 %** of the game's
+own view. 100 % is the game's view; a higher value shows more of the track
+around the car, a lower one brings it closer. It applies to every race camera,
+replays included, and not to menus.
+
+**Save** stores the value in `user/camera_presets.json`, beside GT Sport's
+presets when both games share a folder. **Restore Defaults** returns to 100 %.
+
+The menu says so when the setting is not available: `RYGT_GT7_FOV=0` is set on
+the launcher's Advanced page, the GT7 version is not one the runtime knows, or
+`libScePad.prx` is older than the renderer.
+
+The sections below describe GT Sport's menu.
 
 ## In-game controls
 
