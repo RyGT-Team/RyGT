@@ -29,9 +29,17 @@ Executable validation tests cover the nine camera/helper function signatures,
 all eight hook slots, PE section bounds and permissions, unrelated PE metadata,
 unreadable/guarded memory, installation failures and hook rollback. They use a
 synthetic image and do not execute game code. Optionally run
-`camera_validation_tests <path-to-converted-GTSport.exe>` to validate a local
-image after mapping its sections and applying its PE relocations in private memory;
-the executable on disk is not modified and is not part of the test payload.
+`camera_validation_tests <path-to-converted-GTSport.exe> [<path-to-converted-GT7.exe>]`
+(`-` in place of GT Sport's to skip it) to validate local images after mapping
+their sections and applying their PE relocations in private memory; the
+executables on disk are not modified and are not part of the test payload.
+
+GT7's driving cameras (FEAT-GT7-259) take one hook, on the onboard camera update.
+The validation tests also validate and install it in a synthetic GT7 image.
+`camera_gt7_runtime_tests` plays the game's update and checks each mount's view,
+the menu's angle, height and distance, and that the game's own values go back into
+a camera state before its next update (otherwise the chase view's distance would
+add up from frame to frame). `camera_overlay_preview --gt7` draws GT7's menu.
 Startup validation writes `logs/camera-validation.log` beside the game executable.
 Each session appends signature results, all eight slot validations, successful
 hook installations and the final ready/failure state. No per-frame logging is used.

@@ -16,6 +16,8 @@ release here and `Version.cs` disagree.
 * FEAT-RT-096: the Display page has a Camera section that names the in-game camera menu's key, F4. In GT Sport the
   menu sets the field of view, height and distance of each view, the chase view's right-stick orbit and presets per
   car; in GT7 it sets the race view's field of view (FEAT-GT7-258, FEAT-SGT-316).
+* FEAT-GT7-259: in GT7 the Display page's Camera section also names the camera menu's driving cameras: the field of
+  view, height and distance of the cockpit, chase, bumper and bonnet views.
 
 ## 0.4.1 - 2026-12-03
 

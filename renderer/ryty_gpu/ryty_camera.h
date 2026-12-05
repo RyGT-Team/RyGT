@@ -18,8 +18,11 @@ std::string CarName(std::uint32_t id);
 std::string RuntimeStatus();
 std::string RuntimeDiagnostics();
 float NativeFov(View view);
-// FEAT-SGT-316: GT7's race view field of view. GT7 has no camera hooks of its own yet: the overlay
-// shows this one setting, which the runtime's race view scale applies (FEAT-GT7-258).
+// Whether the game's camera hooks are installed (GT Sport's, or GT7's driving cameras:
+// FEAT-GT7-259); RuntimeStatus says why not.
+bool CameraHooksReady();
+// FEAT-SGT-316: GT7's race view field of view, for every race camera, which the runtime's race view
+// scale applies (FEAT-GT7-258). RaceFovMode() is true in GT7.
 enum class RaceFovStatus : int {
     Waiting = 0,     // the game has not set up its pad yet
     Active = 1,      // the race view follows the setting
