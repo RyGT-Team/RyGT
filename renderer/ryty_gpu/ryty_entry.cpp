@@ -401,7 +401,9 @@ void DrawPrepareProgress() {
     auto* draw = ImGui::GetForegroundDrawList();
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImFont* font = ImGui::GetFont();
-    const float title_px = std::max(viewport->Size.y / 50.0f, 15.0f);
+    // Small, like the compile notice under it: a 72nd of the window's height, 13 to 20 px (a
+    // 50th, at least 15 px, was a large panel in a fullscreen 1440p or 4K window).
+    const float title_px = std::clamp(viewport->Size.y / 72.0f, 13.0f, 20.0f);
     const float detail_px = title_px * 0.8f;
     const ImVec2 title_size = font->CalcTextSizeA(title_px, FLT_MAX, 0.0f, title.c_str());
     const ImVec2 detail_size = detail.empty() ? ImVec2{0.0f, 0.0f}
