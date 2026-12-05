@@ -204,6 +204,10 @@ namespace RyGT
                 return start;
             };
             bool sport = game.Kind == GameKind.GTSport;
+            // FEAT-RT-096: the page names the key of the in-game camera menu, whose settings are not here.
+            var cameraHint = display.Controls.Find("CameraHint", true).Single();
+            Check(cameraHint.Text.Contains("F4") && cameraHint.Text.Contains("field of view") &&
+                  cameraHint.Text.Contains("presets per car") == sport, "The Display page names the camera menu's key for " + game.TitleId);
             // FIX-RT-050: the same two rows for both games; a wider shape is rendered natively by default.
             var widePicture = (System.Windows.Forms.ComboBox)display.Controls.Find("WidePicture", true).Single();
             Check(shape.Enabled && shape.SelectedIndex == 0 && shape.Items.Count == 6 &&

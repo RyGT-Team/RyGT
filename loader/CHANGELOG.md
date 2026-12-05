@@ -13,6 +13,9 @@ release here and `Version.cs` disagree.
   empty box. Proton replaces Segoe UI with Times New Roman and has no Bahnschrift, Consolas or Segoe MDL2 Assets, so the
   launcher now takes a font only if it is really installed, else Tahoma, and draws the gear itself. Buttons get their
   spaced capitals again. Windows is unchanged.
+* FEAT-RT-096: the Display page has a Camera section that names the in-game camera menu's key, F4. In GT Sport the
+  menu sets the field of view, height and distance of each view, the chase view's right-stick orbit and presets per
+  car; in GT7 it sets the race view's field of view (FEAT-GT7-258, FEAT-SGT-316).
 
 ## 0.4.1 - 2026-12-03
 

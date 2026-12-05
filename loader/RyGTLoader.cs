@@ -4296,6 +4296,13 @@ namespace RyGT
         {
             bool gts = target == GameKind.GTSport;
             AddScreenSettings(Section(page, "Screen"));
+            // FEAT-RT-096: the camera is set in the game (the renderer's Camera Manager,
+            // docs/user/CAMERA_MANAGER.md), not here, so the page says where.
+            var cameraHint = Hint(gts
+                ? "Press F4 while playing to open the camera menu: field of view, height and distance for each view, right-stick orbit for the chase view, and presets per car."
+                : "Press F4 while playing to open the camera menu and set the race view's field of view.");
+            cameraHint.Name = "CameraHint";
+            Section(page, "Camera").Controls.Add(cameraHint);
             var hdr = Section(page, "HDR");
             var hdrOutput = AddOption(hdr, "HDR output", "GPU", "hdr_allowed", false);
             hdrOutput.Name = "HdrOutput";
