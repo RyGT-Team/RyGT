@@ -2482,6 +2482,9 @@ constexpr u64 kGt7SceneQueueCallOther = 0xbbfbec;
 constexpr u64 kGt7SceneQueueCallSecond = 0xbbfd53;
 constexpr u64 kGt7SceneQueuePushSecond = 0x21793b0;
 QueuePushFn g_queue_push_second = nullptr;
+// FEAT-SGT-326: the scene's command runner and its calls (PrepareExecCommand).
+constexpr u64 kGt7SceneExec = 0x208ad70;
+constexpr std::array<u64, 5> kGt7SceneExecCalls{0x208b38c, 0x208c570, 0x2098402, 0x2098d5c, 0x21dfce8};
 using CarCommandFn = void(PS4_SYSV_ABI*)(void*, void*, u32, u8, u8);
 using CourseCommandFn = void(PS4_SYSV_ABI*)(void*, void*, s32);
 CarCommandFn g_car_command = nullptr;
@@ -3254,14 +3257,60 @@ bool GameCommandsWaiting() {
     return waiting > tour;
 }
 
-// At each load of a scene, before it: tops the tour's queue up, if the loading scene's is it.
+// FEAT-SGT-326: the scene command this thread runs (PrepareExecCommand), if any: a load's own.
+thread_local const char* t_scene_command = nullptr;
+bool g_exec_command_hooked = false;
+
+// A load of one of the tour's entities ("loadLodCar rygt0 ...", "loadCourse rygtc1 ...").
+bool IsTourLoadText(const char* text) {
+    return text && IsHookedLoad(text) && std::strstr(text, " rygt") != nullptr;
+}
+
+// FEAT-SGT-326: the scene's command runner (eboot 0x208ad70: (scene, text, 0)), which calls the load
+// commands' handlers on its own thread; its five calls go through here, to note the text it runs.
+using ExecCommandFn = u64(PS4_SYSV_ABI*)(void*, const char*, u32, u64, u64, u64);
+ExecCommandFn g_exec_command = nullptr;
+
+u64 PS4_SYSV_ABI PrepareExecCommand(void* scene, const char* text, u32 flag, u64 x, u64 y, u64 z) {
+    const char* const outer = t_scene_command;
+    t_scene_command = text;
+    const u64 result = g_exec_command(scene, text, flag, x, y, z);
+    t_scene_command = outer;
+    return result;
+}
+
+// At each load of a scene, before it: tops the tour's queue up, if the load is the tour's.
 // FEAT-SGT-325: true when the load is the tour's (or no tour feeds a queue): the loads of the
 // player's own menus, or of a race, aren't counted while a part runs.
+// FEAT-SGT-326: the tour's load is told by the command that runs it (its entity's name), not by
+// the loading scene's queue (scene + 0x238 + 0x38), which isn't one for every scene class (the
+// world map's): a tour load a scene runs proves the queue the tour fed is alive, then.
 bool PrepareFeedFrom(void* scene) {
     std::scoped_lock lock{g_feed.mutex};
     auto& feed = g_feed;
     if (!feed.queue || feed.keeping || !scene) {
         return !feed.queue || feed.keeping;
+    }
+    if (g_exec_command_hooked) {
+        const char* text = t_scene_command;
+        if (!IsTourLoadText(text)) {
+            if (feed.load_queues_logged.size() < 32 && feed.load_queues_logged.insert(scene).second) {
+                std::fprintf(stderr, "[prepare] FEAT-SGT-326: a load of scene %p isn't the tour's (\"%.48s\")\n",
+                             scene, text ? text : "no command");
+            }
+            return false; // the menu's own load
+        }
+        if (feed.loads_started < feed.loads_handed) {
+            ++feed.loads_started; // FEAT-SGT-323: loads start in the order they were handed over
+            ++feed.queue_loads;   // FEAT-SGT-325
+            feed.last_progress = PrepareNow();
+        }
+        if (feed.loads_started <= 3 || feed.loads_started % 100 == 0) {
+            std::fprintf(stderr, "[prepare] FEAT-SGT-326: the tour's load %zu runs in scene %p (\"%.48s\")\n",
+                         feed.loads_started, scene, text);
+        }
+        FeedLocked(feed.queue);
+        return true;
     }
     u8* owner = *reinterpret_cast<u8* const*>(static_cast<const u8*>(scene) + kGt7SceneQueueOwner);
     void* queue = owner ? owner + kGt7SceneQueueOffset : nullptr;
@@ -3603,6 +3652,26 @@ void InstallPrepareTour(u8* base) {
             g_queue_push_second = reinterpret_cast<QueuePushFn>(base + kGt7SceneQueuePushSecond + kTextRvaShift);
             RedirectCall(base, stub + 112, kGt7SceneQueueCallSecond, kGt7SceneQueuePushSecond,
                          reinterpret_cast<void*>(&PrepareQueuePushSecond), "FEAT-SGT-325 scene's second queue");
+            // FEAT-SGT-326: the tour's loads are told by the command that runs them: all five calls
+            // of the runner, or none (then by the loading scene's queue, as before).
+            g_exec_command = reinterpret_cast<ExecCommandFn>(base + kGt7SceneExec + kTextRvaShift);
+            bool all = true;
+            for (const u64 call : kGt7SceneExecCalls) {
+                const u8* at = base + call + kTextRvaShift;
+                s32 rel = 0;
+                std::memcpy(&rel, at + 1, 4);
+                all = all && at[0] == 0xe8 && at + 5 + rel == base + kGt7SceneExec + kTextRvaShift;
+            }
+            if (all) {
+                for (size_t i = 0; i < kGt7SceneExecCalls.size(); ++i) {
+                    RedirectCall(base, stub + 128 + 16 * i, kGt7SceneExecCalls[i], kGt7SceneExec,
+                                 reinterpret_cast<void*>(&PrepareExecCommand), "FEAT-SGT-326 scene command runner");
+                }
+                g_exec_command_hooked = true;
+            } else {
+                std::fprintf(stderr, "[patch] FEAT-SGT-326: the scene's command runner differs: the tour's loads "
+                                     "are told by their scene's queue\n");
+            }
         }
     }
     if (g_prepare_choices.crowds &&
