@@ -2327,12 +2327,44 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::SetPredication: {
+                bool handled = false;
+#ifdef RYTY_GPU
+                // FIX-SGT-314: the native renderer draws the next draws only if the query's
+                // count says so.
+                if (rasterizer && rasterizer->Native() &&
+                    Vulkan::NativeRenderer::OcclusionPredicationOn()) {
+                    const auto predication = Vulkan::GuestPredication::Decode(
+                        reinterpret_cast<const u32*>(header)[1],
+                        reinterpret_cast<const u32*>(header)[2]);
+                    RecordSafe([this, predication] {
+                        rasterizer->Native()->SetPredication(predication);
+                    });
+                    handled = true;
+                }
+#endif
                 // Keep the unsupported command visible without formatting and
                 // enqueueing the same warning hundreds of times per second.
                 static thread_local u64 packets = 0;
-                const auto total = ++packets;
-                if (total <= 3 || total % 4096 == 0)
-                    LOG_WARNING(Render, "Unimplemented IT_SET_PREDICATION ({} packets)", total);
+                if (!handled) {
+                    const auto total = ++packets;
+                    if (total <= 3 || total % 4096 == 0)
+                        LOG_WARNING(Render, "Unimplemented IT_SET_PREDICATION ({} packets)", total);
+                }
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
+                // DIAG-SGT-313: in a capture, where predication starts and stops among the draws.
+                if (rasterizer && rasterizer->FrameDumpActive()) {
+                    const u32 lo = reinterpret_cast<const u32*>(header)[1];
+                    const u32 hi = reinterpret_cast<const u32*>(header)[2];
+                    Record(
+                        [this, lo, hi] {
+                            rasterizer->FrameDumpEvent(fmt::format(
+                                "set-predication op {} action {} hint {} continue {} at {:#x}",
+                                (hi >> 16) & 7, (hi >> 8) & 1, (hi >> 12) & 1, hi >> 31,
+                                (u64(hi & 0xff) << 32) | (lo & ~0xfu)));
+                        },
+                        "predication trace");
+                }
+#endif
                 break;
             }
             case PM4ItOpcode::IndexType: {
@@ -2693,6 +2725,28 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         const u64 counter = pixel_counter;
                         pixel_counter += OcclusionCounterStep;
                         // PERF-031: written in order with the draws before it.
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
+                        if (rasterizer && rasterizer->FrameDumpActive()) { // DIAG-SGT-313
+                            Record(
+                                [this, results] {
+                                    rasterizer->FrameDumpEvent(fmt::format(
+                                        "zpass-done {} at {:#x}",
+                                        (reinterpret_cast<VAddr>(results) & 8) ? "end" : "begin",
+                                        reinterpret_cast<VAddr>(results)));
+                                },
+                                "occlusion trace");
+                        }
+#endif
+#ifdef RYTY_GPU
+                        // FIX-SGT-314: the native renderer counts the query's draws itself.
+                        if (rasterizer && rasterizer->Native() &&
+                            Vulkan::NativeRenderer::OcclusionPredicationOn()) {
+                            const VAddr address = reinterpret_cast<VAddr>(results);
+                            RecordSafe([this, address] {
+                                rasterizer->Native()->OnZpassDone(address);
+                            });
+                        }
+#endif
                         const auto write_results = [results, counter, pairs = num_counter_pairs] {
 #ifdef RYTY_GPU
                             // FIX-072: GT Sport races crashed on the recorder writing these

@@ -179,6 +179,13 @@ target_include_directories(shadps4_kept_shadow_map_test PRIVATE ${CMAKE_SOURCE_D
 target_link_libraries(shadps4_kept_shadow_map_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_kept_shadow_map_test)
 
+# FIX-SGT-314: the guest's occlusion queries and the predication on their results.
+add_executable(shadgt_occlusion_predication_test test_occlusion_predication.cpp)
+target_include_directories(shadgt_occlusion_predication_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_occlusion_predication_test PRIVATE cxx_std_20)
+target_link_libraries(shadgt_occlusion_predication_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_occlusion_predication_test)
+
 add_executable(shadps4_color_clear_test test_color_clear.cpp test_color_blend.cpp
     ${CMAKE_SOURCE_DIR}/src/video_core/renderer_vulkan/liverpool_to_vk.cpp
     ${CMAKE_SOURCE_DIR}/src/video_core/amdgpu/pixel_format.cpp
