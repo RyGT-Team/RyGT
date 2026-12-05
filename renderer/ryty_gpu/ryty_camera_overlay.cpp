@@ -12,7 +12,11 @@ std::atomic<bool> open{}, reset_layout{};
 ImVec4 RGB(int r, int g, int b, float a = 1) {
   return {r / 255.f, g / 255.f, b / 255.f, a};
 }
-bool EditSettings(Settings &s, View camera, int &selected, float scale) {
+// GT7 (FEAT-GT7-259) has no orbit and moves its cameras without a ground check.
+bool EditSettings(Settings &s, View camera, int &selected, float scale,
+                  Game game) {
+  const auto &names = ViewNames(game);
+  const bool orbit = game == Game::Gts && camera == View::Chase;
   bool changed = false;
   if (!ImGui::BeginTable("CameraColumns", 3,
                          ImGuiTableFlags_SizingStretchSame |
@@ -22,8 +26,10 @@ bool EditSettings(Settings &s, View camera, int &selected, float scale) {
   ImGui::TableSetColumnIndex(0);
   ImGui::TextUnformatted("Camera");
   ImGui::SetNextItemWidth(-1);
-  if (ImGui::Combo("##Camera", &selected, Names.data(),
-                   static_cast<int>(Names.size())))
+  // GT Sport switches to the chosen view; GT7's menu only picks the view to edit.
+  if (ImGui::Combo("##Camera", &selected, names.data(),
+                   static_cast<int>(names.size())) &&
+      game == Game::Gts)
     RequestView(static_cast<View>(selected));
   // Do not mix the previous camera's values into a newly selected view this
   // frame.
@@ -46,7 +52,7 @@ bool EditSettings(Settings &s, View camera, int &selected, float scale) {
                        native > 0 ? "%.1f deg" : "Original");
     ImGui::EndDisabled();
   }
-  const auto limit = Limits(camera);
+  const auto limit = Limits(camera, game);
   const float minimum = camera == View::Bumper
       ? std::clamp(MinimumHeight(camera), limit.height_min, limit.height_max)
       : limit.height_min;
@@ -59,7 +65,7 @@ bool EditSettings(Settings &s, View camera, int &selected, float scale) {
                                   limit.distance_max, "%+.3f m", ImGuiSliderFlags_AlwaysClamp);
   }
   ImGui::TableSetColumnIndex(1);
-  if (camera == View::Chase) {
+  if (orbit) {
     ImGui::TextUnformatted("Orbit");
     changed |= ImGui::Checkbox("Right stick orbit", &s.orbit);
     ImGui::BeginDisabled(!s.orbit);
@@ -82,7 +88,7 @@ bool EditSettings(Settings &s, View camera, int &selected, float scale) {
     ImGui::TextWrapped("Zero restores the original position.");
   }
   ImGui::TableSetColumnIndex(2);
-  if (camera == View::Chase) {
+  if (orbit) {
     ImGui::TextUnformatted("Auto Center");
     ImGui::BeginDisabled(!s.orbit);
     changed |= ImGui::Checkbox("Smooth return", &s.auto_return);
@@ -97,14 +103,33 @@ bool EditSettings(Settings &s, View camera, int &selected, float scale) {
     ImGui::TextUnformatted("Original settings");
     ImGui::TextWrapped(
         "Restore Defaults returns this camera to the game's original values.");
-    if (camera != View::Cockpit)
+    if (camera != View::Cockpit && game == Game::Gts)
       ImGui::TextWrapped("Height is limited above the road.");
+    if (game == Game::Gt7)
+      ImGui::TextWrapped("Change the view in the game: the menu follows it. "
+                         "These settings apply to every car.");
   }
   ImGui::EndDisabled();
   ImGui::EndTable();
   return changed;
 }
-// FEAT-SGT-316: GT7's one camera setting, the race view's field of view.
+// The presets every car takes (GT7's only ones: FEAT-GT7-259).
+void EditGlobal(Store &store, int &selected, float scale) {
+  const auto view = static_cast<View>(selected);
+  auto settings = store.ReadGlobal(view);
+  if (EditSettings(settings, view, selected, scale, store.ActiveGame()))
+    store.SetGlobal(view, settings);
+}
+// FEAT-GT7-259: GT7's driving cameras. The menu cannot switch GT7's view.
+void EditDrivingCameras(Store &store, int &selected, float scale) {
+  if (!CameraHooksReady()) {
+    ImGui::TextWrapped("The driving cameras cannot be changed: %s",
+                       RuntimeStatus().c_str());
+    return;
+  }
+  EditGlobal(store, selected, scale);
+}
+// FEAT-SGT-316: the field of view of every race camera in GT7.
 void EditRaceFov(Store &store, RaceFovStatus status, float scale) {
   ImGui::TextUnformatted("Race view");
   float fov = store.ReadRaceFov();
@@ -117,7 +142,8 @@ void EditRaceFov(Store &store, RaceFovStatus status, float scale) {
   ImGui::EndDisabled();
   ImGui::TextWrapped("100 %% is the game's own view. Higher shows more of the "
                      "track around the car, lower brings it closer. It applies "
-                     "to every race camera, replays included.");
+                     "to every race camera, replays included, on top of the "
+                     "Driving Cameras' field of view.");
   switch (status) {
   case RaceFovStatus::Waiting:
     ImGui::TextWrapped("The game is still starting: the value applies once it has.");
@@ -327,14 +353,25 @@ void DrawOverlay() {
     const auto car = CurrentCar();
     bool custom_scope = false;
     ImGui::BeginChild("CameraControls", {0, -55 * scale});
+    bool race_scope = false;
     if (race_fov) {
-      EditRaceFov(store, race_fov_status, scale);
+      // FEAT-GT7-259: GT7's driving cameras, and FEAT-SGT-316's field of view
+      // of every race camera.
+      if (ImGui::BeginTabBar("gt7_scopes")) {
+        if (ImGui::BeginTabItem("Driving Cameras")) {
+          EditDrivingCameras(store, selected, scale);
+          ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("All Race Cameras")) {
+          race_scope = true;
+          EditRaceFov(store, race_fov_status, scale);
+          ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+      }
     } else if (ImGui::BeginTabBar("camera_scopes")) {
       if (ImGui::BeginTabItem("Global Settings")) {
-        const auto view = static_cast<View>(selected);
-        auto settings = store.ReadGlobal(view);
-        if (EditSettings(settings, view, selected, scale))
-          store.SetGlobal(view, settings);
+        EditGlobal(store, selected, scale);
         ImGui::EndTabItem();
       }
       if (ImGui::BeginTabItem("Custom Car Presets")) {
@@ -361,7 +398,7 @@ void DrawOverlay() {
                              "camera follows Global Settings.");
         } else {
           auto settings = store.Effective(car, view);
-          if (EditSettings(settings, view, selected, scale))
+          if (EditSettings(settings, view, selected, scale, Game::Gts))
             store.SetCar(car, view, settings);
         }
         ImGui::EndDisabled();
@@ -379,7 +416,7 @@ void DrawOverlay() {
     ImGui::PopStyleColor(2);
     ImGui::SameLine();
     if (ImGui::Button("Restore Defaults")) {
-      if (race_fov)
+      if (race_scope)
         SetRaceFov(RaceFov::Game);
       else
         store.RestoreDefaults(custom_scope ? car : 0,

@@ -4300,7 +4300,7 @@ namespace RyGT
             // docs/user/CAMERA_MANAGER.md), not here, so the page says where.
             var cameraHint = Hint(gts
                 ? "Press F4 while playing to open the camera menu: field of view, height and distance for each view, right-stick orbit for the chase view, and presets per car."
-                : "Press F4 while playing to open the camera menu and set the race view's field of view.");
+                : "Press F4 while playing to open the camera menu: field of view, height and distance for the cockpit, chase, bumper and bonnet views, and a field of view for every race camera.");
             cameraHint.Name = "CameraHint";
             Section(page, "Camera").Controls.Add(cameraHint);
             var hdr = Section(page, "HDR");
