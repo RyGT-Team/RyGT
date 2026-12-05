@@ -16,6 +16,7 @@ static void* TestExchange(void* volatile* slot, void* value, void* expected) {
 #undef InterlockedCompareExchangePointer
 #define InterlockedCompareExchangePointer TestExchange
 #include "ryty_gpu/ryty_camera_runtime.cpp"
+#include "runtime_stubs.h"
 #undef VirtualProtect
 #undef InterlockedCompareExchangePointer
 namespace Ryty::Camera { bool OverlayOpen() { return false; } }

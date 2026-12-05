@@ -1,16 +1,15 @@
 # Camera Manager tests
 
-These tests compile the actual Camera Manager sources from a separate patched
-shadGT checkout. They do not require game files or send force-feedback output.
+These tests compile the actual Camera Manager sources from this repository's
+`renderer` folder. They do not require game files or send force-feedback output.
 They currently target Windows using Clang with the MSVC ABI and Windows SDK.
 
-On shadGT `1d13c88d2e57bc63ce1586fe0b8f3342b6afdd19`, apply
-`renderer/shadGT-patches/0065-in-game-camera-manager.patch` with `git apply`.
-Initialize that checkout's pinned submodules. With the normal Windows Clang/SDK
-build environment active, configure this directory with:
+Initialize the renderer's submodules. `tests/runtime_stubs.h` stands in for the
+renderer's game and display queries the camera runtime calls (FIX-SGT-317). With
+the normal Windows Clang/SDK build environment active, configure this directory with:
 
 ```text
-cmake -S renderer/camera-manager-tests -B build/camera-manager-tests -G Ninja -DSHADGT=<absolute-patched-shadGT-path> -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl
+cmake -S renderer/camera-manager-tests -B build/camera-manager-tests -G Ninja -DSHADGT=<absolute-path-to-renderer> -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl
 cmake --build build/camera-manager-tests
 ctest --test-dir build/camera-manager-tests --output-on-failure
 ```
