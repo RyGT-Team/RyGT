@@ -57,7 +57,8 @@ constexpr int PAD_ACTIVE_PLAYERS = 2;
 // Per player: slot 0 is player 1 (the initial user), slots 1-3 players 2-4.
 namespace Pad {
 void Initialize();
-// GT7 ultrawide: widens the race camera to GPU.aspect_ratio (WideCamera.cpp).
+// GT7 ultrawide: widens the race camera to GPU.aspect_ratio, and installs the race view's scale
+// for screens taller than 16:9 and the player's field of view (WideCamera.cpp).
 void InstallWideCamera();
 // Hybrid CPUs: pins the busy threads to the P-cores, without power throttling (CoreBoost.cpp).
 void InstallCoreBoost();
@@ -145,6 +146,9 @@ extern "C" bool PadFetchOutput_nid_postfix(std::uint32_t* seenSequence, PadOutpu
 extern "C" void PadPublishInputSlot_nid_postfix(int slot, const PadInputState& input);
 extern "C" bool PadFetchOutputSlot_nid_postfix(int slot, std::uint32_t* seenSequence, PadOutputState* out);
 extern "C" void PadSetConnectedSlots_nid_postfix(std::uint32_t mask);
+// FEAT-GT7-258: GT7's race view field of view in percent of the game's own; answers a
+// Pad::RaceViewFov (RaceViewScale.hpp).
+extern "C" int PadSetRaceViewFov_nid_postfix(float percent);
 
 // DIAG-RT-039: a wheel log line, on stderr while RYGT_WHEEL_LOG is on (APS5_LOG_* from General.hpp).
 #define PAD_WHEEL_LOG(fmt, ...) (Pad::WheelLog() ? APS5_LOG_ERR(fmt, __VA_ARGS__) : APS5_LOG_OUT(fmt, __VA_ARGS__))
