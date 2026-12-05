@@ -326,7 +326,8 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceShaderObjectFeaturesEXT,
         vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT,
         vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT,
-        vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT>();
+        vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT,
+        vk::PhysicalDeviceConditionalRenderingFeaturesEXT>();
     features = feature_chain.get().features;
     struct Maintenance11Features {
         VkStructureType sType;
@@ -580,6 +581,12 @@ bool Instance::CreateDevice() {
         LOG_INFO(Render_Vulkan, "FIX-GTS-443: -1..1 depth converted in the vertex shader");
     }
     depth_clip_enable = add_extension(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+    // FIX-SGT-314: GNM's occlusion predication (SET_PREDICATION on a ZPASS count) is drawn as
+    // conditional rendering on the count of a Vulkan occlusion query.
+    conditional_rendering =
+        feature_chain.get<vk::PhysicalDeviceConditionalRenderingFeaturesEXT>()
+            .conditionalRendering &&
+        add_extension(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);
     vertex_input_dynamic_state = add_extension(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
     // SO-001: VK_EXT_shader_object. Plain pipelines (no tessellation or geometry shader) are drawn
     // with vertex and fragment shader objects and dynamic state instead of a compiled pipeline: no
@@ -1214,6 +1221,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceDepthClipControlFeaturesEXT{
             .depthClipControl = true,
         },
+        vk::PhysicalDeviceConditionalRenderingFeaturesEXT{
+            .conditionalRendering = true, // FIX-SGT-314
+        },
         vk::PhysicalDeviceDepthClipEnableFeaturesEXT{
             .depthClipEnable = true,
         },
@@ -1351,6 +1361,9 @@ bool Instance::CreateDevice() {
     }
     if (!depth_clip_control) {
         device_chain.unlink<vk::PhysicalDeviceDepthClipControlFeaturesEXT>();
+    }
+    if (!conditional_rendering) {
+        device_chain.unlink<vk::PhysicalDeviceConditionalRenderingFeaturesEXT>();
     }
     if (!depth_clip_enable) {
         device_chain.unlink<vk::PhysicalDeviceDepthClipEnableFeaturesEXT>();
