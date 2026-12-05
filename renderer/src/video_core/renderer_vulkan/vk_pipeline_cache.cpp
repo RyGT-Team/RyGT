@@ -8518,6 +8518,7 @@ static u64 SwitchesHash() {
     static constexpr std::string_view ignored[]{
         "PREPARE_SHADERS", "PREPARE_RECORD", "PREPARE_MIRROR", "PREPARE_ONE_RUN", "PREPARE_LEAVE_OUT",
         "LOG_SCENE_COMMANDS",
+        "GT7_OCCLUSION", "GT7_LEARN_CULLING", // GT7's culling and its memory, not compiles
         "PREWARM", "PREWARM_LIMIT", "PRECOMPILE_ONCE", "PRECOMPILE_KEEP", "PRECOMPILE_HOLD_MAX_S",
         "PRECOMPILE_START_GATE",
         "PATCH", "SCRIPTS", "FPS_LOCK", "ANTI_LAG", "SYSTEM_LANGUAGE", "NATIVE_INPLACE_RANGES",

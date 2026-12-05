@@ -91,6 +91,7 @@
 #include "common/thread.h"
 #include "common/native_thread_priority.h"
 #include "common/game_title.h"
+#include "common/learned_inplace.h" // FIX-SGT-329
 #include "video_core/title_defaults.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
@@ -4478,6 +4479,42 @@ static const Native::Rhi::Buffer* GridUploadSource(VAddr address, u64 size, u64 
     return it->second.buffer.get();
 }
 
+static const std::vector<std::pair<VAddr, VAddr>>& NativeInplaceRanges();
+
+// FIX-SGT-329 (GT7 with listed ranges; SHADGT_GT7_LEARN_CULLING=0: as before).
+static bool LearnCullingOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_GT7_LEARN_CULLING");
+        return Common::IsGt7() && Common::NativeInplaceRangesSetting() != nullptr &&
+               !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+/// Whether [address, address + size) is one to learn: not yet in a listed or learned range.
+static bool CullingRangeToLearn(VAddr address, u64 size) {
+    if (!LearnCullingOn() || size == 0) return false;
+    const VAddr end = address + size;
+    return !std::ranges::any_of(NativeInplaceRanges(), [&](const auto& range) {
+        return range.first <= address && end <= range.second;
+    });
+}
+
+bool NativeRenderer::LearnInplaceRange(VAddr address, u64 size, const char* what) {
+    // With `mutex` held (the recorder: GridScratch, BindBuffers).
+    if (!CullingRangeToLearn(address, size)) return false;
+    if (!Common::LearnInplace(address, address + size)) return false;
+    const u32 dropped = DropRegionsOver(address, size);
+    ++buffer_generation;      // OPT-003: memos bound through a dropped region look again
+    ++buffer_hard_generation; // PERF-GT7-047
+    static std::atomic<u32> logged{};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+        LOG_INFO(Render_Vulkan, "FIX-SGT-329: {} {:#x}+{:#x} kept in guest memory ({} regions over "
+                 "it dropped)", what, address, size, dropped);
+    }
+    return true;
+}
+
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shader::Info* stage,
                                                                       VAddr base, u64 size) {
     if (GridVramMode() == 0) return std::nullopt;
@@ -4585,7 +4622,15 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shad
         // dispatch).
         const bool opens = size == GridBlockSize ||
                            (size == 0x80000 && stage->pgm_hash == GridPrograms[0]);
-        if (!opens || (base & 0xff) != 0 || RegionOver(base, GridBlockSize)) {
+        if (!opens || (base & 0xff) != 0) {
+            return std::nullopt;
+        }
+        // FIX-SGT-329: a block outside the listed ranges (GT7 moved it into course memory) is kept
+        // in guest memory as the listed one is, before the region check: a region over it was
+        // made from guest memory once, and the culling's readers (0xaca0d43e, 0xc959ee53) kept
+        // reading that copy while this pass wrote its blocks back to guest memory.
+        LearnInplaceRange(base, GridBlockSize, "GT7 occlusion block");
+        if (RegionOver(base, GridBlockSize)) {
             return std::nullopt;
         }
         place = base;
@@ -7477,7 +7522,8 @@ static const std::vector<std::pair<VAddr, VAddr>>& NativeInplaceRanges() {
         }
         return result;
     }();
-    return ranges;
+    static Common::LearnedInplaceCache learned; // FIX-SGT-329
+    return Common::WithLearnedInplace(ranges, learned);
 }
 
 static bool NativeInplaceWritebackEnabled() {
@@ -9530,6 +9576,8 @@ constexpr u64 MaxRegionWriteback = 4_MB;
 
 /// FIX-GT7-122: where SHADGT_NATIVE_INPLACE_EXTRA's ranges start in InplaceRanges().
 static size_t g_inplace_extra_from = ~size_t{0};
+/// FIX-SGT-329: how many of InplaceRanges() are listed (the learned ones come after them).
+static size_t g_inplace_listed_count = 0;
 
 /// FIX-172 (diagnosis, SHADGT_NATIVE_INPLACE_RANGES=<hex address>+<hex size>,...): written ranges
 /// meeting one of these stay in guest memory too.
@@ -9563,9 +9611,13 @@ static const std::vector<std::pair<VAddr, VAddr>>& InplaceRanges() {
                 at = *end == ',' ? end + 1 : end;
             }
         }
+        g_inplace_listed_count = list.size();
         return list;
     }();
-    return inplace_ranges;
+    // FIX-SGT-329: the learned ranges come after the listed and extra ones (g_inplace_extra_from
+    // still points at the first extra one).
+    static Common::LearnedInplaceCache learned;
+    return Common::WithLearnedInplace(inplace_ranges, learned);
 }
 
 // FIX-GT7-122: GT7's per-frame memory as listed: FIX-GT7-029's tail (the first range of
@@ -9705,7 +9757,11 @@ static u64 ListedReadCut(VAddr base, u64 size, bool written) {
     }
     const VAddr per_frame = PerFrameListed().first;
     const VAddr per_frame_end = PerFrameEnd();
-    for (const auto& [range_begin, range_end] : InplaceRanges()) {
+    // FIX-SGT-329: listed ranges only; a learned occlusion block sits in course memory, where
+    // the course's own long reads cross it.
+    const auto& ranges = InplaceRanges();
+    for (const auto& [range_begin, range_end] :
+         std::span{ranges}.first(std::min(ranges.size(), g_inplace_listed_count))) {
         if (per_frame != 0 && range_begin >= per_frame && range_end <= per_frame_end) {
             continue; // FIX-GT7-195's
         }
@@ -13387,6 +13443,12 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             }();
             auto* readable_direct = r.buffer_cache.GetDirectMemory();
             g_bind_hash = stage.pgm_hash; // DIAG-SGT-003
+            // FIX-SGT-329: 0xc959ee53's visibility states (GT7's CPU reads them back), right after
+            // its occlusion blocks, go to guest memory wherever GT7 put them (0x10201ac700+0x27100
+            // listed; in course memory after the preparation tour's scene).
+            if (bindable && desc.is_written && stage.pgm_hash == 0xc959ee53 && size >= 4_KB) {
+                LearnInplaceRange(base, size, "GT7 visibility states");
+            }
             if (bindable) size = Native::ReadableBindingSize(base, size, desc.is_written,
                 readable_cut, readable_direct != nullptr,
                 [&](u64 a, u64 n) { std::shared_lock lock{buffer_map_mutex}; return RegionOver(a, n) != nullptr; },
@@ -22867,6 +22929,12 @@ bool NativeRenderer::PrepareBuffers(const Shader::Info& stage, const AmdGpu::Reg
             }();
             auto* readable_direct = r.buffer_cache.GetDirectMemory();
             g_bind_hash = stage.pgm_hash; // DIAG-SGT-003
+            // FIX-SGT-329: visibility states not yet kept in guest memory are learned by the
+            // recorder (BindBuffers), which holds the lock dropping regions needs.
+            if (bindable && desc.is_written && stage.pgm_hash == 0xc959ee53 && size >= 4_KB &&
+                CullingRangeToLearn(base, size)) {
+                return false;
+            }
             if (bindable) size = Native::ReadableBindingSize(base, size, desc.is_written,
                 readable_cut, readable_direct != nullptr,
                 [&](u64 a, u64 n) { std::shared_lock lock{buffer_map_mutex}; return RegionOver(a, n) != nullptr; },
@@ -25350,6 +25418,7 @@ void NativeRenderer::OnUnmap(VAddr address, u64 size) {
                                     VideoCore::PageManager::GetNextPageAddr(address + size - 1));
     }
     DropRegionsOver(address, size, MirrorUnmapDrop);
+    Common::ForgetInplace(address, address + size); // FIX-SGT-329: learned there again if needed
     ++buffer_generation;        // OPT-003
     ++buffer_hard_generation;   // PERF-GT7-047: invalidates even disjoint memos
     ++unmap_generation;         // OPT-002
