@@ -3875,9 +3875,10 @@ void PlanSteps(PrepareFeed& feed) {
         kept_step.clear();
     } else {
         // FEAT-SGT-327: the tour's last cars and courses would stay in its scene for the rest of the
-        // game (races then popped in): once its last load is over, every tour entity is cleared.
-        for (const char* entity :
-             {"clearEntity rygtc0", "clearEntity rygtc1", "clearEntity rygt0", "clearEntity rygt1"}) {
+        // game (races then popped in): once its last load is over, every tour entity is cleared,
+        // then the stage, as a menu's scene service unloads its scene ("clearStage").
+        for (const char* entity : {"clearEntity rygtc0", "clearEntity rygtc1", "clearEntity rygt0",
+                                   "clearEntity rygt1", "clearStage"}) {
             kept.emplace_back(entity);
             kept_step.push_back(-1);
         }
@@ -3966,7 +3967,8 @@ void ClearTourForRaceLocked() {
         return;
     }
     feed.race_cleared = true;
-    for (const char* entity : {"clearEntity rygtc0", "clearEntity rygtc1", "clearEntity rygt0", "clearEntity rygt1"}) {
+    for (const char* entity : {"clearEntity rygtc0", "clearEntity rygtc1", "clearEntity rygt0", "clearEntity rygt1",
+                               "clearStage"}) {
         g_queue_push(feed.queue, feed.a, entity, feed.c, feed.d);
     }
     std::fprintf(stderr, "[prepare] FEAT-SGT-327: a race: the tour's scene lets go of its cars and courses "
