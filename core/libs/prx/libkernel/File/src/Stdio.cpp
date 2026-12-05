@@ -313,7 +313,10 @@ int APS5_VABI _open_nid_postfix(const char* path, int flags, ...) {
 
 int64_t APS5_VABI pread_nid_postfix(int d, void* buf, size_t nbytes, int64_t offset) {
     if (buf == nullptr) {
-        APS5_INVALID_ARG_EX;
+        // FIX-RT-146: 0 for a 0-byte call, EFAULT otherwise, as on the PS4.
+        if (nbytes == 0) return 0;
+        errno = GUEST_EFAULT;
+        return -1;
     }
     if (offset < 0) {
         APS5_INVALID_ARG_EX;
@@ -345,7 +348,10 @@ int64_t APS5_VABI pread_nid_postfix(int d, void* buf, size_t nbytes, int64_t off
 
 int64_t APS5_VABI pwrite_nid_disambig1_nid_postfix(int d, const void* buf, size_t nbytes, int64_t offset) {
     if (buf == nullptr) {
-        APS5_INVALID_ARG_EX;
+        // FIX-RT-146: 0 for a 0-byte call, EFAULT otherwise, as on the PS4.
+        if (nbytes == 0) return 0;
+        errno = GUEST_EFAULT;
+        return -1;
     }
     if (offset < 0) {
         APS5_INVALID_ARG_EX;

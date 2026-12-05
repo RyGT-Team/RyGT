@@ -319,8 +319,10 @@ int APS5_VABI sceKernelClose(int d) {
 }
 
 std::int64_t APS5_VABI sceKernelRead(int d, void* buf, std::size_t nbytes) {
+    // FIX-RT-146: the PS4 kernel answers a null buffer with 0 for a 0-byte call and EFAULT
+    // otherwise; it never ends the game.
     if (buf == nullptr) {
-        throw std::invalid_argument(std::string(__func__) + ": buf is null");
+        return nbytes == 0 ? 0 : SceErrorFromErrno(14); // EFAULT
     }
     KernelDiagScope diag(KernelDiagZone::FileRead, __builtin_return_address(0));
     auto n = ReadIntoGuest(buf, nbytes, [&](void* target, std::size_t done, std::size_t count) -> std::int64_t {
@@ -335,8 +337,11 @@ std::int64_t APS5_VABI sceKernelRead(int d, void* buf, std::size_t nbytes) {
 }
 
 std::int64_t APS5_VABI sceKernelWrite(int d, const void* buf, std::size_t nbytes) {
+    // FIX-RT-146: GT7's Data Logger writes with a null buffer when it rewrites main_data.ctl
+    // (RyGT #258). The PS4 answers 0 for a 0-byte write and EFAULT otherwise; throwing here
+    // ended the game.
     if (buf == nullptr) {
-        throw std::invalid_argument(std::string(__func__) + ": buf is null");
+        return nbytes == 0 ? 0 : SceErrorFromErrno(14); // EFAULT
     }
     auto n = NativeWrite(d, buf, nbytes);
     if (n < 0) {
