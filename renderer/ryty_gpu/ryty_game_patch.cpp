@@ -1646,8 +1646,21 @@ void PrepareWheelList(AdhocCode& code, const PrepareFrame& f) {
 }
 
 // On one car: the player's kinds of driver, then each spare rim, the car loaded again for each.
+size_t PrepareExtrasCar(AdhocCode& code, const PrepareFrame& f);
+void MakePrepareExtrasLoads(AdhocCode& code, const PrepareFrame& f);
+
 void MakePrepareExtras(AdhocCode& code, const PrepareFrame& f) {
     PrepareStart(code, f);
+    const size_t empty = PrepareExtrasCar(code, f);
+    PrepareSetCar(code, f, kPrepareExtrasSlot, false);
+    MakePrepareExtrasLoads(code, f);
+    code.Land(empty, code.Here());
+    PrepareCount(code, f);
+}
+
+// The extras' car in cp (the first label's, or with wheels the first the wheel shop has rims for,
+// its list in wl). Returns the jump taken when there are no labels.
+size_t PrepareExtrasCar(AdhocCode& code, const PrepareFrame& f) {
     PrepareLabels(code, f);
     code.Eval({"rygt_tour_in"}, f.it);
     code.Get("fetch_next");
@@ -1681,7 +1694,11 @@ void MakePrepareExtras(AdhocCode& code, const PrepareFrame& f) {
         }
         code.Land(found, code.Here());
     }
-    PrepareSetCar(code, f, kPrepareExtrasSlot, false);
+    return empty;
+}
+
+// The extras' loads, the car set in kPrepareExtrasSlot.
+void MakePrepareExtrasLoads(AdhocCode& code, const PrepareFrame& f) {
     if (g_prepare_choices.drivers) {
         PrepareDriver(code, f, kPrepareDriverSlot);
         for (const char* driver : kPrepareDrivers) {
@@ -1744,8 +1761,39 @@ void MakePrepareExtras(AdhocCode& code, const PrepareFrame& f) {
             code.Land(jump, code.Here());
         }
     }
-    code.Land(empty, code.Here());
-    PrepareCount(code, f);
+}
+
+// FEAT-SGT-331: a car's load reads the car its scene was given (setDefaultCarParameter, a call on
+// the scene, never a command the feed keeps). When the tour goes on in another scene (another app,
+// a race in between) with car loads left, that scene has none of them: on 2026-12-05 its 620 car
+// loads after a race loaded nothing, and each passed for having nothing left to build. So the
+// tour's scene, taken while kPrepareParamsFile is there (the host keeps it while car loads are left,
+// PrepareQueuePush), is given every car of the one run as MakePrepareAll gave them: the cars in
+// slot kPrepareFirstSlot + n, the extras' car and driver. Nothing is pushed.
+constexpr const char* kPrepareParamsFile = "/APP_DATA/rygt_prepare_params.todo";
+
+void PrepareGiveCars(AdhocCode& code, const PrepareFrame& f) {
+    if (g_prepare_choices.drivers) {
+        PrepareDriver(code, f, kPrepareDriverSlot);
+    }
+    // for (n = 0; it.fetch_next(); ++n) setDefaultCarParameter(car of label, first slot + n)
+    code.Int(0);
+    code.Store("rygt_tour_n", f.loads);
+    PrepareLabels(code, f);
+    const u32 loop = code.Here();
+    code.Eval({"rygt_tour_in"}, f.it);
+    code.Get("fetch_next");
+    const size_t done = code.Jump(15);
+    PrepareCarOfLabel(code, f);
+    PrepareSetCar(code, f, kPrepareFirstSlot, true);
+    PrepareAddOne(code, "rygt_tour_n", f.loads);
+    code.Land(code.Jump(13), loop);
+    code.Land(done, code.Here());
+    if (g_prepare_choices.drivers || g_prepare_choices.wheels) {
+        const size_t empty = PrepareExtrasCar(code, f);
+        PrepareSetCar(code, f, kPrepareExtrasSlot, false);
+        code.Land(empty, code.Here());
+    }
 }
 
 // FEAT-SGT-321: SHADGT_PREPARE_MIRROR (on unless 0): the courses part first turns the scene's mirror
@@ -1760,14 +1808,59 @@ bool PrepareMirror() {
     return !(mirror && std::strcmp(mirror, "0") == 0);
 }
 
-// Every layout but the test ones, each with its crowd.
+// FEAT-SGT-330: the layouts again at night, after the day's. A race at night draws its course with
+// the cars' headlights and the track's lamps on: a Suzuka East race at night on 2026-12-05 made
+// 2,190 pipelines after the day tour, and one night load of that layout in the tour made 456 of
+// them. The other times of day and the rain didn't need passes of their own (a dry race by day
+// after the tour compiled next to nothing). A pass's time goes first, in a group of its own (from
+// kPrepareStateMark): PlanSteps keeps the groups without a load, so a resumed tour still sets the
+// time of the steps it makes, AdoptQueueLocked sets it again in a new scene, and a race in between
+// has it set again after it. A state command doesn't make the scene wait; the loads after it do. The
+// day pass sets nothing: its steps are the tour's of before, numbered as they were, and the new
+// ones come after them.
+constexpr const char* kPrepareStateMark = "clearEntity rygtstate";
+// Once the tour's last load is over (PlanSteps), and in a race: midday again.
+constexpr const char* kPrepareStateRestore[] = {
+    "setAstronomyDateTime specified 2021 11 01 12 00 0.0 progress 0.0"};
+
+struct PreparePass {
+    const char* name;
+    std::vector<std::string> commands;
+};
+
+// The day's pass, then the night's at 22:00.
+const std::vector<PreparePass>& PreparePasses() {
+    static const std::vector<PreparePass> passes{
+        {"day", {}}, {"night", {"setAstronomyDateTime specified 2021 11 01 22 00 0.0 progress 0.0"}}};
+    return passes;
+}
+
+void PrepareLayouts(AdhocCode& code, const PrepareFrame& f);
+
+// Every layout but the test ones, each with its crowd: once per pass (PreparePasses).
 void MakePrepareCourses(AdhocCode& code, const PrepareFrame& f) {
     PrepareStart(code, f);
-    if (PrepareMirror()) { // FEAT-SGT-321
-        for (const char* command : kPrepareMirrorCommands) {
-            PrepareCommand(code, f.sf, command);
+    for (const auto& pass : PreparePasses()) {
+        // FEAT-SGT-331: the mirror in each pass's state group, so that a scene the tour goes on in
+        // (AdoptQueueLocked) has it too, as it has the pass's time.
+        if (!pass.commands.empty() || PrepareMirror()) {
+            PrepareCommand(code, f.sf, kPrepareStateMark);
+            if (PrepareMirror()) { // FEAT-SGT-321
+                for (const char* command : kPrepareMirrorCommands) {
+                    PrepareCommand(code, f.sf, command);
+                }
+            }
+            for (const auto& command : pass.commands) {
+                PrepareCommand(code, f.sf, command);
+            }
         }
+        PrepareLayouts(code, f);
     }
+    PrepareCount(code, f);
+}
+
+// Each layout but the test ones, loaded with its crowd.
+void PrepareLayouts(AdhocCode& code, const PrepareFrame& f) {
     code.Eval({"DMSAccessor", "CourseDataAccessor", "GetCourseLayoutIDListAll",
                "DMSAccessor::CourseDataAccessor::GetCourseLayoutIDListAll"},
               f.layouts);
@@ -1807,7 +1900,6 @@ void MakePrepareCourses(AdhocCode& code, const PrepareFrame& f) {
     code.Land(skip, code.Here());
     code.Land(code.Jump(13), loop);
     code.Land(done, code.Here());
-    PrepareCount(code, f);
 }
 
 // As GT7RewardRootEvent.setSceneFace: car 0 and driver 0, then the command file the scene alias
@@ -1918,6 +2010,8 @@ constexpr const char* kPrepareSceneHolder = "rygt_tour";
 constexpr const char* kPrepareSceneLiveFile = "/APP_DATA/rygt_scene.live";
 // The release's mark (not a scene command): the feed stops handing commands to the scene's queue.
 constexpr const char* kPrepareSceneGoneCommand = "rygt_tour_scene_gone";
+// FEAT-SGT-331: PrepareTakeTourScene gave its scene the cars (kPrepareParamsFile), just before kPrepareSceneCommand.
+constexpr const char* kPrepareCarsGivenCommand = "rygt_tour_cars_given";
 // What a released scene's holder holds alone while its project stays loaded for the next app.
 constexpr const char* kPrepareSceneKept = "kept";
 // FEAT-SGT-327: there while a race's app runs (the host makes it at the app's kPrepareSceneCommand):
@@ -2647,6 +2741,18 @@ void PrepareTakeTourScene(AdhocCode& code, const PrepareFrame& f, std::vector<si
     code.Eval({"rygt_tour_scene"}, f.sf);
     code.Attr(3, "visible");
     code.Op(57);
+    // FEAT-SGT-331: if (pdistd::Exist(kPrepareParamsFile)) the cars of the one run, before the host
+    // hands this scene the tour's next loads
+    if (g_prepare_one_run) {
+        code.Eval({"pdistd", "Exist", "pdistd::Exist"}, f.exist);
+        code.Text(kPrepareParamsFile);
+        code.Call(1);
+        const size_t no_cars = code.Jump(15);
+        PrepareGiveCars(code, f);
+        PrepareMark(code, f.write, kPrepareSceneTourFile, "the tour's scene taken, its cars given again");
+        PrepareCommand(code, f.sf, kPrepareCarsGivenCommand);
+        code.Land(no_cars, code.Here());
+    }
     PrepareCommand(code, f.sf, kPrepareSceneCommand);
 }
 
@@ -3227,13 +3333,13 @@ void InstallGt7ScriptDump(u8* base) {
 // A part opens at a load that comes after a newer marker than the last part's, so the menus' own
 // loads never open one. While it is open, nothing new is translated (ShaderCapture::
 // HoldTranslations). It ends when no load has started for its quiet time (PrepareTour::
-// QuietSeconds). It ran whole if every load the script queued started; then two beeps say so. A
+// QuietSeconds). It ran whole if every load the script queued started (the overlay says so, without a sound). A
 // part cut short (a car change queued another, a load stalled, the game closed: the file
 // rygt_prepare.running is left) has its marker dropped, and it runs again at a later car change.
 // FEAT-SGT-129: a part that stopped short by itself twice is left as it is (PrepareTour::HowItEnds;
 // the file <marker>.stopped remembers the first time), so a load that never finishes can't hold back
 // the parts after it. The reward screen loads nothing the hooks see: a minute after its marker is
-// written, two beeps say the preparation is over.
+// written, the preparation is over.
 constexpr u64 kGt7LoadLodCarJump = 0x21c1457;
 constexpr u64 kGt7LoadLodCarWithInteriorJump = 0x21c146a;
 constexpr u64 kGt7LoadInteriorWithLodCarJump = 0x21c147d;
@@ -3283,7 +3389,7 @@ struct PrepareState {
     PrepareTour::Slice slice;
     std::optional<PrepareMarker> marker;                   // the open part's
     std::filesystem::file_time_type last_marker_written{}; // the latest part's, open or closed
-    std::optional<std::filesystem::file_time_type> reward_done; // the reward marker beeped for, or found at start
+    std::optional<std::filesystem::file_time_type> reward_done; // the reward marker acted on, or found at start
     std::optional<double> reward_since;                         // when a newer reward marker was first seen
     const std::chrono::steady_clock::time_point epoch = std::chrono::steady_clock::now();
 };
@@ -3295,6 +3401,7 @@ struct PrepareShown {
     std::mutex mutex;
     std::string title, detail;
     float fraction = -1.0f; // of the open part's loads; below 0 when not known
+    bool paused = false;    // FEAT-SGT-330: the bar greyed (TourPausedInOwnRenderer)
 };
 PrepareShown g_prepare_shown;
 std::string g_prepare_next = "change car in a menu to start the next part"; // under g_prepare.mutex
@@ -3359,25 +3466,25 @@ std::optional<u32> ReadPrepareCount(const std::filesystem::path& folder) {
     return read ? std::optional<u32>{count} : std::nullopt;
 }
 
-void PrepareBeeps() {
-    MessageBeep(MB_ICONEXCLAMATION);
-    Sleep(500);
-    MessageBeep(MB_ICONEXCLAMATION);
-}
-
 // FEAT-SGT-327: once this game's tour is over (done, or what it missed left for the next game),
 // nothing is shown any more. Under g_prepare.mutex.
 bool g_prepare_shown_off = false;
 
 // FEAT-SGT-315: under g_prepare.mutex, at each event and every second (PrepareWatch).
 // FEAT-SGT-327: one line for the player, and the bar; the details go to the log.
+bool TourPausedInOwnRenderer(); // FEAT-SGT-330, with the feed below
 void ShowPrepareStatus() {
     auto& state = g_prepare;
     const auto parts = PrepareParts();
     std::string title, detail;
     float fraction = -1.0f;
+    bool paused = false;
     if (!g_prepare_shown_off) {
-        title = "Preparing Shaders, this is only done once.";
+        title = "Preparing Shaders";
+        if (TourPausedInOwnRenderer()) { // FEAT-SGT-330
+            detail = "Paused: leave GT Auto to resume";
+            paused = true;
+        }
     }
     if (!g_prepare_shown_off && state.slice.open && state.marker && state.marker->part < parts.size()) {
         if (!g_prepare_queued) {
@@ -3400,6 +3507,7 @@ void ShowPrepareStatus() {
     g_prepare_shown.title = std::move(title);
     g_prepare_shown.detail = std::move(detail);
     g_prepare_shown.fraction = fraction;
+    g_prepare_shown.paused = paused;
 }
 
 void SetPrepareOff(bool off); // FEAT-SGT-322, with InstallPrepareTour
@@ -3413,9 +3521,11 @@ void SetPrepareSceneOn(bool on) {
 }
 
 // The tour is done: its store says so, and the next apps make no scene for it (FEAT-SGT-327).
+void ArmPrepareSafety(bool armed); // FEAT-SGT-332, with InstallPrepareTour
 void NotePrepareDone() {
     Vulkan::ShaderCapture::NoteTourDone();
     SetPrepareSceneOn(false);
+    ArmPrepareSafety(false); // FEAT-SGT-332: the tour is over, a crash after it isn't its
 }
 
 // FEAT-SGT-324: the one run's end is checked before its store says done: once no pipeline a draw
@@ -3609,7 +3719,6 @@ void EndPrepareSlice(bool cut) {
                 g_prepare_verify->stuck = StartedTourStep();
             }
         }
-        PrepareBeeps();
     }
     // FEAT-SGT-324: the one run's last load is over (but one that never finished); the menus' draws
     // from here are no step's.
@@ -3750,6 +3859,10 @@ struct PrepareFeed {
     double queue_logged = 0;
     // FEAT-SGT-327: during a race the tour's scene holds nothing: its entities were cleared once.
     bool race_cleared = false;
+    // FEAT-SGT-331: car loads are left past a released scene (kPrepareParamsFile); the scene that was
+    // given the cars (kPrepareCarsGivenCommand), the one the tour may go on in.
+    bool need_cars = false;
+    void* cars_given = nullptr;
 };
 PrepareFeed g_feed;
 
@@ -3811,7 +3924,18 @@ void AdoptQueueLocked(void* queue) {
     feed.loads_handed = feed.load_lines.size();
     feed.loads_started = std::min(feed.loads_started, feed.loads_handed);
     // The setup again, just before `from` (its lines are no loads: the indexes before stay).
-    const std::vector<std::string> setup(feed.lines.begin(), feed.lines.begin() + setup_end);
+    std::vector<std::string> setup(feed.lines.begin(), feed.lines.begin() + setup_end);
+    // FEAT-SGT-330: then the state of the pass `from` is in (the last state group before it).
+    for (size_t i = from; i-- > setup_end;) {
+        if (feed.lines[i] == kPrepareStateMark) {
+            size_t end = i + 1;
+            while (end < from && !feed.lines[end].starts_with("clearEntity rygt")) {
+                ++end;
+            }
+            setup.insert(setup.end(), feed.lines.begin() + i, feed.lines.begin() + end);
+            break;
+        }
+    }
     feed.lines.insert(feed.lines.begin() + from, setup.begin(), setup.end());
     feed.line_step.insert(feed.line_step.begin() + from, setup.size(), -1);
     std::fprintf(stderr, "[prepare] FEAT-SGT-325: the tour goes on in a menu's scene (queue %p, was %p), from "
@@ -3846,7 +3970,13 @@ void PlanSteps(PrepareFeed& feed) {
     const u32 total = static_cast<u32>(
         std::count_if(feed.lines.begin(), feed.lines.end(), [](const auto& l) { return IsHookedLoad(l); }));
     auto resume = Vulkan::ShaderCapture::TourResume();
-    if (resume.upto != 0 && resume.steps != total) {
+    if (resume.upto != 0 && resume.steps < total) {
+        // FEAT-SGT-330: the store's tour was this one's first steps (the passes after the day's are
+        // new): what it passed still counts, its steps after `upto` and the new ones are made.
+        std::fprintf(stderr, "[prepare] FEAT-SGT-330: the store's tour had %u steps, this one %u: the new "
+                             "ones come after them\n", resume.steps, total);
+        resume.upto = std::min(resume.upto, resume.steps);
+    } else if (resume.upto != 0 && resume.steps != total) {
         std::fprintf(stderr, "[prepare] FEAT-SGT-324: the store's tour had %u steps, this one %u: it runs "
                              "whole\n", resume.steps, total);
         resume = {};
@@ -3903,6 +4033,10 @@ void PlanSteps(PrepareFeed& feed) {
         for (const char* entity : {"clearEntity rygtc0", "clearEntity rygtc1", "clearEntity rygt0",
                                    "clearEntity rygt1", "clearStage"}) {
             kept.emplace_back(entity);
+            kept_step.push_back(-1);
+        }
+        for (const char* command : kPrepareStateRestore) { // FEAT-SGT-330
+            kept.emplace_back(command);
             kept_step.push_back(-1);
         }
     }
@@ -3974,14 +4108,38 @@ void FeedLocked(void* queue) {
     }
 }
 
+// FEAT-SGT-330: under g_feed.mutex: the state group of the pass the feed is in (the last one handed).
+std::vector<std::string> TourStateLocked() {
+    const auto& feed = g_feed;
+    for (size_t i = std::min(feed.next, feed.lines.size()); i-- > 0;) {
+        if (feed.lines[i] == kPrepareStateMark) {
+            size_t end = i + 1;
+            while (end < feed.lines.size() && !feed.lines[end].starts_with("clearEntity rygt")) {
+                ++end;
+            }
+            return {feed.lines.begin() + long(i), feed.lines.begin() + long(end)};
+        }
+    }
+    return {};
+}
+
 // FEAT-SGT-327: under g_feed.mutex, at any push of the game's. The tour's scene stays through a
 // race, and what it loaded (two courses with their crowds, two cars) would stay with it, beside the
 // race's own: at the first push in a race its entities are cleared, after what was handed to it
 // already (a load in flight ends first: the scene runs its queue in order). Its next group clears
-// and loads again after the race.
+// and loads again after the race. FEAT-SGT-331: its stage stays (no "clearStage", which the tour's
+// end alone sends): after a race on 2026-12-05 that cleared it, the tour's next scene loaded its
+// courses and drew none of them (no translation for 4 minutes), and the game crashed leaving GT
+// Auto next.
 void ClearTourForRaceLocked() {
     auto& feed = g_feed;
     if (!Vulkan::RytyGtsInRace()) {
+        // FEAT-SGT-330: after the race, the tour's pass sets its night or rain again.
+        if (feed.race_cleared && feed.queue && !feed.queue_gone && feed.tour_queues.contains(feed.queue)) {
+            for (const auto& line : TourStateLocked()) {
+                g_queue_push(feed.queue, feed.a, line.c_str(), feed.c, feed.d);
+            }
+        }
         feed.race_cleared = false;
         return;
     }
@@ -3990,9 +4148,13 @@ void ClearTourForRaceLocked() {
         return;
     }
     feed.race_cleared = true;
-    for (const char* entity : {"clearEntity rygtc0", "clearEntity rygtc1", "clearEntity rygt0", "clearEntity rygt1",
-                               "clearStage"}) {
+    for (const char* entity : {"clearEntity rygtc0", "clearEntity rygtc1", "clearEntity rygt0", "clearEntity rygt1"}) {
         g_queue_push(feed.queue, feed.a, entity, feed.c, feed.d);
+    }
+    if (!TourStateLocked().empty()) { // FEAT-SGT-330: no night or rain of the tour's in a race
+        for (const char* command : kPrepareStateRestore) {
+            g_queue_push(feed.queue, feed.a, command, feed.c, feed.d);
+        }
     }
     std::fprintf(stderr, "[prepare] FEAT-SGT-327: a race: the tour's scene lets go of its cars and courses "
                          "(queue %p, %llu waiting)\n",
@@ -4015,8 +4177,25 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
             const bool more = feed.next < feed.lines.size() || feed.loads_started < feed.loads_handed;
             if (queue && feed.queue && !feed.keeping && (queue != feed.queue || feed.queue_gone) && more &&
                 !Vulkan::RytyGtsInRace()) {
+                // FEAT-SGT-331: with car loads left, only a scene given the cars: the app's own
+                // start (MakeTourScene) moves the tour in without them; the tour's code at the
+                // app's next stage load or car change (PrepareTakeTourScene) gives them, then says so.
+                if (feed.need_cars && feed.cars_given != queue) {
+                    std::fprintf(stderr, "[prepare] FEAT-SGT-331: scene of queue %p: the tour waits for its "
+                                         "cars (the app's next stage load gives them)\n", queue);
+                    return;
+                }
                 AdoptQueueLocked(queue);
+                if (feed.need_cars) {
+                    feed.need_cars = false;
+                    SetPrepareSceneFile(kPrepareParamsFile, false);
+                    std::fprintf(stderr, "[prepare] FEAT-SGT-331: the tour goes on with the cars given\n");
+                }
             }
+            return;
+        }
+        if (std::strcmp(text, kPrepareCarsGivenCommand) == 0) { // FEAT-SGT-331
+            feed.cars_given = queue;
             return;
         }
         if (std::strcmp(text, kPrepareSceneGoneCommand) == 0) {
@@ -4032,9 +4211,30 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
             }
             std::fprintf(stderr, "[prepare] FEAT-SGT-327: the tour's scene of queue %p is released%s\n", queue,
                          tours ? ": the tour waits for the next one" : "");
+            if (tours) {
+                // FEAT-SGT-331: the next scene is given the cars again while car loads are left (from
+                // the group of the last load that started: it is made again there).
+                size_t from = feed.next;
+                if (feed.loads_started != 0 && feed.loads_started - 1 < feed.load_lines.size()) {
+                    from = TourGroupStart(feed, feed.load_lines[feed.loads_started - 1]);
+                }
+                const bool cars = std::any_of(feed.lines.begin() + long(std::min(from, feed.lines.size())),
+                                              feed.lines.end(), [](const std::string& l) {
+                                                  return IsHookedLoad(l) && !l.starts_with("loadCourse");
+                                              });
+                SetPrepareSceneFile(kPrepareParamsFile, cars);
+                feed.need_cars = cars && g_prepare_one_run;
+                feed.cars_given = nullptr;
+                if (cars) {
+                    std::fprintf(stderr, "[prepare] FEAT-SGT-331: car loads are left: the next scene is given "
+                                         "the cars again\n");
+                }
+            }
             return;
         }
         if (std::strcmp(text, kPrepareBeginCommand) == 0) {
+            SetPrepareSceneFile(kPrepareParamsFile, false); // FEAT-SGT-331: this run's code gave them
+            feed.need_cars = false;
             feed.lines.clear();
             feed.next = 0;
             feed.load_lines.clear();
@@ -4165,6 +4365,31 @@ bool TourHasOwnScenes() {
     return !g_feed.tour_queues.empty();
 }
 
+// FEAT-SGT-330: the tour waits, its scene released, in an app with a renderer of its own (GT Auto
+// and its livery editors: MakeTourScene makes none there, kPrepareSceneFile says so). It goes on
+// in the next app.
+bool TourPausedInOwnRenderer() {
+    {
+        std::scoped_lock lock{g_feed.mutex};
+        const auto& feed = g_feed;
+        if (!feed.queue || !feed.queue_gone || feed.keeping ||
+            (feed.next >= feed.lines.size() && feed.loads_started >= feed.loads_handed)) {
+            return false;
+        }
+    }
+    for (const auto& folder : PrepareFolders()) {
+        std::FILE* f = _wfopen(PrepareFile(folder, kPrepareSceneFile).c_str(), L"rb");
+        if (!f) {
+            continue;
+        }
+        char text[64] = {};
+        std::fread(text, 1, sizeof(text) - 1, f);
+        std::fclose(f);
+        return std::string_view{text}.starts_with("0 the app has its own renderer");
+    }
+    return false;
+}
+
 // FEAT-SGT-323: whether the scene's queue holds more than the tour's own waiting commands: a menu's
 // commands, which the tour's wait for the capture's scan then lets run.
 bool GameCommandsWaiting() {
@@ -4274,7 +4499,7 @@ void PS4_SYSV_ABI PrepareCourseCommand(void* scene, void* args, s32 crowd) {
     g_course_command(scene, args, crowd);
 }
 
-// Under g_prepare.mutex, every second: two beeps a minute after a new reward marker.
+// Under g_prepare.mutex, every second: the preparation is over a minute after a new reward marker.
 void WatchPrepareReward() {
     auto& state = g_prepare;
     const auto written = RewardMarkerWritten();
@@ -4294,7 +4519,6 @@ void WatchPrepareReward() {
         g_prepare_next = "the preparation is over: close the game";
         g_prepare_shown_off = true; // FEAT-SGT-327
         NotePrepareDone(); // FEAT-SGT-322
-        PrepareBeeps();
     }
 }
 
@@ -4560,11 +4784,86 @@ void ForgetPrepareMarkers() {
     std::fprintf(stderr, "[prepare] FEAT-SGT-322: a fresh shader store: the tour runs from the start\n");
 }
 
+// FEAT-SGT-332: the preparation's safety check. A GPU crash in a game the tour runs in (the device
+// lost, or a fault in the GPU driver's own code: RytyPrepareGpuCrash) counts; at the third in a
+// row the tour stops for good, and every later game says so in its log, for the player who finds
+// shaders still compiling in races. A game the tour ran in that ends with its window closed, or the
+// tour done, sets the count back to 0; other crashes leave it as it is. The file is the host's alone
+// (not "rygt_prepare*": a fresh store doesn't forget it): the count, or "failed".
+constexpr const wchar_t* kPrepareSafetyFile = L"rygt_safety.txt";
+constexpr u32 kPrepareSafetyCrashes = 3;
+std::atomic<bool> g_prepare_armed{false};     // the tour runs in this game
+std::atomic<bool> g_prepare_gpu_crashed{false}; // and a GPU crash was counted
+
+// The count of GPU crashes in a row; nullopt once the check has fired.
+std::optional<u32> ReadPrepareSafety() {
+    for (const auto& folder : PrepareFolders()) {
+        if (std::FILE* f = _wfopen((folder / kPrepareSafetyFile).c_str(), L"rb")) {
+            char word[16] = {};
+            const int read = std::fscanf(f, "%15s", word);
+            std::fclose(f);
+            if (read == 1 && std::strcmp(word, "failed") == 0) {
+                return std::nullopt;
+            }
+            return read == 1 ? static_cast<u32>(std::strtoul(word, nullptr, 10)) : 0u;
+        }
+    }
+    return 0u;
+}
+
+void WritePrepareSafety(const std::string& text) {
+    const auto folders = PrepareFolders();
+    if (folders.empty()) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(folders[0], ec);
+    if (std::FILE* f = _wfopen((folders[0] / kPrepareSafetyFile).c_str(), L"wb")) {
+        std::fprintf(f, "%s\n", text.c_str());
+        std::fclose(f);
+    }
+}
+
+// At the game's start, before the tour's hooks: false once the safety check has fired.
+bool PrepareSafetyAllows() {
+    const auto crashes = ReadPrepareSafety();
+    if (crashes && *crashes < kPrepareSafetyCrashes) {
+        if (*crashes != 0) {
+            std::fprintf(stderr, "[prepare] FEAT-SGT-332: the shader preparation had %u GPU crash(es) in a row; "
+                                 "at %u it stops for good\n",
+                         *crashes, kPrepareSafetyCrashes);
+        }
+        return true;
+    }
+    if (crashes) {
+        WritePrepareSafety("failed");
+    }
+    std::fprintf(stderr, "[prepare] FEAT-SGT-332: the shader preparation failed: the safety check fired after %u "
+                         "GPU crashes in a row while it ran; it stays off (shaders compile in races). Delete %ls "
+                         "in the game's APP_DATA to try it again\n",
+                 kPrepareSafetyCrashes, kPrepareSafetyFile);
+    return false;
+}
+
+// The tour runs in this game (the store allowed it), or no more (done, the window closed): then
+// the count goes back to 0, unless this game's GPU crash was counted.
+void ArmPrepareSafety(bool armed) {
+    if (g_prepare_armed.exchange(armed) == armed || armed || g_prepare_gpu_crashed) {
+        return;
+    }
+    if (const auto crashes = ReadPrepareSafety(); crashes && *crashes != 0) {
+        WritePrepareSafety("0");
+    }
+}
+
 void InstallPrepareTour(u8* base) {
     if (!g_prepare_tour) {
         return;
     }
     g_prepare_tour = false;
+    if (!PrepareSafetyAllows()) { // FEAT-SGT-332
+        return;
+    }
     u8* stub = AllocNear(base);
     if (!stub) {
         std::fprintf(stderr, "[patch] FEAT-SGT-127: no memory near the game's code, no preparation tour\n");
@@ -4643,7 +4942,7 @@ void InstallPrepareTour(u8* base) {
             }
         }
     }
-    g_prepare.reward_done = RewardMarkerWritten(); // a reward screen of an earlier game: no beeps
+    g_prepare.reward_done = RewardMarkerWritten(); // a reward screen of an earlier game: not acted on
     // FEAT-SGT-322: off until the shader store has decided; then on, or left off. A fresh store
     // starts the tour over: the markers of an earlier store's tour go.
     SetPrepareOff(true);
@@ -4662,6 +4961,7 @@ void InstallPrepareTour(u8* base) {
         }
         SetPrepareOff(!allowed);
         SetPrepareSceneOn(allowed);
+        ArmPrepareSafety(allowed); // FEAT-SGT-332
     });
     g_prepare_tour = true;
     std::thread(PrepareWatch).detach();
@@ -5318,9 +5618,34 @@ void InstallMiscHooks(u8* base) {
 } // namespace
 
 namespace Vulkan {
+// FEAT-SGT-332: the window was closed (ryty_entry.cpp): the game ends as the player wanted, not in
+// a crash; the safety check's count goes back to 0.
+void RytyPrepareCleanExit() {
+    ArmPrepareSafety(false);
+}
+
+// FEAT-SGT-332: a GPU crash (Instance::LogDeviceFault; the fault handler, for a fault in the GPU
+// driver's code), once per game: counted if the tour runs in this game.
+void RytyPrepareGpuCrash(const char* what) {
+    if (!g_prepare_armed || g_prepare_gpu_crashed.exchange(true)) {
+        return;
+    }
+    const auto crashes = ReadPrepareSafety();
+    if (!crashes) {
+        return;
+    }
+    const u32 count = *crashes + 1;
+    WritePrepareSafety(std::to_string(count));
+    std::fprintf(stderr, "[prepare] FEAT-SGT-332: a GPU crash (%s) while the shader preparation ran: %u of %u in "
+                         "a row%s\n",
+                 what, count, kPrepareSafetyCrashes,
+                 count >= kPrepareSafetyCrashes ? "; the safety check stops it from the next game" : "");
+    std::fflush(stderr);
+}
+
 // FEAT-SGT-315: the preparation tour's progress, for the overlay (DrawPrepareProgress). False when
 // no tour runs in this game, or before its first status.
-bool RytyPrepareStatus(std::string& title, std::string& detail, float& fraction) {
+bool RytyPrepareStatus(std::string& title, std::string& detail, float& fraction, bool& paused) {
     if (!g_prepare_tour || !Vulkan::ShaderCapture::Enabled()) { // FEAT-SGT-322: not while the store says no
         return false;
     }
@@ -5337,6 +5662,7 @@ bool RytyPrepareStatus(std::string& title, std::string& detail, float& fraction)
     title = g_prepare_shown.title;
     detail = g_prepare_shown.detail;
     fraction = g_prepare_shown.fraction;
+    paused = g_prepare_shown.paused;
     return true;
 }
 } // namespace Vulkan

@@ -79,7 +79,8 @@ namespace Libraries::SystemService {
 void NoteGameDrew(); // ryty_stubs.cpp: the splash screen ends at the game's first drawn frame
 }
 namespace Vulkan {
-bool RytyPrepareStatus(std::string& title, std::string& detail, float& fraction); // FEAT-SGT-315
+bool RytyPrepareStatus(std::string& title, std::string& detail, float& fraction, bool& paused); // FEAT-SGT-315
+void RytyPrepareCleanExit(); // FEAT-SGT-332
 void RytyWatchWrites(std::uint64_t address, std::uint32_t ms, std::string label); // ryty_write_watch.cpp
 }
 
@@ -197,6 +198,7 @@ void RunWindowThread() {
     } catch (const std::exception& error) {
         LOG_WARNING(Render_Vulkan, "CACHE-EXIT: save failed: {}", error.what());
     }
+    Vulkan::RytyPrepareCleanExit(); // FEAT-SGT-332: not a crash
     Common::Log::Flush();
 #ifdef RYGT_PGO_TRAIN
     // The runtime's own initializer did not run in this module on 2026-11-12 ("Filename not
@@ -391,11 +393,12 @@ void DrawCompileNotice() {
 }
 
 // FEAT-SGT-315: a preparation run's tour, its progress. FEAT-SGT-327: bottom left, one line
-// ("Preparing Shaders, this is only done once.") and the bar; a detail line only if one is given.
+// ("Preparing Shaders") and the bar; a detail line only if one is given.
 void DrawPrepareProgress() {
     static std::string title, detail;
     static float fraction = -1.0f;
-    if (!Vulkan::RytyPrepareStatus(title, detail, fraction)) {
+    static bool paused = false;
+    if (!Vulkan::RytyPrepareStatus(title, detail, fraction, paused)) {
         return;
     }
     auto* draw = ImGui::GetForegroundDrawList();
@@ -431,9 +434,12 @@ void DrawPrepareProgress() {
     if (bar_height > 0.0f) {
         const ImVec2 bar_min{box_min.x + pad, y};
         const ImVec2 bar_max{box_max.x - pad, y + bar_height};
-        draw->AddRectFilled(bar_min, bar_max, IM_COL32(25, 80, 190, 90), bar_height * 0.5f);
+        // FEAT-SGT-330: grey while the tour is paused (GT Auto has its own renderer)
+        draw->AddRectFilled(bar_min, bar_max, paused ? IM_COL32(90, 90, 95, 90) : IM_COL32(25, 80, 190, 90),
+                            bar_height * 0.5f);
         draw->AddRectFilled(bar_min, {bar_min.x + (bar_max.x - bar_min.x) * fraction, bar_max.y},
-                            IM_COL32(70, 150, 255, 220), bar_height * 0.5f);
+                            paused ? IM_COL32(150, 150, 155, 200) : IM_COL32(70, 150, 255, 220),
+                            bar_height * 0.5f);
     }
 }
 
