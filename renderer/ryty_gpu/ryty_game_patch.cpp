@@ -3859,6 +3859,14 @@ void PlanSteps(PrepareFeed& feed) {
     if (skipped == total) {
         kept.clear(); // nothing to make in this game
         kept_step.clear();
+    } else {
+        // FEAT-SGT-327: the tour's last cars and courses would stay in its scene for the rest of the
+        // game (races then popped in): once its last load is over, every tour entity is cleared.
+        for (const char* entity :
+             {"clearEntity rygtc0", "clearEntity rygtc1", "clearEntity rygt0", "clearEntity rygt1"}) {
+            kept.emplace_back(entity);
+            kept_step.push_back(-1);
+        }
     }
     feed.lines.swap(kept);
     feed.line_step.swap(kept_step);
