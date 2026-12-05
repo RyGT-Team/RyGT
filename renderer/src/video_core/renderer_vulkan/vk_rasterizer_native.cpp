@@ -8960,6 +8960,42 @@ static void NoteCheckerboardRead(VAddr address, u64 program, bool storage) {
                 program, address, storage ? " as storage" : "");
 }
 
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
+// DIAG-SGT-313: in an F1 or F8 capture, each draw or dispatch skipped because its pipeline is not
+// ready gets a line in events.txt, in GPU order among the passes. A target that misses objects
+// (a headlight's shadow map that lets the light through a car or a wall) then shows which draws
+// were left out of it.
+static u64 SkippedProgramHash(const AmdGpu::Regs& regs, Shader::HwStage stage) {
+    if (!regs.stage_enable.IsStageEnabled(u32(stage))) {
+        return 0;
+    }
+    const auto* pgm = regs.ProgramForStage(u32(stage));
+    return pgm && pgm->Address<u32*>() ? AmdGpu::GetParams(*pgm).hash : 0;
+}
+
+static std::string SkippedDrawText(const AmdGpu::Regs& regs) {
+    std::string text = fmt::format("skipped draw (no pipeline): vs {:#x} ps {:#x} n {}",
+                                   SkippedProgramHash(regs, Shader::HwStage::Vertex),
+                                   SkippedProgramHash(regs, Shader::HwStage::Fragment),
+                                   regs.num_indices);
+    if (regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Disable) {
+        for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+            const auto& col_buf = regs.color_buffers[cb];
+            if (col_buf && regs.color_target_mask.GetMask(cb) != 0) {
+                text += fmt::format(" c{}={:#x}", cb, col_buf.Address());
+            }
+        }
+    }
+    if (regs.depth_buffer.DepthValid()) {
+        const auto& dc = regs.depth_control;
+        text += fmt::format(" z={:#x} {}x{} test {} write {}", regs.depth_buffer.DepthAddress(),
+                            regs.depth_buffer.Pitch(), regs.depth_buffer.Height(),
+                            u32(dc.depth_enable), u32(dc.depth_write_enable));
+    }
+    return text;
+}
+#endif
+
 #ifdef SHADGT_DIAGNOSTICS
 // PERF-GTS-493, DIAG-SGT-071: the race report is diagnostic only (its one reader is the log
 // line), so it is built, writers and reader together, in diagnostics builds only.
@@ -17787,6 +17823,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             for (size_t i = 0; i < outputs.count; ++i) one_off_observer->Skipped(outputs.keys[i]);
         }
         NATIVE_DIAGNOSTIC(++stats.no_pipeline);
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
+        if (r.FrameDumpActive() && r.FrameDumpCollecting()) {
+            r.FrameDumpEvent(SkippedDrawText(regs)); // DIAG-SGT-313
+        }
+#endif
 #ifndef NDEBUG
         if (GeometryTrace::current)
             GeometryTrace::Record("draw_no_pipeline", GeometryTrace::current);
@@ -24245,6 +24286,14 @@ void NativeRenderer::DispatchDirect() {
     const ComputePipeline* pipeline = r.AcquireComputePipeline();
     if (!pipeline) {
         NATIVE_DIAGNOSTIC(++stats.no_pipeline);
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
+        if (r.FrameDumpActive() && r.FrameDumpCollecting()) { // DIAG-SGT-313
+            r.FrameDumpEvent(fmt::format("skipped dispatch (no pipeline): cs {:#x}",
+                                         cs_program.Address<u32*>()
+                                             ? AmdGpu::GetParams(cs_program).hash
+                                             : 0));
+        }
+#endif
         return;
     }
 #ifndef NDEBUG
@@ -24701,6 +24750,13 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     const ComputePipeline* pipeline = r.AcquireComputePipeline();
     if (!pipeline) {
         NATIVE_DIAGNOSTIC(++stats.no_pipeline);
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
+        if (r.FrameDumpActive() && r.FrameDumpCollecting()) { // DIAG-SGT-313
+            const auto& cs = r.liverpool->DrawCsRegs();
+            r.FrameDumpEvent(fmt::format("skipped dispatch (no pipeline): cs {:#x} indirect",
+                                         cs.Address<u32*>() ? AmdGpu::GetParams(cs).hash : 0));
+        }
+#endif
         return;
     }
     const auto& regs = r.liverpool->DrawRegs();
