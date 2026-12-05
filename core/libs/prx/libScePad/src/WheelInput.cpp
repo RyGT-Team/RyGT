@@ -130,6 +130,10 @@ WheelInput::WheelInput(const Pad::InputConfig& config)
 }
 
 WheelInput::~WheelInput() {
+    CloseAll();
+}
+
+void WheelInput::CloseAll() {
     while (!devices.empty()) close(devices.back()->instanceId);
 }
 
