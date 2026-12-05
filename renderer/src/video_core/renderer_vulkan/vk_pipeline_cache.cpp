@@ -8512,8 +8512,12 @@ static u64 SwitchesHash() {
     // - upscaling and frame generation, and the samplers' LOD bias (samplers are not part of a
     //   pipeline: game pipelines have no immutable samplers);
     // - the shader manifest's recording and pre-translation (when translations are made, not
-    //   what they are: the store's version covers that), and the driver cache's size budget.
+    //   what they are: the store's version covers that), and the driver cache's size budget;
+    // - FEAT-SGT-327: the preparation tour and its scene command log (what the game loads, and
+    //   when, not how a pipeline compiles).
     static constexpr std::string_view ignored[]{
+        "PREPARE_SHADERS", "PREPARE_RECORD", "PREPARE_MIRROR", "PREPARE_ONE_RUN", "PREPARE_LEAVE_OUT",
+        "LOG_SCENE_COMMANDS",
         "PREWARM", "PREWARM_LIMIT", "PRECOMPILE_ONCE", "PRECOMPILE_KEEP", "PRECOMPILE_HOLD_MAX_S",
         "PRECOMPILE_START_GATE",
         "PATCH", "SCRIPTS", "FPS_LOCK", "ANTI_LAG", "SYSTEM_LANGUAGE", "NATIVE_INPLACE_RANGES",
