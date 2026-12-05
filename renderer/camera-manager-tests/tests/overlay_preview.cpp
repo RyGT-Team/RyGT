@@ -20,6 +20,9 @@ std::string CarName(std::uint32_t){return "Mazda Roadster S '15 (ID 2148)";}
 std::string RuntimeStatus(){return "Camera controls ready.";}
 std::string RuntimeDiagnostics(){return "Camera callbacks: 240 | Vehicle samples: 120 | Raw ID: 2148 | Flags: 1";}
 float NativeFov(View){return 50;}
+bool RaceFovMode(){return false;}
+RaceFovStatus SyncRaceFov(){return RaceFovStatus::Unavailable;}
+void SetRaceFov(float percent){Presets().SetRaceFov(percent);}
 float MinimumHeight(View){return -0.35f;}
 int selection_requests{};
 void RequestView(View){++selection_requests;}

@@ -35,6 +35,12 @@ inline float OrbitDegreesPerSecond(float sensitivity) {
     const float value = std::isfinite(sensitivity) ? std::clamp(sensitivity, -15.f, 15.f) : 0.f;
     return 120.f * (value < 0 ? 1.f + value / 20.f : 1.f + value / 15.f);
 }
+// FEAT-SGT-316: GT7's race view field of view, in percent of the game's own. The runtime's race
+// view scale takes it (FEAT-GT7-258; libScePad's RaceViewScale.hpp bounds it the same way).
+struct RaceFov {
+    static constexpr float Game = 100, Min = 50, Max = 150;
+};
+float SanitizeRaceFov(float percent);
 struct CarPreset {
     std::array<bool, 4> enabled{};
     std::array<Settings, 4> views{};
@@ -51,6 +57,7 @@ struct Document {
     } appearance;
     std::array<Settings, 4> global{};
     std::map<std::uint32_t, CarPreset> cars;
+    float race_fov = RaceFov::Game; // GT7 (FEAT-SGT-316)
     bool operator==(const Document&) const = default;
 };
 Settings Sanitize(Settings value);
@@ -68,6 +75,8 @@ public:
     Settings ReadGlobal(View view) const;
     CarPreset ReadCar(std::uint32_t car) const;
     Settings Effective(std::uint32_t car, View view) const;
+    float ReadRaceFov() const;
+    void SetRaceFov(float percent);
     void SetGlobal(View view, Settings settings);
     void SetAppearance(Document::Appearance appearance);
     void SetCar(std::uint32_t car, View view, Settings settings);

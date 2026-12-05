@@ -35,6 +35,7 @@ Settings ReadSettings(const nlohmann::json& j, View view, bool legacy_sensitivit
     return Sanitize(s, view);
 }
 }
+float SanitizeRaceFov(float percent) { return Bound(percent, RaceFov::Min, RaceFov::Max, RaceFov::Game); }
 Settings Sanitize(Settings v) {
     v.fov = v.fov == 0 ? 0 : Bound(v.fov, 30, 100);
     v.height = Bound(v.height, -5, 5); v.distance = Bound(v.distance, -5, 5);
@@ -56,6 +57,7 @@ nlohmann::json Encode(const Document& d) {
     j["appearance"] = {{"theme_version", 2}, {"scale", a.scale}, {"font_size", a.font_size}, {"opacity", a.opacity}, {"background", a.background}, {"accent", a.accent},
         {"x", a.x}, {"y", a.y}, {"width", a.width}, {"height", a.height}};
     for (unsigned i = 0; i < Keys.size(); ++i) j["global"][Keys[i]] = EncodeSettings(d.global[i]);
+    j["gt7"] = {{"fov_percent", d.race_fov}};
     for (const auto& [id, car] : d.cars) {
         auto& c = j["cars"][std::to_string(id)]; c = nlohmann::json::object();
         for (unsigned i = 0; i < Keys.size(); ++i) if (car.enabled[i]) c[Keys[i]] = EncodeSettings(car.views[i]);
@@ -106,6 +108,15 @@ bool Decode(const nlohmann::json& j, Document& result, std::string& error) {
                 next.cars.emplace(static_cast<std::uint32_t>(id), entry);
             }
         }
+        // FEAT-SGT-316: files saved before GT7's field of view have no "gt7" object.
+        if (j.contains("gt7")) {
+            const auto& gt7 = j["gt7"];
+            if (!gt7.is_object()) throw std::runtime_error("Invalid GT7 settings.");
+            if (gt7.contains("fov_percent")) {
+                if (!gt7["fov_percent"].is_number()) throw std::runtime_error("Invalid numeric setting.");
+                next.race_fov = SanitizeRaceFov(gt7["fov_percent"].get<float>());
+            }
+        }
         result = std::move(next); error.clear(); return true;
     } catch (const std::exception& e) { error = e.what(); return false; }
 }
@@ -124,6 +135,10 @@ Settings Store::Effective(std::uint32_t car, View view) const {
     if (i >= Names.size()) return {};
     auto it = document.cars.find(car);
     return it != document.cars.end() && it->second.enabled[i] ? it->second.views[i] : document.global[i];
+}
+float Store::ReadRaceFov() const { std::lock_guard lock(mutex); return document.race_fov; }
+void Store::SetRaceFov(float percent) {
+    std::lock_guard lock(mutex); document.race_fov = SanitizeRaceFov(percent); ++revision;
 }
 void Store::SetGlobal(View view, Settings v) {
     auto i = static_cast<unsigned>(view); if (i >= Names.size()) return;

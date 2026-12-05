@@ -550,6 +550,33 @@ bool RaceCameraShown() {
     return Milliseconds() - view_updated.load(std::memory_order_acquire) <= 250;
 }
 float NativeFov(View view) { return hooks[static_cast<unsigned>(view)].native_fov.load(); }
+// FEAT-SGT-316
+bool RaceFovMode() { return Common::IsGt7(); }
+namespace {
+std::atomic<RaceFovStatus> race_fov_status{RaceFovStatus::Waiting};
+// libScePad's PadSetRaceViewFov (FEAT-GT7-258), found by its export name as the input bridge finds
+// the pad exports: it keeps the value until the game has set up its pad.
+RaceFovStatus HandRaceFov(float percent) {
+    using SetFov = int (*)(float);
+    static std::atomic<SetFov> set{};
+    auto function = set.load(std::memory_order_relaxed);
+    if (!function) {
+        const HMODULE pad = GetModuleHandleA("libScePad.prx");
+        if (!pad) return RaceFovStatus::Waiting;
+        function = reinterpret_cast<SetFov>(GetProcAddress(pad, "epstNbquECA"));
+        if (!function) return RaceFovStatus::NoRuntime;
+        set.store(function, std::memory_order_relaxed);
+    }
+    const int answer = function(percent);
+    return answer == 0 ? RaceFovStatus::Waiting : answer == 1 ? RaceFovStatus::Active : RaceFovStatus::Unavailable;
+}
+void PushRaceFov() { race_fov_status.store(HandRaceFov(Presets().ReadRaceFov())); }
+}
+RaceFovStatus SyncRaceFov() {
+    if (race_fov_status.load(std::memory_order_relaxed) == RaceFovStatus::Waiting) PushRaceFov();
+    return race_fov_status.load(std::memory_order_relaxed);
+}
+void SetRaceFov(float percent) { Presets().SetRaceFov(percent); PushRaceFov(); }
 float MinimumHeight(View view) { return hooks[static_cast<unsigned>(view)].minimum.load(); }
 std::string RuntimeStatus() { std::lock_guard lock(runtime_mutex); return status; }
 std::string RuntimeDiagnostics() {
@@ -561,6 +588,14 @@ void InitializeRuntime() {
     static std::once_flag once;
     std::call_once(once, [] {
         std::lock_guard lock(runtime_mutex);
+        if (RaceFovMode()) {
+            // FEAT-SGT-316: the hooks below are GT Sport 1.69's. GT7 takes its saved field of view.
+            std::string error;
+            status = Presets().Load(error) ? "GT7: race view field of view."
+                                           : "GT7: presets could not be loaded: " + error;
+            PushRaceFov();
+            return;
+        }
         std::ofstream log;
         try {
             const auto directory = GamePath().parent_path() / L"logs" / std::string(Common::CurrentGameSerial()); // logs\<serial>
