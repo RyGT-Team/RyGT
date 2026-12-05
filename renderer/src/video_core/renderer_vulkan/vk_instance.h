@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -49,7 +50,8 @@ class Instance {
 public:
     explicit Instance(bool validation = false, bool crash_diagnostic = false);
     explicit Instance(Frontend::WindowSDL& window, s32 physical_device_index,
-                      bool enable_validation = false, bool enable_crash_diagnostic = false);
+                      bool enable_validation = false, bool enable_crash_diagnostic = false,
+                      const std::string& device_uuid = {});
     ~Instance();
 
     SharedBuildMap<std::shared_ptr<SharedShaderObjects>>& ShaderObjectBuilds() const {
