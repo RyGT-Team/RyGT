@@ -8,6 +8,7 @@
 #include "video_core/renderer_vulkan/shared_pipeline_policy.h"
 #include "common/geometry_trace.h"
 #include "video_core/renderer_vulkan/oneshot_shader.h"
+#include "video_core/renderer_vulkan/shader_capture.h"
 #include "video_core/renderer_vulkan/ordered_parallel_read.h"
 #include "video_core/renderer_vulkan/bounded_read_cache.h"
 #include "video_core/renderer_vulkan/driver_cache_snapshot.h"
@@ -935,11 +936,15 @@ public:
         queue.NotifyAll();
     }
 
+    // FEAT-SGT-324: a job runs for the tour step it was queued in (its files and failures are that
+    // step's, however late it runs).
+    // FEAT-SGT-327: a job of a tour step yields to the others in a race (BuildQueue::Push).
     void Push(std::function<void()>&& job, BuildQueue::Kind kind, bool heavy = false) {
-        queue.Push(std::move(job), kind, heavy);
+        const bool tour = ShaderCapture::TourStep().has_value();
+        queue.Push(ShaderCapture::WithTourStep(std::move(job)), kind, heavy, tour);
     }
     void PushBackground(std::function<void()>&& job, bool heavy = false) {
-        queue.Push(std::move(job), BuildQueue::Kind::Background, heavy);
+        queue.Push(ShaderCapture::WithTourStep(std::move(job)), BuildQueue::Kind::Background, heavy);
     }
     void PauseBackground(BuildQueue::Clock::time_point until) {
         queue.PauseBackground(until);
@@ -1134,6 +1139,7 @@ private:
 // PERF-019: what a worker needs to build one graphics pipeline. The shader infos are copied
 // (with their user data) because the command thread keeps changing the cached ones.
 struct PipelineCache::PipelineBuild {
+    std::optional<u32> tour_step = ShaderCapture::TourStep(); // FEAT-SGT-324: the draw's
     GraphicsPipelineKey key{};
     std::array<Shader::Info, MaxShaderStages> info_copies{};
     std::array<std::vector<u32>, MaxShaderStages> user_data{};

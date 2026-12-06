@@ -66,6 +66,7 @@ static bool KeysAtBuildEnd() {
 
 void PipelineCache::FinishBuild(PipelineBuild& build) {
     if (!build.started.exchange(true)) {
+      ShaderCapture::TourStepScope tour_step{build.tour_step}; // FEAT-SGT-324
       const bool diag = DiagPrecompile();
       const auto diag_start = std::chrono::steady_clock::now();
       if (diag) ++g_diag_in_flight;
