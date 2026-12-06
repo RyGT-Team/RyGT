@@ -53,7 +53,11 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineUnlocked(
 }
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
-    UpdateCatchUp(std::chrono::steady_clock::now());
+    // PERF-SGT-337: the catch-up's windows are a quarter of a second and more, and the race's
+    // own state (PERF-GTS-494) applies within a stride of draws instead of at the next one.
+    if (catch_up_poll.Due()) {
+        UpdateCatchUp(std::chrono::steady_clock::now());
+    }
 #ifndef NDEBUG
     ReportSkippedBuilds(std::chrono::steady_clock::now()); // DIAG-GT7-012 (port)
 #endif
@@ -167,7 +171,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     // A normal key may be replaced by a legacy fallback before PipelineForCurrentKey.
     if (!regs_override) if (auto* trace = KeyTrace()) trace->Actual(S().graphics_key);
 #endif
-    if (regs_override == nullptr) {
+    if (regs_override == nullptr && stale_ahead_poll.Due()) { // PERF-SGT-337
         const auto now = std::chrono::steady_clock::now();
         if (now - stale_ahead_checked >= std::chrono::seconds{2}) {
             stale_ahead_checked = now;

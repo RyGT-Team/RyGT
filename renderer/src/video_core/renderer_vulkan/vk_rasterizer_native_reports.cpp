@@ -801,6 +801,10 @@ static void ReportOrderedFraction(u64 frame) {
 
 void NativeRenderer::Report() {
     ReportOrderedFraction(frame); // DIAG-SGT-023
+    // PERF-SGT-337: everything below is due every 10 s; one draw in a stride looks at the clock.
+    if (!report_poll.Due()) {
+        return;
+    }
     if (u32* counters = DiagLdsReadCounters()) {
         // DIAG-GTS-459: every 10 s, each hull shader slot's emulated LDS reads and how many of
         // them read past the patch's own control points (the writer pass serves only those).

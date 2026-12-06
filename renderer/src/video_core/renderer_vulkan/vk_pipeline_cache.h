@@ -32,6 +32,7 @@
 #include <tsl/robin_map.h>
 #include <tsl/robin_set.h>
 #include "common/fast_hash.h"
+#include "ryty_gpu/native/poll_stride.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/specialization.h"
@@ -718,6 +719,9 @@ private:
     } catch_up;
     tsl::robin_map<GraphicsPipelineKey, std::shared_ptr<PipelineBuild>> pending_builds;
     std::chrono::steady_clock::time_point stale_ahead_checked{};
+    // PERF-SGT-337: GetGraphicsPipeline's two clock reads, on one draw in a stride.
+    Native::PollStride catch_up_poll{Native::ClockPollDraws()};
+    Native::PollStride stale_ahead_poll{Native::ClockPollDraws()};
     // PERF-038: stored pipelines built in the background (opt-in, SHADGT_PREWARM=1).
     bool prewarm_enabled{};
     std::mutex prewarm_mutex;
