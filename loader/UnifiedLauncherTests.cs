@@ -452,6 +452,7 @@ namespace RyGT
             hdr.Checked = true;
             Check(File.ReadAllText(game.ConfigPath(root)).Contains("\"hdr_allowed\":true"), "HDR on Display writes the current game's profile");
             hdr.Checked = false;
+            Check((display.Controls.Find("LinuxHdrHint", true).Length == 1) == Wine.Detected, "The Linux HDR hint shows only under Wine");
             var pro = (System.Windows.Forms.ComboBox)graphics.Controls.Find("ProMode", true).Single();
             var warning = graphics.Controls.Find("ProReconstructionWarning", true).Single();
             var guide = graphics.Controls.Find("ImageQualityGuide", true).Single();
@@ -1500,6 +1501,20 @@ namespace RyGT
         [System.Runtime.InteropServices.DllImport("ntdll.dll")]
         static extern int NtQueryInformationProcess(IntPtr process, int infoClass, ref ProcessBasicInformation info, int size, out int length);
 
+        static void LinuxHdrHintChecks()
+        {
+            // FEAT-RT-155: the HDR section's word on Linux, by Wine's display driver.
+            Check(LoaderForm.LinuxHdrHint(false, null) == null, "No Linux HDR hint outside Wine");
+            string x11 = LoaderForm.LinuxHdrHint(true, "x11");
+            Check(x11.Contains("X11 driver") && x11.Contains("stays in SDR") && x11.Contains("PROTON_ENABLE_WAYLAND=1 %command%") &&
+                  x11.Contains("LINUX.txt"), "Under Wine's X11 driver the hint says SDR and how to get the Wayland driver");
+            string wayland = LoaderForm.LinuxHdrHint(true, "wayland");
+            Check(wayland.Contains("Wayland driver") && !wayland.Contains("SDR") && !wayland.Contains("PROTON_ENABLE_WAYLAND"),
+                  "Under Wine's Wayland driver the hint says HDR can work");
+            string unknown = LoaderForm.LinuxHdrHint(true, null);
+            Check(unknown.Contains("PROTON_ENABLE_WAYLAND=1") && !unknown.Contains("X11 driver"), "An unknown driver gets the how-to only");
+        }
+
         static int Main(string[] args)
         {
             // FIX-RT-084: the detached-start check starts this exe again with this variable.
@@ -1523,6 +1538,7 @@ namespace RyGT
                 SharedControlsChecks(root);
                 DumpChecks(root);
                 CustomEnvironmentLogChecks();
+                LinuxHdrHintChecks();
             }
             catch (Exception e) { Console.Error.WriteLine("FAIL: " + e); return 1; }
             finally { try { Directory.Delete(root, true); } catch { } }

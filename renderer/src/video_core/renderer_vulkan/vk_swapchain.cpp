@@ -661,7 +661,16 @@ void Swapchain::FindPresentFormat() {
             return format == SURFACE_FORMAT_HDR;
         }) != formats.end();
     // Also make sure that user allowed us to use HDR
-    supports_hdr &= EmulatorSettings.IsHdrAllowed();
+    const bool hdr_allowed = EmulatorSettings.IsHdrAllowed();
+    if (hdr_allowed && !supports_hdr) {
+        // FEAT-SGT-358: the game was shown in SDR without a word. Said at each new surface (the
+        // start, a lost surface), never per frame.
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-358: HDR output is on, but the display offers no HDR10 surface "
+                    "(A2B10G10R10, ST 2084): the game is shown in SDR. Turn on HDR for the display; "
+                    "under Wine, use Wine's Wayland driver (LINUX.txt)");
+    }
+    supports_hdr &= hdr_allowed;
     g_swapchain_hdr10.store(supports_hdr, std::memory_order_relaxed); // FIX-SGT-134
 
     // If there is a single undefined surface format, the device doesn't care, so we'll just use

@@ -52,6 +52,26 @@ The first boot builds shaders on the splash screen, as on Windows.
 - DLSS under Proton is untested. Add NVIDIA's DLSS files as on Windows, and set the entry's launch
   options to `PROTON_ENABLE_NVAPI=1 %command%`.
 
+## HDR
+
+HDR output needs a desktop in HDR and Wine's Wayland driver. Wine's usual X11 driver offers no HDR10
+surface: the game then runs in SDR even with **HDR output** ticked, and its log says so
+(`FEAT-SGT-358`). Under Wine the launcher's HDR section says which driver runs.
+
+- **Steam:** pick GE-Proton or Proton-CachyOS and set the launch options to
+  `PROTON_ENABLE_WAYLAND=1 %command%`. Proton Experimental has no Wayland driver: the game stays
+  in SDR.
+- **Wine:** start it without `DISPLAY`: `env -u DISPLAY wine RyGTLauncher.exe`.
+- **GT7:** tick **HDR output** and set **Display peak brightness** to your display's peak. Wine's
+  own DXGI cannot report the peak, so 0 gives 1000 there. **GT Sport:** set the peak in the
+  game's **Options > Video Output**.
+- **KDE Plasma:** turn on HDR in **Display Configuration**, press **Calibrate**, set the maximum
+  brightness to the same peak and tick **Assume Windows HDR applications are calibrated for this
+  screen**. KWin shows Wine's windows with these values and cuts what is above its peak.
+
+Checked with Wine 11.23, GE-Proton 11, Proton-CachyOS 11 and Proton Experimental 11, on KDE
+Plasma 6.8 with an NVIDIA GPU. GT7 played in HDR with Wine 11.23.
+
 ## Without Steam (Wine, Lutris, Bottles)
 
 Use Wine 10 or newer with a 64-bit prefix and a Vulkan driver, and run `wine RyGTLauncher.exe` from the

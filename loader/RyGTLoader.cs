@@ -135,6 +135,33 @@ namespace RyGT
             catch { return false; }
         }
 
+        [DllImport("user32.dll")]
+        static extern IntPtr GetDC(IntPtr window);
+
+        [DllImport("user32.dll")]
+        static extern int ReleaseDC(IntPtr window, IntPtr dc);
+
+        /// FEAT-RT-155: the display driver Wine runs, "wayland" or "x11", null when not under Wine or
+        /// neither. The process loads it at its first window or screen DC, so one is taken here.
+        /// Only Wine's Wayland driver offers the HDR10 surface the renderer needs (Wine 11.23,
+        /// GE-Proton 11, Proton-CachyOS 11; Proton Experimental 11 has no Wayland driver).
+        public static string DisplayDriver
+        {
+            get
+            {
+                if (!detected) return null;
+                try
+                {
+                    IntPtr screen = GetDC(IntPtr.Zero);
+                    if (screen != IntPtr.Zero) ReleaseDC(IntPtr.Zero, screen);
+                    if (GetModuleHandle("winewayland.drv") != IntPtr.Zero) return "wayland";
+                    if (GetModuleHandle("winex11.drv") != IntPtr.Zero) return "x11";
+                }
+                catch { }
+                return null;
+            }
+        }
+
         /// The Unix path of a Windows path (whose last part need not exist yet).
         public static string UnixPath(string path)
         {
@@ -4409,6 +4436,20 @@ namespace RyGT
 
         Action refreshSceneChoice;
 
+        /// FEAT-RT-155: what HDR output needs under Wine, by the display driver Wine runs (LINUX.txt);
+        /// null outside Wine.
+        internal static string LinuxHdrHint(bool wine, string driver)
+        {
+            if (!wine) return null;
+            if (driver == "wayland")
+                return "Linux: Wine runs its Wayland driver, so HDR output works on a desktop in HDR. LINUX.txt has the desktop's settings.";
+            const string how = "HDR needs Wine's Wayland driver on a desktop in HDR: with GE-Proton or Proton-CachyOS, set the launch options " +
+                               "to PROTON_ENABLE_WAYLAND=1 %command%; with Wine, start it without DISPLAY. See LINUX.txt.";
+            if (driver == "x11")
+                return "Linux: Wine runs its X11 driver, which has no HDR output, so the game stays in SDR. " + how;
+            return "Linux: " + how;
+        }
+
         void BuildDisplaySettings(TableLayoutPanel page)
         {
             bool gts = target == GameKind.GTSport;
@@ -4423,6 +4464,13 @@ namespace RyGT
             var hdr = Section(page, "HDR");
             var hdrOutput = AddOption(hdr, "HDR output", "GPU", "hdr_allowed", false);
             hdrOutput.Name = "HdrOutput";
+            string linuxHdr = LinuxHdrHint(Wine.Detected, Wine.DisplayDriver);
+            if (linuxHdr != null)
+            {
+                var linuxHint = Hint(linuxHdr);
+                linuxHint.Name = "LinuxHdrHint";
+                hdr.Controls.Add(linuxHint);
+            }
             if (gts)
                 hdr.Controls.Add(Hint("Turn on HDR in Windows and HDR Output in the game's Options > Video Output. Set peak brightness there."));
             else

@@ -9,6 +9,9 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-RT-155: under Wine, the Display page's HDR section says which display driver Wine runs. With its X11 driver,
+  which has no HDR output, it says the game stays in SDR and how to start Wine's Wayland driver (Proton's launch
+  options, or Wine without DISPLAY). LINUX.txt has a new HDR section.
 * FIX-RT-153: under Wine the launcher no longer closes when the Controls page opens. To find the default bindings it
   loaded the renderer (`libs\libSceVideoOut.prx`) and freed it again, and Wine 11 aborts a program that frees the
   renderer's audio module without having played sound (exit code 3). The launcher now keeps the defaults itself; they
