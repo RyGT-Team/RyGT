@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -204,6 +206,25 @@ PadData Pad::ReadState(int slot) {
         data.touch_data_touch0_id = 0;
     }
     data.touch_data_touch_num = touchNum;
+#ifndef NDEBUG
+    // DIAG-RT-150: with RYGT_DIAG_GESTURE=1, log when the touchpad button or the fingers change,
+    // to tell whether the click and the touch points reach the game's scePadRead.
+    static const bool logTouch = [] { const char* e = std::getenv("RYGT_DIAG_GESTURE"); return e && e[0] == '1'; }();
+    if (logTouch) {
+        static std::uint32_t lastClick[PAD_MAX_PLAYERS]{};
+        static std::uint8_t lastNum[PAD_MAX_PLAYERS]{};
+        static unsigned lines = 0;
+        const std::uint32_t click = data.buttons & 0x100000;
+        if ((click != lastClick[slot] || touchNum != lastNum[slot]) && lines < 400) {
+            ++lines;
+            std::fprintf(stderr, "[gesture] scePadRead slot %d click %d touches %u (%u,%u id %u) (%u,%u id %u)\n", slot,
+                         click != 0, touchNum, data.touch_data_touch0_x, data.touch_data_touch0_y, data.touch_data_touch0_id,
+                         data.touch_data_touch1_x, data.touch_data_touch1_y, data.touch_data_touch1_id);
+        }
+        lastClick[slot] = click;
+        lastNum[slot] = touchNum;
+    }
+#endif
     return data;
 }
 
