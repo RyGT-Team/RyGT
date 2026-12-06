@@ -903,54 +903,6 @@ void NativeRenderer::FlushOcclusion() {
             vk::AccessFlagBits2::eConditionalRenderingReadEXT);
 }
 
-// FIX-SGT-314: one issue of a draw in the scene's list: a Vulkan occlusion query around it when
-// an open guest query counts it, conditional rendering when it is predicated.
-class NativeRenderer::OcclusionScope {
-public:
-    OcclusionScope(NativeRenderer& native, const AmdGpu::Regs& regs) {
-        auto* o = native.occlusion.get();
-        const Stream& s = native.Ctx().stream;
-        if (!o || s.hud) {
-            return;
-        }
-        cmd = s.cmd;
-        // DB_COUNT_CONTROL (context register 1): ZPASS_INCREMENT_DISABLE (bit 0) leaves the
-        // draw out of the count.
-        constexpr u32 DbCountControl = AmdGpu::Regs::ContextRegWordOffset + 1;
-        if (o->book.IsOpen() && (regs.reg_array[DbCountControl] & 1) == 0) {
-            query = o->book.CountDraw(s.rendering);
-            if (query != OcclusionQueryBook::NoSlot) {
-                pool = o->pool;
-                cmd.beginQuery(pool, query);
-            }
-        }
-        if (o->predicate != OcclusionQueryBook::NoSlot) {
-            predicated = true;
-            cmd.beginConditionalRenderingEXT(
-                vk::Buffer{Handle<VkBuffer_T>(o->words->NativeHandle())},
-                u64(o->predicate) * sizeof(u32),
-                o->inverted ? vk::ConditionalRenderingFlagBitsEXT::eInverted
-                            : vk::ConditionalRenderingFlagsEXT{});
-        }
-    }
-    ~OcclusionScope() {
-        if (predicated) {
-            cmd.endConditionalRenderingEXT();
-        }
-        if (query != OcclusionQueryBook::NoSlot) {
-            cmd.endQuery(pool, query);
-        }
-    }
-    OcclusionScope(const OcclusionScope&) = delete;
-    OcclusionScope& operator=(const OcclusionScope&) = delete;
-
-private:
-    CmdBuf cmd{};
-    vk::QueryPool pool{};
-    u32 query = OcclusionQueryBook::NoSlot;
-    bool predicated = false;
-};
-
 bool NativeRenderer::ContinueSmallParallelPass(const RenderState& target,u32 reason,bool safe) {
     auto* sidecar=FindParallelRuntime(this);
     if(!sidecar || !sidecar->active || sidecar->draw_stream)return false;
