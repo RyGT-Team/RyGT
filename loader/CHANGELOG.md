@@ -9,10 +9,22 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FIX-RT-147: GT7 Set up no longer refuses a 1.71 game whose param.sfo has the update in APP_VER and 01.00 in VERSION
+  (RyGT #259). Set up and the home page now take the higher of the two.
 * FIX-RT-095: under Proton the launcher's text is no longer in a serif font and the settings button no longer shows an
   empty box. Proton replaces Segoe UI with Times New Roman and has no Bahnschrift, Consolas or Segoe MDL2 Assets, so the
   launcher now takes a font only if it is really installed, else Tahoma, and draws the gear itself. Buttons get their
   spaced capitals again. Windows is unchanged.
+* FEAT-RT-096: the Display page has a Camera section that names the in-game camera menu's key, F4. In GT Sport the
+  menu sets the field of view, height and distance of each view, the chase view's right-stick orbit and presets per
+  car; in GT7 it sets the race view's field of view (FEAT-GT7-258, FEAT-SGT-316).
+* FEAT-GT7-259: in GT7 the Display page's Camera section also names the camera menu's driving cameras: the field of
+  view, height and distance of the cockpit, chase, bumper and bonnet views.
+* FIX-RT-097: under plain Wine (not Proton) the launcher no longer shows boxes between the letters of its spaced
+  capitals ("P□L□A□Y") or in place of its arrows and triangles. Tahoma has none of these characters, and Wine takes a
+  missing character only from the fonts linked to Tahoma, which Proton's prefixes have and a plain Wine prefix does
+  not. Under Wine the launcher now writes a symbol only where a font draws it: capitals without the hair space,
+  "Up" or "X" for an arrow, » and × for → and ✕, and drawn triangles. Windows and Proton are unchanged.
 
 ## 0.4.1 - 2026-12-03
 

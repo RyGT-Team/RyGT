@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -49,7 +50,8 @@ class Instance {
 public:
     explicit Instance(bool validation = false, bool crash_diagnostic = false);
     explicit Instance(Frontend::WindowSDL& window, s32 physical_device_index,
-                      bool enable_validation = false, bool enable_crash_diagnostic = false);
+                      bool enable_validation = false, bool enable_crash_diagnostic = false,
+                      const std::string& device_uuid = {});
     ~Instance();
 
     SharedBuildMap<std::shared_ptr<SharedShaderObjects>>& ShaderObjectBuilds() const {
@@ -226,6 +228,14 @@ public:
     /// Returns true when VK_EXT_depth_clip_control is supported
     bool IsDepthClipControlSupported() const {
         return depth_clip_control;
+    }
+    /// FIX-SGT-314: VK_EXT_conditional_rendering (the guest's occlusion predication).
+    bool IsConditionalRenderingSupported() const {
+        return conditional_rendering;
+    }
+    /// FIX-SGT-314: query pools may be reset from the CPU (Vulkan 1.2's hostQueryReset).
+    bool IsHostQueryResetSupported() const {
+        return vk12_features.hostQueryReset;
     }
     /// FIX-GTS-443: true when draws use the extension's -1..1 depth; false when the vertex shader
     /// converts the depth itself (no extension, or SHADGT_DEPTH_CLIP_CONTROL unset). A pipeline gets
@@ -811,6 +821,7 @@ private:
     bool device_fault{}; // DIAG-206
     bool depth_clip_control{};
     bool depth_clip_in_shader{}; ///< FIX-GTS-443
+    bool conditional_rendering{}; ///< FIX-SGT-314
     bool depth_clip_enable{};
     bool dynamic_state_3{};
     bool shader_object{}; ///< SO-001

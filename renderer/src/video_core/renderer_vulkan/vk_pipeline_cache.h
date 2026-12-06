@@ -384,7 +384,8 @@ private:
     bool InstallPrewarmRecord(PrewarmRecord& record);
     void PrewarmRead(std::stop_token stop);
     /// FIX-SGT-255: what a finished splash precompile built, so a later start with the same
-    /// renderer, driver, store and switches builds only what is new (see the .cpp).
+    /// driver, store and switches builds only what is new; a new renderer alone doesn't count
+    /// (PERF-SGT-307; see the .cpp).
     std::string PrecompiledFingerprint();
     void LoadPrecompiled();
     void SavePrecompiled();

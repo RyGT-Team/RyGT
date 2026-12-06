@@ -13,6 +13,7 @@
 
 #pragma once
 #include "video_core/renderer_vulkan/native_mode.h"
+#include "video_core/renderer_vulkan/occlusion_predication.h"
 #include "video_core/renderer_vulkan/pipeline_owner.h"
 #include "common/fast_hash.h"
 #include "common/mapping_writeback_gate.h"
@@ -235,6 +236,14 @@ public:
                         std::span<const Shader::Info* const> stages, bool is_indexed,
                         u32 index_offset);
 
+    /// FIX-SGT-314 (SHADGT_OCCLUSION_PREDICATION, on by default): whether the guest's occlusion
+    /// queries are counted and its predication on them obeyed (see OcclusionQueryBook).
+    static bool OcclusionPredicationOn();
+    /// FIX-SGT-314: on the recorder, in order with the draws: a ZPASS_DONE event at `address`.
+    void OnZpassDone(VAddr address);
+    /// FIX-SGT-314: on the recorder, in order with the draws: SET_PREDICATION.
+    void SetPredication(const GuestPredication& predication);
+
 private:
     enum class ViewUse : u8 { Sampled, Storage, Attachment, CubeSampled };
 
@@ -437,6 +446,9 @@ private:
         /// whose reader pass waits for the run's one barrier (FlushLdsReaders), and their scratch.
         std::vector<LdsReader> lds_readers;
         u64 lds_bytes = 0;
+        /// FIX-SGT-314: a HUD list (GT7-UW, DLSS-GT7-001): no occlusion query nor predication
+        /// in it, as it runs apart from the scene's list. Set as it is swapped in.
+        bool hud = false;
     };
 
     struct ViewRecord {
@@ -877,6 +889,7 @@ private:
     bool one_off_texture_level = false;
     /// FIX-SGT-049: the editor needs the first colour draw into this new or freshly filled photo target.
     bool one_off_photo_output = false;
+    bool one_off_never_drawn = false; // FIX-SGT-307
     /// FIX-GT7-153: the last DrawMustNotSkip's depth target is a circuit's shadow map (see
     /// kept_shadow_map.h): its draw waits, without a deadline when `first` (the map not drawn
     /// within the last frames) or out of play.
@@ -1304,6 +1317,9 @@ private:
         u64 pipeline_epoch = 0; ///< the list's pipeline bind epoch
         bool invalidate = false; ///< a shader-object bind forgot the list's binds (FIX-GTS-420)
         bool on_binder = false;
+#if !defined(NDEBUG)
+        bool timed = false; ///< PERF-SGT-335: the recorder times this draw (one in 16)
+#endif
         Shader::PushData push{};
     };
     BindInputs TakeBindInputs(Stream& s, const DrawBindings& b);
@@ -1967,6 +1983,22 @@ private:
     std::unique_ptr<Native::ImageRegistry> registry;
     std::unique_ptr<Native::Rhi::Buffer> gds;
     std::unique_ptr<Native::Rhi::Buffer> lds;
+    /// FIX-SGT-314: the guest's occlusion queries, one Vulkan query and one 32-bit predicate
+    /// word per slot of the book; `predicate` is the slot the next draws are predicated on.
+    struct OcclusionPredication {
+        static constexpr u32 Slots = 1024;
+        OcclusionQueryBook book{Slots};
+        vk::QueryPool pool{};
+        std::unique_ptr<Native::Rhi::Buffer> words;
+        std::vector<OcclusionQueryBook::Flush> flushes;
+        u32 predicate = OcclusionQueryBook::NoSlot;
+        bool inverted = false; ///< draws if nothing passed (GNM's action 0)
+    };
+    std::unique_ptr<OcclusionPredication> occlusion; ///< null: off or not supported
+    void FlushOcclusion();
+    /// FIX-SGT-314: around one issue of a draw: its Vulkan occlusion query when a guest query
+    /// counts it, and conditional rendering when it is predicated.
+    class OcclusionScope;
     std::unique_ptr<Native::Rhi::Image> composition_scratch;
     bool composition_scratch_initialized = false;
 

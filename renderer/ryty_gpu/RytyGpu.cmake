@@ -199,6 +199,26 @@ ryty_add_library(ryty_gpu libSceVideoOut
         ryty_gpu/native/native_selftest.cpp
         # NAT-100: native mode (SHADGT_NATIVE=1): draws recorded with native images.
         src/video_core/renderer_vulkan/vk_rasterizer_native.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_images.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_passes.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_writebacks.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_regions.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_one_offs.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_guest_buffers.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_targets.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_probes.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_bindings.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_vertices.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_sync.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_draw.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_temporal.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_prepared.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_dispatch.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_memory.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_eviction.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_present.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_reports.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_internal.h
         src/core/cpu_patches.cpp
         src/core/loader/dwarf.cpp
 )

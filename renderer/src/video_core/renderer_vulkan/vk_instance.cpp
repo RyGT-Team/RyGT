@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdlib>
 
 #include <array>
@@ -192,7 +194,8 @@ Instance::Instance(bool enable_validation, bool enable_crash_diagnostic)
       physical_devices{EnumeratePhysicalDevices(instance)} {}
 
 Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
-                   bool enable_validation /*= false*/, bool enable_crash_diagnostic /*= false*/)
+                   bool enable_validation /*= false*/, bool enable_crash_diagnostic /*= false*/,
+                   const std::string& device_uuid /*= {}*/)
     : instance{
           CreateInstance(window.GetWindowInfo().type, enable_validation, enable_crash_diagnostic)},
       physical_devices{EnumeratePhysicalDevices(instance)} {
@@ -202,6 +205,43 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
     const std::size_t num_physical_devices = static_cast<u16>(physical_devices.size());
     ASSERT_MSG(num_physical_devices > 0, "No physical devices found");
     LOG_INFO(Render_Vulkan, "Found {} physical devices", num_physical_devices);
+
+    // FIX-SGT-328: the launcher saves its Vulkan device choice by deviceUUID as well as by list
+    // position. Windows can list the devices in another order in the game's process (each program
+    // has its own GPU preference), so gpu_id alone could start the game on the other GPU (RyGT #154).
+    // The UUID wins when it names a device here; else gpu_id, as before.
+    if (!device_uuid.empty()) {
+        s32 match = -1;
+        for (std::size_t i = 0; i < num_physical_devices && match < 0; ++i) {
+            const auto id = physical_devices[i]
+                                .getProperties2<vk::PhysicalDeviceProperties2,
+                                                vk::PhysicalDeviceIDProperties>()
+                                .get<vk::PhysicalDeviceIDProperties>();
+            std::string hex;
+            hex.reserve(2 * VK_UUID_SIZE);
+            for (const u8 byte : id.deviceUUID) {
+                constexpr char digits[] = "0123456789abcdef";
+                hex.push_back(digits[byte >> 4]);
+                hex.push_back(digits[byte & 15]);
+            }
+            if (std::equal(hex.begin(), hex.end(), device_uuid.begin(), device_uuid.end(),
+                           [](char a, char b) { return a == std::tolower(static_cast<unsigned char>(b)); })) {
+                match = static_cast<s32>(i);
+            }
+        }
+        if (match >= 0) {
+            if (match != physical_device_index) {
+                LOG_INFO(Render_Vulkan,
+                         "FIX-SGT-328: the chosen Vulkan device is number {} here, not {}; using it",
+                         match, physical_device_index);
+            }
+            physical_device_index = match;
+        } else {
+            LOG_WARNING(Render_Vulkan,
+                        "FIX-SGT-328: no Vulkan device has the chosen UUID {}; using gpu_id {}",
+                        device_uuid, physical_device_index);
+        }
+    }
 
     if (physical_device_index < 0) {
         std::vector<
@@ -326,7 +366,8 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceShaderObjectFeaturesEXT,
         vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT,
         vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT,
-        vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT>();
+        vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT,
+        vk::PhysicalDeviceConditionalRenderingFeaturesEXT>();
     features = feature_chain.get().features;
     struct Maintenance11Features {
         VkStructureType sType;
@@ -580,6 +621,12 @@ bool Instance::CreateDevice() {
         LOG_INFO(Render_Vulkan, "FIX-GTS-443: -1..1 depth converted in the vertex shader");
     }
     depth_clip_enable = add_extension(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+    // FIX-SGT-314: GNM's occlusion predication (SET_PREDICATION on a ZPASS count) is drawn as
+    // conditional rendering on the count of a Vulkan occlusion query.
+    conditional_rendering =
+        feature_chain.get<vk::PhysicalDeviceConditionalRenderingFeaturesEXT>()
+            .conditionalRendering &&
+        add_extension(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);
     vertex_input_dynamic_state = add_extension(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
     // SO-001: VK_EXT_shader_object. Plain pipelines (no tessellation or geometry shader) are drawn
     // with vertex and fragment shader objects and dynamic state instead of a compiled pipeline: no
@@ -1214,6 +1261,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceDepthClipControlFeaturesEXT{
             .depthClipControl = true,
         },
+        vk::PhysicalDeviceConditionalRenderingFeaturesEXT{
+            .conditionalRendering = true, // FIX-SGT-314
+        },
         vk::PhysicalDeviceDepthClipEnableFeaturesEXT{
             .depthClipEnable = true,
         },
@@ -1351,6 +1401,9 @@ bool Instance::CreateDevice() {
     }
     if (!depth_clip_control) {
         device_chain.unlink<vk::PhysicalDeviceDepthClipControlFeaturesEXT>();
+    }
+    if (!conditional_rendering) {
+        device_chain.unlink<vk::PhysicalDeviceConditionalRenderingFeaturesEXT>();
     }
     if (!depth_clip_enable) {
         device_chain.unlink<vk::PhysicalDeviceDepthClipEnableFeaturesEXT>();
