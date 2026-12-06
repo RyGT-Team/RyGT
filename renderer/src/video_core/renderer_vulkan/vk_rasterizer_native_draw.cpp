@@ -3810,23 +3810,21 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         // what the game then shows from that turn comes out black in the wide scene. Note, per
         // picture width, whether its latest smoothing pass was such a turn; the menu box keeps
         // its previous picture then (RefreshSources).
-        if (!Ryty::Camera::RaceViewActive() && targets.colors[0] &&
-            !s.dynamic.viewports.empty()) {
+        if (targets.colors[0] && !s.dynamic.viewports.empty()) {
             const auto* frag = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
             static const auto scene = RytySceneSize();
             const auto& info = targets.colors[0]->info;
+            // PERF-SGT-337: the race-view check reads the clock, so it comes last, only for the
+            // smoothing pass's own draws and no longer for every draw of the frame.
             if (frag && frag->pgm_hash == 0x184b619c && scene.width > 1920 &&
                 info.size.width == scene.width && info.size.height == scene.height &&
-                info.pixel_format == vk::Format::eB10G11R11UfloatPack32) {
-                g_taa_in_place.store(info.guest_address, std::memory_order_relaxed); // WIDE-018
-            }
-            if (frag && frag->pgm_hash == 0x184b619c && scene.width > 1920 &&
-                info.size.width == scene.width && info.size.height == scene.height &&
-                info.pixel_format == vk::Format::eR16G16B16A16Sfloat) {
-                g_taa_history.store(info.guest_address, std::memory_order_relaxed); // WIDE-018
-            }
-            if (frag && frag->pgm_hash == 0x184b619c && scene.width > 1920 &&
-                info.size.width == scene.width && info.size.height == scene.height) {
+                !Ryty::Camera::RaceViewActive()) {
+                if (info.pixel_format == vk::Format::eB10G11R11UfloatPack32) {
+                    g_taa_in_place.store(info.guest_address, std::memory_order_relaxed); // WIDE-018
+                }
+                if (info.pixel_format == vk::Format::eR16G16B16A16Sfloat) {
+                    g_taa_history.store(info.guest_address, std::memory_order_relaxed); // WIDE-018
+                }
                 NoteAtlasTurn(u32(std::lround(s.dynamic.viewports[0].width)),
                               s.dynamic.viewports[0].x > 0.5f,
                               info.pixel_format == vk::Format::eB10G11R11UfloatPack32
