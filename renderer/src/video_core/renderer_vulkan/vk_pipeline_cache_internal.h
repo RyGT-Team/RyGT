@@ -1255,6 +1255,7 @@ inline bool RetryBlockedReadAhead() {
 // and a line for each wait of 20 ms or more (64 at most). At a car selection (GT Sport) or GT7's
 // dealership every new car stopped the menu (RECHERCHE-MENUS-FROIDS.md). Waits under 1 ms (the
 // pipeline was ready within the quick wait) are not counted.
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
 namespace MenuWaits {
 constexpr std::array<const char*, 10> kNames{
     "legacy translations", "writes memory",     "capture or menu policy", "one-off picture (FIX-198)",
@@ -1325,6 +1326,7 @@ struct PipelineCache::MenuWaitTally {
     u32 width{};
     u32 height{};
 };
+#endif
 
 inline size_t UnoccupiedShaderSlot(u64 pgm_hash, size_t candidate) {
     auto& store = Storage::DataBase::Instance();
@@ -1725,7 +1727,7 @@ inline bool SaneTessConstants(const Shader::Info& hull, const AmdGpu::Liverpool*
                         reinterpret_cast<const u32*>(&buf)[2], reinterpret_cast<const u32*>(&buf)[3]);
         }
     }
-#else
+#elif defined(SHADGT_DIAGNOSTICS) // PERF-SGT-356: not in Release
     if (!sane) {
         static std::atomic<u32> logged{};
         if (const u32 n = ++logged; n <= 60 || n % 100 == 0) {

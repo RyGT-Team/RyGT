@@ -1150,6 +1150,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 ++stats.kept_shadow_waits;
                 stats.kept_shadow_wait_ns += waited_ns;
                 stats.kept_shadow_wait_max_ns = std::max(stats.kept_shadow_wait_max_ns, waited_ns);
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
                 static std::atomic<u32> kept_logged{};
                 if (waited_ns >= 1000000) {
                     if (const u32 n = kept_logged++; n < 64 || n % 500 == 0) {
@@ -1161,6 +1162,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                                     kept_shadow_wait ? "no deadline" : "the frame's budget", frame);
                     }
                 }
+#endif
             }
             WatchOneOffs(regs, false); // DIAG-GT7-008, PERF-GT7-023
         } else {
@@ -1268,6 +1270,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 made->rewrite_pattern = {0, 0};
                 made->rewrite_bytes = made->info.guest_size;
                 fresh_cleared = true; // FIX-SGT-307
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
                 static std::atomic<u32> empty_logged{};
                 if (const u32 n = empty_logged++; n < 64 || n % 500 == 0) {
                     LOG_WARNING(Render_Vulkan,
@@ -1275,6 +1278,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                                 "its target starts empty (frame {}, {} so far)",
                                 col_buf.Address(), info.size.width, info.size.height, frame, n + 1);
                 }
+#endif
             }
         }
         if (promote) {
@@ -1343,15 +1347,19 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                     if (pipeline) {
                         NATIVE_DIAGNOSTIC(++stats.one_off_waits);
                         WatchOneOffs(regs, false);
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
                         LOG_WARNING(Render_Vulkan,
                                     "FIX-SGT-307: a draw into a colour target nothing had drawn "
                                     "waited for its pipeline and is drawn (frame {}, {} so far)",
                                     frame, n + 1);
+#endif
                     } else {
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
                         LOG_WARNING(Render_Vulkan,
                                     "FIX-SGT-307: a draw into a colour target nothing had drawn "
                                     "waited for its pipeline that did not come (frame {}, {} so far)",
                                     frame, n + 1);
+#endif
                     }
                 }
             }

@@ -604,6 +604,7 @@ inline u64 StagesOf(const VkComputePipelineCreateInfo& info) {
 #endif
 
 inline void Report() {
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     auto& s = GetStats();
     const u64 total = s.hits + s.written + s.unchanged;
     if (total != 0 && total % 500 == 0) {
@@ -614,6 +615,7 @@ inline void Report() {
                     s.hits.load(), s.written.load(), s.rewritten.load(), s.unchanged.load(), s.no_key.load(),
                     s.refused.load(), s.write_failed.load(), s.bytes_read.load() >> 20);
     }
+#endif
 }
 
 } // namespace detail

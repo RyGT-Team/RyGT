@@ -190,7 +190,7 @@ bool PipelineCache::RaceNeverWaits() {
 }
 
 void PipelineCache::ReportRaceMissing(std::chrono::steady_clock::time_point now) {
-#ifdef RYTY_GPU
+#if defined(RYTY_GPU) && defined(SHADGT_DIAGNOSTICS) // PERF-SGT-356: diagnostics builds only
     // PERF-GTS-493: the end-of-race report of the compute side (the lookup lock is held): the
     // dispatches skipped while their pipeline built, and the pipelines whose dispatch never
     // came back once built (a dispatch the game runs only once: lost for this race). Written

@@ -1184,6 +1184,7 @@ struct SignalImpl : public PageManager::Impl {
             // DIAG-049: which GPU-thread code touched protected guest memory. A fault on the
             // command thread drains the recorder and may wait for the GPU.
             // Per thread, so the recorder's faults do not hide the command thread's.
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
             static thread_local u32 logged = 0;
             if (logged++ < 48) {
                 LOG_WARNING(Render,
@@ -1195,6 +1196,7 @@ struct SignalImpl : public PageManager::Impl {
                             Shader::LastComputeBindProgram().load(std::memory_order_relaxed),
                             Common::SamplingProfiler::DescribeStack());
             }
+#endif
         }
         const VAddr fault_page = PageManager::GetPageAddr(addr);
 #if defined(_WIN32) && !defined(NDEBUG)

@@ -312,6 +312,7 @@ void NativeRenderer::NoteSkippedReads(const DrawBindings& b, const Shader::Info*
         if (entry->read_after_skip.exchange(true, std::memory_order_relaxed)) {
             continue;
         }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         static std::atomic<u32> logged{};
         if (const u32 n = logged++; n < 64 || n % 500 == 0) {
             LOG_WARNING(Render_Vulkan,
@@ -320,6 +321,7 @@ void NativeRenderer::NoteSkippedReads(const DrawBindings& b, const Shader::Info*
                         reader ? reader->pgm_hash : 0, entry->info.guest_address,
                         entry->info.size.width, entry->info.size.height, frame, n + 1);
         }
+#endif
     }
 }
 
@@ -761,6 +763,7 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
                                     e.info.tile_mode == layout->tile_mode &&
                                     e.info.num_samples == layout->num_samples));
             });
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only (the search is the line's)
         if (!entry && layout && registry->FindExisting(address, [](const Native::ImageEntry& e) {
                 return !e.from_cpu && e.image != nullptr;
             })) {
@@ -773,6 +776,7 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
                             n + 1);
             }
         }
+#endif
         if (photo && target_cb >= 0 &&
             (!entry || entry->write_version.load(std::memory_order_relaxed) == 0)) {
             one_off_photo_output = true;
@@ -797,6 +801,7 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
                 const VideoCore::ImageInfo& target = layout ? *layout : *made;
                 if (const auto [texture, mip] = TextureLevelOf(target); mip >= 1) {
                     one_off_texture_level = true;
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
                     static std::atomic<u32> level_logged{};
                     if (const u32 n = level_logged++; n < 64 || n % 500 == 0) {
                         LOG_WARNING(Render_Vulkan,
@@ -806,12 +811,14 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
                                     address, target.size.width, target.size.height, mip, texture,
                                     frame, n + 1);
                     }
+#endif
                     return false; // FIX-GT7-135: whatever its kind
                 }
             }
             if (fresh_wait && target_cb >= 0 &&
                 !g_game_in_play.load(std::memory_order_relaxed)) {
                 one_off_never_drawn = true;
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
                 static std::atomic<u32> fresh_logged{};
                 if (const u32 n = fresh_logged++; n < 64 || n % 500 == 0) {
                     LOG_WARNING(Render_Vulkan,
@@ -819,6 +826,7 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
                                 "starts empty, and only this draw fills it (frame {}, {} so far)",
                                 address, frame, n + 1);
                 }
+#endif
                 return false; // FIX-SGT-307: whatever its kind, out of play
             }
             return OneOffExempt(described); // never drawn into; PERF-GT7-023: unless its kind
@@ -836,6 +844,7 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
         }();
         if (after_fill && registry->FilledWhole(address, entry->info.guest_size)) {
             one_off_photo_output = photo && target_cb >= 0;
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
             static std::atomic<u32> fill_logged{};
             if (const u32 n = fill_logged++; n < 64 || n % 500 == 0) {
                 LOG_WARNING(Render_Vulkan,
@@ -843,6 +852,7 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
                             "since, waits for its pipeline (frame {}, {} so far)",
                             address, entry->info.size.width, entry->info.size.height, frame, n + 1);
             }
+#endif
             return false;
         }
         const u64 last = entry->written_frame.load(std::memory_order_relaxed);
@@ -873,6 +883,7 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
         if (!lately && earlier == 0 && fresh_wait && target_cb >= 0 &&
             !g_game_in_play.load(std::memory_order_relaxed)) {
             one_off_never_drawn = true;
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
             static std::atomic<u32> never_logged{};
             if (const u32 n = never_logged++; n < 64 || n % 500 == 0) {
                 LOG_WARNING(Render_Vulkan,
@@ -882,6 +893,7 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
                             address, entry->info.size.width, entry->info.size.height, frame,
                             n + 1);
             }
+#endif
             return false;
         }
         return lately || OneOffExempt(described); // PERF-GT7-023

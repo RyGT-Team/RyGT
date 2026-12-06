@@ -171,6 +171,7 @@ void PipelineCache::PromoteSkippedBuild(const std::shared_ptr<PipelineBuild>& bu
         return;
     }
     QueueBuild(build, BuildQueue::Kind::Urgent);
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     static std::atomic<u32> logged{};
     if (const u32 n = logged++; n < 64 || n % 500 == 0) {
         const auto* fragment = build->infos[u32(Shader::SwStage::Fragment)];
@@ -180,6 +181,7 @@ void PipelineCache::PromoteSkippedBuild(const std::shared_ptr<PipelineBuild>& bu
                     "queue: its draws were skipped and their picture read ({} so far)",
                     vertex ? vertex->pgm_hash : 0, fragment ? fragment->pgm_hash : 0, n + 1);
     }
+#endif
 }
 
 #ifdef RYTY_GPU
