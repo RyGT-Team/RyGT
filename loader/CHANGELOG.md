@@ -9,6 +9,10 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FIX-RT-153: under Wine the launcher no longer closes when the Controls page opens. To find the default bindings it
+  loaded the renderer (`libs\libSceVideoOut.prx`) and freed it again, and Wine 11 aborts a program that frees the
+  renderer's audio module without having played sound (exit code 3). The launcher now keeps the defaults itself; they
+  are the renderer's, as before, since no renderer had what it looked for.
 * FIX-RT-152: a game's log folder (`logs\<serial>`) no longer fills with empty logs. Under Wine the game writes to the
   launcher's console, and every start archived an empty `stdout.log` and `stderr.log`; a log a session left empty is
   now deleted instead, each log keeps its 20 newest archives, and the empty archives older launchers left go at the next
