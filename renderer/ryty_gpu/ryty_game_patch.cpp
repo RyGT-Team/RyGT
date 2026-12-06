@@ -9,6 +9,7 @@
 // experiments (RVA in GTSport.exe: eboot.bin address + 0x10000).
 
 #include "common/game_title.h"
+#include "ryty_gpu/native/gt7_shape_pump.h" // PERF-GT7-260
 #include "ryty_gpu/gts_replay_play.h"
 #include "ryty_gpu/ryty_pro_mode.h"
 #include "common/scope_exit.h"
@@ -1828,6 +1829,7 @@ struct RaceTrace {
     int gate = -1, requested = -1, started = -1, phase = -1, type = -1, number = -1;
     int paused = -1, grid_wait = -1, demo = -1;
     int frozen = -1; ///< FIX-GTS-531 (GT Sport): the race's time stands still
+    int ready = -1;  ///< PERF-GT7-260 (GT7): the session's scene can be shown
     bool operator==(const RaceTrace&) const = default;
 };
 // SHADGT_RACE_TRACE=1: the trace below (off by default).
@@ -1850,10 +1852,137 @@ void NoteRaceTrace(const char* game, const RaceTrace& t, bool running) {
     GetLocalTime(&now);
     std::fprintf(stderr,
                  "[patch] GAME-006 trace %02d:%02d:%02d.%03d %s: gate %d requested %d started %d "
-                 "phase %d type %d race %d paused %d grid wait %d demo %d frozen %d -> %s\n",
+                 "phase %d type %d race %d paused %d grid wait %d demo %d frozen %d ready %d -> %s\n",
                  now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, game, t.gate, t.requested,
                  t.started, t.phase, t.type, t.number, t.paused, t.grid_wait, t.demo, t.frozen,
-                 running ? "running" : "not running");
+                 t.ready, running ? "running" : "not running");
+}
+
+// PERF-GT7-260: a GT7 session waits for its scene. The race's context P keeps a byte the game
+// sets when the scene can be shown (P+0xca; its race code logs "render ready ON" as it sets it,
+// PS4 address 0x1ee71c0, GT7 1.71), and the session's phase (P+0x118) is 0 from the session's
+// start until the frame after that. Read by GT7's race module hook, each frame it runs.
+std::atomic<bool> g_gt7_render_wait{false};
+std::atomic<u64> g_gt7_render_wait_since_ms{0};
+std::atomic<u32> g_gt7_shape_pump_rounds{0};
+
+void NoteGt7RenderWait(bool waiting) {
+    if (g_gt7_render_wait.load(std::memory_order_relaxed) == waiting) {
+        return;
+    }
+    const u64 tick = GetTickCount64();
+    const u64 since = g_gt7_render_wait_since_ms.exchange(tick, std::memory_order_relaxed);
+    g_gt7_render_wait.store(waiting, std::memory_order_relaxed);
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    if (waiting) {
+        g_gt7_shape_pump_rounds.store(0, std::memory_order_relaxed);
+        std::fprintf(stderr, "[patch] PERF-GT7-260 %02d:%02d:%02d.%03d GT7's session waits for "
+                             "its scene\n", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+    } else {
+        std::fprintf(stderr, "[patch] PERF-GT7-260 %02d:%02d:%02d.%03d GT7's scene is ready after "
+                             "%llu ms, %u extra loader rounds\n", now.wHour, now.wMinute,
+                     now.wSecond, now.wMilliseconds, static_cast<unsigned long long>(tick - since),
+                     g_gt7_shape_pump_rounds.load(std::memory_order_relaxed));
+    }
+}
+
+bool Gt7RenderWaitNow() {
+    if (!g_gt7_render_wait.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const u64 now = GetTickCount64();
+    return Native::RenderWaitNow(true, now - g_gt7_org_race_ms.load(std::memory_order_relaxed),
+                                 now - g_gt7_render_wait_since_ms.load(std::memory_order_relaxed));
+}
+
+// PERF-GT7-260 (gt7_shape_pump.h): the course update's one call of the shape loaders' pump
+// (shape_streaming::ShapeStreamingWork, GT7 1.71, PS4 addresses: the update is 0x26980c0, its
+// call of the pump at 0x269874e, the pump 0x2698fb0). The work W keeps its four loaders' active
+// flags at W+0x170..0x173, their pointers at W+0x178 + 0x18 * n, and the count of requests not
+// started yet at W+0xd8; a loader L keeps its file stream at L+0x48, which a read in flight takes
+// away and its last step, on a worker thread, gives back, and a busy flag at L+0x28 from the
+// read's start until the pump has finished it. The pump starts one chunk on each loader
+// that has its stream. The update holds the work's own lock around the call and the workers take
+// another one, so running the pump again here is what the next frame's update would do.
+constexpr u64 kGt7ShapePumpCall = 0x269874e;
+constexpr u64 kGt7ShapePump = 0x2698fb0;
+using ShapePumpFn = void(PS4_SYSV_ABI*)(void*);
+ShapePumpFn g_gt7_shape_pump = nullptr;
+u32 g_gt7_shape_pump_budget_ms = 0;
+
+// What the pump would find: a loader it can serve (active, with its stream), and a loader whose
+// read is not finished (its busy flag at L+0x28, which the pump clears once the read is done).
+struct Gt7ShapeLoaders {
+    bool has_stream = false;
+    bool in_flight = false;
+};
+Gt7ShapeLoaders ReadGt7ShapeLoaders(const u8* work) {
+    Gt7ShapeLoaders loaders;
+    for (u32 n = 0; n < 4; ++n) {
+        const u8* const loader = *reinterpret_cast<u8* const*>(work + 0x178 + 0x18 * n);
+        if (work[0x170 + n] == 0 || !loader) {
+            continue;
+        }
+        loaders.has_stream |= *reinterpret_cast<const u64*>(loader + 0x48) != 0;
+        loaders.in_flight |= loader[0x28] != 0;
+    }
+    return loaders;
+}
+
+void PS4_SYSV_ABI Gt7ShapePumpHook(void* self) {
+    g_gt7_shape_pump(self);
+    if (!Gt7RenderWaitNow()) {
+        return;
+    }
+    const u8* const work = static_cast<const u8*>(self);
+    const auto begin = std::chrono::steady_clock::now();
+    u32 rounds = 0;
+    for (;;) {
+        u32 active = 0, pending = 0;
+        std::memcpy(&active, work + 0x170, sizeof(active));
+        std::memcpy(&pending, work + 0xd8, sizeof(pending));
+        const Gt7ShapeLoaders loaders = ReadGt7ShapeLoaders(work);
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - begin);
+        if (!Native::ShapePumpAgain(active, pending, loaders.in_flight,
+                                    static_cast<u64>(elapsed.count()), g_gt7_shape_pump_budget_ms)) {
+            break;
+        }
+        // The workers finish the reads: this thread only waits for a loader to come free.
+        SwitchToThread();
+        if (ReadGt7ShapeLoaders(work).has_stream) {
+            g_gt7_shape_pump(self);
+            ++rounds;
+        }
+    }
+    if (rounds != 0) {
+        g_gt7_shape_pump_rounds.fetch_add(rounds, std::memory_order_relaxed);
+    }
+}
+
+void InstallGt7ShapePump(u8* base) {
+    if (!Common::IsGt7()) {
+        return;
+    }
+    g_gt7_shape_pump_budget_ms = Native::ShapePumpBudgetMs(std::getenv("SHADGT_GT7_SHAPE_PUMP_MS"));
+    if (g_gt7_shape_pump_budget_ms == 0) {
+        std::fprintf(stderr, "[patch] PERF-GT7-260: off (SHADGT_GT7_SHAPE_PUMP_MS=0)\n");
+        return;
+    }
+    if (!g_gt7_race_hook_installed.load(std::memory_order_relaxed) || !RaceStartSignalOn()) {
+        std::fprintf(stderr, "[patch] PERF-GT7-260: not applied, it needs GT7's race module hook "
+                             "(GAME-002 and GAME-006)\n");
+        return;
+    }
+    u8* const stub = AllocNear(base);
+    if (!stub) {
+        std::fprintf(stderr, "[patch] PERF-GT7-260: no memory near the game's code for the hook\n");
+        return;
+    }
+    g_gt7_shape_pump = reinterpret_cast<ShapePumpFn>(base + kGt7ShapePump + kTextRvaShift);
+    RedirectCall(base, stub, kGt7ShapePumpCall, kGt7ShapePump,
+                 reinterpret_cast<void*>(&Gt7ShapePumpHook), "PERF-GT7-260 (shape loaders' pump)");
 }
 
 void NoteGt7Race(bool race, const char* why) {
@@ -1889,6 +2018,7 @@ void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
         t.started = gate[0x75];
         t.phase = gate[0x118];
         t.number = int(*reinterpret_cast<const u32*>(gate + 0x11c));
+        t.ready = gate[0xca];
         bool online = false;
         if (const u8* r = Readable(holder, 0x5a8, holder_check)) {
             online = *reinterpret_cast<const u64*>(r + 0x5a0) != 0;
@@ -1912,6 +2042,7 @@ void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
         const bool running = open && (t.requested != 0 || t.started != 0) && t.type != 3 && !paused;
         NoteRaceTrace("GT7", t, running);
         NoteRaceRunning(running, "GT7");
+        NoteGt7RenderWait(open && t.phase == 0 && t.ready == 0); // PERF-GT7-260
     }
     g_gt7_org_race(self);
 }
@@ -5288,6 +5419,7 @@ void RytyApplyGamePatches() {
     InstallScriptPatches(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7ScriptDump(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // DIAG-GT7-043
     InstallGt7RaceSignal(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-002
+    InstallGt7ShapePump(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));  // PERF-GT7-260
     InstallGtsRaceStartSignal(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-006
     InstallGt7CpuOcclusion(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-003
     InstallGt7JobIdle(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));      // GAME-008
