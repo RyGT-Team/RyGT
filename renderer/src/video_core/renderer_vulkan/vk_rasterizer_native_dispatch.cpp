@@ -913,7 +913,9 @@ void NativeRenderer::DispatchDirect() {
         // FIX-SGT-193: on Intel (or with SHADGT_FLOAT64=0), the first bind of each compute program
         // is logged (first 400) with the pipeline key the build lines name, and the program bound
         // last is kept for the GPU-thread fault line: a crash in the driver's bind names it.
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         Shader::LastComputeBindProgram().store(cs.pgm_hash, std::memory_order_relaxed);
+#endif
         if (r.instance.IsIntel() || !r.GetPipelineCache().GetProfile().support_float64) {
             static std::mutex seen_mutex;
             static std::unordered_set<u64> seen;

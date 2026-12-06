@@ -655,7 +655,9 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
     const auto unmap_alias = UnmapAlias();
     if (!map_alias || !unmap_alias) return refuse("no GuestArenaMapAlias");
     // 64 KiB-aligned bounds first; the exact pages when those reach unmapped memory.
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     const auto started = std::chrono::steady_clock::now();
+#endif
     VAddr base = address & ~(Granularity - 1);
     VAddr end = (want_end + Granularity - 1) & ~(Granularity - 1);
     if (end - base > MaxSpan) return refuse("over 1 GiB");
@@ -871,6 +873,7 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
         }
         return refuse("could not retain the span view");
     }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     const auto took_ms = std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - started).count();
     static std::atomic<u32> made{};
@@ -879,6 +882,7 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
                     "over a listed in-place range, imported in {:.1f} ms ({} span views)", base,
                     end - base, address, size, took_ms, span_views.size());
     }
+#endif
     const View& made_view = made_it->second;
     return std::make_pair(static_cast<const Buffer*>(made_view.wrapper.get()), address - base);
 #else
@@ -1013,10 +1017,14 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
             ((end - base) & (PageSize - 1)) == 0) {
             failed.emplace(base, end);
         }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         if (++failed_count <= 40) {
             LOG_WARNING(Render_Vulkan, "D1: view {:#x}+{:#x} not imported: {}", base, end - base,
                         why);
         }
+#else
+        ++failed_count;
+#endif
         return false;
     };
     if (end <= base || end > ImportedPageCoverage<>::Limit ||
@@ -1190,10 +1198,12 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
     imported_view_epoch.fetch_add(1, std::memory_order_acq_rel);
     imported_bytes += end - base;
     imported_coverage.Publish(base, end); // publish only the completed view and page table
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     if (views.size() <= 20 || views.size() % 100 == 0) {
         LOG_WARNING(Render_Vulkan, "D1: imported view {:#x}+{:#x} ({} views, {} MiB)", base,
                     end - base, views.size(), imported_bytes.load() >> 20);
     }
+#endif
     return true;
 #else
     return false;
@@ -1478,12 +1488,15 @@ void DirectMemory::OnUnmap(VAddr address, u64 size) {
     auto invalidate_coverage = imported_coverage.Invalidate();
     const VAddr end = address + size;
     if (TrackParallelDirect()) direct_coherence.Remove(this,address,end);
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     const u64 tick = scheduler.CurrentTick();
+#endif
     OnUnmapImportedViews(views, address, end, held_native_releases, hold_native_releases,
         [&](View& view) {
         imported_coverage.Clear(view.begin, view.end);
         UnmapPages(view.begin, view.end);
         imported_bytes -= view.end - view.begin;
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         // DIAG-132: views dropped while GPU work may still read them.
         static std::atomic<u32> dropped{};
         if (const u32 n = ++dropped; n <= 40 || n % 100 == 0) {
@@ -1493,6 +1506,7 @@ void DirectMemory::OnUnmap(VAddr address, u64 size) {
                         view.begin, view.end - view.begin, address, size, tick,
                         scheduler.CurrentTick(), n);
         }
+#endif
         }, [&](auto& held) { RetireLeasesAfterSplice(held, scheduler.CurrentTick()); });
     // FIX-SGT-014: span views over the unmapped memory go the same way (leased until the GPU
     // work recorded so far is done).

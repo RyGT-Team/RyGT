@@ -173,9 +173,11 @@ static bool LearnedDirectMatches(const Shader::Info& info, const Shader::Profile
 }
 
 void PipelineCache::ApplyStoredListing(StoredListing&& listing, Program& program) {
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: PERF-032's report and its counts, diagnostics builds only
     static u64 programs = 0;
     static u64 listed = 0;
     static u64 stale = 0;
+#endif
     const u64 pgm_hash = listing.pgm_hash;
     for (auto& entry : listing.entries) {
         const size_t perm_idx = entry.perm_idx;
@@ -203,7 +205,9 @@ void PipelineCache::ApplyStoredListing(StoredListing&& listing, Program& program
             valid = false;
         }
         if (!valid || stored_idx != perm_idx || info->pgm_hash != pgm_hash) {
+#ifdef SHADGT_DIAGNOSTICS
             ++stale;
+#endif
             continue;
         }
         // D10: stored before D2, the byte uses_direct takes was padding.
@@ -229,8 +233,11 @@ void PipelineCache::ApplyStoredListing(StoredListing&& listing, Program& program
         }
         program.InsertPermut({}, std::move(spec), std::move(info), perm_idx);
         program.modules[perm_idx].stored = true;
+#ifdef SHADGT_DIAGNOSTICS
         ++listed;
+#endif
     }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     if (++programs % 500 == 0) {
         LOG_WARNING(Render_Vulkan,
                     "PERF-032: shader store: {} programs looked up, {} stored permutations "
@@ -238,6 +245,7 @@ void PipelineCache::ApplyStoredListing(StoredListing&& listing, Program& program
                     "storage (FIX-SGT-094)",
                     programs, listed, stale, walker_refused_entries);
     }
+#endif
 }
 
 void PipelineCache::ListStoredPermutations(u64 pgm_hash, Program& program) {
