@@ -843,6 +843,8 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
                                 .name = "native gds"});
     ASSERT_MSG(gds && gds->Mapped(), "NAT-100: no GDS buffer");
     std::memset(gds->Mapped(), 0, gds->Size());
+    // FIX-SGT-357: occlusion predication is off by default on AMD GPUs (RyGT #273).
+    SetOcclusionPredicationDefault(r.instance.GetVendorID() != 0x1002);
     if (OcclusionPredicationOn()) {
         // FIX-SGT-314: the guest's occlusion queries and predication. Without the extension,
         // hostQueryReset (the pool's first reset) or with the parallel recorder (its passes are

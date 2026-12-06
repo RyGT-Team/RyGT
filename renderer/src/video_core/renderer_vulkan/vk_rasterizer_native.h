@@ -237,8 +237,10 @@ public:
                         std::span<const Shader::Info* const> stages, bool is_indexed,
                         u32 index_offset);
 
-    /// FIX-SGT-314 (SHADGT_OCCLUSION_PREDICATION, on by default): whether the guest's occlusion
-    /// queries are counted and its predication on them obeyed (see OcclusionQueryBook).
+    /// FIX-SGT-357: the default when SHADGT_OCCLUSION_PREDICATION is not set (false on AMD).
+    static void SetOcclusionPredicationDefault(bool on);
+    /// FIX-SGT-314 (SHADGT_OCCLUSION_PREDICATION, on by default, off on AMD): whether the guest's
+    /// occlusion queries are counted and its predication on them obeyed (see OcclusionQueryBook).
     static bool OcclusionPredicationOn();
     /// FIX-SGT-314: on the recorder, in order with the draws: a ZPASS_DONE event at `address`.
     void OnZpassDone(VAddr address);
