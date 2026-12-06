@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2026 RyGT Team
+// SPDX-FileCopyrightText: Copyright 2027 RyGT Team
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // FEAT-GTS-437 (shadgt7 FEAT-GT7-152): what each switch does, for the RyGT launchers' Advanced page.
