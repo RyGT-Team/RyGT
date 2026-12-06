@@ -2091,7 +2091,11 @@ struct PixelTrace {
     u32 w{}, h{};
     u64 capacity{};
     u64 buffer_size{};
-} g_pixel_trace;
+};
+// FIX-SGT-336: one object for every file that includes this header. REFACTOR-SGT-308 moved the
+// definition here from vk_rasterizer_native.cpp, and the build without NDEBUG stopped linking
+// (duplicate symbol in each of the split files).
+inline PixelTrace g_pixel_trace;
 } // namespace
 #endif
 
