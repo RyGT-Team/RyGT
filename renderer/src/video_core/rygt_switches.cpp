@@ -604,6 +604,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_REPLAY_VIDEO|flag|Runtime|off|exactly 1 = on|Enables in-game video capture of replays and clips to files (GTS-015).",
     "RYGTSW1|SHADGT_SCRIPTS|flag|Runtime|on|0 = off|Loads replacement game scripts from patches\\scripts\\*.ADC next to the exe. 0 turns them off.",
     "RYGTSW1|RYGT_USER_NAME|string|Runtime|Player|player 1's name (UTF-16 on Windows)|Player 1's name when the launcher's player name is empty; otherwise 'Player'.",
+    "RYGTSW1|RYGT_GT7_RETRY_WAIT|flag|Runtime|off|1 = keep the game's waits|GT7 1.71 without RyGT online: a failed server request is made again at once instead of after 0.1 to 0.85 s, which shortens the start and each return to the world map (PERF-GT7-261); libSceNet reads it.",
     "RYGTSW1|SHADGT_WATERMARK|flag|Runtime|on (non-release builds)|0 = off; never shown in tagged releases|Shows the game and renderer revision watermark on screen. 0 hides it.",
     "RYGTSW1|SHADGT_BUILD_ON_SLOW_CORES|flag|Runtime|on|0 = off; only on hybrid (P-core/E-core) CPUs|On hybrid CPUs, shader and pipeline build threads run on the efficiency cores. 0 lets them use any core.",
     "RYGTSW1|SHADGT_DISABLE_PERF|string|Runtime|unset (all features on)|comma-separated perf feature numbers (the -DisablePerf ids, e.g. 46,74); also part of compute pipeline keys|Turns off numbered performance features (-DisablePerf ids), for bisecting problems. Changes compute pipeline cache keys.",
