@@ -1314,6 +1314,9 @@ private:
         u64 pipeline_epoch = 0; ///< the list's pipeline bind epoch
         bool invalidate = false; ///< a shader-object bind forgot the list's binds (FIX-GTS-420)
         bool on_binder = false;
+#if !defined(NDEBUG)
+        bool timed = false; ///< PERF-SGT-335: the recorder times this draw (one in 16)
+#endif
         Shader::PushData push{};
     };
     BindInputs TakeBindInputs(Stream& s, const DrawBindings& b);
