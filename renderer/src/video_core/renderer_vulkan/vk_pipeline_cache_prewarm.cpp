@@ -101,8 +101,14 @@ static u64 SwitchesHash() {
     // - upscaling and frame generation, and the samplers' LOD bias (samplers are not part of a
     //   pipeline: game pipelines have no immutable samplers);
     // - the shader manifest's recording and pre-translation (when translations are made, not
-    //   what they are: the store's version covers that), and the driver cache's size budget.
+    //   what they are: the store's version covers that), and the driver cache's size budget;
+    // - FIX-SGT-341: the Pro mode's game options (NEO_EXTRAS: GT7's preset values in game memory,
+    //   which the launcher's full and custom Pro modes set), its output lock and the UI's 4K
+    //   pictures, all game patches. Leaving the full Pro mode for another built every stored
+    //   pipeline again (2026-12-06). NEO_PIXEL_RATE, NEO_SDWA_CMP and NEO_COVERAGE_TRUNCATE
+    //   change translations or pipelines, so they stay in.
     static constexpr std::string_view ignored[]{
+        "NEO_EXTRAS", "NEO_OUTPUT_LOCK", "UI_4K_IMAGES",
         "PREWARM", "PREWARM_LIMIT", "PRECOMPILE_ONCE", "PRECOMPILE_KEEP", "PRECOMPILE_HOLD_MAX_S",
         "PRECOMPILE_START_GATE",
         "PATCH", "SCRIPTS", "FPS_LOCK", "ANTI_LAG", "SYSTEM_LANGUAGE", "NATIVE_INPLACE_RANGES",
