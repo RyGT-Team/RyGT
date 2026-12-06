@@ -45,6 +45,8 @@ struct RytyPadTouchPoint {
     std::uint16_t x = 0;
     std::uint16_t y = 0;
     std::uint8_t id = 0;
+
+    bool operator==(const RytyPadTouchPoint&) const = default;
 };
 
 struct RytyPadInputState {
@@ -495,6 +497,20 @@ void ForwardInput() {
                 input.gyro = {state.angularVelocity.x, state.angularVelocity.y,
                               state.angularVelocity.z};
             }
+            // FEAT-SGT-340: the fingers on a DS4 / DualSense touchpad, in the PS4 pad's units
+            // (1920 x 943, as libScePad's controller information says). libScePad numbers each
+            // new touch itself; the click arrives as the TouchPad button above.
+            for (int finger = 0; finger < 2; ++finger) {
+                const auto& from = state.touchpad[finger];
+                if (!from.state) {
+                    continue;
+                }
+                auto& to = input.touch[finger];
+                to.active = true;
+                to.x = std::min<std::uint16_t>(from.x, 1919);
+                to.y = std::min<std::uint16_t>(from.y, 942);
+                to.id = from.ID;
+            }
 #ifndef NDEBUG
             if (slot == 0) {
                 input.buttons |= g_scripted_buttons.load();
@@ -518,7 +534,8 @@ void ForwardInput() {
                 input.analogButtonsR2 != previous.analogButtonsR2 ||
                 // FIX-SGT-294
                 input.hasMotion != previous.hasMotion ||
-                input.accel != previous.accel || input.gyro != previous.gyro) {
+                input.accel != previous.accel || input.gyro != previous.gyro ||
+                input.touch != previous.touch) { // FEAT-SGT-340
                 if (players > 1) {
                     publish_slot(slot, input);
                 } else {
