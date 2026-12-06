@@ -9,6 +9,10 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FIX-RT-152: a game's log folder (`logs\<serial>`) no longer fills with empty logs. Under Wine the game writes to the
+  launcher's console, and every start archived an empty `stdout.log` and `stderr.log`; a log a session left empty is
+  now deleted instead, each log keeps its 20 newest archives, and the empty archives older launchers left go at the next
+  start.
 * FIX-RT-147: GT7 Set up no longer refuses a 1.71 game whose param.sfo has the update in APP_VER and 01.00 in VERSION
   (RyGT #259). Set up and the home page now take the higher of the two.
 * FIX-RT-095: under Proton the launcher's text is no longer in a serif font and the settings button no longer shows an
