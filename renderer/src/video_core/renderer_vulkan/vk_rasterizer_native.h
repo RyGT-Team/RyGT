@@ -48,6 +48,7 @@
 #include "video_core/renderer_vulkan/binding_command_memo.h"
 #include "ryty_gpu/native/same_texel.h"
 #include "ryty_gpu/native/retired_snapshot_pool.h"
+#include "ryty_gpu/native/poll_stride.h"
 #include "ryty_gpu/native/writeback_plan.h"
 #include "ryty_gpu/ryty_upscale.h"
 #include "video_core/renderer_vulkan/pipeline_binding_state.h"
@@ -2396,6 +2397,7 @@ private:
 #else
     std::chrono::steady_clock::time_point last_report{};
 #endif
+    Native::PollStride report_poll{Native::ClockPollDraws()}; ///< PERF-SGT-337: Report's clock
     bool copy_literal_samplers = false;
 };
 
