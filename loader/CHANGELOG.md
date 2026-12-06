@@ -9,6 +9,11 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-RT-154: the Game page has a Player section: a Player name (3 to 16 letters, digits, - or _), the user name the
+  game gets from its user service (it is player 1's name in the controller ports window too), and a Country / region
+  picker for your flag, player 1's country in user\users.json, which the game gets while signed in online; offline,
+  GT7 shows it too (a game patch in place of its globe). Default keeps the defaults. A GT7 RyGTServer takes the
+  country GT7 sends when it signs in, if it sends one.
 * FIX-RT-153: under Wine the launcher no longer closes when the Controls page opens. To find the default bindings it
   loaded the renderer (`libs\libSceVideoOut.prx`) and freed it again, and Wine 11 aborts a program that frees the
   renderer's audio module without having played sound (exit code 3). The launcher now keeps the defaults itself; they
