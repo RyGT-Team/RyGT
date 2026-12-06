@@ -107,6 +107,11 @@ target_include_directories(shadps4_cube_view_policy_test PRIVATE ${CMAKE_SOURCE_
 target_compile_features(shadps4_cube_view_policy_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_cube_view_policy_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_cube_view_policy_test)
+add_executable(shadgt_gts_replay_play_test test_gts_replay_play.cpp)
+target_include_directories(shadgt_gts_replay_play_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_compile_features(shadgt_gts_replay_play_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_gts_replay_play_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_gts_replay_play_test)
 add_executable(shadgt_gt7_menu_layout_test test_gt7_menu_layout.cpp)
 target_include_directories(shadgt_gt7_menu_layout_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_compile_features(shadgt_gt7_menu_layout_test PRIVATE cxx_std_23)
@@ -173,6 +178,13 @@ add_executable(shadps4_kept_shadow_map_test test_kept_shadow_map.cpp)
 target_include_directories(shadps4_kept_shadow_map_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(shadps4_kept_shadow_map_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_kept_shadow_map_test)
+
+# FIX-SGT-314: the guest's occlusion queries and the predication on their results.
+add_executable(shadgt_occlusion_predication_test test_occlusion_predication.cpp)
+target_include_directories(shadgt_occlusion_predication_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_occlusion_predication_test PRIVATE cxx_std_20)
+target_link_libraries(shadgt_occlusion_predication_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_occlusion_predication_test)
 
 add_executable(shadps4_color_clear_test test_color_clear.cpp test_color_blend.cpp
     ${CMAKE_SOURCE_DIR}/src/video_core/renderer_vulkan/liverpool_to_vk.cpp
@@ -287,11 +299,23 @@ target_compile_features(shadps4_shader_store_policy_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_shader_store_policy_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_shader_store_policy_test)
 
+add_executable(shadps4_serdes_inline_list_test test_serdes_inline_list.cpp)
+target_include_directories(shadps4_serdes_inline_list_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadps4_serdes_inline_list_test PRIVATE cxx_std_23)
+target_link_libraries(shadps4_serdes_inline_list_test PRIVATE GTest::gtest_main fmt::fmt Boost::headers)
+gtest_discover_tests(shadps4_serdes_inline_list_test)
+
 add_executable(shadps4_shader_store_readers_test test_shader_store_readers.cpp)
 target_include_directories(shadps4_shader_store_readers_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(shadps4_shader_store_readers_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_shader_store_readers_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_shader_store_readers_test)
+
+add_executable(shadgt_shader_store_names_test test_shader_store_names.cpp) # FIX-SGT-311
+target_include_directories(shadgt_shader_store_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_shader_store_names_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_shader_store_names_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_shader_store_names_test)
 
 if(WIN32)
     add_executable(shadps4_compile_thread_policy_test test_compile_thread_policy.cpp
@@ -1051,3 +1075,17 @@ add_executable(gpu_memory_placement_test test_gpu_memory_placement.cpp)
 target_include_directories(gpu_memory_placement_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(gpu_memory_placement_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(gpu_memory_placement_test)
+
+# PERF-SGT-301: the cores the renderer's busiest threads get.
+add_executable(shadgt_renderer_cores_test test_renderer_cores.cpp)
+target_include_directories(shadgt_renderer_cores_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_renderer_cores_test PRIVATE cxx_std_20)
+target_link_libraries(shadgt_renderer_cores_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_renderer_cores_test)
+
+# PERF-SGT-302: the mutex whose unlock wakes a thread only when one waits.
+add_executable(shadgt_lean_mutex_test test_lean_mutex.cpp)
+target_include_directories(shadgt_lean_mutex_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_lean_mutex_test PRIVATE cxx_std_20)
+target_link_libraries(shadgt_lean_mutex_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_lean_mutex_test)

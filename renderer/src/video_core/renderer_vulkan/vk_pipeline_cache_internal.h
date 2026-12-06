@@ -72,7 +72,6 @@ extern char** environ; // FIX-SGT-255
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
 #endif
 #include "common/read_capture.h"
-#include "common/scm_rev.h"
 #include "common/scope_exit.h"
 #include "video_core/title_defaults.h"
 #include "common/singleton.h"
@@ -281,6 +280,7 @@ struct TranslationActivity {
 bool RytyGtsInRace(); // FIX-110, ryty_game_patch.cpp
 bool RytyRaceRunning();     // GAME-006, ryty_game_patch.cpp
 bool RytyRaceStartSignal(); // GAME-006
+bool RytyReplayPlaying();   // FIX-GTS-531, ryty_game_patch.cpp
 bool RytyGtsProjectHooks(); // FIX-GT7-140
 bool RytyGtsMenuCaptureCanContinue();
 bool RytyGtsMenuCaptureAvailable();

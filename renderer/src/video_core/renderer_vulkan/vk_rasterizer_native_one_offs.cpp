@@ -691,6 +691,7 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
     one_off_hits.clear(); // DIAG-GT7-008
     one_off_texture_level = false; // FIX-GT7-135
     one_off_photo_output = false;
+    one_off_never_drawn = false;   // FIX-SGT-307
     one_off_kept_shadow = false;   // FIX-GT7-153
     one_off_kept_shadow_first = false;
     bool target_recent = false; // FIX-GT7-153: the frame window as drawn_lately read it, last call
@@ -735,6 +736,18 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
     // (FIX-GT7-109) it keeps the frame's budget. SHADGT_NATIVE_TEXTURE_LEVEL_WAIT=0: as before.
     static const bool texture_levels = [] {
         const char* env = std::getenv("SHADGT_NATIVE_TEXTURE_LEVEL_WAIT");
+        return !(env && env[0] == '0');
+    }();
+    // FIX-SGT-307: out of play, a colour target that nothing has drawn yet is filled by one draw
+    // and by nothing else: a menu's render-to-texture pass (GT7's Used Cars card photos, 360x203,
+    // drawn once as the screen opens). The kind's exemption (PERF-GT7-023) was learned on pictures
+    // other targets redraw every frame; this target is not one of them, and dropping its only draw
+    // leaves it empty for every later read (the cards came out flat grey). Such a draw waits for
+    // its pipeline whatever the frame's budget, as FIX-GT7-135's texture levels and FIX-GT7-153's
+    // kept shadow maps do. In play it keeps the budget (FIX-GT7-109: no frame waits a whole
+    // compile). SHADGT_NATIVE_FRESH_TARGET_WAIT=0: as before.
+    static const bool fresh_wait = [] {
+        const char* env = std::getenv("SHADGT_NATIVE_FRESH_TARGET_WAIT");
         return !(env && env[0] == '0');
     }();
     s32 target_cb = -1; // FIX-GT7-135: the colour buffer drawn_lately looks at (-1: depth)
@@ -796,6 +809,18 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
                     return false; // FIX-GT7-135: whatever its kind
                 }
             }
+            if (fresh_wait && target_cb >= 0 &&
+                !g_game_in_play.load(std::memory_order_relaxed)) {
+                one_off_never_drawn = true;
+                static std::atomic<u32> fresh_logged{};
+                if (const u32 n = fresh_logged++; n < 64 || n % 500 == 0) {
+                    LOG_WARNING(Render_Vulkan,
+                                "FIX-SGT-307: a draw into {:#x} waits for its pipeline: its target "
+                                "starts empty, and only this draw fills it (frame {}, {} so far)",
+                                address, frame, n + 1);
+                }
+                return false; // FIX-SGT-307: whatever its kind, out of play
+            }
             return OneOffExempt(described); // never drawn into; PERF-GT7-023: unless its kind
         }
         // FIX-GT7-130: a picture a fill rewrote whole, with nothing drawn into it since: skipped,
@@ -840,6 +865,24 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
                 described.never = earlier == 0;
                 one_off_hits.push_back(described);
             }
+        }
+        // FIX-SGT-307: a picture that exists but has never been drawn (its written frame still 0:
+        // made by a bind, or by FIX-GT7-131's clearing) is in the same case as one no picture has
+        // at all: this draw is the only one that fills it. GT7's Used Cars card photos are drawn
+        // so, once, as the screen opens, and a skip left them flat grey.
+        if (!lately && earlier == 0 && fresh_wait && target_cb >= 0 &&
+            !g_game_in_play.load(std::memory_order_relaxed)) {
+            one_off_never_drawn = true;
+            static std::atomic<u32> never_logged{};
+            if (const u32 n = never_logged++; n < 64 || n % 500 == 0) {
+                LOG_WARNING(Render_Vulkan,
+                            "FIX-SGT-307: a draw into {:#x} {}x{} waits for its pipeline: nothing "
+                            "has been drawn there yet, and only this draw fills it (frame {}, {} "
+                            "so far)",
+                            address, entry->info.size.width, entry->info.size.height, frame,
+                            n + 1);
+            }
+            return false;
         }
         return lately || OneOffExempt(described); // PERF-GT7-023
     };

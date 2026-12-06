@@ -843,6 +843,42 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
                                 .name = "native gds"});
     ASSERT_MSG(gds && gds->Mapped(), "NAT-100: no GDS buffer");
     std::memset(gds->Mapped(), 0, gds->Size());
+    if (OcclusionPredicationOn()) {
+        // FIX-SGT-314: the guest's occlusion queries and predication. Without the extension,
+        // hostQueryReset (the pool's first reset) or with the parallel recorder (its passes are
+        // recorded elsewhere), every predicated draw is drawn, as before.
+        if (!r.instance.IsConditionalRenderingSupported() || !r.instance.IsHostQueryResetSupported()) {
+            LOG_WARNING(Render_Vulkan, "FIX-SGT-314: occlusion predication off: no conditional "
+                                       "rendering or host query reset on this device");
+        } else if (ParallelRecordingRequested()) {
+            LOG_WARNING(Render_Vulkan,
+                        "FIX-SGT-314: occlusion predication off with SHADGT_PARALLEL_RECORDING=1");
+        } else {
+            auto made = std::make_unique<OcclusionPredication>();
+            const vk::Device vk_device = r.instance.GetDevice();
+            const auto [result, pool] = vk_device.createQueryPool(vk::QueryPoolCreateInfo{
+                .queryType = vk::QueryType::eOcclusion,
+                .queryCount = OcclusionPredication::Slots,
+            });
+            made->words = device->CreateBuffer(
+                {.size = OcclusionPredication::Slots * sizeof(u32),
+                 .usage = Native::Rhi::BufferUsageConditionalRendering |
+                          Native::Rhi::BufferUsageTransferDst,
+                 .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                 .name = "native occlusion predicates"});
+            if (result == vk::Result::eSuccess && made->words) {
+                vk_device.resetQueryPool(pool, 0, OcclusionPredication::Slots);
+                made->pool = pool;
+                occlusion = std::move(made);
+                LOG_INFO(Render_Vulkan, "FIX-SGT-314: occlusion predication on ({} queries)",
+                         OcclusionPredication::Slots);
+            } else {
+                if (result == vk::Result::eSuccess) vk_device.destroyQueryPool(pool);
+                LOG_WARNING(Render_Vulkan, "FIX-SGT-314: occlusion predication off: no query "
+                                           "pool or predicate buffer");
+            }
+        }
+    }
     mirror_preparation = std::make_unique<AsyncMirrorBuffer<Native::Rhi::Buffer>>(
         [this](auto request) -> std::unique_ptr<Native::Rhi::Buffer> {
             if (request.generation != unmap_generation.load()) return {};
@@ -991,6 +1027,9 @@ NativeRenderer::~NativeRenderer() {
     for (const auto pool : gpu_timing_pools) { // DIAG-GT7-001
         vk_device.destroyQueryPool(pool);
     }
+    if (occlusion) { // FIX-SGT-314
+        vk_device.destroyQueryPool(occlusion->pool);
+    }
     for (const auto& timing : gpu_timing_pending) {
         vk_device.destroyQueryPool(timing->pool);
     }
@@ -1046,6 +1085,7 @@ bool NativeRenderer::HudStreamOn() {
 // Called with the HUD list swapped in as the stream.
 void NativeRenderer::BeginHudStream() {
     Stream& s = Ctx().stream;
+    s.hud = true; // FIX-SGT-314
     if (s.list) {
         return;
     }

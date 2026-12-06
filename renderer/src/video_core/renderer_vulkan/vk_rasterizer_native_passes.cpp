@@ -803,7 +803,153 @@ void NativeRenderer::EndRendering(u32 reason, [[maybe_unused]] std::source_locat
         Ctx().stream.cmd.endRendering();
         Ctx().stream.rendering = false;
     }
+    if (occlusion && occlusion->book.HasPending()) {
+        FlushOcclusion(); // FIX-SGT-314
+    }
 }
+
+bool NativeRenderer::OcclusionPredicationOn() {
+    // FIX-SGT-314: SHADGT_OCCLUSION_PREDICATION=0 draws every predicated draw, as before.
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_OCCLUSION_PREDICATION");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+void NativeRenderer::OnZpassDone(VAddr address) {
+    if (occlusion) {
+        occlusion->book.Event(address);
+    }
+}
+
+void NativeRenderer::SetPredication(const GuestPredication& predication) {
+    if (!occlusion) {
+        return;
+    }
+    auto& o = *occlusion;
+    o.predicate = OcclusionQueryBook::NoSlot;
+    // Only a ZPASS count is followed; a continued predication (several queries combined) or
+    // another operation draws as before.
+    if (predication.op != 1 || predication.continued) {
+        return;
+    }
+    const auto found = o.book.Find(predication.address);
+    if (found.slot == OcclusionQueryBook::NoSlot) {
+        return;
+    }
+    if (found.pending) {
+        // Its count is copied outside a pass, before the draws read it.
+        Begin();
+        EndRendering();
+        if (o.book.Find(predication.address).pending) {
+            return; // not flushed (a HUD list is current): drawn as before
+        }
+    }
+    o.predicate = found.slot;
+    o.inverted = !predication.draw_if_visible;
+}
+
+void NativeRenderer::FlushOcclusion() {
+    auto& o = *occlusion;
+    const Stream& s = Ctx().stream;
+    if (!s.list || s.rendering || s.hud) {
+        return;
+    }
+    o.book.TakePending(o.flushes);
+    const CmdBuf cmd{s.cmd};
+    const vk::Buffer words{Handle<VkBuffer_T>(o.words->NativeHandle())};
+    const auto barrier = [&](vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
+                             vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access) {
+        const vk::MemoryBarrier2 memory{.srcStageMask = src_stage,
+                                        .srcAccessMask = src_access,
+                                        .dstStageMask = dst_stage,
+                                        .dstAccessMask = dst_access};
+        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &memory});
+    };
+    // The draws predicated on the words before read them before they change.
+    barrier(vk::PipelineStageFlagBits2::eConditionalRenderingEXT,
+            vk::AccessFlagBits2::eConditionalRenderingReadEXT,
+            vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
+    // Runs of consecutive slots are copied (and reset) by one command each.
+    const auto runs = [&](auto wanted, auto&& record) {
+        for (size_t i = 0; i < o.flushes.size();) {
+            if (!wanted(o.flushes[i])) {
+                ++i;
+                continue;
+            }
+            size_t end = i + 1;
+            while (end < o.flushes.size() && wanted(o.flushes[end]) &&
+                   o.flushes[end].slot == o.flushes[end - 1].slot + 1) {
+                ++end;
+            }
+            record(o.flushes[i].slot, u32(end - i));
+            i = end;
+        }
+    };
+    using Fill = OcclusionQueryBook::Fill;
+    runs([](const auto& f) { return f.fill == Fill::Query; },
+         [&](u32 first, u32 count) {
+             cmd.copyQueryPoolResults(o.pool, first, count, words, u64(first) * sizeof(u32),
+                                      sizeof(u32), vk::QueryResultFlagBits::eWait);
+         });
+    runs([](const auto& f) { return f.fill == Fill::Visible; }, [&](u32 first, u32 count) {
+        cmd.fillBuffer(words, u64(first) * sizeof(u32), u64(count) * sizeof(u32), 1);
+    });
+    runs([](const auto& f) { return f.reset; },
+         [&](u32 first, u32 count) { cmd.resetQueryPool(o.pool, first, count); });
+    barrier(vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+            vk::PipelineStageFlagBits2::eConditionalRenderingEXT,
+            vk::AccessFlagBits2::eConditionalRenderingReadEXT);
+}
+
+// FIX-SGT-314: one issue of a draw in the scene's list: a Vulkan occlusion query around it when
+// an open guest query counts it, conditional rendering when it is predicated.
+class NativeRenderer::OcclusionScope {
+public:
+    OcclusionScope(NativeRenderer& native, const AmdGpu::Regs& regs) {
+        auto* o = native.occlusion.get();
+        const Stream& s = native.Ctx().stream;
+        if (!o || s.hud) {
+            return;
+        }
+        cmd = s.cmd;
+        // DB_COUNT_CONTROL (context register 1): ZPASS_INCREMENT_DISABLE (bit 0) leaves the
+        // draw out of the count.
+        constexpr u32 DbCountControl = AmdGpu::Regs::ContextRegWordOffset + 1;
+        if (o->book.IsOpen() && (regs.reg_array[DbCountControl] & 1) == 0) {
+            query = o->book.CountDraw(s.rendering);
+            if (query != OcclusionQueryBook::NoSlot) {
+                pool = o->pool;
+                cmd.beginQuery(pool, query);
+            }
+        }
+        if (o->predicate != OcclusionQueryBook::NoSlot) {
+            predicated = true;
+            cmd.beginConditionalRenderingEXT(
+                vk::Buffer{Handle<VkBuffer_T>(o->words->NativeHandle())},
+                u64(o->predicate) * sizeof(u32),
+                o->inverted ? vk::ConditionalRenderingFlagBitsEXT::eInverted
+                            : vk::ConditionalRenderingFlagsEXT{});
+        }
+    }
+    ~OcclusionScope() {
+        if (predicated) {
+            cmd.endConditionalRenderingEXT();
+        }
+        if (query != OcclusionQueryBook::NoSlot) {
+            cmd.endQuery(pool, query);
+        }
+    }
+    OcclusionScope(const OcclusionScope&) = delete;
+    OcclusionScope& operator=(const OcclusionScope&) = delete;
+
+private:
+    CmdBuf cmd{};
+    vk::QueryPool pool{};
+    u32 query = OcclusionQueryBook::NoSlot;
+    bool predicated = false;
+};
 
 bool NativeRenderer::ContinueSmallParallelPass(const RenderState& target,u32 reason,bool safe) {
     auto* sidecar=FindParallelRuntime(this);

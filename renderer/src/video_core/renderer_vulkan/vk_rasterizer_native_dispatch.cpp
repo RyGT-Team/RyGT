@@ -639,6 +639,14 @@ void NativeRenderer::DispatchDirect() {
     const ComputePipeline* pipeline = r.AcquireComputePipeline();
     if (!pipeline) {
         NATIVE_DIAGNOSTIC(++stats.no_pipeline);
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
+        if (r.FrameDumpActive() && r.FrameDumpCollecting()) { // DIAG-SGT-313
+            r.FrameDumpEvent(fmt::format("skipped dispatch (no pipeline): cs {:#x}",
+                                         cs_program.Address<u32*>()
+                                             ? AmdGpu::GetParams(cs_program).hash
+                                             : 0));
+        }
+#endif
         return;
     }
 #ifndef NDEBUG
@@ -1095,6 +1103,13 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     const ComputePipeline* pipeline = r.AcquireComputePipeline();
     if (!pipeline) {
         NATIVE_DIAGNOSTIC(++stats.no_pipeline);
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
+        if (r.FrameDumpActive() && r.FrameDumpCollecting()) { // DIAG-SGT-313
+            const auto& cs = r.liverpool->DrawCsRegs();
+            r.FrameDumpEvent(fmt::format("skipped dispatch (no pipeline): cs {:#x} indirect",
+                                         cs.Address<u32*>() ? AmdGpu::GetParams(cs).hash : 0));
+        }
+#endif
         return;
     }
     const auto& regs = r.liverpool->DrawRegs();

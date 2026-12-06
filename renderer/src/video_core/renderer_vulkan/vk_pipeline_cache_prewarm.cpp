@@ -42,16 +42,23 @@ static bool AsyncMenuPipelines() {
 // starts again); a later start whose fingerprint matches builds the PrecompileKeep() most used
 // as before and, of the rest, only what the record doesn't name: new stored pipelines.
 //
-// The fingerprint: the renderer (commit and the file's size and time), the driver (in the file
-// name and the text), the store's version and switches, every SHADGT_ and SHARED_ switch but
-// the diagnostic ones, and where the driver's cache lives. With a cache file per pipeline the
-// folder must still hold at least the files it had; with one cache file, the file must have
-// loaded at least the bytes it held, so a lost or rotated file (FIX-SGT-010) builds everything.
+// The fingerprint: the driver (in the file name and the text), the store's version and switches,
+// every SHADGT_ and SHARED_ switch but the diagnostic ones, and where the driver's cache lives.
+// PERF-SGT-307: not the renderer. Its commit and the file's size and time were in it, so every
+// new or swapped renderer built all of GT7's 29,255 stored pipelines again on the splash screen
+// (minutes). What a stored pipeline is comes from its stored SPIR-V, whose translations the
+// store's version covers (raised when they change), and from its stored key; a renderer that
+// builds a known key differently gets that pipeline at its first draw instead, as before
+// FIX-SGT-255. RYGTPRECOMPILED2: a record with the renderer in it is another format.
+//
+// With a cache file per pipeline the folder must still hold at least the files it had; with one
+// cache file, the file must have loaded at least the bytes it held, so a lost or rotated file
+// (FIX-SGT-010) builds everything.
 // Written whole to a temporary and renamed, with a checksum; a record that fails it is ignored.
 // SHADGT_PRECOMPILE_ONCE=0: every start builds everything, as before; 1: on AMD too (off there by
 // default: unmeasured, and its driver cache did not serve every library from whole binaries,
 // PERF-SGT-147).
-static constexpr std::string_view PrecompiledMagic = "RYGTPRECOMPILED1";
+static constexpr std::string_view PrecompiledMagic = "RYGTPRECOMPILED2";
 
 static bool PrecompileOnceOn(u32 vendor_id) {
     const char* env = std::getenv("SHADGT_PRECOMPILE_ONCE");
@@ -64,25 +71,6 @@ static std::filesystem::path PrecompiledPath(const std::filesystem::path& driver
     auto path = driver_cache;
     path.replace_extension(".precompiled");
     return path;
-}
-
-static std::string RendererIdentity() {
-    std::string identity{Common::g_scm_rev};
-#ifdef _WIN32
-    HMODULE module = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(&RendererIdentity), &module)) {
-        std::wstring name(MAX_PATH, L'\0');
-        name.resize(GetModuleFileNameW(module, name.data(), static_cast<DWORD>(name.size())));
-        std::error_code ec;
-        const std::filesystem::path file{name};
-        const auto size = std::filesystem::file_size(file, ec);
-        const auto time = std::filesystem::last_write_time(file, ec).time_since_epoch().count();
-        identity += fmt::format(" {} {}", ec ? 0 : size, ec ? 0 : time);
-    }
-#endif
-    return identity;
 }
 
 // The switches that can change what a pipeline is; diagnostics and the prewarm's own are left out.
@@ -100,21 +88,51 @@ static u64 SwitchesHash() {
 #else
     for (char** entry = environ; entry && *entry; ++entry) switches.emplace_back(*entry);
 #endif
-    // Switches that only say whether, how long or how much the precompile runs, not what a
-    // pipeline is (SHADGT_PREWARM_WHOLE_PIPELINES, SHADGT_PRECOMPILE_LIBRARIES_ONLY and the like
-    // change what is built, so they stay in).
-    static constexpr std::array<std::string_view, 6> ignored{
-        "SHADGT_PREWARM",        "SHADGT_PREWARM_LIMIT",         "SHADGT_PRECOMPILE_ONCE",
-        "SHADGT_PRECOMPILE_KEEP", "SHADGT_PRECOMPILE_HOLD_MAX_S", "SHADGT_PRECOMPILE_START_GATE"};
+    // Switches that don't change what a stored pipeline compiles to, by name after SHADGT_ or
+    // SHARED_ (in GT7 an old RYGT_ name is read as both, SWITCH-001). A stored pipeline is built
+    // from its stored key and SPIR-V; these act on the game, on draws or on the picture, so at
+    // most they make the game ask for other pipelines, which the precompile builds as new ones.
+    // PERF-SGT-310: the launcher sets most of them from its pages and test scripts don't, so
+    // every start from the other one built all stored pipelines again.
+    // - whether, how long or how much the precompile runs (SHADGT_PREWARM_WHOLE_PIPELINES,
+    //   SHADGT_PRECOMPILE_LIBRARIES_ONLY and the like change what is built, so they stay in);
+    // - game code and scripts, frame pacing and latency, the game language, guest memory;
+    // - the scene's size and shape, the PS4 Pro mode (the game's programs, which are new keys);
+    // - upscaling and frame generation, and the samplers' LOD bias (samplers are not part of a
+    //   pipeline: game pipelines have no immutable samplers);
+    // - the shader manifest's recording and pre-translation (when translations are made, not
+    //   what they are: the store's version covers that), and the driver cache's size budget.
+    static constexpr std::string_view ignored[]{
+        "PREWARM", "PREWARM_LIMIT", "PRECOMPILE_ONCE", "PRECOMPILE_KEEP", "PRECOMPILE_HOLD_MAX_S",
+        "PRECOMPILE_START_GATE",
+        "PATCH", "SCRIPTS", "FPS_LOCK", "ANTI_LAG", "SYSTEM_LANGUAGE", "NATIVE_INPLACE_RANGES",
+        "NATIVE_INPLACE_FROM",
+        "ASPECT", "WIDE_SCENE", "UI_HIRES", "SCENE_WIDTH", "SCENE_HEIGHT",
+        "EXPERIMENTAL_SCENE_VIEWPORT", "LOW_RES_COMPOSITION", "NEO", "NEO_TV", "PS4_PRO",
+        "UPSCALE_QUALITY", "DLSS_QUALITY", "DLSS_TEMPORAL", "DLSS_STREAMLINE",
+        "DLSS_TEMPORAL_MIP_BIAS", "DLSS_TEMPORAL_MIP_EXTRA", "FSR_TEMPORAL", "DLSSG_FRAMES",
+        "TEXTURE_LOD_BIAS",
+        "MANIFEST_RECORD", "MANIFEST_PRETRANSLATE", "DRIVER_CACHE_MAX_MB"};
     std::erase_if(switches, [](const std::string& s) {
-        const std::string_view name = std::string_view{s}.substr(0, s.find('='));
-        return !(name.starts_with("SHADGT_") || name.starts_with("SHARED_")) ||
-               name.starts_with("SHADGT_DIAG_") || name.starts_with("SHARED_DIAG") ||
-               std::ranges::find(ignored, name) != ignored.end();
+        std::string_view name = std::string_view{s}.substr(0, s.find('='));
+        if (!(name.starts_with("SHADGT_") || name.starts_with("SHARED_")) ||
+            name.starts_with("SHADGT_DIAG_") || name.starts_with("SHARED_DIAG")) {
+            return true;
+        }
+        name.remove_prefix(7); // both prefixes are 7 characters
+        return std::ranges::find(ignored, name) != std::end(ignored);
     });
     std::ranges::sort(switches);
     std::string joined;
     for (const auto& s : switches) joined += s + '\n';
+    // Which switches count, so a log shows why a start built everything again.
+    static std::once_flag logged;
+    std::call_once(logged, [&] {
+        std::string names;
+        for (const auto& s : switches) names += (names.empty() ? "" : ", ") + s;
+        LOG_INFO(Render_Vulkan, "PERF-SGT-310: switches in the precompile record: {}",
+                 names.empty() ? "none" : names);
+    });
     return XXH3_64bits(joined.data(), joined.size());
 }
 
@@ -126,12 +144,14 @@ std::string PipelineCache::PrecompiledFingerprint() {
         version.assign(std::istreambuf_iterator<char>{in}, {});
     }
     const auto props = instance.GetPhysicalDevice().getProperties();
-    const char* mode = PipelineBinaryStore::StoresEverything(instance)
-                           ? (PipelineCacheFiles::On(instance) ? "files" : "binaries")
-                           : "single";
-    return fmt::format("{}|{:04x}-{:04x}-{:08x}|{:016x}|{:016x}|{}", RendererIdentity(),
-                       props.vendorID, props.deviceID, props.driverVersion,
-                       XXH3_64bits(version.data(), version.size()), SwitchesHash(), mode);
+    const std::string mode = PipelineBinaryStore::StoresEverything(instance)
+                                 ? (PipelineCacheFiles::On(instance)
+                                        ? fmt::format("files{}", PipelineCacheFiles::KeyVersion)
+                                        : "binaries")
+                                 : "single";
+    return fmt::format("{:04x}-{:04x}-{:08x}|{:016x}|{:016x}|{}", props.vendorID, props.deviceID,
+                       props.driverVersion, XXH3_64bits(version.data(), version.size()),
+                       SwitchesHash(), mode);
 }
 
 // How much of the driver's cache is there: per-pipeline files, or the bytes of the one file.
@@ -183,7 +203,7 @@ void PipelineCache::LoadPrecompiled() {
     const u64 now_holding = DriverCacheHolding(instance, instance.GetDevice(), *pipeline_cache);
     const std::string current = PrecompiledFingerprint();
     const char* why = magic != PrecompiledMagic   ? "another format"
-                      : fingerprint != current    ? "renderer, driver, store or switches changed"
+                      : fingerprint != current    ? "driver, store or switches changed"
                       : now_holding * 20 < holding * 19 ? "the driver's cache lost entries"
                                                   : nullptr;
     if (why) {

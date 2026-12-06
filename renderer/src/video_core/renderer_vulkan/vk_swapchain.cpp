@@ -331,6 +331,9 @@ void Swapchain::Create(u32 width_, u32 height_) {
     if (surface_lost) {
         RecreateSurface();
     }
+    // FIX-SGT-296: the startup format was only checked against the surface at startup; pick a
+    // new one if the surface no longer lists it.
+    RefreshSurfaceFormat(false);
     SetSurfaceProperties();
 
     const std::array queue_family_indices = {
@@ -343,7 +346,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
     const vk::SharingMode sharing_mode =
         exclusive ? vk::SharingMode::eExclusive : vk::SharingMode::eConcurrent;
     const auto format = needs_hdr ? SURFACE_FORMAT_HDR : surface_format;
-    const vk::SwapchainCreateInfoKHR swapchain_info = {
+    vk::SwapchainCreateInfoKHR swapchain_info = {
         .surface = surface,
         .minImageCount = image_count,
         .imageFormat = format.format,
@@ -375,6 +378,41 @@ void Swapchain::Create(u32 width_, u32 height_) {
 #endif
     {
         auto [swapchain_result, chain] = instance.GetDevice().createSwapchainKHR(swapchain_info);
+        if (swapchain_result == vk::Result::eErrorFormatNotSupported ||
+            swapchain_result == vk::Result::eErrorSurfaceLostKHR) {
+            // FIX-SGT-296: switching GT7 to windowed on an AMD APU sometimes made this fail with
+            // ErrorFormatNotSupported while the surface still listed the format. Query the
+            // surface again (format, present mode, capabilities), or replace it if it was lost,
+            // and try once more.
+            LOG_WARNING(Render_Vulkan, "FIX-SGT-296: swapchain create failed ({}); retrying",
+                        vk::to_string(swapchain_result));
+            LogCreateFailure(swapchain_info);
+            if (swapchain_result == vk::Result::eErrorSurfaceLostKHR) {
+                RecreateSurface();
+            } else {
+                RefreshSurfaceFormat(true);
+                // The present modes a surface offers can differ between fullscreen and windowed.
+                FindPresentMode();
+            }
+            SetSurfaceProperties();
+            const auto retry_format = needs_hdr ? SURFACE_FORMAT_HDR : surface_format;
+            swapchain_info.surface = surface;
+            swapchain_info.imageFormat = retry_format.format;
+            swapchain_info.imageColorSpace = retry_format.colorSpace;
+            swapchain_info.imageExtent = extent;
+            swapchain_info.minImageCount = image_count;
+            swapchain_info.preTransform = transform;
+            swapchain_info.compositeAlpha = composite_alpha;
+            swapchain_info.presentMode = present_mode;
+            const auto retry = instance.GetDevice().createSwapchainKHR(swapchain_info);
+            swapchain_result = retry.result;
+            chain = retry.value;
+            if (swapchain_result != vk::Result::eSuccess) {
+                LOG_ERROR(Render_Vulkan, "FIX-SGT-296: retry failed too ({})",
+                          vk::to_string(swapchain_result));
+                LogCreateFailure(swapchain_info);
+            }
+        }
         ASSERT_MSG(swapchain_result == vk::Result::eSuccess, "Failed to create swapchain: {}",
                    vk::to_string(swapchain_result));
         swapchain = chain;
@@ -544,6 +582,69 @@ static std::atomic<bool> g_swapchain_hdr10{};
 
 bool SwapchainOffersHdr10() {
     return g_swapchain_hdr10.load(std::memory_order_relaxed);
+}
+
+void Swapchain::LogCreateFailure(const vk::SwapchainCreateInfoKHR& info) {
+    // FIX-SGT-296: only on a failed create, to see what the surface refused.
+    const auto physical = instance.GetPhysicalDevice();
+    const auto [caps_result, caps] = physical.getSurfaceCapabilitiesKHR(surface);
+    const auto [modes_result, modes] = physical.getSurfacePresentModesKHR(surface);
+    const auto [formats_result, formats] = physical.getSurfaceFormatsKHR(surface);
+    std::string mode_list;
+    for (const auto mode : modes) {
+        mode_list += vk::to_string(mode) + " ";
+    }
+    std::string format_list;
+    for (const auto& f : formats) {
+        format_list += vk::to_string(f.format) + "/" + vk::to_string(f.colorSpace) + " ";
+    }
+    LOG_ERROR(Render_Vulkan,
+              "FIX-SGT-296: asked {}/{} {}x{} images {} usage {} transform {} alpha {} present {}",
+              vk::to_string(info.imageFormat), vk::to_string(info.imageColorSpace),
+              info.imageExtent.width, info.imageExtent.height, info.minImageCount,
+              vk::to_string(info.imageUsage), vk::to_string(info.preTransform),
+              vk::to_string(info.compositeAlpha), vk::to_string(info.presentMode));
+    LOG_ERROR(Render_Vulkan,
+              "FIX-SGT-296: surface ({}) current {}x{} min {}x{} max {}x{} images {}..{} usage {} "
+              "transforms {} alpha {}",
+              vk::to_string(caps_result), caps.currentExtent.width, caps.currentExtent.height,
+              caps.minImageExtent.width, caps.minImageExtent.height, caps.maxImageExtent.width,
+              caps.maxImageExtent.height, caps.minImageCount, caps.maxImageCount,
+              vk::to_string(caps.supportedUsageFlags), vk::to_string(caps.supportedTransforms),
+              vk::to_string(caps.supportedCompositeAlpha));
+    LOG_ERROR(Render_Vulkan, "FIX-SGT-296: surface present modes ({}): {}; formats ({}): {}",
+              vk::to_string(modes_result), mode_list, vk::to_string(formats_result), format_list);
+}
+
+void Swapchain::RefreshSurfaceFormat(bool force) {
+    // FIX-SGT-296: keep the current format while the surface still lists it; otherwise pick a
+    // new one as RecreateSurface() does.
+    const auto current = needs_hdr ? SURFACE_FORMAT_HDR : surface_format;
+    const auto [formats_result, formats] =
+        instance.GetPhysicalDevice().getSurfaceFormatsKHR(surface);
+    if (formats_result != vk::Result::eSuccess || formats.empty()) {
+        LOG_WARNING(Render_Vulkan, "FIX-SGT-296: surface format query failed: {}",
+                    vk::to_string(formats_result));
+        return;
+    }
+    const bool listed = formats[0].format == vk::Format::eUndefined ||
+                        std::ranges::find(formats, current) != formats.end();
+    if (listed && !force) {
+        return;
+    }
+    FindPresentFormat();
+#ifdef RYTY_GPU
+    needs_hdr = supports_hdr;
+#else
+    needs_hdr = needs_hdr && supports_hdr;
+#endif
+    const auto next = needs_hdr ? SURFACE_FORMAT_HDR : surface_format;
+    LOG_WARNING(Render_Vulkan, "FIX-SGT-296: surface format {} {} -> {} {} (HDR={})",
+                vk::to_string(current.format), vk::to_string(current.colorSpace),
+                vk::to_string(next.format), vk::to_string(next.colorSpace), needs_hdr);
+    if (next.format != current.format) {
+        ImGui::Core::OnSurfaceFormatChange(next.format, needs_hdr);
+    }
 }
 
 void Swapchain::FindPresentFormat() {

@@ -3,6 +3,42 @@
 
 namespace Vulkan {
 
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
+// DIAG-SGT-313: in an F1 or F8 capture, each draw or dispatch skipped because its pipeline is not
+// ready gets a line in events.txt, in GPU order among the passes. A target that misses objects
+// (a headlight's shadow map that lets the light through a car or a wall) then shows which draws
+// were left out of it.
+static u64 SkippedProgramHash(const AmdGpu::Regs& regs, Shader::HwStage stage) {
+    if (!regs.stage_enable.IsStageEnabled(u32(stage))) {
+        return 0;
+    }
+    const auto* pgm = regs.ProgramForStage(u32(stage));
+    return pgm && pgm->Address<u32*>() ? AmdGpu::GetParams(*pgm).hash : 0;
+}
+
+static std::string SkippedDrawText(const AmdGpu::Regs& regs) {
+    std::string text = fmt::format("skipped draw (no pipeline): vs {:#x} ps {:#x} n {}",
+                                   SkippedProgramHash(regs, Shader::HwStage::Vertex),
+                                   SkippedProgramHash(regs, Shader::HwStage::Fragment),
+                                   regs.num_indices);
+    if (regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Disable) {
+        for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+            const auto& col_buf = regs.color_buffers[cb];
+            if (col_buf && regs.color_target_mask.GetMask(cb) != 0) {
+                text += fmt::format(" c{}={:#x}", cb, col_buf.Address());
+            }
+        }
+    }
+    if (regs.depth_buffer.DepthValid()) {
+        const auto& dc = regs.depth_control;
+        text += fmt::format(" z={:#x} {}x{} test {} write {}", regs.depth_buffer.DepthAddress(),
+                            regs.depth_buffer.Pitch(), regs.depth_buffer.Height(),
+                            u32(dc.depth_enable), u32(dc.depth_write_enable));
+    }
+    return text;
+}
+#endif
+
 namespace {
 
 
@@ -1084,11 +1120,13 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // FIX-GT7-121: a picture known to be sampled before any redraw waits whatever the budget.
     // FIX-GT7-135: so does a never-drawn level of a texture, out of play.
     // FIX-GT7-153: and a draw into a circuit's shadow map at its first drawing, or out of play.
+    // FIX-SGT-307: and a colour target no picture has at all, out of play (see DrawMustNotSkip).
     const bool in_play = g_game_in_play.load(std::memory_order_relaxed);
     const bool kept_shadow_wait =
         must_wait && one_off_kept_shadow && (one_off_kept_shadow_first || !in_play);
     const bool harmful_wait =
         must_wait && (one_off_photo_output || OneOffKnownHarmful() || kept_shadow_wait ||
+                      one_off_never_drawn ||
                       (one_off_texture_level && !in_play));
     if (must_wait && (harmful_wait || OneOffBudgetLeft())) {
         // FIX-198: drawn once its pipeline is built (see DrawMustNotSkip).
@@ -1166,7 +1204,15 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             const auto outputs = GetOneOffOutputs(regs);
             for (size_t i = 0; i < outputs.count; ++i) one_off_observer->Skipped(outputs.keys[i]);
         }
+        if (occlusion) {
+            occlusion->book.Uncounted(); // FIX-SGT-314: a guest query counting it is not known
+        }
         NATIVE_DIAGNOSTIC(++stats.no_pipeline);
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
+        if (r.FrameDumpActive() && r.FrameDumpCollecting()) {
+            r.FrameDumpEvent(SkippedDrawText(regs)); // DIAG-SGT-313
+        }
+#endif
 #ifndef NDEBUG
         if (GeometryTrace::current)
             GeometryTrace::Record("draw_no_pipeline", GeometryTrace::current);
@@ -1184,6 +1230,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         // frame whose draws into it were all skipped, the pipeline is looked up again below.
         const bool skipped_read_first = PipelineCache::SkippedReadFirst();
         bool promote = false;
+        bool fresh_cleared = false; // FIX-SGT-307: a target with no picture at all, just cleared
         if ((empty_target || skipped_read_first) &&
             regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Disable) {
             for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
@@ -1220,6 +1267,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 made->rewrite = Native::ImageEntry::Rewrite::Clear;
                 made->rewrite_pattern = {0, 0};
                 made->rewrite_bytes = made->info.guest_size;
+                fresh_cleared = true; // FIX-SGT-307
                 static std::atomic<u32> empty_logged{};
                 if (const u32 n = empty_logged++; n < 64 || n % 500 == 0) {
                     LOG_WARNING(Render_Vulkan,
@@ -1272,7 +1320,45 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 }
             }
         }
-        return;
+        // FIX-SGT-307: the targets above had no picture at all, so this draw is the only one that
+        // will ever fill them — a menu's render-to-texture pass (GT7's Used Cars card photos,
+        // 360x203, drawn once as the screen opens) — and skipping it leaves them empty for every
+        // later read, which is the flat grey card. Wait for the pipeline and draw it, as the
+        // FIX-GT7-130/135 cases do. Out of play the wait has no budget; in play it keeps the
+        // frame's (FIX-GT7-109). SHADGT_NATIVE_FRESH_TARGET_WAIT=0: as before.
+        if (fresh_cleared) {
+            static const bool fresh_wait = [] {
+                const char* env = std::getenv("SHADGT_NATIVE_FRESH_TARGET_WAIT");
+                return !(env && env[0] == '0');
+            }();
+            if (fresh_wait && !PipelineCache::RaceNeverWaits()) {
+                pipeline = r.AcquireGraphicsPipelineWaiting(
+                    params,
+                    g_game_in_play.load(std::memory_order_relaxed)
+                        ? OneOffDeadline()
+                        : std::chrono::steady_clock::time_point::max(),
+                    &pipeline_owner);
+                static std::atomic<u32> fresh_logged{};
+                if (const u32 n = fresh_logged++; n < 64 || n % 500 == 0) {
+                    if (pipeline) {
+                        NATIVE_DIAGNOSTIC(++stats.one_off_waits);
+                        WatchOneOffs(regs, false);
+                        LOG_WARNING(Render_Vulkan,
+                                    "FIX-SGT-307: a draw into a colour target nothing had drawn "
+                                    "waited for its pipeline and is drawn (frame {}, {} so far)",
+                                    frame, n + 1);
+                    } else {
+                        LOG_WARNING(Render_Vulkan,
+                                    "FIX-SGT-307: a draw into a colour target nothing had drawn "
+                                    "waited for its pipeline that did not come (frame {}, {} so far)",
+                                    frame, n + 1);
+                    }
+                }
+            }
+        }
+        if (!pipeline) {
+            return;
+        }
     }
     ASSERT_MSG(PipelineOwnerMatches(pipeline, pipeline_owner), "Graphics pipeline owner mismatch");
 #ifndef NDEBUG
@@ -3956,6 +4042,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         };
         const auto issue = [&] {
         const CmdBuf cmdbuf{Ctx().stream.cmd}; // GT7-UW: the HUD list's when it is swapped in
+        const OcclusionScope occlusion_scope{*this, regs}; // FIX-SGT-314
         if (indirect) {
             RecordIndirect(*indirect, *arguments, is_indexed); // NAT-161
             return;

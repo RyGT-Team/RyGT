@@ -9,6 +9,7 @@
 // experiments (RVA in GTSport.exe: eboot.bin address + 0x10000).
 
 #include "common/game_title.h"
+#include "ryty_gpu/gts_replay_play.h"
 #include "ryty_gpu/ryty_pro_mode.h"
 #include "common/scope_exit.h"
 #include "ryty_gpu/gt7_car_sign.h"
@@ -1741,6 +1742,19 @@ std::atomic<bool> g_race_signal{false}; ///< GAME-006: a hook reads the start by
 /// FIX-SGT-241: for how many of the race module's frames in a row the race has been running.
 std::atomic<u32> g_race_running_frames{0};
 std::atomic<u64> g_race_signal_ms{0};
+// FIX-GTS-531: a GT Sport replay plays (see GtsOrgRaceHook), and for how many of the race module's
+// frames in a row its time has been running.
+std::atomic<bool> g_replay_playing{false};
+GtsReplayPlay::Counter g_replay_frames; ///< the hook's thread only
+
+// FIX-GTS-531: SHADGT_REPLAY_PLAY=0 leaves a playing replay out of play, as before.
+bool ReplayPlayOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_REPLAY_PLAY");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
 
 bool RaceStartSignalOn() {
     static const bool on = [] {
@@ -1766,6 +1780,9 @@ void StartRaceSignal() {
                 g_race_running.exchange(false, std::memory_order_relaxed)) {
                 std::fprintf(stderr, "[patch] GAME-006: the race module has not run for five "
                                      "seconds: race not running\n");
+            }
+            if (last != 0 && GetTickCount64() - last > 5000) {
+                g_replay_playing.store(false, std::memory_order_relaxed); // FIX-GTS-531
             }
         }
     }).detach();
@@ -1810,6 +1827,7 @@ const u8* Readable(const u8* p, size_t size, ReadCheck& check) {
 struct RaceTrace {
     int gate = -1, requested = -1, started = -1, phase = -1, type = -1, number = -1;
     int paused = -1, grid_wait = -1, demo = -1;
+    int frozen = -1; ///< FIX-GTS-531 (GT Sport): the race's time stands still
     bool operator==(const RaceTrace&) const = default;
 };
 // SHADGT_RACE_TRACE=1: the trace below (off by default).
@@ -1832,9 +1850,9 @@ void NoteRaceTrace(const char* game, const RaceTrace& t, bool running) {
     GetLocalTime(&now);
     std::fprintf(stderr,
                  "[patch] GAME-006 trace %02d:%02d:%02d.%03d %s: gate %d requested %d started %d "
-                 "phase %d type %d race %d paused %d grid wait %d demo %d -> %s\n",
+                 "phase %d type %d race %d paused %d grid wait %d demo %d frozen %d -> %s\n",
                  now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, game, t.gate, t.requested,
-                 t.started, t.phase, t.type, t.number, t.paused, t.grid_wait, t.demo,
+                 t.started, t.phase, t.type, t.number, t.paused, t.grid_wait, t.demo, t.frozen,
                  running ? "running" : "not running");
 }
 
@@ -1960,6 +1978,38 @@ void InstallGt7RaceSignal(u8* base) {
     if (RaceStartSignalOn()) StartRaceSignal(); // GAME-006
 }
 
+// FIX-GTS-531: a GT Sport replay never requests a start, so GAME-006 never counted it as running
+// and the renderer kept it out of play (FIX-GTS-516): each draw waited for its new pipeline
+// without a deadline. Once a replay's cars move it asks for some 2,000 pipelines at once, made
+// from the driver's cache files or built when the caches lack them (a first replay, a new car or
+// circuit, a new driver), and each was waited for one draw at a time: the replay stopped for
+// 8-17 s at 0-20 fps under Proton (Tokyo Expressway, 20 cars, 12-04). A replay plays in the
+// race's own session (P+0x68 open, phase 3: no live session; not the pre-race screen's race
+// type 3) with no start requested or made, while the race's clock runs: Impl+0x7438, set each
+// frame by the race's update when no view's time scale is above 0 or the replay is paused
+// (0x140648a1e, GT Sport 1.69), is 1 through the replay's loading and its opening shots (some
+// 15 s drawn before the start, which waited for a few one-off pictures only: 51 ms in 13 s),
+// 0 once the clock runs (seen in play, 12-04). The rule and its count are in gts_replay_play.h.
+void NoteReplayPlaying(const RaceTrace& t) {
+    const bool time_runs =
+        ReplayPlayOn() && GtsReplayPlay::TimeRuns({.gate = t.gate,
+                                                   .requested = t.requested,
+                                                   .started = t.started,
+                                                   .phase = t.phase,
+                                                   .type = t.type,
+                                                   .paused = t.paused,
+                                                   .frozen = t.frozen});
+    const bool playing = g_replay_frames.Note(time_runs);
+    if (g_replay_playing.exchange(playing, std::memory_order_relaxed) == playing) {
+        return;
+    }
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    std::fprintf(stderr, "[patch] FIX-GTS-531 %02d:%02d:%02d.%03d GT Sport replay %s\n", now.wHour,
+                 now.wMinute, now.wSecond, now.wMilliseconds,
+                 playing ? "plays: in play" : "stopped or loading");
+}
+
 // GAME-006 (GT Sport): org_race's std::function body is a lambda that loads Impl = [self+8] and
 // jumps to the module (0x14060f510: mov rdi, [rdi+8]; jmp 0x1406486a0 in Ghidra). Its first five
 // bytes become a jump to a stub that jumps to GtsOrgRaceHook, which reads R = [Impl+0x25b0],
@@ -1998,9 +2048,12 @@ u64 PS4_SYSV_ABI GtsOrgRaceHook(void* self) {
         }
         if (RaceTraceOn()) t.demo = impl[0x82e50]; // the script's demo mode, for the trace only
         running = t.gate && (t.requested != 0 || t.started != 0) && t.type != 3 && t.paused == 0;
+        static ReadCheck frozen_check;
+        if (const u8* f = Readable(impl + 0x7438, 1, frozen_check)) t.frozen = f[0];
     }
     NoteRaceTrace("GT Sport", t, running);
     NoteRaceRunning(running, "GT Sport");
+    NoteReplayPlaying(t);
     return g_gts_org_race_body(impl);
 }
 
@@ -4373,6 +4426,32 @@ void Install(u8* base) {
 
 } // namespace GtsProOptions
 
+// NEO-GTS-532: GT Sport's own Pro output option (its first-start question and the Screen setting:
+// prioritise quality or frame rate) switched the output the launcher chose. On a "1080p TV" its
+// quality choice (GameOptionLocal::Pro2K_OutputMode, "4K_Downsample") turns the 4K byte on after
+// the save loads: 3200x1800 checkerboard pictures brought down to 1080p, and the game's 4K rules,
+// such as replays at 30 fps (a frame every two vblanks, seen in play 12-04). The launcher's Pro
+// mode is the TV now: the option's one setter (0x1418454b0 in Ghidra, GT Sport 1.69: it asks the
+// flip thread to switch the output, applied at 0x141c6e9c0) returns at once, so the output stays
+// the one the video port gave at start (ryty_pro_mode.h). Not in the base mode (the setter does
+// nothing there). SHADGT_NEO_OUTPUT_LOCK=0: the game's option switches the output, as on a PS4 Pro.
+void InstallGtsProOutputLock(u8* base) {
+    if (Common::IsGt7() || Ryty::GetProMode() == Ryty::ProMode::Base) {
+        return;
+    }
+    const char* env = std::getenv("SHADGT_NEO_OUTPUT_LOCK");
+    if (env && env[0] == '0') {
+        std::fprintf(stderr, "[patch] NEO-GTS-532: off (SHADGT_NEO_OUTPUT_LOCK=0), the game's "
+                             "Pro output option applies\n");
+        return;
+    }
+    // cmp byte [Pro], 0 -> ret; the rest of the instruction is never reached.
+    Apply(base, Patch{0x18454b0, {0x80, 0x3d, 0xbb, 0x40, 0x98, 0x01, 0x00},
+                      {0xc3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90},
+                      "NEO-GTS-532 the launcher's TV keeps the Pro output (the game's quality or "
+                      "frame-rate option no longer switches it)"});
+}
+
 // FIX-GT7-201 (RyGT #83): GT7 crashed mid-race on Windows 11 kernels that drop AVX state from an
 // exception's context (FIX-SGT-194, JDK-8365196). Four frame-job producers (two per function, at
 // GT7.exe+0x220f22b, +0x220f522, +0x239b2eb, +0x239b54b) copy a 48-byte block from their frame
@@ -5191,6 +5270,7 @@ void RytyApplyGamePatches() {
     Gt7HdrStatus::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     Gt7Presets::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // NEO-GT7-014
     GtsProOptions::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // NEO-GTS-506
+    InstallGtsProOutputLock(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // NEO-GTS-532
     InstallWideCamera(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallTriggerTelemetry(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallTriggerTelemetryGt7(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
@@ -5261,6 +5341,10 @@ bool RytyRaceRunning() {
 }
 bool RytyRaceStartSignal() {
     return RaceStartSignalOn() && g_race_signal.load(std::memory_order_relaxed);
+}
+// FIX-GTS-531: a GT Sport replay plays (its time runs).
+bool RytyReplayPlaying() {
+    return g_replay_playing.load(std::memory_order_relaxed);
 }
 bool RytyGt7RaceHookInstalled() {
     return g_gt7_race_hook_installed.load(std::memory_order_relaxed);

@@ -143,6 +143,13 @@ private:
     /// FIX-218: replaces a lost surface and queries its formats and present modes again.
     void RecreateSurface();
 
+    /// FIX-SGT-296: picks a new format when the surface no longer lists the current one (or
+    /// always, with force).
+    void RefreshSurfaceFormat(bool force);
+
+    /// FIX-SGT-296: logs a refused swapchain's create info beside the surface's capabilities.
+    void LogCreateFailure(const vk::SwapchainCreateInfoKHR& info);
+
     /// Sets the surface properties according to device capabilities
     void SetSurfaceProperties();
 

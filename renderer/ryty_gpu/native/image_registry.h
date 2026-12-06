@@ -23,6 +23,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/lean_mutex.h"
 #include "common/types.h"
 #include "ryty_gpu/native/recent_fills.h"
 #include "ryty_gpu/native/rhi/rhi.h"
@@ -109,7 +110,7 @@ public:
     /// NAT-104: render targets a texture's picture is made of: crops of a bigger target at
     /// the same address (the frosted-glass blur), or its mips and layers drawn one by one
     /// (environment cube maps). The renderer copies their newer pictures in before a read.
-    std::mutex sources_mutex;
+    Common::LeanMutex sources_mutex; // PERF-SGT-302: taken at every draw
     std::vector<SourceLink> sources;
     /// NAT-111: on a render target, the textures made of it (guarded by its sources_mutex).
     std::vector<ImageEntry*> dependents;
@@ -584,7 +585,7 @@ private:
         VAddr end = 0;
         u8 kind = 0; ///< DIAG-GTS-401: 1 a picture made, 2 pictures evicted, 3 a picture reused
     };
-    std::mutex changes_mutex;
+    Common::LeanMutex changes_mutex; // PERF-SGT-302: taken at every draw
     std::array<Change, 1024> changes{};
     u64 change_count = 0;
     /// Logs the ranges, then moves the generation on.

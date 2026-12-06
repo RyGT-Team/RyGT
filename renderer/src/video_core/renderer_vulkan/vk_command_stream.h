@@ -390,6 +390,35 @@ public:
         Call([=](vk::CommandBuffer cmd) { cmd.resetQueryPool(pool, first, count); });
     }
 
+    /// FIX-SGT-314: the guest's occlusion queries and predication.
+    void beginQuery(vk::QueryPool pool, u32 query) const {
+        Call([=](vk::CommandBuffer cmd) { cmd.beginQuery(pool, query, {}); });
+    }
+
+    void endQuery(vk::QueryPool pool, u32 query) const {
+        Call([=](vk::CommandBuffer cmd) { cmd.endQuery(pool, query); });
+    }
+
+    void copyQueryPoolResults(vk::QueryPool pool, u32 first, u32 count, vk::Buffer dst,
+                              vk::DeviceSize offset, vk::DeviceSize stride,
+                              vk::QueryResultFlags flags) const {
+        Call([=](vk::CommandBuffer cmd) {
+            cmd.copyQueryPoolResults(pool, first, count, dst, offset, stride, flags);
+        });
+    }
+
+    void beginConditionalRenderingEXT(vk::Buffer buffer, vk::DeviceSize offset,
+                                      vk::ConditionalRenderingFlagsEXT flags) const {
+        Call([=](vk::CommandBuffer cmd) {
+            cmd.beginConditionalRenderingEXT(vk::ConditionalRenderingBeginInfoEXT{
+                .buffer = buffer, .offset = offset, .flags = flags});
+        });
+    }
+
+    void endConditionalRenderingEXT() const {
+        Call([](vk::CommandBuffer cmd) { cmd.endConditionalRenderingEXT(); });
+    }
+
     void writeTimestamp2(vk::PipelineStageFlags2 stage, vk::QueryPool pool, u32 query) const {
         Call([=](vk::CommandBuffer cmd) { cmd.writeTimestamp2(stage, pool, query); });
     }

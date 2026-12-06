@@ -47,6 +47,10 @@
 
 namespace Vulkan::PipelineCacheFiles {
 
+/// FIX-SGT-309: raised when keys change, so a finished precompile's record (which says what the
+/// files hold) is not trusted across it: "files2" in PipelineCache::PrecompiledFingerprint.
+inline constexpr u32 KeyVersion = 2;
+
 namespace detail {
 
 inline VkResult Make(vk::Device device, VkPipelineCache cache,
@@ -112,13 +116,21 @@ public:
         static_assert(std::is_trivially_copyable_v<T>);
         Bytes(&value, sizeof(T));
     }
-    // A structure with no pointers after its sType and pNext: the rest of it, as bytes.
-    template <class T>
-    void Tail(const T* value) {
-        static_assert(offsetof(T, pNext) + sizeof(void*) <= sizeof(T));
+    // A structure with no pointers after its sType and pNext: its fields after pNext, as bytes,
+    // up to the end of `last`. FIX-SGT-309: not to sizeof(T): most of these end in 4 bytes of
+    // padding (pNext aligns them to 8), which hold whatever the stack held, so one pipeline got
+    // a key per caller (a draw's first build, the precompile) and the precompile compiled what a
+    // draw had already put in its file. Their fields are all 4 bytes or wider and in order, so
+    // nothing else between them is padding.
+    template <class T, class M>
+    void Tail(const T* value, const M T::*last) {
         constexpr std::size_t start = offsetof(T, pNext) + sizeof(void*);
+        const auto* base = reinterpret_cast<const char*>(value);
+        const std::size_t end =
+            static_cast<std::size_t>(reinterpret_cast<const char*>(&(value->*last)) - base) +
+            sizeof(M);
         Add(static_cast<u32>(value->sType));
-        Bytes(reinterpret_cast<const char*>(value) + start, sizeof(T) - start);
+        Bytes(base + start, end - start);
     }
     u64 Digest() {
         return XXH3_64bits(bytes.data(), bytes.size()) | 1; // never 0
@@ -131,19 +143,24 @@ private:
 
 // A chain of the structures the renderer puts there. Known ones by value; any other by its type,
 // which can only make two pipelines share a key (a compile, never a wrong pipeline).
-inline void Chain(Hasher& h, const void* next) {
+// `output`: whether the pipeline has the fragment output interface, the only part that uses the
+// attachments' formats and sample counts (FIX-SGT-309, see KeyOf).
+inline void Chain(Hasher& h, const void* next, bool output = true) {
     for (auto* base = static_cast<const VkBaseInStructure*>(next); base; base = base->pNext) {
         switch (base->sType) {
         case VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT:
-            h.Tail(reinterpret_cast<const VkGraphicsPipelineLibraryCreateInfoEXT*>(base));
+            h.Tail(reinterpret_cast<const VkGraphicsPipelineLibraryCreateInfoEXT*>(base),
+                   &VkGraphicsPipelineLibraryCreateInfoEXT::flags);
             break;
         case VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR:
-            h.Tail(reinterpret_cast<const VkPipelineCreateFlags2CreateInfoKHR*>(base));
+            h.Tail(reinterpret_cast<const VkPipelineCreateFlags2CreateInfoKHR*>(base),
+                   &VkPipelineCreateFlags2CreateInfoKHR::flags);
             break;
         case VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO: {
             const auto* r = reinterpret_cast<const VkPipelineRenderingCreateInfo*>(base);
             h.Add(r->sType);
             h.Add(r->viewMask);
+            if (!output) break;
             h.Add(r->colorAttachmentCount);
             h.Bytes(r->pColorAttachmentFormats, r->colorAttachmentCount * sizeof(VkFormat));
             h.Add(r->depthAttachmentFormat);
@@ -153,6 +170,7 @@ inline void Chain(Hasher& h, const void* next) {
         case VK_STRUCTURE_TYPE_ATTACHMENT_SAMPLE_COUNT_INFO_AMD: {
             const auto* s = reinterpret_cast<const VkAttachmentSampleCountInfoAMD*>(base);
             h.Add(s->sType);
+            if (!output) break;
             h.Add(s->colorAttachmentCount);
             h.Bytes(s->pColorAttachmentSamples,
                     s->colorAttachmentCount * sizeof(VkSampleCountFlagBits));
@@ -171,25 +189,32 @@ inline void Chain(Hasher& h, const void* next) {
             break;
         }
         case VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO:
-            h.Tail(reinterpret_cast<const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo*>(base));
+            h.Tail(reinterpret_cast<const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo*>(base),
+                   &VkPipelineShaderStageRequiredSubgroupSizeCreateInfo::requiredSubgroupSize);
             break;
         case VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT:
-            h.Tail(reinterpret_cast<const VkPipelineRasterizationDepthClipStateCreateInfoEXT*>(base));
+            h.Tail(reinterpret_cast<const VkPipelineRasterizationDepthClipStateCreateInfoEXT*>(base),
+                   &VkPipelineRasterizationDepthClipStateCreateInfoEXT::depthClipEnable);
             break;
         case VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT:
-            h.Tail(reinterpret_cast<const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT*>(base));
+            h.Tail(reinterpret_cast<const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT*>(base),
+                   &VkPipelineRasterizationProvokingVertexStateCreateInfoEXT::provokingVertexMode);
             break;
         case VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT:
-            h.Tail(reinterpret_cast<const VkPipelineRasterizationLineStateCreateInfoEXT*>(base));
+            h.Tail(reinterpret_cast<const VkPipelineRasterizationLineStateCreateInfoEXT*>(base),
+                   &VkPipelineRasterizationLineStateCreateInfoEXT::lineStipplePattern);
             break;
         case VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT:
-            h.Tail(reinterpret_cast<const VkPipelineRasterizationConservativeStateCreateInfoEXT*>(base));
+            h.Tail(reinterpret_cast<const VkPipelineRasterizationConservativeStateCreateInfoEXT*>(base),
+                   &VkPipelineRasterizationConservativeStateCreateInfoEXT::extraPrimitiveOverestimationSize);
             break;
         case VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT:
-            h.Tail(reinterpret_cast<const VkPipelineViewportDepthClipControlCreateInfoEXT*>(base));
+            h.Tail(reinterpret_cast<const VkPipelineViewportDepthClipControlCreateInfoEXT*>(base),
+                   &VkPipelineViewportDepthClipControlCreateInfoEXT::negativeOneToOne);
             break;
         case VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO:
-            h.Tail(reinterpret_cast<const VkPipelineTessellationDomainOriginStateCreateInfo*>(base));
+            h.Tail(reinterpret_cast<const VkPipelineTessellationDomainOriginStateCreateInfo*>(base),
+                   &VkPipelineTessellationDomainOriginStateCreateInfo::domainOrigin);
             break;
         default:
             h.Add(base->sType);
@@ -214,12 +239,32 @@ inline void Stage(Hasher& h, const VkPipelineShaderStageCreateInfo& stage) {
     Chain(h, stage.pNext);
 }
 
+// Whether a graphics create info has the fragment output interface: a whole pipeline, a linked
+// one, or a library made with it.
+inline bool HasFragmentOutput(const VkGraphicsPipelineCreateInfo& info) {
+    if (!(info.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR)) return true;
+    for (auto* base = static_cast<const VkBaseInStructure*>(info.pNext); base; base = base->pNext) {
+        if (base->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) {
+            return reinterpret_cast<const VkGraphicsPipelineLibraryCreateInfoEXT*>(base)->flags &
+                   VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+        }
+    }
+    return true;
+}
+
 // 0: no key (the pipeline goes to the shared driver cache, as before).
 inline u64 KeyOf(const VkGraphicsPipelineCreateInfo& info) {
+    // FIX-SGT-309: a library without the fragment output interface (vertex input,
+    // pre-rasterization, fragment shader) leaves the attachments' formats and sample counts and
+    // the color blend state out: the driver doesn't use them there (Vulkan's graphics pipeline
+    // library state subsets). A draw's first build passes the render target's, the precompile
+    // the stored pipeline's, so the same library had two keys and the precompile compiled it
+    // again (GT7, 136 of 516 traced misses; padding, see Hasher::Tail, the other 380).
+    const bool output = HasFragmentOutput(info);
     Hasher h;
     h.Add(u32{1}); // graphics; bump to give every key a new name
     h.Add(info.flags);
-    Chain(h, info.pNext);
+    Chain(h, info.pNext, output);
     h.Add(info.stageCount);
     for (u32 i = 0; i < info.stageCount; ++i) Stage(h, info.pStages[i]);
     if (const auto* v = info.pVertexInputState) {
@@ -232,8 +277,14 @@ inline u64 KeyOf(const VkGraphicsPipelineCreateInfo& info) {
                 v->vertexAttributeDescriptionCount * sizeof(VkVertexInputAttributeDescription));
         Chain(h, v->pNext);
     }
-    if (const auto* a = info.pInputAssemblyState) h.Tail(a), Chain(h, a->pNext);
-    if (const auto* t = info.pTessellationState) h.Tail(t), Chain(h, t->pNext);
+    if (const auto* a = info.pInputAssemblyState) {
+        h.Tail(a, &VkPipelineInputAssemblyStateCreateInfo::primitiveRestartEnable);
+        Chain(h, a->pNext, output);
+    }
+    if (const auto* t = info.pTessellationState) {
+        h.Tail(t, &VkPipelineTessellationStateCreateInfo::patchControlPoints);
+        Chain(h, t->pNext, output);
+    }
     if (const auto* v = info.pViewportState) {
         h.Add(v->flags);
         h.Add(v->viewportCount);
@@ -242,7 +293,10 @@ inline u64 KeyOf(const VkGraphicsPipelineCreateInfo& info) {
         if (v->pScissors) h.Bytes(v->pScissors, v->scissorCount * sizeof(VkRect2D));
         Chain(h, v->pNext);
     }
-    if (const auto* r = info.pRasterizationState) h.Tail(r), Chain(h, r->pNext);
+    if (const auto* r = info.pRasterizationState) {
+        h.Tail(r, &VkPipelineRasterizationStateCreateInfo::lineWidth);
+        Chain(h, r->pNext, output);
+    }
     if (const auto* m = info.pMultisampleState) {
         h.Add(m->flags);
         h.Add(m->rasterizationSamples);
@@ -253,8 +307,11 @@ inline u64 KeyOf(const VkGraphicsPipelineCreateInfo& info) {
         if (m->pSampleMask) h.Bytes(m->pSampleMask, ((m->rasterizationSamples + 31) / 32) * 4);
         Chain(h, m->pNext);
     }
-    if (const auto* d = info.pDepthStencilState) h.Tail(d), Chain(h, d->pNext);
-    if (const auto* c = info.pColorBlendState) {
+    if (const auto* d = info.pDepthStencilState) {
+        h.Tail(d, &VkPipelineDepthStencilStateCreateInfo::maxDepthBounds);
+        Chain(h, d->pNext, output);
+    }
+    if (const auto* c = output ? info.pColorBlendState : nullptr) {
         h.Add(c->flags);
         h.Add(c->logicOpEnable);
         h.Add(c->logicOp);

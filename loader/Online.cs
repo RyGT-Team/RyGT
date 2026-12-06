@@ -551,7 +551,7 @@ namespace RyGT
             hostState = Hint("");
             host.Controls.Add(hostState);
             host.Controls.Add(FieldLabel("Invite code"));
-            inviteCode = new Label { Text = "-", AutoSize = true, Font = new Font("Consolas", 13f, FontStyle.Bold), Margin = new Padding(0, 2, 0, 4) };
+            inviteCode = new Label { Text = "-", AutoSize = true, Font = Dark.Mono(13f, FontStyle.Bold), Margin = new Padding(0, 2, 0, 4) };
             host.Controls.Add(inviteCode);
             var codeRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0), BackColor = Color.Transparent };
             var copyCode = new Button { Text = "Copy", AutoSize = true, Margin = new Padding(0, 0, 10, 0) };
@@ -886,7 +886,7 @@ namespace RyGT
         Control ServerRow(string code, string name)
         {
             var row = new Card(Dark.Field) { AutoSize = false, Size = new Size(520, 52), Radius = 3, Edge = Color.Empty, Padding = new Padding(14, 8, 8, 8), Margin = new Padding(0, 0, 0, 6) };
-            var title = new Label { Text = name, AutoEllipsis = true, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Font = new Font("Segoe UI Semibold", 10f) };
+            var title = new Label { Text = name, AutoEllipsis = true, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Font = Dark.Semibold(10f) };
             var join = new Button { Text = "Join", Tag = "accent", Dock = DockStyle.Right, Width = 96 };
             var ping = new Label { Text = "...", Dock = DockStyle.Right, Width = 90, TextAlign = ContentAlignment.MiddleRight, ForeColor = Dark.DimText };
             string host, token;

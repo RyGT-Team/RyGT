@@ -150,6 +150,46 @@ namespace RyGT
             Check(Anim.Mix(red, blue, 0) == Color.FromArgb(red.ToArgb()) && Anim.Mix(red, blue, 1).ToArgb() == blue.ToArgb(), "The fade ends on the colours");
         }
 
+        // FIX-RT-095: Proton replaces Segoe UI with Times New Roman and lacks Bahnschrift, Consolas and the icon font;
+        // the launcher takes only a family that GDI+ really makes, else Tahoma.
+        static void FontChecks()
+        {
+            Check(!Dark.IsFamily("Times New Roman", "Segoe UI") && Dark.IsFamily("Segoe UI", "segoe ui"), "A font made from another family is not the one asked for");
+            Check(Dark.Installed(Dark.Fallback), "Tahoma is installed");
+            Check(!Dark.Installed("RyGT No Such Font") && Dark.FamilyOf("RyGT No Such Font") == Dark.Fallback, "A missing family falls back to Tahoma");
+            using (var ui = Dark.Ui(9f)) Check(ui.Name == Dark.UiFamily && Dark.Installed(ui.Name), "The text font is an installed family");
+            using (var semibold = Dark.Semibold(9f))
+                Check(Dark.Installed("Segoe UI Semibold") ? semibold.Name == "Segoe UI Semibold" : semibold.Bold && semibold.Name == Dark.Fallback,
+                      "Semibold text, or Tahoma in bold");
+            Check(Dark.Installed(Dark.Caps(9f).Name), "The capitals font is an installed family");
+            using (var mono = Dark.Mono(9f))
+                Check(Dark.Installed(mono.Name) || mono.Name == FontFamily.GenericMonospace.Name, "The monospace font is an installed family");
+            using (var bitmap = new Bitmap(46, 46))
+            using (var g = Graphics.FromImage(bitmap))
+            {
+                Dark.PaintGear(g, new Rectangle(0, 0, 46, 46), Color.White, 13f);
+                int lit = 0;
+                for (int y = 0; y < 46; ++y) for (int x = 0; x < 46; ++x) if (bitmap.GetPixel(x, y).A > 0) lit++;
+                Check(lit > 60 && bitmap.GetPixel(23, 23).A == 0 && bitmap.GetPixel(2, 2).A == 0, "The drawn gear is a ring with a hole, inside the button");
+            }
+            // FIX-RT-097: under plain Wine Tahoma and its linked fonts lack the hair space, the arrows and the triangles.
+            Check(Dark.LinkedFamily("MSGOTHIC.TTC,MS UI Gothic") == "MS UI Gothic" && Dark.LinkedFamily("SIMSUN.TTC,SimSun,128,96") == "SimSun" &&
+                  Dark.LinkedFamily("SEGUISYM.TTF") == null && Dark.LinkedFamily(null) == null, "A SystemLink entry gives its family");
+            Check(Dark.Draws('A') && Dark.Or("A", "b") == "A", "The fonts draw letters");
+            Check(Dark.Spaced("AB") == (Dark.Draws('\u200A') ? "A\u200AB" : "AB"), "Spaced capitals have a hair space only where it is drawn");
+            Check(Dark.Or("\u2192", "\u00BB") == Dark.Arrow && (Wine.Detected || Dark.Arrow == "\u2192"), "Windows keeps its arrow");
+            using (var bitmap = new Bitmap(14, 18))
+            using (var g = Graphics.FromImage(bitmap))
+            using (var font = Dark.Ui(9f))
+            {
+                Dark.DrawTriangle(g, true, font, new Rectangle(0, 0, 14, 18), Color.White,
+                                  System.Windows.Forms.TextFormatFlags.HorizontalCenter | System.Windows.Forms.TextFormatFlags.VerticalCenter);
+                int lit = 0;
+                for (int y = 0; y < 18; ++y) for (int x = 0; x < 14; ++x) if (bitmap.GetPixel(x, y).A > 0) lit++;
+                Check(lit > 4 && lit < 14 * 18 / 2, "A folding row's triangle is drawn");
+            }
+        }
+
         static List<string> Pages(LoaderForm form)
         {
             var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
@@ -180,6 +220,10 @@ namespace RyGT
                 return start;
             };
             bool sport = game.Kind == GameKind.GTSport;
+            // FEAT-RT-096: the page names the key of the in-game camera menu, whose settings are not here.
+            var cameraHint = display.Controls.Find("CameraHint", true).Single();
+            Check(cameraHint.Text.Contains("F4") && cameraHint.Text.Contains("field of view") &&
+                  cameraHint.Text.Contains("presets per car") == sport, "The Display page names the camera menu's key for " + game.TitleId);
             // FIX-RT-050: the same two rows for both games; a wider shape is rendered natively by default.
             var widePicture = (System.Windows.Forms.ComboBox)display.Controls.Find("WidePicture", true).Single();
             Check(shape.Enabled && shape.SelectedIndex == 0 && shape.Items.Count == 6 &&
@@ -224,7 +268,7 @@ namespace RyGT
                   (!sport || (matched.Contains("\"wide_scene\":true") && matched.Contains("\"wide_scene_alloc\":true") &&
                               matched.Contains("\"wide_scene_height\":1080"))),
                   "Match the window is saved as a native shape for " + game.TitleId);
-            Check(shapePreview.Text.Contains("Rendered at 2576 × 1080  →  Window 3440 × 1440") && !shapePreview.Text.Contains("Old method"),
+            Check(shapePreview.Text.Contains("Rendered at 2576 × 1080  " + Dark.Arrow + "  Window 3440 × 1440") && !shapePreview.Text.Contains("Old method"),
                   "Native: the scene takes the window's shape at the game's height, " + game.TitleId);
             // FIX-RT-052: the Render resolution line says the size really rendered, not "Game default".
             Check((string)scene.SelectedItem == "2576 x 1080" && scene.Items.Contains("3440 x 1440") &&
@@ -264,7 +308,7 @@ namespace RyGT
                       "Play reads GT Sport's native shape back from the shape, not as a render resolution");
             }
             scene.SelectedItem = "3440 x 1440";
-            Check(shapePreview.Text.Contains("Rendered at 3440 × 1440  →  Window 3440 × 1440") &&
+            Check(shapePreview.Text.Contains("Rendered at 3440 × 1440  " + Dark.Arrow + "  Window 3440 × 1440") &&
                   File.ReadAllText(game.ConfigPath(root)).Contains("\"native_resolution\":\"2560x1440\"") &&
                   (!sport || File.ReadAllText(game.ConfigPath(root)).Contains("\"wide_scene_height\":1440")),
                   "Native: the render resolution gives the height, " + game.TitleId);
@@ -359,7 +403,7 @@ namespace RyGT
                         var tallPicture = (System.Windows.Forms.ComboBox)tallForm.Controls.Find("WidePicture", true).Single();
                         var tallPreview = tallForm.Controls.Find("ScenePreview", true).Single();
                         Check((string)tallScene.SelectedItem == "1920 x 1200" && tallPicture.SelectedIndex == 0 &&
-                              tallPreview.Text.Contains("Rendered at 1920 × 1200  →  Window 1920 × 1200") && !tallPreview.Text.Contains("16:9 picture"),
+                              tallPreview.Text.Contains("Rendered at 1920 × 1200  " + Dark.Arrow + "  Window 1920 × 1200") && !tallPreview.Text.Contains("16:9 picture"),
                               "Native on a 16:10 window is a 1920 x 1200 scene in GT7");
                         tallPicture.SelectedIndex = 1;
                         Check((string)tallScene.SelectedItem == "Game default" && tallPreview.Text.Contains("from the 16:9 picture"),
@@ -380,16 +424,16 @@ namespace RyGT
             var preview = display.Controls.Find("ScenePreview", true).Single();
             var screen = (System.Windows.Forms.ComboBox)display.Controls.Find("DisplayMode", true).Single();
             output.SelectedItem = "1280 x 720";
-            Check(preview.Text.Contains("Rendered at 2560 × 1440  →  Window 1280 × 720"), "Window size and render resolution are distinct");
+            Check(preview.Text.Contains("Rendered at 2560 × 1440  " + Dark.Arrow + "  Window 1280 × 720"), "Window size and render resolution are distinct");
             screen.SelectedIndex = 1;
             Check(!output.Enabled && preview.Text.Contains("Display " + output.Text.Replace(" x ", " × ")), "Borderless shows the effective display resolution");
             screen.SelectedIndex = 0;
             Check(output.Enabled && (string)output.SelectedItem == "1280 x 720", "Window size is restored after borderless");
             output.SelectedItem = "2560 x 1080";
             scene.SelectedItem = "Auto (fit to window size)";
-            Check(preview.Text.Contains("Rendered at 2560 × 1080  →  Window 2560 × 1080"), "Auto fits the entire 21:9 window");
+            Check(preview.Text.Contains("Rendered at 2560 × 1080  " + Dark.Arrow + "  Window 2560 × 1080"), "Auto fits the entire 21:9 window");
             output.SelectedItem = "5120 x 1440";
-            Check(preview.Text.Contains("Rendered at 5120 × 1440  →  Window 5120 × 1440"), "Auto follows a change to a 32:9 window");
+            Check(preview.Text.Contains("Rendered at 5120 × 1440  " + Dark.Arrow + "  Window 5120 × 1440"), "Auto follows a change to a 32:9 window");
             string automatic = File.ReadAllText(game.ConfigPath(root));
             Check(automatic.Contains("\"native_resolution\":\"auto\"") &&
                   (game.Kind != GameKind.GTSport || automatic.Contains("\"wide_scene_height\":1440")),
@@ -449,7 +493,7 @@ namespace RyGT
             Check((string)scene.SelectedItem == "5120 x 1440" && preview.Text.Contains("Rendered at 5120 × 1440"), "32:9 at 1440p");
             scene.SelectedIndex = 0;
             Check((string)scene.SelectedItem == "3840 x 1080" &&
-                  preview.Text.Contains("Rendered at 3840 × 1080  →  Window 5120 × 1440"), "32:9 at 1080p in a larger window");
+                  preview.Text.Contains("Rendered at 3840 × 1080  " + Dark.Arrow + "  Window 5120 × 1440"), "32:9 at 1080p in a larger window");
             var stored = File.ReadAllText(game.ConfigPath(root));
             Check(stored.Contains("\"native_resolution\":\"game\"") && (!gts || stored.Contains("\"wide_scene_height\":1080")),
                   "The wide scene reaches the game profile");
@@ -1469,6 +1513,7 @@ namespace RyGT
                 WheelSettingsChecks(root);
                 WheelBindingChecks(root);
                 AccentChecks();
+                FontChecks();
                 FormChecks(root);
                 OldLauncherChecks(root);
                 SerialChecks(root);
