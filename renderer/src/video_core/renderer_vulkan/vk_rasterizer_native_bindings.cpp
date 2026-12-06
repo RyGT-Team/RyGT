@@ -1786,6 +1786,11 @@ NativeRenderer::BindInputs NativeRenderer::TakeBindInputs(Stream& s, const DrawB
 }
 
 void NativeRenderer::RunBindJob(void* owner, BindJob& job, CommandRing&) {
+    // PERF-SGT-335 (diagnostics builds only): the binder times the binds of the draws the
+    // recorder times. Its own flag was never set and stayed on, so every bind read the thread's
+    // CPU time and the clock at each of its nine phases while the recorder and the command
+    // thread waited for it: GT7's menus ran at 31 frames a second, 56 with the sample followed.
+    NATIVE_DIAGNOSTIC(t_timed = job.inputs.timed);
     static_cast<NativeRenderer*>(owner)->PushBindingsWith(*job.pipeline, job.bind_point,
                                                           *job.bindings, *job.stream, job.cmd,
                                                           job.inputs);
@@ -1821,6 +1826,7 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
         job.cmd = s.cmd.OnRing(&binder->Ring());
         job.inputs = TakeBindInputs(s, b);
         job.inputs.on_binder = true;
+        NATIVE_DIAGNOSTIC(job.inputs.timed = t_timed); // PERF-SGT-335
         const u64 seq = binder->Push();
         if (in_slot) {
             c.binding_jobs[&b - c.binding_slots.data()] = seq;

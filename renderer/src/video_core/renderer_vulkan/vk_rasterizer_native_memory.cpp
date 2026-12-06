@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's DMA, mappings, page watches and CPU writes, moved from vk_rasterizer_native.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "ryty_gpu/native/page_key_erase.h"
 
 namespace Vulkan {
 
@@ -356,24 +357,17 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
     dropped += u32(mirrors_before - mirrors.size());
     {
         std::scoped_lock pending_lock{region_dirty_mutex}; // FIX-173
-        std::erase_if(page_snapshots, [&](const auto& snapshot) {
-            return snapshot.first >= address && snapshot.first < address + size;
-        });
-        std::erase_if(cpu_recent_pages, [&](const auto& entry) {
-            return entry.first < address + size && entry.first + 4096 > address;
-        });
-        std::erase_if(ahead_pages, [&](VAddr page) {
-            return page < address + size && page + 4096 > address;
-        });
-        std::erase_if(remapped_pages, [&](VAddr page) {
-            return page < address + size && page + 4096 > address;
-        });
-        std::erase_if(fault_chunks, [&](const auto& entry) {
-            return entry.first < address + size && entry.first + 64_KB > address;
-        });
-        std::erase_if(downloaded_ranges, [&](const auto& entry) {
-            return entry.first < address + size && entry.first + 4096 > address;
-        });
+        // PERF-SGT-334: these tables are keyed by page (or 64 KB chunk) addresses, so the keys
+        // over the range are looked up instead of walking each table for every range dropped.
+        // A page's copy goes when the page starts in the range, the rest when they overlap it.
+        const VAddr end = address + size;
+        const VAddr first_page = Common::AlignDown(address, 4096);
+        Native::EraseKeysIn(page_snapshots, Common::AlignUp(address, 4096), end, 4096);
+        Native::EraseKeysIn(cpu_recent_pages, first_page, end, 4096);
+        Native::EraseKeysIn(ahead_pages, first_page, end, 4096);
+        Native::EraseKeysIn(remapped_pages, first_page, end, 4096);
+        Native::EraseKeysIn(fault_chunks, Common::AlignDown(address, 64_KB), end, 64_KB);
+        Native::EraseKeysIn(downloaded_ranges, first_page, end, 4096);
     }
     return dropped;
 }
