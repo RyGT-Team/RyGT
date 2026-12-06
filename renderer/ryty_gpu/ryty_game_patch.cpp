@@ -1899,9 +1899,10 @@ bool Gt7RenderWaitNow() {
 // PERF-GT7-260 (gt7_shape_pump.h): the course update's one call of the shape loaders' pump
 // (shape_streaming::ShapeStreamingWork, GT7 1.71, PS4 addresses: the update is 0x26980c0, its
 // call of the pump at 0x269874e, the pump 0x2698fb0). The work W keeps its four loaders' active
-// flags at W+0x170..0x173, their pointers at W+0x178 + 0x18 * n, and its state at W+0x1dc (3 once
-// all is loaded); a loader L keeps its file stream at L+0x48, which a read in flight takes away
-// and its last step, on a worker thread, gives back. The pump starts one chunk on each loader
+// flags at W+0x170..0x173, their pointers at W+0x178 + 0x18 * n, and the count of requests not
+// started yet at W+0xd8; a loader L keeps its file stream at L+0x48, which a read in flight takes
+// away and its last step, on a worker thread, gives back, and a busy flag at L+0x28 from the
+// read's start until the pump has finished it. The pump starts one chunk on each loader
 // that has its stream. The update holds the work's own lock around the call and the workers take
 // another one, so running the pump again here is what the next frame's update would do.
 constexpr u64 kGt7ShapePumpCall = 0x269874e;
@@ -1910,14 +1911,23 @@ using ShapePumpFn = void(PS4_SYSV_ABI*)(void*);
 ShapePumpFn g_gt7_shape_pump = nullptr;
 u32 g_gt7_shape_pump_budget_ms = 0;
 
-bool Gt7ShapeLoaderHasStream(const u8* work) {
+// What the pump would find: a loader it can serve (active, with its stream), and a loader whose
+// read is not finished (its busy flag at L+0x28, which the pump clears once the read is done).
+struct Gt7ShapeLoaders {
+    bool has_stream = false;
+    bool in_flight = false;
+};
+Gt7ShapeLoaders ReadGt7ShapeLoaders(const u8* work) {
+    Gt7ShapeLoaders loaders;
     for (u32 n = 0; n < 4; ++n) {
         const u8* const loader = *reinterpret_cast<u8* const*>(work + 0x178 + 0x18 * n);
-        if (work[0x170 + n] != 0 && loader && *reinterpret_cast<const u64*>(loader + 0x48) != 0) {
-            return true;
+        if (work[0x170 + n] == 0 || !loader) {
+            continue;
         }
+        loaders.has_stream |= *reinterpret_cast<const u64*>(loader + 0x48) != 0;
+        loaders.in_flight |= loader[0x28] != 0;
     }
-    return false;
+    return loaders;
 }
 
 void PS4_SYSV_ABI Gt7ShapePumpHook(void* self) {
@@ -1929,18 +1939,19 @@ void PS4_SYSV_ABI Gt7ShapePumpHook(void* self) {
     const auto begin = std::chrono::steady_clock::now();
     u32 rounds = 0;
     for (;;) {
-        u32 active = 0, state = 0;
+        u32 active = 0, pending = 0;
         std::memcpy(&active, work + 0x170, sizeof(active));
-        std::memcpy(&state, work + 0x1dc, sizeof(state));
+        std::memcpy(&pending, work + 0xd8, sizeof(pending));
+        const Gt7ShapeLoaders loaders = ReadGt7ShapeLoaders(work);
         const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - begin);
-        if (!Native::ShapePumpAgain(state, active, static_cast<u64>(elapsed.count()),
-                                    g_gt7_shape_pump_budget_ms)) {
+        if (!Native::ShapePumpAgain(active, pending, loaders.in_flight,
+                                    static_cast<u64>(elapsed.count()), g_gt7_shape_pump_budget_ms)) {
             break;
         }
         // The workers finish the reads: this thread only waits for a loader to come free.
         SwitchToThread();
-        if (Gt7ShapeLoaderHasStream(work)) {
+        if (ReadGt7ShapeLoaders(work).has_stream) {
             g_gt7_shape_pump(self);
             ++rounds;
         }

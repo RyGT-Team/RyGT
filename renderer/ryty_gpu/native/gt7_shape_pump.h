@@ -34,14 +34,14 @@ constexpr bool RenderWaitNow(bool waiting, std::uint64_t module_age_ms, std::uin
     return waiting && module_age_ms < RenderWaitFreshMs && waited_ms < RenderWaitLimitMs;
 }
 
-// The streaming work's state once every loader is idle and nothing is left to load.
-inline constexpr std::uint32_t ShapeStreamSettled = 3;
-
-// Whether the update runs the pump once more: the stream is not settled, a loader is active
-// (`active_loaders`: their four flag bytes, any bit set) and the frame's budget is not spent.
-constexpr bool ShapePumpAgain(std::uint32_t state, std::uint32_t active_loaders,
+// Whether the update runs the pump once more: a loader is active (`active_loaders`: their four
+// flag bytes, any bit set), something is left to do (`pending` requests not started yet, or a
+// read `in_flight` that the pump still has to finish) and the frame's budget is not spent. The
+// work's own state does not tell: it stays "settled" from the last load while new requests wait,
+// and a pump that trusted it ran 7 times instead of 900 in such a session (5.2 s instead of 1.5).
+constexpr bool ShapePumpAgain(std::uint32_t active_loaders, std::uint32_t pending, bool in_flight,
                               std::uint64_t elapsed_us, std::uint32_t budget_ms) {
-    return state != ShapeStreamSettled && active_loaders != 0 &&
+    return active_loaders != 0 && (pending != 0 || in_flight) &&
            elapsed_us < std::uint64_t{budget_ms} * 1000;
 }
 } // namespace Native

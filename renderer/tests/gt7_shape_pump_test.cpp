@@ -29,12 +29,16 @@ TEST(Gt7ShapePump, WaitCountsOnlyWhileAFreshHookSeesItAndNotForEver) {
 }
 
 TEST(Gt7ShapePump, RunsAgainOnlyWithWorkLeftAndBudgetLeft) {
-    EXPECT_TRUE(ShapePumpAgain(1, 0x00000001, 0, 8));
-    EXPECT_TRUE(ShapePumpAgain(2, 0x01000000, 7999, 8));
-    EXPECT_FALSE(ShapePumpAgain(2, 0x01010101, 8000, 8));
-    EXPECT_FALSE(ShapePumpAgain(ShapeStreamSettled, 0x01010101, 0, 8));
-    EXPECT_FALSE(ShapePumpAgain(1, 0, 0, 8));
-    EXPECT_FALSE(ShapePumpAgain(1, 0x01010101, 0, 0));
+    // Requests wait, or a read is not finished yet.
+    EXPECT_TRUE(ShapePumpAgain(0x00000001, 936, false, 0, 8));
+    EXPECT_TRUE(ShapePumpAgain(0x01000000, 0, true, 7999, 8));
+    EXPECT_TRUE(ShapePumpAgain(0x01010101, 90, true, 0, 8));
+    // Nothing left: no waiting for a loader that has nothing to give back.
+    EXPECT_FALSE(ShapePumpAgain(0x01010101, 0, false, 0, 8));
+    // No active loader, the budget spent, or the switch off.
+    EXPECT_FALSE(ShapePumpAgain(0, 936, true, 0, 8));
+    EXPECT_FALSE(ShapePumpAgain(0x01010101, 936, true, 8000, 8));
+    EXPECT_FALSE(ShapePumpAgain(0x01010101, 936, true, 0, 0));
 }
 
 } // namespace
