@@ -2851,6 +2851,7 @@ namespace RyGT
             EventHandler follow = delegate { if (!gameStatus.IsDisposed) gameStatus.Text = status.Text; };
             status.TextChanged += follow;
             gameStatus.Disposed += delegate { status.TextChanged -= follow; };
+            AddPlayerSettings(gamePage); // FEAT-RT-154
             var logSection = Section(gamePage, "Set up log");
             var logBox = new Card(Dark.Field) { Dock = DockStyle.Fill, Height = 190, Radius = 3, Edge = Color.Empty, Padding = new Padding(10, 8, 4, 8), Margin = new Padding(0, 6, 0, 0) };
             logBox.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -4195,7 +4196,24 @@ namespace RyGT
                 preset = camera ?? preset;
             }
             ApplyNativeResolution(start, root, game, setting, preset);
+            if (game.Kind == GameKind.GT7) ApplyGt7Country(start, root);
             return count;
+        }
+
+        // FEAT-RT-154: GT7 offline shows the chosen country's flag instead of a globe
+        // (PlayerProfile.Gt7CountryPatch). The default country leaves the game alone.
+        static void ApplyGt7Country(ProcessStartInfo start, string root)
+        {
+            string country = OnlinePlay.PlayerCountry(root);
+            if (country == PlayerProfile.DefaultCountry || !PlayerProfile.KnownCountry(country)) return;
+            if (!App0Layout.FileContains(Path.Combine(root, SwitchWalker.RendererFile), "SHADGT_PATCH\0")) return;
+            if (!RenderResolution.GameHasBytes(root, true, PlayerProfile.Gt7CountryRva, PlayerProfile.Gt7CountryOriginal)) {
+                AppendSetupLog(root, GameInfo.GT7.TitleId, "Country " + country.ToUpperInvariant() + ": this GT7 exe does not match; the flag stays a globe offline.");
+                return;
+            }
+            var env = start.EnvironmentVariables;
+            string patch = PlayerProfile.Gt7CountryPatch(country);
+            env["SHADGT_PATCH"] = String.IsNullOrEmpty(env["SHADGT_PATCH"]) ? patch : env["SHADGT_PATCH"] + "," + patch;
         }
 
         static bool SceneDlssAvailable(string root, Func<string, object> setting, string enabled)
