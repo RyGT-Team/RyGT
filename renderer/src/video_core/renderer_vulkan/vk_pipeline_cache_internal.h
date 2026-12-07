@@ -323,8 +323,9 @@ inline void KeepCompiledTessellationLayout(Shader::StageSpecialization& spec,
 // PERF-GT7-111 : the precompile manifest. A record per translation queued for a worker:
 // its inputs and the guest reads it made (descriptors, the SRT walker's output: values, no code),
 // and its SPIR-V's hash. The code and the fetch shader go to a local capture, never into a record.
-// SHADGT_MANIFEST_RECORD (on unless =0) writes them; SHADGT_MANIFEST_VERIFY=1 translates every
-// record again at start from the capture, replaying the reads, and compares the SPIR-V.
+// SHADGT_MANIFEST_RECORD=1 writes them (FIX-SGT-364: off unless =1); SHADGT_MANIFEST_VERIFY=1
+// translates every record again at start from the capture, replaying the reads, and compares the
+// SPIR-V.
 // shadGT: the frontend runs in QueueTranslation under the draw's state (OwnedTranslation), so its
 // reads are logged there and the record is written by the worker once the SPIR-V is made.
 // Format 3 adds the code's guest address (shadGT translates with pgm_base at it).
@@ -334,10 +335,14 @@ inline std::filesystem::path g_capture_dir;
 // (adcpatch shadercodes/shaderprep: <hash>.bin, first instruction through the 32-byte footer).
 inline std::filesystem::path g_programs_dir;
 
+// FIX-SGT-364: off unless SHADGT_MANIFEST_RECORD=1 (FEAT-GTS-470 had it on by default). A stored
+// translation's first use ran the frontend again on the command thread for its record, and every
+// record and capture is a disk write during play. Pre-translation still reads the manifests there
+// are.
 inline bool ManifestRecordOn() {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_MANIFEST_RECORD");
-        return !(env && env[0] == '0');
+        return env && env[0] == '1';
     }();
     return on;
 }

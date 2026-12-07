@@ -9,6 +9,10 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FIX-RT-157: GT Sport's "Rebuild translated shaders in the background after a renderer update" is off by default,
+  as GT7's is. Checked, the game records each shader it translates for later rebuilds, which costs some time while
+  playing (the renderer no longer records unless asked, FIX-SGT-364). Unchecked, shaders already recorded are still
+  rebuilt after an update. A choice saved before is kept.
 * FEAT-RT-154: the Game page has a Player section: a Player name (3 to 16 letters, digits, - or _), the user name the
   game gets from its user service (it is player 1's name in the controller ports window too), and a Country / region
   picker for your flag, player 1's country in user\users.json, which the game gets while signed in online; offline,
