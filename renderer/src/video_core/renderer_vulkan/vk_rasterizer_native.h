@@ -16,6 +16,7 @@
 #include "video_core/renderer_vulkan/occlusion_predication.h"
 #include "video_core/renderer_vulkan/pipeline_owner.h"
 #include "common/fast_hash.h"
+#include "common/fifo_queue.h"
 #include "common/mapping_writeback_gate.h"
 #include <tsl/robin_map.h>
 
@@ -646,7 +647,7 @@ private:
         Native::KeptSetTable<vk::DescriptorSet> entries;                ///< by 128-bit key hash
         /// FIX-SGT-044: handle -> the kept sets that hold it (DropLongSets).
         Native::KeptSetUsers users;
-        std::deque<Retired> retired;
+        Common::FifoQueue<Retired> retired; ///< PERF-SGT-372: no allocation per set
         std::unordered_map<u64, std::vector<vk::DescriptorSet>> spare;  ///< by layout
         std::vector<vk::DescriptorPool> pools;
         u64 unused_sets = 0; ///< sets whose layout was destroyed, still in the pools

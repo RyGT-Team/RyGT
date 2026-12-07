@@ -45,6 +45,12 @@ target_compile_features(shadgt_kept_texture_choice_test PRIVATE cxx_std_23)
 target_link_libraries(shadgt_kept_texture_choice_test PRIVATE GTest::gtest_main tsl::robin_map)
 gtest_discover_tests(shadgt_kept_texture_choice_test)
 
+add_executable(shadgt_fifo_queue_test test_fifo_queue.cpp)
+target_include_directories(shadgt_fifo_queue_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_fifo_queue_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_fifo_queue_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_fifo_queue_test)
+
 if(WIN32)
     add_executable(shadgt_photo_export_probe tools/photo_export_probe.cpp
         ${CMAKE_SOURCE_DIR}/ryty_gpu/gts_photo_export.cpp)
