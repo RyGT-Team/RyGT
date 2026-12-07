@@ -250,8 +250,8 @@ static void RecordFrontendWait(FrontendWait kind, uintptr_t address,
 }
 
 // PERF-014: the bytes a fence packet writes, when they are known when it is processed.
-static std::vector<u8> FenceValueBytes(DataSelect data_sel, u32 low, u64 qword) {
-    std::vector<u8> bytes;
+static LabelBytes FenceValueBytes(DataSelect data_sel, u32 low, u64 qword) {
+    LabelBytes bytes; // PERF-SGT-374: no allocation per fence
     if (data_sel == DataSelect::Data32Low) {
         bytes.resize(sizeof(u32));
         std::memcpy(bytes.data(), &low, sizeof(u32));
@@ -1209,7 +1209,7 @@ void Liverpool::SyncRecorder(std::string_view reason) {
 #endif
 }
 
-void Liverpool::RecordLabelWrite(VAddr address, std::vector<u8> value,
+void Liverpool::RecordLabelWrite(VAddr address, LabelBytes value,
                                  Common::UniqueFunction<void>&& work) {
     if (waiting_queues != 0) { // PERF-SGT-028: a write over a label a compute queue waits on
         for (size_t slot = 0; slot < waited_labels.size(); ++slot) {
@@ -3012,7 +3012,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     // writes a command buffer being decoded.
                     const bool into_commands =
                         WritesLiveCommands(reinterpret_cast<VAddr>(address), data_size);
-                    std::vector<u8> label = data;
+                    LabelBytes label = ToLabelBytes(data); // PERF-SGT-374
                     if (!into_commands &&
                         TryEarlyLabel(reinterpret_cast<VAddr>(address), data,
                                       u32(Vulkan::Rasterizer::DrainSource::GfxWriteData))) {
@@ -3029,7 +3029,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                             }
 #endif
                             const u32 data_size = static_cast<u32>(data.size());
-                            const std::vector<u8> value = data;
+                            const LabelBytes value = ToLabelBytes(data); // PERF-SGT-374
                             const bool deferred =
                                 rasterizer &&
                                 rasterizer->DeferFenceSignal(
@@ -3860,7 +3860,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if (!write_data->wr_one_addr.Value()) {
                 std::vector<u8> data(data_size);
                 std::memcpy(data.data(), write_data->data, data_size);
-                std::vector<u8> label = data;
+                LabelBytes label = ToLabelBytes(data); // PERF-SGT-374
                 if (TryEarlyLabel(write_data->Address<VAddr>(), data,
                                   u32(Vulkan::Rasterizer::DrainSource::AscWriteData))) {
                     break; // PERF-069: written at decode
@@ -3882,7 +3882,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                         }();
                         if (hold && rasterizer &&
                             rasterizer->GetBufferCache().GetDirectMemory() != nullptr) {
-                            const std::vector<u8> value = data;
+                            const LabelBytes value = ToLabelBytes(data); // PERF-SGT-374
                             if (rasterizer->DeferFenceSignal(
                                     address,
                                     [address, data] {

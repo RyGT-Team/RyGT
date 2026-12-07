@@ -57,6 +57,12 @@ target_compile_features(shadgt_page_download_ranges_test PRIVATE cxx_std_23)
 target_link_libraries(shadgt_page_download_ranges_test PRIVATE GTest::gtest_main tsl::robin_map)
 gtest_discover_tests(shadgt_page_download_ranges_test)
 
+add_executable(shadgt_label_bytes_test test_label_bytes.cpp)
+target_include_directories(shadgt_label_bytes_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_label_bytes_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_label_bytes_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_label_bytes_test)
+
 if(WIN32)
     add_executable(shadgt_photo_export_probe tools/photo_export_probe.cpp
         ${CMAKE_SOURCE_DIR}/ryty_gpu/gts_photo_export.cpp)

@@ -17,6 +17,7 @@
 #include <unordered_set>
 #include <tsl/robin_map.h>
 #include "common/fast_hash.h"
+#include "video_core/amdgpu/label_bytes.h"
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -715,8 +716,9 @@ private:
         u64 total_us{};
         u64 max_us{};
     } deferred_fence_stats;
-    std::unordered_map<VAddr, u32> deferred_fence_addresses;
-    std::unordered_map<VAddr, std::vector<u8>> pending_fence_bytes;
+    /// PERF-SGT-374: flat tables, a fence's bytes held in place (no allocation per fence).
+    tsl::robin_map<VAddr, u32, Common::AddressHash> deferred_fence_addresses;
+    tsl::robin_map<VAddr, AmdGpu::LabelBytes, Common::AddressHash> pending_fence_bytes;
     Shader::FlatSourcesProbe flat_sources_probe{&FlatSourcesMayChange, this}; // FIX-SGT-115
     u64 gpu_constant_refresh_count{};
     u64 next_gpu_constant_refresh_report{1000};
