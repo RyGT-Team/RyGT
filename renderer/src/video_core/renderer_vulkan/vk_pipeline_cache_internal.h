@@ -863,9 +863,10 @@ public:
             if (const u32 n = ++waits; n <= 10 || n % 200 == 0) {
                 LOG_WARNING(Render_Vulkan,
                             "FIX-SGT-146: a pipeline build waited {:.2f} s for memory{} ({} "
-                            "running, {} MB free commit, {} MB free RAM; {} waits)",
+                            "running, {} MB free commit, {} MB more as page files grow, {} MB "
+                            "free RAM; {} waits)",
                             waited, fits ? "" : ", then went ahead",
-                            running.load(std::memory_order_relaxed), free_commit_mb,
+                            running.load(std::memory_order_relaxed), free_commit_mb, growth_mb,
                             free_phys_mb, n);
             }
         }
@@ -885,11 +886,90 @@ private:
         free_commit_mb = memory.ullAvailPageFile >> 20;
         free_phys_mb = memory.ullAvailPhys >> 20;
         const u64 running_now = running.load(std::memory_order_relaxed);
-        return free_commit_mb >= ReserveMb() + (running_now + 1) * BuildMb();
+        return free_commit_mb + PageFileGrowthMb(memory.ullTotalPhys >> 20) >=
+               ReserveMb() + (running_now + 1) * BuildMb();
 #else
         return true;
 #endif
     }
+#ifdef _WIN32
+    // FIX-SGT-359: what the page files can still give by growing (MB), counted as free commit.
+    // A system-managed page file starts small: 5 GB on a 31 GB laptop (2026-12-06) left 7.5 GB of
+    // free commit with 11 GB of RAM free, and the gate let 4 of 16 startup workers build (23
+    // pipelines a second instead of ~450). Windows grows a page file up to its maximum (system-
+    // managed: 3 x RAM, 4 GB at least, at most an eighth of its volume), into the volume's free
+    // space. Under the mutex; looked at again every 5 s.
+    u64 PageFileGrowthMb(u64 ram_mb) {
+        const auto now = std::chrono::steady_clock::now();
+        if (growth_known && now - growth_checked < std::chrono::seconds{5}) return growth_mb;
+        growth_known = true;
+        growth_checked = now;
+        growth_mb = ComputePageFileGrowthMb(ram_mb);
+        static bool logged = false;
+        if (!std::exchange(logged, true)) {
+            LOG_INFO(Render_Vulkan, "FIX-SGT-359: page files can grow by {} MB; counted as free "
+                     "commit by the pipeline builds' memory gate", growth_mb);
+        }
+        return growth_mb;
+    }
+    static std::vector<std::wstring> RegistryLines(const wchar_t* value) {
+        constexpr const wchar_t* key =
+            L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management";
+        DWORD bytes = 0;
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, key, value, RRF_RT_REG_MULTI_SZ, nullptr, nullptr,
+                         &bytes) != ERROR_SUCCESS || bytes == 0) {
+            return {};
+        }
+        std::wstring data(bytes / sizeof(wchar_t) + 1, L'\0');
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, key, value, RRF_RT_REG_MULTI_SZ, nullptr, data.data(),
+                         &bytes) != ERROR_SUCCESS) {
+            return {};
+        }
+        std::vector<std::wstring> lines;
+        for (const wchar_t* at = data.c_str(); *at; at += std::wcslen(at) + 1) lines.emplace_back(at);
+        return lines;
+    }
+    static u64 ComputePageFileGrowthMb(u64 ram_mb) {
+        // PagingFiles: "<path> <min MB> <max MB>" ("0 0" or no sizes: system-managed; "?:\..."
+        // every drive, automatic). ExistingPageFiles: the files in use ("\??\C:\pagefile.sys").
+        const auto configured = RegistryLines(L"PagingFiles");
+        u64 growth = 0;
+        for (std::wstring path : RegistryLines(L"ExistingPageFiles")) {
+            if (path.starts_with(L"\\??\\")) path.erase(0, 4);
+            if (path.size() < 3 || path[1] != L':') continue;
+            u64 max_mb = 0;
+            for (const auto& line : configured) {
+                const auto space = line.find(L' ');
+                const std::wstring name = line.substr(0, space);
+                const bool automatic = name.starts_with(L"?:");
+                if (!automatic && _wcsicmp(name.c_str(), path.c_str()) != 0) continue;
+                unsigned long long low = 0, high = 0;
+                if (!automatic && space != std::wstring::npos) {
+                    std::swscanf(line.c_str() + space, L"%llu %llu", &low, &high);
+                }
+                max_mb = high; // 0: system-managed
+                break;
+            }
+            const std::wstring root = path.substr(0, 3);
+            ULARGE_INTEGER free_bytes{}, total_bytes{};
+            if (!GetDiskFreeSpaceExW(root.c_str(), &free_bytes, &total_bytes, nullptr)) continue;
+            if (max_mb == 0) {
+                max_mb = std::min(std::max<u64>(3 * ram_mb, 4096), (total_bytes.QuadPart >> 20) / 8);
+            }
+            WIN32_FIND_DATAW found{};
+            const HANDLE find = FindFirstFileW(path.c_str(), &found);
+            if (find == INVALID_HANDLE_VALUE) continue;
+            FindClose(find);
+            const u64 now_mb = ((u64(found.nFileSizeHigh) << 32) | found.nFileSizeLow) >> 20;
+            const u64 disk_mb = free_bytes.QuadPart >> 20;
+            constexpr u64 DiskSpareMb = 2048; // the volume isn't filled to its last byte
+            if (max_mb > now_mb && disk_mb > DiskSpareMb) {
+                growth += std::min(max_mb - now_mb, disk_mb - DiskSpareMb);
+            }
+        }
+        return growth;
+    }
+#endif
     static u64 EnvMb(const char* name, u64 fallback) {
         if (const char* env = std::getenv(name); env && *env) {
             return std::strtoull(env, nullptr, 10);
@@ -912,6 +992,9 @@ private:
     std::chrono::steady_clock::time_point last_forced{};
     u64 free_commit_mb{};
     u64 free_phys_mb{};
+    u64 growth_mb{}; // FIX-SGT-359
+    bool growth_known{};
+    std::chrono::steady_clock::time_point growth_checked{};
 };
 
 class PipelineCache::PipelineBuildWorkers {
