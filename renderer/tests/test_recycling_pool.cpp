@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
+#include <cstdint>
 #include <cstring>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -73,4 +75,48 @@ TEST(Recycler, KeepsCapacity) {
     EXPECT_GE(again.capacity(), 1000u);
     auto empty = recycler.Take();
     EXPECT_TRUE(empty.empty());
+}
+
+// PERF-SGT-375: an object made by std::allocate_shared goes back to the pool with its last
+// reference, weak ones included, and the next one of its size takes the same block.
+TEST(RecyclingAllocator, SharedObjectsComeBackToThePool) {
+    struct State {
+        std::uint64_t begin, end;
+        bool valid;
+    };
+    const Common::RecyclingAllocator<State> allocator;
+    auto first = std::allocate_shared<State>(allocator, State{1, 2, true});
+    const State* where = first.get();
+    std::weak_ptr<State> weak = first;
+    first.reset();
+    EXPECT_TRUE(weak.expired());
+    weak.reset();
+    auto second = std::allocate_shared<State>(allocator, State{3, 4, true});
+    EXPECT_EQ(second.get(), where);
+    EXPECT_EQ(second->begin, 3u);
+    EXPECT_TRUE(second->valid);
+}
+
+// Shared objects made and dropped on several threads all go back and stay usable.
+TEST(RecyclingAllocator, SharedObjectsAcrossThreads) {
+    constexpr int Threads = 4, Rounds = 20000;
+    std::vector<std::thread> threads;
+    std::atomic<long long> sum{0};
+    for (int t = 0; t < Threads; ++t) {
+        threads.emplace_back([&sum, t] {
+            std::vector<std::shared_ptr<long long>> held;
+            for (int i = 0; i < Rounds; ++i) {
+                held.push_back(std::allocate_shared<long long>(
+                    Common::RecyclingAllocator<long long>{}, t * Rounds + i));
+                if (held.size() > 64) {
+                    sum += *held.front();
+                    held.erase(held.begin());
+                }
+            }
+            for (const auto& value : held) sum += *value;
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    const long long n = Threads * Rounds;
+    EXPECT_EQ(sum.load(), n * (n - 1) / 2);
 }
