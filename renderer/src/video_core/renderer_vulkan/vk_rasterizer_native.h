@@ -1598,15 +1598,10 @@ private:
     /// FIX-157: bytes of pictures kept past their idle time.
     u64 kept_bytes = 0;
     /// PERF-GTS-450: idle textures kept past their idle time. The registry is walked a few
-    /// shards per frame; a full walk chooses the set again. Pointers are keys only.
-    struct KeptTextureCandidate {
-        const Native::ImageEntry* entry;
-        u64 last_use;
-        u64 size;
-        VAddr address;
-    };
+    /// shards per frame; a full walk chooses the set again (ChooseKeptTextures).
     KeptTextureSet kept_texture_cache;
     std::vector<KeptTextureCandidate> kept_texture_scan;
+    KeptTexturesPerAddress kept_textures_per_address; ///< PERF-SGT-370: scratch, kept for its storage
     u32 kept_texture_shard = 0;
     u64 kept_texture_bytes = 0;
     /// FIX-GT7-153: bytes of circuit shadow maps kept past their idle time (a budget of their own).
