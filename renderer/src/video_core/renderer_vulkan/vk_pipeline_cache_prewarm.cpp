@@ -43,7 +43,8 @@ static bool AsyncMenuPipelines() {
 // as before and, of the rest, only what the record doesn't name: new stored pipelines.
 //
 // The fingerprint: the driver (in the file name and the text), the store's version and switches,
-// every SHADGT_ and SHARED_ switch but the diagnostic ones, and where the driver's cache lives.
+// the SHADGT_ and SHARED_ switches that change how a stored pipeline is built (SwitchesHash,
+// PERF-SGT-363), and where the driver's cache lives.
 // PERF-SGT-307: not the renderer. Its commit and the file's size and time were in it, so every
 // new or swapped renderer built all of GT7's 29,255 stored pipelines again on the splash screen
 // (minutes). What a stored pipeline is comes from its stored SPIR-V, whose translations the
@@ -73,7 +74,7 @@ static std::filesystem::path PrecompiledPath(const std::filesystem::path& driver
     return path;
 }
 
-// The switches that can change what a pipeline is; diagnostics and the prewarm's own are left out.
+// The switches that can change what a stored pipeline is built into (PERF-SGT-363).
 static u64 SwitchesHash() {
     std::vector<std::string> switches;
 #ifdef _WIN32
@@ -88,45 +89,57 @@ static u64 SwitchesHash() {
 #else
     for (char** entry = environ; entry && *entry; ++entry) switches.emplace_back(*entry);
 #endif
-    // Switches that don't change what a stored pipeline compiles to, by name after SHADGT_ or
-    // SHARED_ (in GT7 an old RYGT_ name is read as both, SWITCH-001). A stored pipeline is built
-    // from its stored key and SPIR-V; these act on the game, on draws or on the picture, so at
-    // most they make the game ask for other pipelines, which the precompile builds as new ones.
-    // PERF-SGT-310: the launcher sets most of them from its pages and test scripts don't, so
-    // every start from the other one built all stored pipelines again.
-    // - whether, how long or how much the precompile runs (SHADGT_PREWARM_WHOLE_PIPELINES,
-    //   SHADGT_PRECOMPILE_LIBRARIES_ONLY and the like change what is built, so they stay in);
-    // - game code and scripts, frame pacing and latency, the game language, guest memory;
-    // - the scene's size and shape, the PS4 Pro mode (the game's programs, which are new keys);
-    // - upscaling and frame generation, and the samplers' LOD bias (samplers are not part of a
-    //   pipeline: game pipelines have no immutable samplers);
-    // - the shader manifest's recording and pre-translation (when translations are made, not
-    //   what they are: the store's version covers that), and the driver cache's size budget;
-    // - FIX-SGT-341: the Pro mode's game options (NEO_EXTRAS: GT7's preset values in game memory,
-    //   which the launcher's full and custom Pro modes set), its output lock and the UI's 4K
-    //   pictures, all game patches. Leaving the full Pro mode for another built every stored
-    //   pipeline again (2026-12-06). NEO_PIXEL_RATE, NEO_SDWA_CMP and NEO_COVERAGE_TRUNCATE
-    //   change translations or pipelines, so they stay in.
-    static constexpr std::string_view ignored[]{
-        "NEO_EXTRAS", "NEO_OUTPUT_LOCK", "UI_4K_IMAGES",
-        "PREWARM", "PREWARM_LIMIT", "PRECOMPILE_ONCE", "PRECOMPILE_KEEP", "PRECOMPILE_HOLD_MAX_S",
-        "PRECOMPILE_START_GATE",
-        "PATCH", "SCRIPTS", "FPS_LOCK", "ANTI_LAG", "SYSTEM_LANGUAGE", "NATIVE_INPLACE_RANGES",
-        "NATIVE_INPLACE_FROM",
-        "ASPECT", "WIDE_SCENE", "UI_HIRES", "SCENE_WIDTH", "SCENE_HEIGHT",
-        "EXPERIMENTAL_SCENE_VIEWPORT", "LOW_RES_COMPOSITION", "NEO", "NEO_TV", "PS4_PRO",
-        "UPSCALE_QUALITY", "DLSS_QUALITY", "DLSS_TEMPORAL", "DLSS_STREAMLINE",
-        "DLSS_TEMPORAL_MIP_BIAS", "DLSS_TEMPORAL_MIP_EXTRA", "FSR_TEMPORAL", "DLSSG_FRAMES",
-        "TEXTURE_LOD_BIAS",
-        "MANIFEST_RECORD", "MANIFEST_PRETRANSLATE", "DRIVER_CACHE_MAX_MB"};
+    // PERF-SGT-363: only the switches that can change how a stored pipeline is built count, by
+    // name after SHADGT_ or SHARED_. Every other one was counted before (PERF-SGT-310 and
+    // FIX-SGT-341 left out a list), so a switch with nothing to do with shaders, such as
+    // SHADGT_HELD_LABEL_FLUSH=3, built all of GT7's ~75,000 stored pipelines again. In GT7 every
+    // old RYGT_ name the launcher or a script sets is also put in as SHADGT_ and SHARED_
+    // (SWITCH-001), runtime switches the renderer never reads included, so no list of switches to
+    // leave out could be complete.
+    // A stored pipeline is built from its stored key and the stored SPIR-V of its stages. A switch
+    // belongs here when it can change, for a key of the same name: the SPIR-V the driver is given
+    // (translation, the profile and runtime info, SPIR-V patches, which store or stored
+    // translation is used), the create info (layouts, descriptors, libraries or whole pipelines,
+    // shader objects, features the pipelines use), whether the precompile builds a stored record
+    // at all, or how the driver's cache is kept. A switch that only makes draws ask for other
+    // keys doesn't: new keys are built as new. When in doubt a switch is listed: a rebuild that
+    // wasn't needed is better than a record that skips pipelines built differently now, which
+    // then stall their first draws. A new switch of that kind must be added here
+    // (renderer/AGENTS.md).
+    static constexpr std::string_view counted[]{
+        // Translation: profile, runtime info and SPIR-V emit.
+        "AMD_BARYCENTRIC_ALL", "AMD_EXPLICIT_VERTEX", "AMD_NAN_RULES",
+        "AMD_SINGLE_SAMPLE_BARYCENTRIC", "AMD_VERTEX_ORDER", "BRANCH_OFF_DESCRIPTORS",
+        "BUFFER_JUNK_FILTER", "DEPTH_CLIP_CONTROL", "DEPTH_MIN_OFFSET", "DIRECT",
+        "DIRECT_LOAD_GROUPS", "DISCARD_KILL", "FLOAT64", "FLOAT_ATOMIC_EXACT", "FMASK_KEY",
+        "FP32_IMAGE_ATOMICS", "FP64_IMMEDIATES", "FRAGMENT_IN_PLACE", "GARBAGE_VSHARP_PLAIN",
+        "HDR_PAPER_WHITE_NITS", "INTERP_BY_ATTRIBUTE", "INVARIANT_POSITION", "LANE_READ_UNBRANCH",
+        "LDS_BARRIERS", "LEARNED_DIRECT", "MANUAL_INTERP", "MANUAL_INTERP_ALL", "MED3_NAN",
+        "MSAA_ARRAY_SAMPLE", "NAN_TRACE", "NATIVE", "NATIVE_CUBE", "NEO_PIXEL_RATE", "NEO_SAMPLE0",
+        "NEO_SDWA_CMP", "NULL_UNKNOWN_BUFFER_FORMAT", "ORDER_COMPACT", "QUAD_CONTROL",
+        "RELAXED_FLOAT", "TESSELLATION", "TESS_ATTR_PAD", "TESS_LDS_EMULATION", "TESS_LDS_SPREAD",
+        "UNNORMALIZED_MIP",
+        "VERTEX_IN_PLACE", "VERTEX_ORDER",
+        // The shader store and which stored translations are used.
+        "GAME", "KEEP_DIRECT_TRANSLATIONS", "RETRANSLATE", "SHADER_STORE", "SHADER_STORE_TAG",
+        // Pipeline creation: layouts, libraries or whole pipelines, shader objects, features.
+        "AMD_CACHED_FRAGMENT_SETS", "AMD_PIPELINE_POLICY", "AMD_WHOLE_TESSELLATION", "DISABLE_PERF",
+        "DYNAMIC_BUFFER_OFFSETS", "GPL", "NEO_COVERAGE_TRUNCATE", "NO_LIBRARIES",
+        "NVIDIA_CACHED_FRAGMENT_SETS", "PIPELINE_LTO", "PUSH_DESCRIPTORS", "SAMPLE_LOCATIONS",
+        "SAMPLE_LOCATIONS_2X", "SHADER_OBJECT", "SHADER_OBJECT_TESS", "SIMULATE_GPU",
+        "SIMULATE_SKIP", "SO_HASH_MASK", "SO_HASH_TERMS", "SO_HASH_VALUE", "SO_INDEPENDENT",
+        "SO_LINK", "SO_SKIP", "SO_SKIP_HASHES", "SO_WITHOUT_MAINT11", "WHOLE_GEOMETRY",
+        // What the precompile builds.
+        "PRECOMPILE_LIBRARIES_ONLY", "PRECOMPILE_NO_PS", "PREWARM_WHOLE_PIPELINES",
+        // How the driver's cache is kept.
+        "AMD_WHOLE_BINARIES", "DRIVER_CACHE", "PIPELINE_BINARIES",
+        "PIPELINE_BINARY_INTERNAL_CACHE", "PIPELINE_CACHE_FILES", "PIPELINE_CACHE_FILES_MB",
+        "SO_CACHE"};
     std::erase_if(switches, [](const std::string& s) {
         std::string_view name = std::string_view{s}.substr(0, s.find('='));
-        if (!(name.starts_with("SHADGT_") || name.starts_with("SHARED_")) ||
-            name.starts_with("SHADGT_DIAG_") || name.starts_with("SHARED_DIAG")) {
-            return true;
-        }
+        if (!(name.starts_with("SHADGT_") || name.starts_with("SHARED_"))) return true;
         name.remove_prefix(7); // both prefixes are 7 characters
-        return std::ranges::find(ignored, name) != std::end(ignored);
+        return std::ranges::find(counted, name) == std::end(counted);
     });
     std::ranges::sort(switches);
     std::string joined;
