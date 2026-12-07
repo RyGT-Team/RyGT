@@ -190,6 +190,12 @@ void RunWindowThread() {
         (*controllers)[slot]->SetTriggerFeedback(released, released, 0, 0);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50)); // Flush queued HID releases.
+    // FIX-SGT-362: libScePad's PadStopWheelForces (FIX-RT-156) closes the wheels, found by its
+    // export name like PadSetRaceViewFov. Under Wine a force left playing outlived the game until
+    // the launcher closed.
+    if (const HMODULE pad = GetModuleHandleA("libScePad.prx")) {
+        if (const auto stop = reinterpret_cast<void (*)()>(GetProcAddress(pad, "zQzG7bbLmys"))) stop();
+    }
     try {
         if (Vulkan::SaveDriverCacheAtExit())
             LOG_INFO(Render_Vulkan, "CACHE-EXIT: driver pipeline save attempted before process termination");

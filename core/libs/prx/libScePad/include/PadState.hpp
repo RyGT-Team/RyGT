@@ -149,6 +149,9 @@ extern "C" void PadSetConnectedSlots_nid_postfix(std::uint32_t mask);
 // FEAT-GT7-258: GT7's race view field of view in percent of the game's own; answers a
 // Pad::RaceViewFov (RaceViewScale.hpp).
 extern "C" int PadSetRaceViewFov_nid_postfix(float percent);
+// FIX-RT-156: closes the wheels so no force outlives the game; the renderer calls it before it
+// ends the process with TerminateProcess, which runs no cleanup. Waits at most 100 ms.
+extern "C" void PadStopWheelForces_nid_postfix();
 
 // DIAG-RT-039: a wheel log line, on stderr while RYGT_WHEEL_LOG is on (APS5_LOG_* from General.hpp).
 #define PAD_WHEEL_LOG(fmt, ...) (Pad::WheelLog() ? APS5_LOG_ERR(fmt, __VA_ARGS__) : APS5_LOG_OUT(fmt, __VA_ARGS__))
