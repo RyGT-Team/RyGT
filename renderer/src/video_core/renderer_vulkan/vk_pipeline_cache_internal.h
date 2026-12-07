@@ -324,8 +324,9 @@ inline void KeepCompiledTessellationLayout(Shader::StageSpecialization& spec,
 // PERF-GT7-111 : the precompile manifest. A record per translation queued for a worker:
 // its inputs and the guest reads it made (descriptors, the SRT walker's output: values, no code),
 // and its SPIR-V's hash. The code and the fetch shader go to a local capture, never into a record.
-// SHADGT_MANIFEST_RECORD (on unless =0) writes them; SHADGT_MANIFEST_VERIFY=1 translates every
-// record again at start from the capture, replaying the reads, and compares the SPIR-V.
+// SHADGT_MANIFEST_RECORD=1 writes them (FIX-SGT-364: off unless =1); SHADGT_MANIFEST_VERIFY=1
+// translates every record again at start from the capture, replaying the reads, and compares the
+// SPIR-V.
 // shadGT: the frontend runs in QueueTranslation under the draw's state (OwnedTranslation), so its
 // reads are logged there and the record is written by the worker once the SPIR-V is made.
 // Format 3 adds the code's guest address (shadGT translates with pgm_base at it).
@@ -335,10 +336,14 @@ inline std::filesystem::path g_capture_dir;
 // (adcpatch shadercodes/shaderprep: <hash>.bin, first instruction through the 32-byte footer).
 inline std::filesystem::path g_programs_dir;
 
+// FIX-SGT-364: off unless SHADGT_MANIFEST_RECORD=1 (FEAT-GTS-470 had it on by default). A stored
+// translation's first use ran the frontend again on the command thread for its record, and every
+// record and capture is a disk write during play. Pre-translation still reads the manifests there
+// are.
 inline bool ManifestRecordOn() {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_MANIFEST_RECORD");
-        return !(env && env[0] == '0');
+        return env && env[0] == '1';
     }();
     return on;
 }
@@ -864,9 +869,10 @@ public:
             if (const u32 n = ++waits; n <= 10 || n % 200 == 0) {
                 LOG_WARNING(Render_Vulkan,
                             "FIX-SGT-146: a pipeline build waited {:.2f} s for memory{} ({} "
-                            "running, {} MB free commit, {} MB free RAM; {} waits)",
+                            "running, {} MB free commit, {} MB more as page files grow, {} MB "
+                            "free RAM; {} waits)",
                             waited, fits ? "" : ", then went ahead",
-                            running.load(std::memory_order_relaxed), free_commit_mb,
+                            running.load(std::memory_order_relaxed), free_commit_mb, growth_mb,
                             free_phys_mb, n);
             }
         }
@@ -886,11 +892,90 @@ private:
         free_commit_mb = memory.ullAvailPageFile >> 20;
         free_phys_mb = memory.ullAvailPhys >> 20;
         const u64 running_now = running.load(std::memory_order_relaxed);
-        return free_commit_mb >= ReserveMb() + (running_now + 1) * BuildMb();
+        return free_commit_mb + PageFileGrowthMb(memory.ullTotalPhys >> 20) >=
+               ReserveMb() + (running_now + 1) * BuildMb();
 #else
         return true;
 #endif
     }
+#ifdef _WIN32
+    // FIX-SGT-359: what the page files can still give by growing (MB), counted as free commit.
+    // A system-managed page file starts small: 5 GB on a 31 GB laptop (2026-12-06) left 7.5 GB of
+    // free commit with 11 GB of RAM free, and the gate let 4 of 16 startup workers build (23
+    // pipelines a second instead of ~450). Windows grows a page file up to its maximum (system-
+    // managed: 3 x RAM, 4 GB at least, at most an eighth of its volume), into the volume's free
+    // space. Under the mutex; looked at again every 5 s.
+    u64 PageFileGrowthMb(u64 ram_mb) {
+        const auto now = std::chrono::steady_clock::now();
+        if (growth_known && now - growth_checked < std::chrono::seconds{5}) return growth_mb;
+        growth_known = true;
+        growth_checked = now;
+        growth_mb = ComputePageFileGrowthMb(ram_mb);
+        static bool logged = false;
+        if (!std::exchange(logged, true)) {
+            LOG_INFO(Render_Vulkan, "FIX-SGT-359: page files can grow by {} MB; counted as free "
+                     "commit by the pipeline builds' memory gate", growth_mb);
+        }
+        return growth_mb;
+    }
+    static std::vector<std::wstring> RegistryLines(const wchar_t* value) {
+        constexpr const wchar_t* key =
+            L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management";
+        DWORD bytes = 0;
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, key, value, RRF_RT_REG_MULTI_SZ, nullptr, nullptr,
+                         &bytes) != ERROR_SUCCESS || bytes == 0) {
+            return {};
+        }
+        std::wstring data(bytes / sizeof(wchar_t) + 1, L'\0');
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, key, value, RRF_RT_REG_MULTI_SZ, nullptr, data.data(),
+                         &bytes) != ERROR_SUCCESS) {
+            return {};
+        }
+        std::vector<std::wstring> lines;
+        for (const wchar_t* at = data.c_str(); *at; at += std::wcslen(at) + 1) lines.emplace_back(at);
+        return lines;
+    }
+    static u64 ComputePageFileGrowthMb(u64 ram_mb) {
+        // PagingFiles: "<path> <min MB> <max MB>" ("0 0" or no sizes: system-managed; "?:\..."
+        // every drive, automatic). ExistingPageFiles: the files in use ("\??\C:\pagefile.sys").
+        const auto configured = RegistryLines(L"PagingFiles");
+        u64 growth = 0;
+        for (std::wstring path : RegistryLines(L"ExistingPageFiles")) {
+            if (path.starts_with(L"\\??\\")) path.erase(0, 4);
+            if (path.size() < 3 || path[1] != L':') continue;
+            u64 max_mb = 0;
+            for (const auto& line : configured) {
+                const auto space = line.find(L' ');
+                const std::wstring name = line.substr(0, space);
+                const bool automatic = name.starts_with(L"?:");
+                if (!automatic && _wcsicmp(name.c_str(), path.c_str()) != 0) continue;
+                unsigned long long low = 0, high = 0;
+                if (!automatic && space != std::wstring::npos) {
+                    std::swscanf(line.c_str() + space, L"%llu %llu", &low, &high);
+                }
+                max_mb = high; // 0: system-managed
+                break;
+            }
+            const std::wstring root = path.substr(0, 3);
+            ULARGE_INTEGER free_bytes{}, total_bytes{};
+            if (!GetDiskFreeSpaceExW(root.c_str(), &free_bytes, &total_bytes, nullptr)) continue;
+            if (max_mb == 0) {
+                max_mb = std::min(std::max<u64>(3 * ram_mb, 4096), (total_bytes.QuadPart >> 20) / 8);
+            }
+            WIN32_FIND_DATAW found{};
+            const HANDLE find = FindFirstFileW(path.c_str(), &found);
+            if (find == INVALID_HANDLE_VALUE) continue;
+            FindClose(find);
+            const u64 now_mb = ((u64(found.nFileSizeHigh) << 32) | found.nFileSizeLow) >> 20;
+            const u64 disk_mb = free_bytes.QuadPart >> 20;
+            constexpr u64 DiskSpareMb = 2048; // the volume isn't filled to its last byte
+            if (max_mb > now_mb && disk_mb > DiskSpareMb) {
+                growth += std::min(max_mb - now_mb, disk_mb - DiskSpareMb);
+            }
+        }
+        return growth;
+    }
+#endif
     static u64 EnvMb(const char* name, u64 fallback) {
         if (const char* env = std::getenv(name); env && *env) {
             return std::strtoull(env, nullptr, 10);
@@ -913,6 +998,9 @@ private:
     std::chrono::steady_clock::time_point last_forced{};
     u64 free_commit_mb{};
     u64 free_phys_mb{};
+    u64 growth_mb{}; // FIX-SGT-359
+    bool growth_known{};
+    std::chrono::steady_clock::time_point growth_checked{};
 };
 
 class PipelineCache::PipelineBuildWorkers {
@@ -1261,6 +1349,7 @@ inline bool RetryBlockedReadAhead() {
 // and a line for each wait of 20 ms or more (64 at most). At a car selection (GT Sport) or GT7's
 // dealership every new car stopped the menu (RECHERCHE-MENUS-FROIDS.md). Waits under 1 ms (the
 // pipeline was ready within the quick wait) are not counted.
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
 namespace MenuWaits {
 constexpr std::array<const char*, 10> kNames{
     "legacy translations", "writes memory",     "capture or menu policy", "one-off picture (FIX-198)",
@@ -1331,6 +1420,7 @@ struct PipelineCache::MenuWaitTally {
     u32 width{};
     u32 height{};
 };
+#endif
 
 inline size_t UnoccupiedShaderSlot(u64 pgm_hash, size_t candidate) {
     auto& store = Storage::DataBase::Instance();
@@ -1731,7 +1821,7 @@ inline bool SaneTessConstants(const Shader::Info& hull, const AmdGpu::Liverpool*
                         reinterpret_cast<const u32*>(&buf)[2], reinterpret_cast<const u32*>(&buf)[3]);
         }
     }
-#else
+#elif defined(SHADGT_DIAGNOSTICS) // PERF-SGT-356: not in Release
     if (!sane) {
         static std::atomic<u32> logged{};
         if (const u32 n = ++logged; n <= 60 || n % 100 == 0) {

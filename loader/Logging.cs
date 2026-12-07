@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Text.RegularExpressions;
 
 namespace RyGT
 {
@@ -67,11 +69,65 @@ namespace RyGT
             string directory = Folder(root, serial);
             Directory.CreateDirectory(directory);
             string stamp = DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmssfff'Z'", System.Globalization.CultureInfo.InvariantCulture);
-            string legacy = Path.Combine(root, name);
-            if (File.Exists(legacy)) File.Move(legacy, ArchiveName(directory, name, stamp + "-legacy"));
+            Archive(Path.Combine(root, name), directory, name, stamp + "-legacy");
             string current = Path.Combine(directory, name);
-            if (File.Exists(current)) File.Move(current, ArchiveName(directory, name, stamp));
+            Archive(current, directory, name, stamp);
+            PruneArchives(directory, name, ArchivesKept);
             return current;
+        }
+
+        /// FIX-RT-152: each log keeps its newest archives only. Under Wine the game writes to the
+        /// launcher's console instead of stdout.log and stderr.log, and every start used to archive
+        /// both empty files: 90 of the 95 files in a GT7 player's logs\CUSA24769 were empty.
+        internal const int ArchivesKept = 20;
+
+        /// Moves a previous session's log aside, or deletes it when the session wrote nothing in it.
+        static void Archive(string path, string directory, string name, string stamp)
+        {
+            if (!File.Exists(path)) return;
+            if (new FileInfo(path).Length == 0) File.Delete(path);
+            else File.Move(path, ArchiveName(directory, name, stamp));
+        }
+
+        /// Deletes all but the newest `kept` archives of one log (ArchiveName's names). They go in the
+        /// order they were made: by UTC time, then a log moved from the package root before the
+        /// session's own (one Prepare gives both its time), then by same-millisecond number; by name
+        /// alone "-1" would sort before the first archive of its millisecond and "-10" before "-2".
+        /// Empty archives, which older launchers made at every start, go whatever their age. A file
+        /// another program holds open stays for the next start.
+        internal static void PruneArchives(string directory, string name, int kept)
+        {
+            string stem = Path.GetFileNameWithoutExtension(name), extension = Path.GetExtension(name);
+            var archive = new Regex("^" + Regex.Escape(stem) + @"-(?<stamp>\d{8}T\d{9}Z)(?<legacy>-legacy)?(-(?<number>\d{1,9}))?" +
+                                    Regex.Escape(extension) + "$", RegexOptions.IgnoreCase);
+            var archives = new List<KeyValuePair<string, Match>>();
+            foreach (string path in Directory.GetFiles(directory, stem + "-*" + extension))
+            {
+                Match match = archive.Match(Path.GetFileName(path));
+                if (!match.Success) continue;
+                if (new FileInfo(path).Length == 0) TryDelete(path);
+                else archives.Add(new KeyValuePair<string, Match>(path, match));
+            }
+            archives.Sort(delegate(KeyValuePair<string, Match> a, KeyValuePair<string, Match> b)
+            {
+                int order = String.CompareOrdinal(a.Value.Groups["stamp"].Value, b.Value.Groups["stamp"].Value);
+                if (order == 0) order = b.Value.Groups["legacy"].Success.CompareTo(a.Value.Groups["legacy"].Success);
+                if (order == 0) order = ArchiveNumber(a.Value).CompareTo(ArchiveNumber(b.Value));
+                return order;
+            });
+            for (int i = 0; i < archives.Count - kept; ++i) TryDelete(archives[i].Key);
+        }
+
+        static void TryDelete(string path)
+        {
+            try { File.Delete(path); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        static int ArchiveNumber(Match match)
+        {
+            return match.Groups["number"].Success ? Int32.Parse(match.Groups["number"].Value) : 0;
         }
 
     }

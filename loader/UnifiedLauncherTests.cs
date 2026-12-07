@@ -201,6 +201,10 @@ namespace RyGT
         {
             var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
                 .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form);
+            // FEAT-RT-154: both games' Game page has the Player section.
+            Check(pages["Game"].Controls.Find("PlayerName", true).Length == 1 &&
+                  ((System.Windows.Forms.ComboBox)pages["Game"].Controls.Find("PlayerCountry", true).Single()).Items.Count > 200,
+                  "The Game page has the player name and country");
             var display = pages["Display"];
             var scene = (System.Windows.Forms.ComboBox)display.Controls.Find("SceneResolution", true).Single();
             var output = (System.Windows.Forms.ComboBox)display.Controls.Find("OutputResolution", true).Single();
@@ -1500,6 +1504,32 @@ namespace RyGT
         [System.Runtime.InteropServices.DllImport("ntdll.dll")]
         static extern int NtQueryInformationProcess(IntPtr process, int infoClass, ref ProcessBasicInformation info, int size, out int length);
 
+        /// FEAT-RT-154: the Player section's name rule, the name list and player 1's country in user\users.json.
+        static void PlayerProfileChecks(string root)
+        {
+            Check(PlayerProfile.ValidName("Ryty_Racer-1"), "A name of letters, digits, - and _ is valid");
+            Check(!PlayerProfile.ValidName("ab"), "A name under 3 characters is refused");
+            Check(!PlayerProfile.ValidName("abcdefghijklmnopq"), "A name over 16 characters is refused");
+            Check(!PlayerProfile.ValidName("Two words"), "A name with a space is refused");
+            Check(PlayerProfile.WithFirstName("Player 1,Player 2", "Ryty") == "Ryty,Player 2", "The name replaces player 1's only");
+            Check(PlayerProfile.WithFirstName("", "Ryty") == "Ryty,", "A name list is made when there is none");
+            Check(PlayerProfile.WithFirstName("Ryty,Second", "") == ",Second", "An empty name sets player 1 back to default");
+            string folder = Path.Combine(root, "player-profile");
+            Directory.CreateDirectory(folder);
+            Check(OnlinePlay.PlayerCountry(folder) == "us", "Without user\\users.json the country is us");
+            OnlinePlay.SetPlayerCountry(folder, "JP");
+            Check(OnlinePlay.PlayerCountry(folder) == "jp", "The country is saved lowercase for player 1");
+            string users = File.ReadAllText(Path.Combine(folder, "user", "users.json"));
+            Check(users.Contains("\"np_country\":\"jp\"") && users.Contains("\"np_country\":\"us\""), "Only player 1's country changes");
+            bool refused = false;
+            try { OnlinePlay.SetPlayerCountry(folder, "zz"); } catch (ArgumentException) { refused = true; }
+            Check(refused && OnlinePlay.PlayerCountry(folder) == "jp", "An unknown code is refused");
+            Check(PlayerProfile.Gt7CountryPatch("ca") == "3956750:" + PlayerProfile.Gt7CountryOriginal +
+                  ":41c707434100" + "00e97afdffff0f1f840000000000", "GT7's offline country fallback writes CA");
+            Check(PlayerProfile.Gt7CountryPatch("ca").Split(':')[2].Length == PlayerProfile.Gt7CountryOriginal.Length,
+                  "The country patch is as long as the bytes it replaces");
+        }
+
         static int Main(string[] args)
         {
             // FIX-RT-084: the detached-start check starts this exe again with this variable.
@@ -1523,6 +1553,7 @@ namespace RyGT
                 SharedControlsChecks(root);
                 DumpChecks(root);
                 CustomEnvironmentLogChecks();
+                PlayerProfileChecks(root);
             }
             catch (Exception e) { Console.Error.WriteLine("FAIL: " + e); return 1; }
             finally { try { Directory.Delete(root, true); } catch { } }

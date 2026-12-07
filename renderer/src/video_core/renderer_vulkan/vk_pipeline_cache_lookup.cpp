@@ -53,7 +53,11 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineUnlocked(
 }
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
-    UpdateCatchUp(std::chrono::steady_clock::now());
+    // PERF-SGT-337: the catch-up's windows are a quarter of a second and more, and the race's
+    // own state (PERF-GTS-494) applies within a stride of draws instead of at the next one.
+    if (catch_up_poll.Due()) {
+        UpdateCatchUp(std::chrono::steady_clock::now());
+    }
 #ifndef NDEBUG
     ReportSkippedBuilds(std::chrono::steady_clock::now()); // DIAG-GT7-012 (port)
 #endif
@@ -167,7 +171,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     // A normal key may be replaced by a legacy fallback before PipelineForCurrentKey.
     if (!regs_override) if (auto* trace = KeyTrace()) trace->Actual(S().graphics_key);
 #endif
-    if (regs_override == nullptr) {
+    if (regs_override == nullptr && stale_ahead_poll.Due()) { // PERF-SGT-337
         const auto now = std::chrono::steady_clock::now();
         if (now - stale_ahead_checked >= std::chrono::seconds{2}) {
             stale_ahead_checked = now;
@@ -575,8 +579,10 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
             }
             return nullptr;
         }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         // DIAG-GTS-515: out of races, why this draw waits for its pipeline, and how long.
         MenuWaitTally menu_wait_tally{!RaceNeverWaits(), WaitReason(), pipeline_hash, Regs()};
+#endif
         if (build) {
             // A read-ahead job becomes urgent once this draw actually needs it.
             // Requeue the shared build at the front rather than waiting behind
@@ -749,7 +755,9 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
     const bool defers = select_ahead && select_defers && !race_skips && !MenusWait();
     if (pending != pending_computes.end() && (race_skips || defers) &&
         pending->second.done.wait_for(std::chrono::seconds{0}) != std::future_status::ready) {
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: read by PERF-GTS-493's lines only
         if (race_skips) ++pending.value().skipped;
+#endif
         compute_deferred = defers;
         return nullptr;
     }
@@ -785,8 +793,11 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
             completion = std::move(pending.value().done);
             take_sdata = std::move(pending.value().sdata);
             take_built = std::move(pending.value().built);
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
             const u64 skipped = pending->second.skipped;
+#endif
             pending_computes.erase(pending);
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
             static std::atomic<u32> logged{};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 200) {
                 const auto now = std::chrono::steady_clock::now();
@@ -803,6 +814,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
                             std::chrono::duration<double, std::milli>(now - build_start).count(),
                             skipped);
             }
+#endif
         } else {
             ++Common::GetWorkCounters().pipelines_compiled;
             build_start = std::chrono::steady_clock::now();

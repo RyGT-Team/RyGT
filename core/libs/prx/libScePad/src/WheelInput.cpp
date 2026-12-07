@@ -130,6 +130,10 @@ WheelInput::WheelInput(const Pad::InputConfig& config)
 }
 
 WheelInput::~WheelInput() {
+    CloseAll();
+}
+
+void WheelInput::CloseAll() {
     while (!devices.empty()) close(devices.back()->instanceId);
 }
 
@@ -701,8 +705,20 @@ SDL_HapticEffect conditionEffect(Uint16 type, bool direction, int coefficient, i
 // Plays the title's forces on the wheel, changing an effect only when its value moved.
 void WheelInput::playForces(Device& device, const WheelForces& wanted, int steering) {
     if (device.springEffect >= 0) {
-        // The title drives the wheel now; its own springs replace the startup one.
-        SDL_HapticDestroyEffect(device.haptic, device.springEffect);
+        // The title drives the wheel now; its own springs replace the startup one. FIX-RT-158: the
+        // startup spring becomes the title's spring instead of being destroyed. Under Wine (SDL
+        // input backend) the constant force created next took the spring's freed slot and never
+        // played, and starting it restarted the startup spring; SDL can't change an effect's type.
+        // The update below always sets the title's values, scaled by the gain as a new spring would
+        // be: no wanted limit is -1.
+        if (device.gameSpringEffect < 0) {
+            device.gameSpringEffect = device.springEffect;
+            device.played.spring = 0x7FFF * springStrength / 100;
+            device.played.springCenter = 0;
+            device.played.springLimit = -1;
+        } else {
+            SDL_HapticDestroyEffect(device.haptic, device.springEffect);
+        }
         device.springEffect = -1;
         PAD_WHEEL_LOG("Pad: wheel force feedback taken over by the %s", "game");
     }

@@ -48,6 +48,7 @@
 #include "video_core/renderer_vulkan/binding_command_memo.h"
 #include "ryty_gpu/native/same_texel.h"
 #include "ryty_gpu/native/retired_snapshot_pool.h"
+#include "ryty_gpu/native/poll_stride.h"
 #include "ryty_gpu/native/writeback_plan.h"
 #include "ryty_gpu/ryty_upscale.h"
 #include "video_core/renderer_vulkan/pipeline_binding_state.h"
@@ -236,8 +237,10 @@ public:
                         std::span<const Shader::Info* const> stages, bool is_indexed,
                         u32 index_offset);
 
-    /// FIX-SGT-314 (SHADGT_OCCLUSION_PREDICATION, on by default): whether the guest's occlusion
-    /// queries are counted and its predication on them obeyed (see OcclusionQueryBook).
+    /// FIX-SGT-357: the default when SHADGT_OCCLUSION_PREDICATION is not set (false on AMD).
+    static void SetOcclusionPredicationDefault(bool on);
+    /// FIX-SGT-314 (SHADGT_OCCLUSION_PREDICATION, on by default, off on AMD): whether the guest's
+    /// occlusion queries are counted and its predication on them obeyed (see OcclusionQueryBook).
     static bool OcclusionPredicationOn();
     /// FIX-SGT-314: on the recorder, in order with the draws: a ZPASS_DONE event at `address`.
     void OnZpassDone(VAddr address);
@@ -2402,6 +2405,7 @@ private:
 #else
     std::chrono::steady_clock::time_point last_report{};
 #endif
+    Native::PollStride report_poll{Native::ClockPollDraws()}; ///< PERF-SGT-337: Report's clock
     bool copy_literal_samplers = false;
 };
 

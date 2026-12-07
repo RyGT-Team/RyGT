@@ -9,6 +9,23 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FIX-RT-157: GT Sport's "Rebuild translated shaders in the background after a renderer update" is off by default,
+  as GT7's is. Checked, the game records each shader it translates for later rebuilds, which costs some time while
+  playing (the renderer no longer records unless asked, FIX-SGT-364). Unchecked, shaders already recorded are still
+  rebuilt after an update. A choice saved before is kept.
+* FEAT-RT-154: the Game page has a Player section: a Player name (3 to 16 letters, digits, - or _), the user name the
+  game gets from its user service (it is player 1's name in the controller ports window too), and a Country / region
+  picker for your flag, player 1's country in user\users.json, which the game gets while signed in online; offline,
+  GT7 shows it too (a game patch in place of its globe). Default keeps the defaults. A GT7 RyGTServer takes the
+  country GT7 sends when it signs in, if it sends one.
+* FIX-RT-153: under Wine the launcher no longer closes when the Controls page opens. To find the default bindings it
+  loaded the renderer (`libs\libSceVideoOut.prx`) and freed it again, and Wine 11 aborts a program that frees the
+  renderer's audio module without having played sound (exit code 3). The launcher now keeps the defaults itself; they
+  are the renderer's, as before, since no renderer had what it looked for.
+* FIX-RT-152: a game's log folder (`logs\<serial>`) no longer fills with empty logs. Under Wine the game writes to the
+  launcher's console, and every start archived an empty `stdout.log` and `stderr.log`; a log a session left empty is
+  now deleted instead, each log keeps its 20 newest archives, and the empty archives older launchers left go at the next
+  start.
 * FIX-RT-147: GT7 Set up no longer refuses a 1.71 game whose param.sfo has the update in APP_VER and 01.00 in VERSION
   (RyGT #259). Set up and the home page now take the higher of the two.
 * FIX-RT-095: under Proton the launcher's text is no longer in a serif font and the settings button no longer shows an

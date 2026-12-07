@@ -1168,7 +1168,7 @@ namespace RyGT
                                    !ReadSetting("GPU", "framegen_enabled", false) &&
                                    !ReadSetting("GPU", "dlssg_enabled", false);
                     StartGameGts(root, settings.HddStreaming, experimentalSceneSize, antiLag,
-                              ReadSetting("GPU", "shader_pretranslate", true), CustomEnvironment.Copy(settings.Env),
+                              ReadSetting("GPU", "shader_pretranslate", false), CustomEnvironment.Copy(settings.Env),
                               ReportStartFailure);
                     status.Text = "GT Sport is starting. Logs: logs\\stdout.log and logs\\stderr.log.";
                 }));
@@ -1221,16 +1221,15 @@ namespace RyGT
                     // a record (shaders\<serial>.manifest) and its code (shaders\<serial>.capture, this
                     // PC's only); at start, the ones the shader store lacks (after a renderer update)
                     // are translated again in the background.
-                    // FEAT-GTS-285: on by default (the renderer's default too), so unchecked turns
-                    // it off.
+                    // FIX-RT-157: off unless checked, as GT7's: the renderer records only with
+                    // SHADGT_MANIFEST_RECORD=1 (FIX-SGT-364), and recording costs play time. Unchecked
+                    // sets neither, so the renderer's defaults hold: pre-translation of the manifests
+                    // there are stays on, recording off (FEAT-GTS-285 had the option on, and unchecked
+                    // turned pre-translation off).
                     if (shaderPretranslate)
                     {
                         start.EnvironmentVariables["SHADGT_MANIFEST_RECORD"] = "1";
                         start.EnvironmentVariables["SHADGT_MANIFEST_PRETRANSLATE"] = "1";
-                    }
-                    else
-                    {
-                        start.EnvironmentVariables["SHADGT_MANIFEST_PRETRANSLATE"] = "0";
                     }
                     // FEAT-GTS-433: the user's list last, so it wins. FIX-RT-063: each one is logged by
                     // name and value, so a bug report's setup.log shows them.

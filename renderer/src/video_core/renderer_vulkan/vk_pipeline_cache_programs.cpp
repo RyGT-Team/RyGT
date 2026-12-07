@@ -480,10 +480,12 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
         auto& boundary = stored_perm_end[params.hash];
         boundary = std::max(boundary, it_pgm.value()->modules.size());
         if (boundary != 0) {
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
             LOG_WARNING(Render_Vulkan,
                         "FIX-018/020: translating {}_{:#x} again (fixes {:#x}, {} stored "
                         "permutations)",
                         hw_stage, params.hash, needed_fixes, boundary);
+#endif
             if (!it_pgm.value()->modules.empty()) {
                 // Pipelines already built keep the old modules alive.
                 retired_programs.push_back(std::move(it_pgm.value()));

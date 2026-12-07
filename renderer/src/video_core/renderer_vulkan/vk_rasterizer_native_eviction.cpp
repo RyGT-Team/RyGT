@@ -865,6 +865,7 @@ void NativeRenderer::EvictImages() {
             recycle_early += registry->EvictListed(idle, frame - RecycleIdleFrames, on_evict);
         }
     }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     if (newly_kept != 0) {
         static std::atomic<u32> logged{};
         if (const u32 n = logged++; n < 20 || n % 100 == 0) {
@@ -872,6 +873,7 @@ void NativeRenderer::EvictImages() {
                         "time ({:.1f} MB kept in all)", newly_kept, kept_bytes / 1048576.0);
         }
     }
+#endif
 }
 
 } // namespace Vulkan

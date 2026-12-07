@@ -427,12 +427,14 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
         }
     }
     if (!entry) {
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         static std::atomic<u32> logged{};
         if (!corner_of && Sample(logged)) {
             LOG_WARNING(Render_Vulkan,
                         "NAT-103: nothing drew the display buffer {:#x} ({}x{}, {} bits) yet",
                         info.guest_address, info.size.width, info.size.height, info.num_bits);
         }
+#endif
         entry = registry->Find(info, true, frame);
     }
     if (!entry || !entry->image) {

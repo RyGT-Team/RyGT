@@ -436,7 +436,7 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
 void NativeRenderer::WatchPages(VAddr address, u64 size) {
     const VAddr begin = VideoCore::PageManager::GetPageAddr(address);
     const VAddr end = VideoCore::PageManager::GetNextPageAddr(address + size - 1);
-    const auto fresh = page_watches.Track(begin,end,[&](VAddr run,u64 bytes) {
+    [[maybe_unused]] const auto fresh = page_watches.Track(begin,end,[&](VAddr run,u64 bytes) {
         r.page_manager.UpdatePageWatchers(run,bytes,VideoCore::PageOp::Track);
     });
 #if !defined(NDEBUG)
@@ -445,6 +445,7 @@ void NativeRenderer::WatchPages(VAddr address, u64 size) {
                     begin,end,fresh);
     }
 #endif
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     // DIAG-SGT-013: who write-protects pages in a listed in-place range (GT7's GPU culling block
     // faulted on its compute queue pointer with FIX-SGT-012 in place). The first 24, with the
     // caller's offset in libSceVideoOut.prx for symbolizing.
@@ -464,6 +465,7 @@ void NativeRenderer::WatchPages(VAddr address, u64 size) {
                     "caller libSceVideoOut.prx+{:#x}, frame {}",
                     begin, end, fresh, caller, frame);
     }
+#endif
 }
 
 void NativeRenderer::UnwatchPages(VAddr begin, VAddr end) {

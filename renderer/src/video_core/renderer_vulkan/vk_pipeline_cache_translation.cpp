@@ -3,9 +3,10 @@
 
 namespace Vulkan {
 
-// FEAT-GTS-470: on by default (SHADGT_MANIFEST_RECORD=0 turns it off): every translation and every
-// stored one a draw first uses gets a record, so the manifest covers what was played and a
-// pre-translation after a renderer or driver update, here or on another GPU, misses less.
+// FEAT-GTS-470: with recording on (SHADGT_MANIFEST_RECORD=1; off by default since FIX-SGT-364),
+// every translation and every stored one a draw first uses gets a record, so the manifest covers
+// what was played and a pre-translation after a renderer or driver update, here or on another GPU,
+// misses less.
 // PERF-GTS-502 (SHADGT_FRONTEND_SPLIT, on unless 0): the command thread translates a shader only
 // as far as the passes that read the game's memory; the worker does the rest before its SPIR-V.
 static bool FrontendSplitOn() {
@@ -16,10 +17,11 @@ static bool FrontendSplitOn() {
     return on;
 }
 
-// FEAT-GTS-470: with recording on (the default; SHADGT_MANIFEST_RECORD=0 off), a draw's first use
-// of a stored translation records it too. A record was written only when a translation was made, so
-// translations stored before recording began never got one (665 of the RTX 4070's 10,670 stored
-// programs; a Radeon replaying its manifest then translated 421 of them in game). The frontend runs
+// FEAT-GTS-470: with recording on (SHADGT_MANIFEST_RECORD=1; off by default since FIX-SGT-364), a
+// draw's first use of a stored translation records it too. A record was written only when a
+// translation was made, so translations stored before recording began never got one (665 of the
+// RTX 4070's 10,670 stored programs; a Radeon replaying its manifest then translated 421 of them in
+// game). The frontend runs
 // once under this draw's state for its guest reads; its result is dropped. Command thread, record
 // mode only. The SPIR-V hash is the stored binary's, so verification compares against it.
 void PipelineCache::RecordStoredUse(HwStage hw_stage, SwStage sw_stage,
@@ -30,9 +32,9 @@ void PipelineCache::RecordStoredUse(HwStage hw_stage, SwStage sw_stage,
         sw_stage == Shader::SwStage::Geometry) {
         return;
     }
-    // With recording on by default, play pays for it: at most ~2 ms of these per 16 ms on the
-    // command thread. A shader over the budget is recorded at a later use (this one or the next
-    // session's), so nothing is lost, only spread out.
+    // With recording on, play pays for it: at most ~2 ms of these per 16 ms on the command thread.
+    // A shader over the budget is recorded at a later use (this one or the next session's), so
+    // nothing is lost, only spread out.
     using namespace std::chrono;
     static steady_clock::time_point window{};
     static microseconds spent{};
@@ -316,7 +318,7 @@ bool PipelineCache::QueueTranslation(HwStage hw_stage, SwStage sw_stage,
 #ifndef NDEBUG
         const auto preparation_start = std::chrono::steady_clock::now();
 #endif
-        // PERF-GT7-111 (recording, on unless SHADGT_MANIFEST_RECORD=0): the frontend's guest reads, for the manifest.
+        // PERF-GT7-111 (recording, SHADGT_MANIFEST_RECORD=1): the frontend's guest reads, for the manifest.
         // Not a geometry shader: its copy shader comes as a pointer in RuntimeInfo, which a
         // translation made again outside the draw would read wherever it then points.
         const bool record = ManifestRecordOn() && !g_manifest_dir.empty() &&

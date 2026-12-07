@@ -2851,6 +2851,7 @@ namespace RyGT
             EventHandler follow = delegate { if (!gameStatus.IsDisposed) gameStatus.Text = status.Text; };
             status.TextChanged += follow;
             gameStatus.Disposed += delegate { status.TextChanged -= follow; };
+            AddPlayerSettings(gamePage); // FEAT-RT-154
             var logSection = Section(gamePage, "Set up log");
             var logBox = new Card(Dark.Field) { Dock = DockStyle.Fill, Height = 190, Radius = 3, Edge = Color.Empty, Padding = new Padding(10, 8, 4, 8), Margin = new Padding(0, 6, 0, 0) };
             logBox.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -2945,14 +2946,14 @@ namespace RyGT
                 shaders = Section(shadersPage, "Compiling");
                 AddOption(shaders, "Precompile shaders on the splash screen", "GPU", "precompile_shaders", true);
                 // FEAT-GTS-445 (from RyGT7's PERF-GT7-111/117; RyGT-Team/rygt7#3): shader pre-translation
-                // (SHADGT_MANIFEST_RECORD / SHADGT_MANIFEST_PRETRANSLATE). FEAT-GTS-285: on unless unchecked
-                // (the renderer's default since shadGT FEAT-GTS-478).
+                // (SHADGT_MANIFEST_RECORD / SHADGT_MANIFEST_PRETRANSLATE). FIX-RT-157: off unless checked, as
+                // GT7's (FEAT-GTS-285 had it on): checked, the renderer also records (FIX-SGT-364).
                 // FIX-RT-028: the "Shader objects (experimental)" and compile pack options (GPU.shader_objects,
                 // GPU.compile_pack; the pack needs shader objects) are gone: shader objects caused rendering
                 // issues and are off on every GPU (shadGT FIX-GT7-147), and a player who had them on kept
                 // running a path nobody tests. GT Sport now always starts with SHADGT_SHADER_OBJECT=0.
                 AddOption(shaders, "Rebuild translated shaders in the background after a renderer update",
-                          "GPU", "shader_pretranslate", true);
+                          "GPU", "shader_pretranslate", false);
             }
             else
             {
@@ -4195,7 +4196,24 @@ namespace RyGT
                 preset = camera ?? preset;
             }
             ApplyNativeResolution(start, root, game, setting, preset);
+            if (game.Kind == GameKind.GT7) ApplyGt7Country(start, root);
             return count;
+        }
+
+        // FEAT-RT-154: GT7 offline shows the chosen country's flag instead of a globe
+        // (PlayerProfile.Gt7CountryPatch). The default country leaves the game alone.
+        static void ApplyGt7Country(ProcessStartInfo start, string root)
+        {
+            string country = OnlinePlay.PlayerCountry(root);
+            if (country == PlayerProfile.DefaultCountry || !PlayerProfile.KnownCountry(country)) return;
+            if (!App0Layout.FileContains(Path.Combine(root, SwitchWalker.RendererFile), "SHADGT_PATCH\0")) return;
+            if (!RenderResolution.GameHasBytes(root, true, PlayerProfile.Gt7CountryRva, PlayerProfile.Gt7CountryOriginal)) {
+                AppendSetupLog(root, GameInfo.GT7.TitleId, "Country " + country.ToUpperInvariant() + ": this GT7 exe does not match; the flag stays a globe offline.");
+                return;
+            }
+            var env = start.EnvironmentVariables;
+            string patch = PlayerProfile.Gt7CountryPatch(country);
+            env["SHADGT_PATCH"] = String.IsNullOrEmpty(env["SHADGT_PATCH"]) ? patch : env["SHADGT_PATCH"] + "," + patch;
         }
 
         static bool SceneDlssAvailable(string root, Func<string, object> setting, string enabled)

@@ -10,8 +10,10 @@ vk::ShaderModule PipelineCache::LoadStoredModule(u64 pgm_hash, size_t perm_idx) 
 
 vk::ShaderModule PipelineCache::LoadStoredModule(u64 pgm_hash, size_t perm_idx,
                                                  Storage::DataBase& store) {
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     static u64 loaded = 0;
     static u64 prefetched = 0;
+#endif
     if (&store == &Storage::DataBase::Instance()) {
         // PERF-GT7-118: made by a store reader already.
         std::scoped_lock lk{prefetched_mutex};
@@ -19,12 +21,14 @@ vk::ShaderModule PipelineCache::LoadStoredModule(u64 pgm_hash, size_t perm_idx,
             it != prefetched_modules.end()) {
             const auto module = it->second;
             prefetched_modules.erase(it);
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
             if (++prefetched % 500 == 0) {
                 LOG_WARNING(Render_Vulkan,
                             "PERF-GT7-118: {} stored modules made by the store readers ({} on "
                             "this thread; {} waiting, {} destroyed untaken)",
                             prefetched, loaded, prefetched_modules.size(), prefetched_evicted);
             }
+#endif
             return module;
         }
     }
@@ -70,11 +74,13 @@ vk::ShaderModule PipelineCache::LoadStoredModule(u64 pgm_hash, size_t perm_idx,
         }
         return {};
     }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     if (++loaded % 500 == 0) {
         LOG_WARNING(Render_Vulkan,
                     "PERF-032: {} shader S().modules loaded from the store instead of translated",
                     loaded);
     }
+#endif
     return CompileSPV(spv, instance.GetDevice(), instance.IsShaderObjectEnabled());
 }
 

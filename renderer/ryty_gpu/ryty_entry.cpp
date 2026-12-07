@@ -192,6 +192,12 @@ void RunWindowThread() {
         (*controllers)[slot]->SetTriggerFeedback(released, released, 0, 0);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50)); // Flush queued HID releases.
+    // FIX-SGT-362: libScePad's PadStopWheelForces (FIX-RT-156) closes the wheels, found by its
+    // export name like PadSetRaceViewFov. Under Wine a force left playing outlived the game until
+    // the launcher closed.
+    if (const HMODULE pad = GetModuleHandleA("libScePad.prx")) {
+        if (const auto stop = reinterpret_cast<void (*)()>(GetProcAddress(pad, "zQzG7bbLmys"))) stop();
+    }
     try {
         if (Vulkan::SaveDriverCacheAtExit())
             LOG_INFO(Render_Vulkan, "CACHE-EXIT: driver pipeline save attempted before process termination");
@@ -986,6 +992,17 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
         // Vulkan loader reads this when the renderer creates its instance, later.
         if (GetEnvironmentVariableW(L"VK_LOADER_LAYERS_DISABLE", nullptr, 0) == 0) {
             SetEnvironmentVariableW(L"VK_LOADER_LAYERS_DISABLE", L"~implicit~");
+            // FIX-SGT-361: Steam's overlay is the implicit layer VK_LAYER_VALVE_steam_overlay, so
+            // the line above kept it out and Shift+Tab never showed the overlay in GT7 or GT Sport
+            // started from Steam (as a non-Steam game, directly or through the launcher). The allow
+            // filter exempts that one layer from the disable filter; the layer still loads only when
+            // Steam started the game (its manifest needs ENABLE_VK_LAYER_VALVE_steam_overlay_1=1,
+            // which Steam sets). The game now ends with TerminateProcess, without a Vulkan teardown.
+            // A loader without the allow filter ignores it and leaves the layer out, as before.
+            // DISABLE_VK_LAYER_VALVE_steam_overlay_1=1 keeps it out.
+            if (GetEnvironmentVariableW(L"VK_LOADER_LAYERS_ALLOW", nullptr, 0) == 0) {
+                SetEnvironmentVariableW(L"VK_LOADER_LAYERS_ALLOW", L"VK_LAYER_VALVE_steam_overlay");
+            }
         }
         if (HostIsConvertedGame()) {
             RytyProtectGuestRedZones();

@@ -24,6 +24,7 @@ PausableCounter& Counter() {
 
 thread_local bool is_gpu_command_thread = false;
 
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
 std::atomic<u64> long_holds{};
 std::atomic<double> total_ms{};
 
@@ -70,6 +71,7 @@ void NoteSite(HoldSite site, u64 us) {
     LOG_WARNING(Common, "DIAG-GTS-518: guest clocks held in the last {} s, by site: {}",
                 (now - last) / 1000, text);
 }
+#endif
 
 } // namespace
 
@@ -149,7 +151,9 @@ bool WaitStartGate(std::chrono::seconds limit) {
 
 CompilePause::CompilePause(HoldSite site_) : active{is_gpu_command_thread && Enabled()}, site{site_} {
     if (active) {
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         start = std::chrono::steady_clock::now();
+#endif
         Counter().Pause(FencedRDTSC());
     }
 }
@@ -158,11 +162,14 @@ CompilePause::~CompilePause() {
     if (!active) {
         return;
     }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     const auto held = std::chrono::steady_clock::now() - start;
     NoteSite(site, u64(std::chrono::duration_cast<std::chrono::microseconds>(held).count()));
+#endif
     if (Counter().Resume(FencedRDTSC()) == 0) {
         return; // An outer hold continues.
     }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     // The longer holds are the ones the game would otherwise have seen as long frames.
     const double ms = std::chrono::duration<double, std::milli>(held).count();
     total_ms += ms;
@@ -175,6 +182,7 @@ CompilePause::~CompilePause() {
                         ms, count, total_ms.load());
         }
     }
+#endif
 }
 
 } // namespace Common::GuestClock

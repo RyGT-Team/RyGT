@@ -366,6 +366,7 @@ bool LoadStoredGraphicsPipeline(std::vector<u8>&& blob, GraphicsPipelineKey& key
     }
 }
 
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
 namespace {
 // SHD-006 census: how many new translations one made before any draw, from a program's code and
 // registers alone, would have matched: null sharps (2D/array float textures, unstrided raw
@@ -477,12 +478,15 @@ void CountTranslation(const Shader::Info& info, const Shader::StageSpecializatio
     }
 }
 } // namespace
+#endif
 
 bool RegisterShaderMeta(const Shader::Info& info,
                         const std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
                         const Shader::StageSpecialization& spec, size_t perm_hash,
                         size_t perm_idx, bool now) {
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     CountTranslation(info, spec); // SHD-006
+#endif
     if (!Storage::DataBase::Instance().IsOpened()) {
         return false;
     }
