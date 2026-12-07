@@ -223,6 +223,11 @@ inline void NoteNoDirectBind(Shader::SwStage stage, u32 how, u64 size) {
     bytes[how].fetch_add(size, std::memory_order_relaxed);
     fragment.fetch_add(stage == Shader::SwStage::Fragment, std::memory_order_relaxed);
     vertex_copied.fetch_add(stage == Shader::SwStage::Vertex && how == 2, std::memory_order_relaxed);
+    // PERF-SGT-366: one note in a stride looks at the clock for the 10 s line (PERF-SGT-337).
+    static thread_local Native::PollStride poll{Native::DefaultClockPollDraws};
+    if (!poll.Due()) {
+        return;
+    }
     const s64 now = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now().time_since_epoch())
                         .count();
