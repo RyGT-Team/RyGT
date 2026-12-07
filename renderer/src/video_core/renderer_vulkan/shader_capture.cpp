@@ -507,8 +507,8 @@ std::atomic<u64> g_tour_refused{0};           // FEAT-SGT-314: its translations 
 // recorded before. Frames are held while it compiles, which a preparation run can afford.
 // SHADGT_PREPARE_RECORD=0: the hold of FEAT-SGT-127 (nothing new translated while a part runs).
 // FEAT-SGT-393: off unless SHADGT_PREPARE_RECORD=1. The tour is for each player's PC to build its
-// own pipelines from the translations it already has, not to record new ones: held, nothing new is
-// translated, and so no manifest record is written while a part runs.
+// own pipelines, not to record for others: without it, no boost of every core. FIX-SGT-398: what
+// its loads draw is still translated (SHADGT_PREPARE_HOLD=1 holds it, as before).
 bool RecordsDuringTour() {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_PREPARE_RECORD");
@@ -531,7 +531,14 @@ void HoldTranslations(bool on) {
     on = on && Enabled();
     if (on) g_tour_refused.store(0, std::memory_order_relaxed);
     const bool was = g_tour_part.exchange(on, std::memory_order_relaxed);
-    g_hold_translations.store(on && !RecordsDuringTour(), std::memory_order_relaxed);
+    // FIX-SGT-398: the tour translates what its loads draw, recording or not, as play does: held
+    // (FEAT-SGT-393), a store without a car's translations built nothing for it (2026-12-07, a cold
+    // store: 25 cars, no builds). SHADGT_PREPARE_HOLD=1 holds them again.
+    static const bool hold = [] {
+        const char* env = std::getenv("SHADGT_PREPARE_HOLD");
+        return env && env[0] == '1';
+    }();
+    g_hold_translations.store(on && hold && !RecordsDuringTour(), std::memory_order_relaxed);
     // FEAT-SGT-316: a recording part compiles on every core, as the splash precompile does.
     if (was != on && RecordsDuringTour()) {
         std::scoped_lock lock{g_tour_boost_mutex};

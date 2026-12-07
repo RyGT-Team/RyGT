@@ -4624,10 +4624,42 @@ bool PrepareStepFlush() {
     }();
     return on;
 }
+// FIX-SGT-397: the flush alone looked at the build queue when the load before started, before the
+// car about to be cleared had drawn: on 2026-12-07 the first 50 cars went by in 15 s, and the
+// dealerships then compiled 100 to 200 pipelines a car (4 s each for tessellated ones). A load is
+// now handed only once the one handed before it has started (the car before that is loaded and
+// drawn), the build queue is empty, and for SHADGT_PREPARE_STEP_SETTLE_MS (1500; 0: no wait) no
+// step's build was asked for and no load started.
+u32 PrepareStepSettleMs() {
+    static const u32 ms = [] {
+        const char* env = std::getenv("SHADGT_PREPARE_STEP_SETTLE_MS");
+        return env && *env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 1500u;
+    }();
+    return ms;
+}
+std::atomic<double> g_step_activity{0.0}; // PrepareNow() of the last step build asked for or load started
+// Only the steps' own builds count: in a cold game the menu's own draws keep the build queue busy
+// for minutes (2026-12-07: the tour's first load never came).
+void NoteStepActivity() {
+    static std::atomic<u64> seen{0};
+    const u64 queued = Vulkan::g_tour_builds_queued.load(std::memory_order_relaxed);
+    const u64 done = Vulkan::g_tour_builds_done.load(std::memory_order_relaxed);
+    if (seen.exchange(queued, std::memory_order_relaxed) != queued || done < queued) {
+        g_step_activity.store(PrepareNow(), std::memory_order_relaxed);
+    }
+}
+bool StepSettled() {
+    const u32 settle = PrepareStepSettleMs();
+    if (settle == 0) {
+        return true;
+    }
+    NoteStepActivity();
+    return PrepareNow() - g_step_activity.load(std::memory_order_relaxed) >= settle / 1000.0;
+}
 bool TourOverBuildCap() {
     const u32 jobs = Vulkan::g_build_jobs.load(std::memory_order_relaxed);
     if (PrepareStepFlush() && g_tour_capped.load(std::memory_order_relaxed)) {
-        return jobs != 0; // FEAT-SGT-391: held until the queue is empty
+        return jobs != 0 || !StepSettled(); // FEAT-SGT-391, FIX-SGT-397: held until the step settles
     }
     const u32 cap = PrepareBuildCap();
     if (cap == 0) {
@@ -4673,8 +4705,10 @@ void FeedLocked(void* queue) {
            (waiting() < kPrepareFeedDepth || feed.loads_handed <= feed.loads_started)) {
         const std::string& line = feed.lines[feed.next];
         // FEAT-SGT-391: the next load waits for an empty build queue (the frame tick goes on).
+        // FIX-SGT-397: and until the load before has started and the step has settled.
         if (PrepareStepFlush() && IsHookedLoad(line) &&
-            Vulkan::g_build_jobs.load(std::memory_order_relaxed) != 0) {
+            (Vulkan::g_build_jobs.load(std::memory_order_relaxed) != 0 || feed.loads_handed > feed.loads_started ||
+             !StepSettled())) {
             g_tour_capped.store(true, std::memory_order_relaxed);
             static std::atomic<u32> logged{};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
@@ -5066,6 +5100,7 @@ bool PrepareFeedFrom(void* scene) {
             ++feed.loads_started; // FEAT-SGT-323: loads start in the order they were handed over
             ++feed.queue_loads;   // FEAT-SGT-325
             feed.last_progress = PrepareNow();
+            g_step_activity.store(feed.last_progress, std::memory_order_relaxed); // FIX-SGT-397
         }
         if (feed.loads_started <= 3 || feed.loads_started % 100 == 0) {
             std::fprintf(stderr, "[prepare] FEAT-SGT-326: the tour's load %zu runs in scene %p (\"%.48s\")\n",
@@ -5098,6 +5133,7 @@ bool PrepareFeedFrom(void* scene) {
         ++feed.loads_started; // FEAT-SGT-323: loads start in the order they were handed over
         ++feed.queue_loads;   // FEAT-SGT-325
         feed.last_progress = PrepareNow();
+        g_step_activity.store(feed.last_progress, std::memory_order_relaxed); // FIX-SGT-397
     }
     FeedLocked(queue);
     return true;
@@ -6504,6 +6540,7 @@ void RytyPrepareGpuCrash(const char* what) {
 // build cap held, whose scene ran dry, is topped up once the queue is down to half the cap. Without
 // it, only the game's next push into a scene would (a player standing still in a menu: never).
 void RytyPrepareFrameTick() {
+    NoteStepActivity(); // FIX-SGT-397: a step's builds asked for at any frame
     if (!g_tour_capped.load(std::memory_order_relaxed) || TourOverBuildCap()) {
         return;
     }
