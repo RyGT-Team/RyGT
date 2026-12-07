@@ -539,8 +539,9 @@ void HoldTranslations(bool on) {
         return env && env[0] == '1';
     }();
     g_hold_translations.store(on && hold && !RecordsDuringTour(), std::memory_order_relaxed);
-    // FEAT-SGT-316: a recording part compiles on every core, as the splash precompile does.
-    if (was != on && RecordsDuringTour()) {
+    // FEAT-SGT-316: a part compiles on every core, as the splash precompile does. FEAT-SGT-401:
+    // recording or not; a race (WatchPrepareRace) ends it until the menus.
+    if (was != on) {
         std::scoped_lock lock{g_tour_boost_mutex};
         if (g_tour_boost) g_tour_boost(on);
     }

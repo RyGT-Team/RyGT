@@ -153,8 +153,9 @@ u64 TakeTourRefusals();
 /// FEAT-SGT-315: the same count, left as it is (for the progress on screen).
 u64 TourRefusals();
 
-/// FEAT-SGT-316: called with true when a recording part of the tour starts and false when it ends:
-/// the pipeline cache compiles on every core meanwhile, as on the splash screen.
+/// FEAT-SGT-316: called with true when a part of the tour starts and false when it ends or a race
+/// pauses it: the pipeline cache builds and (FEAT-SGT-401) translates on every core meanwhile, as on
+/// the splash screen.
 void SetTourBoost(std::function<void(bool)> boost);
 
 /// A program's code starts 256-byte aligned with s_mov_b32 vcc_hi (0xBEEB03FF), whose operand puts its

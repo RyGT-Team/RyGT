@@ -508,15 +508,18 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                 LOG_WARNING(Render_Vulkan, "PERF-GT7-111: verification unavailable: {}", e.what());
             }
         }
-        // FEAT-SGT-316: a recording part of the tour compiles on every core: the splash's boost
-        // (every startup worker, SetCompileCoresWide) while it runs. Its builds are made after
-        // the splash, so the workers are there.
+        // FEAT-SGT-316: a part of the tour compiles on every core: the splash's boost (every
+        // startup worker, SetCompileCoresWide) while it runs. Its builds are made after the
+        // splash, so the workers are there. FEAT-SGT-401: its translations too.
         ShaderCapture::SetTourBoost([this](bool on) {
             if (build_workers) {
                 build_workers->SetBoost(on);
-                LOG_INFO(Render_Vulkan, "FEAT-SGT-316: preparation tour part {}: compiles on {}",
-                         on ? "started" : "ended", on ? "every core" : "the usual cores");
             }
+            if (translate_workers) {
+                translate_workers->SetWide(on);
+            }
+            LOG_INFO(Render_Vulkan, "FEAT-SGT-316: preparation tour part {}: compiles on {}",
+                     on ? "started" : "ended", on ? "every core" : "the usual cores");
         });
         // FEAT-SGT-324: whether the tour's pipelines are all built, and whether any file failed.
         ShaderCapture::SetTourStoreCheck([this] {

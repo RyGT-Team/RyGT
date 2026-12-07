@@ -571,10 +571,30 @@ inline bool TranslateJobsDiag() {
 class PipelineCache::TranslateWorkers {
 public:
     TranslateWorkers(const Shader::Profile& profile_, vk::Device device_, u32 count, bool keep_code_)
-        : profile{profile_}, device{device_}, keep_code{keep_code_} {
+        : profile{profile_}, device{device_}, keep_code{keep_code_}, usual_count{count} {
         for (u32 i = 0; i < count; ++i) {
             threads.emplace_back([this, i](std::stop_token stop) { Run(stop, i); });
         }
+    }
+    /// FEAT-SGT-401: while the preparation tour runs in the menus, translations use every logical
+    /// CPU: the workers past the usual ones are made the first time and only work while wide.
+    void SetWide(bool on) {
+        if (on) {
+            std::scoped_lock lk{grow_mutex};
+            const u32 every = std::max(2u, std::thread::hardware_concurrency());
+            for (u32 i = static_cast<u32>(threads.size()); i < every; ++i) {
+                try {
+                    threads.emplace_back([this, i](std::stop_token stop) { Run(stop, i); });
+                } catch (const std::system_error&) {
+                    break;
+                }
+            }
+        }
+        {
+            std::scoped_lock lk{mutex}; // a worker checks `wide` under it
+            wide.store(on, std::memory_order_relaxed);
+        }
+        cv.notify_all();
     }
     ~TranslateWorkers() {
         for (auto& thread : threads) {
@@ -632,7 +652,10 @@ private:
             bool expired = false;
             {
                 std::unique_lock lk{mutex};
-                cv.wait(lk, stop, [this] { return !queue.empty() || !urgent.empty(); });
+                cv.wait(lk, stop, [this, index] {
+                    return (index < usual_count || wide.load(std::memory_order_relaxed)) &&
+                           (!queue.empty() || !urgent.empty());
+                });
                 if (!urgent.empty()) {
                     job = std::move(urgent.front()); // PERF-GT7-114
                     urgent.pop_front();
@@ -743,6 +766,9 @@ private:
     std::deque<std::shared_ptr<TranslateJob>> queue;
     std::deque<std::shared_ptr<TranslateJob>> urgent; // PERF-GT7-114: hull shaders, first in order
     std::vector<std::jthread> threads;
+    u32 usual_count{};          // FEAT-SGT-401: the workers made at start
+    std::atomic<bool> wide{};   // FEAT-SGT-401: the ones past usual_count work
+    std::mutex grow_mutex;      // FEAT-SGT-401: SetWide adds to `threads`
 };
 
 
