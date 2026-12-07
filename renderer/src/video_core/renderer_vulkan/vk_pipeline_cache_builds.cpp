@@ -145,7 +145,7 @@ void PipelineCache::NoteAsyncSkip(const std::shared_ptr<PipelineBuild>& build, b
         try {
             { std::scoped_lock lock{on_screen_mutex}; on_screen.push_back(build); }
             // The chosen build is not known until this job runs, so reserve the heavy slot.
-            build_workers->Push([this] { BuildOnScreen(); }, BuildQueue::Kind::Screen, true);
+            build_workers->Push([this] { BuildOnScreen(); }, BuildQueue::Kind::Screen, true, true);
         } catch (const std::exception&) {
             std::scoped_lock lock{on_screen_mutex};
             std::erase(on_screen, build);

@@ -26,6 +26,7 @@
 #include <cstring>
 #include <cwctype>
 #include <filesystem>
+#include <functional>
 #include <intrin.h>
 #include <iterator>
 #include <mutex>
@@ -60,6 +61,7 @@
 #include "common/thread.h"
 #include "ryty_gpu/prepare_tour.h"
 #include "video_core/renderer_vulkan/shader_capture.h"
+#include "video_core/renderer_vulkan/build_queue.h" // FEAT-SGT-388
 #include "ryty_gpu/gt7_menu_layout.h"
 #include "ryty_gpu/gt7_mirror_size.h"
 #include "ryty_gpu/ryty_dlss_layout.h"
@@ -1387,12 +1389,12 @@ bool g_prepare_rerun = false;
 bool IsHookedLoad(std::string_view line) {
     return line.starts_with("loadLodCar ") || line.starts_with("loadLodCarWithInterior ") ||
            line.starts_with("loadInteriorWithLodCar ") || line.starts_with("loadCourse ") ||
-           line.starts_with("loadCourseWithCrowd ");
+           line.starts_with("loadCourseWithCrowd ") || line.starts_with("loadCar "); // FEAT-SGT-385
 }
 constexpr const char* kPrepareBeginCommand = "rygt_tour_begin"; // not scene commands: the host's marks
 constexpr const char* kPrepareEndCommand = "rygt_tour_end";
 
-enum class PreparePart : u8 { Cars, Extras, Courses, All };
+enum class PreparePart : u8 { Cars, Extras, Courses, Showroom, All };
 
 struct PreparePartInfo {
     PreparePart kind;
@@ -1405,7 +1407,8 @@ struct PreparePartInfo {
 // hold them back.
 std::vector<PreparePartInfo> PrepareParts() {
     if (g_prepare_one_run) { // FEAT-SGT-318
-        return {{PreparePart::All, 0, "/APP_DATA/rygt_prepare_all.done", "cars, extras and courses"}};
+        return {{PreparePart::All, 0, "/APP_DATA/rygt_prepare_all.done",
+                 g_prepare_choices.showroom ? "cars, extras, courses and showroom" : "cars, extras and courses"}};
     }
     std::vector<PreparePartInfo> parts{
         {PreparePart::Cars, 0, "/APP_DATA/rygt_prepare_cars0.done", "cars"},
@@ -1414,6 +1417,10 @@ std::vector<PreparePartInfo> PrepareParts() {
         parts.push_back({PreparePart::Extras, 0, "/APP_DATA/rygt_prepare_extras.done", "drivers and spare rims"});
     }
     parts.push_back({PreparePart::Courses, 0, "/APP_DATA/rygt_prepare_courses.done", "courses"});
+    if (g_prepare_choices.showroom) { // FEAT-SGT-385
+        parts.push_back({PreparePart::Showroom, 0, "/APP_DATA/rygt_prepare_showroom0.done", "showroom"});
+        parts.push_back({PreparePart::Showroom, kPrepareSlice, "/APP_DATA/rygt_prepare_showroom1.done", "showroom"});
+    }
     return parts;
 }
 
@@ -1421,20 +1428,23 @@ std::vector<PreparePartInfo> PrepareParts() {
 struct PrepareFrame {
     u32 sf;
     u32 it, index, loads, cp, from, dp, wl, wit, item, prev, search, nick, rw, cit, tsf, scene; // locals
+    u32 wait, service, host, holder; // FIX-SGT-386: locals
     u32 labels, car, code, exist, write, layouts, nickname, driver, gt_auto, uint, none, alias, // statics
         optional, conditional, proto, projects;
+    u32 main, root, klass; // FIX-SGT-386: statics
 };
-constexpr u32 kPrepareLocals = 16;
-constexpr u32 kPrepareStatics = 16;
+constexpr u32 kPrepareLocals = 20;
+constexpr u32 kPrepareStatics = 19;
 
 PrepareFrame MakePrepareFrame(const ArcadeSite& site) {
     PrepareFrame f{};
     f.sf = site.local;
     const std::array locals{&f.it,   &f.index, &f.loads, &f.cp,     &f.from, &f.dp, &f.wl,  &f.wit,
-                            &f.item, &f.prev,  &f.search, &f.nick, &f.rw,   &f.cit, &f.tsf, &f.scene};
+                            &f.item, &f.prev,  &f.search, &f.nick, &f.rw,   &f.cit, &f.tsf, &f.scene,
+                            &f.wait, &f.service, &f.host, &f.holder};
     const std::array statics{&f.labels,  &f.car,     &f.code, &f.exist, &f.write, &f.layouts,
                              &f.nickname, &f.driver, &f.gt_auto, &f.uint, &f.none, &f.alias,
-                             &f.optional, &f.conditional, &f.proto, &f.projects};
+                             &f.optional, &f.conditional, &f.proto, &f.projects, &f.main, &f.root, &f.klass};
     static_assert(locals.size() == kPrepareLocals && statics.size() == kPrepareStatics);
     u32 next = site.locals;
     for (u32* slot : locals) {
@@ -1642,6 +1652,102 @@ void MakePrepareCars(AdhocCode& code, const PrepareFrame& f) {
     code.Land(code.Jump(13), loop);
     for (const size_t jump : done) {
         code.Land(jump, code.Here());
+    }
+    PrepareCount(code, f);
+}
+
+// FEAT-SGT-385: the showroom. Brand Central, the dealerships and the car purchase show a car on the
+// stage BrandCentral_CarShowroom, which loads its full model (2026-12-07: "_default0 car0 true false
+// mirror", then changeCar with the same text for the next car; both the car command's type 1, as
+// loadCar). The cars part loads the race's LOD model only, so each car a player looked at there
+// still compiled. Cars [from, from + slice), each in slot kPrepareFirstSlot + its label's index (the
+// slot PrepareGiveCars gives it again in a new scene): "clearEntity rygt<n % 2>", then "loadCar
+// _default<slot> rygt<n % 2> true false mirror", the showroom's own text.
+constexpr const char* kPrepareStageCommands[] = {
+    "setForceGraphicsConfigModeStageHQ true",
+    "setEffectParameter enableRayTracingSpecular 1",
+    "setEffectParameter rayTracingSpecularType 1",
+    "setMirrorMode 1",
+    "setMirrorRenderRate 16",
+    "setCarLoadingAllParts true",
+    "setCarBufferInfo 4",
+    "setEffectParameter circular_defocus 1",
+    "loadRunway floor.runway",
+    "setMirrorMode true true 0 0 0 0 0 true",
+    "enableScapesMode 1",
+    "setWorldPassAsForwardPass 1",
+    "enableShadowCastsOnlyOnNonWorld 1",
+    "enableGlobalShadows 16",
+    "setCarLoadingAllParts color",
+    "setEffectParameter aaMode 3",
+};
+constexpr const char* kPrepareStageUndo[] = {
+    "setForceGraphicsConfigModeStageHQ false",
+    "setEffectParameter enableRayTracingSpecular 0",
+    "setEffectParameter circular_defocus 0",
+    "enableScapesMode 0",
+    "setWorldPassAsForwardPass 0",
+    "enableShadowCastsOnlyOnNonWorld 0",
+    "setCarLoadingAllParts false",
+};
+
+void MakePrepareShowroom(AdhocCode& code, const PrepareFrame& f) {
+    PrepareStart(code, f);
+    // FEAT-SGT-385: Brand Central's stage, set up as the game sets it up before its car loads (its
+    // scene commands, 2026-12-07). In the tour's plain scene the showroom pass made no new shaders
+    // and Brand Central then made about 850. Its schedules (camera timelines) are left out; the
+    // switches go back after the pass.
+    for (const char* stage : kPrepareStageCommands) {
+        PrepareCommand(code, f.sf, stage);
+    }
+    PrepareLabels(code, f);
+    code.Int(0);
+    code.Store("rygt_tour_i", f.index);
+    const u32 loop = code.Here();
+    code.Eval({"rygt_tour_in"}, f.it);
+    code.Get("fetch_next");
+    std::vector<size_t> done{code.Jump(15)};
+    // i < from + slice; the labels before from are passed
+    code.Eval({"rygt_tour_i"}, f.index);
+    code.Eval({"rygt_tour_from"}, f.from);
+    code.Int(g_prepare_car_slice);
+    code.Binary("__add__");
+    code.Binary("__lt__");
+    done.push_back(code.Jump(15));
+    code.Eval({"rygt_tour_i"}, f.index);
+    code.Eval({"rygt_tour_from"}, f.from);
+    code.Binary("__lt__");
+    const size_t load = code.Jump(15);
+    const size_t skip = code.Jump(13);
+    code.Land(load, code.Here());
+    // sf.setDefaultCarParameter(cp, first slot + i)
+    PrepareCarOfLabel(code, f);
+    code.Eval({"sf"}, f.sf);
+    code.Get("setDefaultCarParameter");
+    code.Eval({"rygt_tour_cp"}, f.cp);
+    code.Int(kPrepareFirstSlot);
+    code.Eval({"rygt_tour_i"}, f.index);
+    code.Binary("__add__");
+    code.Call(2);
+    code.Op(54);
+    PrepareEntityCommand(code, f, "clearEntity", " rygt");
+    PrepareExecBegin(code, f);
+    code.Text("loadCar _default");
+    code.Int(kPrepareFirstSlot);
+    code.Eval({"rygt_tour_i"}, f.index);
+    code.Binary("__add__");
+    PrepareEntity(code, f, " rygt");
+    code.Text(" true false mirror");
+    PrepareExecEnd(code, 5);
+    PrepareAddOne(code, "rygt_tour_n", f.loads);
+    code.Land(skip, code.Here());
+    PrepareAddOne(code, "rygt_tour_i", f.index);
+    code.Land(code.Jump(13), loop);
+    for (const size_t jump : done) {
+        code.Land(jump, code.Here());
+    }
+    for (const char* stage : kPrepareStageUndo) {
+        PrepareCommand(code, f.sf, stage);
     }
     PrepareCount(code, f);
 }
@@ -1961,6 +2067,9 @@ void MakePrepareAll(AdhocCode& code, const PrepareFrame& f) {
         MakePrepareExtras(code, f);
     }
     MakePrepareCourses(code, f);
+    if (g_prepare_choices.showroom) { // FEAT-SGT-385: last, as the courses' mirror state holds through it
+        MakePrepareShowroom(code, f);
+    }
     g_prepare_keep_n = false;
     g_prepare_car_slice = kPrepareSlice;
     PrepareCommand(code, f.sf, kPrepareEndCommand);
@@ -2120,6 +2229,254 @@ void PrepareSceneHandOver(AdhocCode& code, u32 p, u32 scene) {
     }
 }
 
+// FIX-SGT-386: where an app that started before the game had a scene keeps its service, render
+// context and sequence context (3 long; emptied once used, or at that app's Finalize).
+constexpr const char* kPrepareSceneWait = "rygt_tour_wait";
+
+// if (!main.defined(kPrepareSceneWait)) main.defineStatic(kPrepareSceneWait, []);
+// <name> = main.<kPrepareSceneWait>
+void PrepareSceneWaitList(AdhocCode& code, u32 main, std::string_view name, u32 slot) {
+    code.Eval({"main", "main"}, main);
+    code.Get("defined");
+    code.Text(kPrepareSceneWait);
+    code.Call(1);
+    const size_t defined = code.Jump(14);
+    code.Eval({"main", "main"}, main);
+    code.Get("defineStatic");
+    code.Text(kPrepareSceneWait);
+    code.Op(50);
+    code.U32(0);
+    code.Call(2);
+    code.Op(54);
+    code.Land(defined, code.Here());
+    code.Eval({"main", "main"}, main);
+    code.Get(kPrepareSceneWait);
+    code.Store(name, slot);
+}
+
+// FIX-SGT-386: what MakeTourSceneLoad needs: statics exist, write, the service's class, main,
+// PROJECT_ROOT_DIR, __projects__; locals service, host, holder; and code that pushes the app's
+// service, its render context and its sequence context.
+struct TourSceneInputs {
+    u32 exist, write, klass, main, root, projects;
+    u32 service, host, holder;
+    std::function<void()> self, rc, seq;
+};
+
+// FEAT-SGT-390: the tour's page goes behind the menu's (page.display_priority =
+// SequenceUtil::EnumPageLayer::Background, -10, before it's pushed, as standbyPage sets it; Main is
+// 0, MainFront 10, PopupWindow 30, StatusPanel and Overlay 40, Dialog 50): the title or the menu
+// stays on screen while the tour's scene draws its cars behind it (FEAT-SGT-384 keeps that scene
+// from being culled); the page goes at the first app change after the tour (MakeTourSceneRelease).
+constexpr s32 kTourPagePriority = -10;
+
+// FEAT-SGT-384: GT7's menu render context (MENU::mRenderContextPS4, CUSA24769 v1.71) walks the scene
+// faces listed this frame (RVA 0x18399b0) and clears bit 32 of the flags at +0x24c of any face a
+// later face's rectangle covers; the face's draw (0x18af620) skips a face without it. Behind the
+// title's page the tour's two faces are listed in the other order, its car scene's face counts as
+// covered by its other one, and nothing of the tour's scene is drawn. While the tour's scene lives
+// (from its first command to its release), the clear's mask (mov rcx, 0xfffffffeffffffff at
+// 0x1839b61, its byte 4 at 0x1839b67) keeps bit 32 (0xff): one byte, written while the game runs,
+// either value a whole instruction; 0xfe again at its release.
+void SetTourFaceCull(bool keep_covered) {
+    static constexpr u64 kCullMask = 0x1839b61;
+    static constexpr u8 kExpected[] = {0x48, 0xb9, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff,
+                                       0x48, 0x21, 0x88, 0x4c, 0x02, 0x00, 0x00};
+    static u8* const mask_byte = []() -> u8* {
+        u8* at = reinterpret_cast<u8*>(GetModuleHandleA(nullptr)) + kCullMask;
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(at, &info, sizeof(info)) || info.State != MEM_COMMIT ||
+            at + sizeof(kExpected) > static_cast<u8*>(info.BaseAddress) + info.RegionSize ||
+            std::memcmp(at, kExpected, sizeof(kExpected)) != 0) {
+            return nullptr;
+        }
+        return at + 6;
+    }();
+    if (!mask_byte) {
+        return;
+    }
+    const u8 value = keep_covered ? 0xff : 0xfe;
+    if (*mask_byte == value) {
+        return;
+    }
+    DWORD old_protect = 0, ignored = 0;
+    if (!VirtualProtect(mask_byte, 1, PAGE_EXECUTE_READWRITE, &old_protect)) {
+        return;
+    }
+    *reinterpret_cast<volatile u8*>(mask_byte) = value;
+    VirtualProtect(mask_byte, 1, old_protect, &ignored);
+    FlushInstructionCache(GetCurrentProcess(), mask_byte, 1);
+    std::fprintf(stderr, "[prepare] FEAT-SGT-384: covered scene faces %s\n",
+                 keep_covered ? "kept while the tour's scene lives" : "culled again");
+}
+void TourPageBehind(AdhocCode& code, const std::function<void()>& page) {
+    code.Int(kTourPagePriority);
+    page();
+    code.Attr(3, "display_priority");
+    code.Op(57);
+}
+
+// The tour's scene made in the app `in` names: GT Auto's project loaded (or, through `kept`, one
+// kept loaded), the service made, initialized and stood by, and the tour moved in. Jumps to
+// nothing go to `to_end`.
+void MakeTourSceneLoad(AdhocCode& code, const TourSceneInputs& in, const std::vector<size_t>& kept,
+                       std::vector<size_t>& to_end) {
+    const u32 exist = in.exist, write = in.write, klass = in.klass, main = in.main, root = in.root;
+    const u32 projects = in.projects, service = in.service, host = in.host, holder = in.holder;
+    (void)exist;
+    // host = main.manager.loadProject("/" + PROJECT_ROOT_DIR + kPrepareSceneProjectPath)
+    code.Eval({"main", "main"}, main);
+    code.Get("manager");
+    code.Get("loadProject");
+    code.Text("/");
+    code.Eval({"main", "PROJECT_ROOT_DIR", "main::PROJECT_ROOT_DIR"}, root);
+    code.Text(kPrepareSceneProjectPath);
+    code.Op(30); // STRING_PUSH 3
+    code.U32(3);
+    code.Call(1);
+    code.Store("rygt_tour_host", host);
+    // if (host == nil) nothing
+    code.Eval({"rygt_tour_host"}, host);
+    code.Op(22);
+    code.Binary("__eq__");
+    const size_t loaded = code.Jump(15);
+    PrepareMark(code, write, kPrepareSceneFile, "1 not loaded");
+    to_end.push_back(code.Jump(13));
+    code.Land(loaded, code.Here());
+    for (const size_t jump : kept) {
+        code.Land(jump, code.Here());
+    }
+    PrepareMark(code, write, kPrepareSceneFile, "2 project loaded");
+    // if (!host.defined("ThumbnailRenderRoot") || !__projects__.defined(kPrepareSceneProject)):
+    // it's unloaded again, nothing
+    std::vector<size_t> to_unload;
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get("defined");
+    code.Text("ThumbnailRenderRoot");
+    code.Call(1);
+    to_unload.push_back(code.Jump(15));
+    PrepareMark(code, write, kPrepareSceneFile, "2a page there");
+    PrepareSceneProjectDefined(code, projects);
+    to_unload.push_back(code.Jump(15));
+    PrepareMark(code, write, kPrepareSceneFile, "3 project registered");
+    // service = CommonServices::ThumbnailRenderService.new([binding_, bindDelegates_, bindData_])
+    code.Eval({"CommonServices", "ThumbnailRenderService", "CommonServices::ThumbnailRenderService"}, klass);
+    code.Get("new");
+    code.Op(50);
+    code.U32(3);
+    for (const char* binding : {"binding_", "bindDelegates_", "bindData_"}) {
+        in.self();
+        code.Get(binding);
+        code.Op(51);
+    }
+    code.Call(1);
+    code.Store("rygt_tour_service", service);
+    // if (!host.defined(kPrepareSceneHolder)) host.defineStatic(kPrepareSceneHolder, []);
+    // holder = host.rygt_tour; holder.resize(0); holder.push(service), push(renderContext), push(self)
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get("defined");
+    code.Text(kPrepareSceneHolder);
+    code.Call(1);
+    const size_t has_holder = code.Jump(14);
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get("defineStatic");
+    code.Text(kPrepareSceneHolder);
+    code.Op(50);
+    code.U32(0);
+    code.Call(2);
+    code.Op(54);
+    code.Land(has_holder, code.Here());
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get(kPrepareSceneHolder);
+    code.Store("rygt_tour_holder", holder);
+    code.Eval({"rygt_tour_holder"}, holder);
+    code.Get("resize");
+    code.Int(0);
+    code.Call(1);
+    code.Op(54);
+    for (const auto& push : {std::function<void()>{[&] { code.Eval({"rygt_tour_service"}, service); }}, in.rc,
+                             in.self}) {
+        code.Eval({"rygt_tour_holder"}, holder);
+        code.Get("push");
+        push();
+        code.Call(1);
+        code.Op(54);
+    }
+    PrepareMark(code, write, kPrepareSceneFile, "4 service made");
+    // service.Initialize(renderContext, host, sequenceContext)
+    code.Eval({"rygt_tour_service"}, service);
+    code.Get("Initialize");
+    in.rc();
+    code.Eval({"rygt_tour_host"}, host);
+    in.seq();
+    code.Call(3);
+    code.Op(54);
+    PrepareMark(code, write, kPrepareSceneFile, "5 service initialized");
+    TourPageBehind(code, [&] {
+        code.Eval({"rygt_tour_host"}, host);
+        code.Get("alias_ThumbnailRenderRoot");
+    });
+    // service.ThumnailRenderStandBy(renderContext); it's live
+    code.Eval({"rygt_tour_service"}, service);
+    code.Get("ThumnailRenderStandBy");
+    in.rc();
+    code.Call(1);
+    code.Op(54);
+    PrepareMark(code, write, kPrepareSceneLiveFile, "1");
+    // Whether the page is in the render context now (standbyPage pushes it, unless the service
+    // had no app or root event to stand by with): renderContext.getPageList().indexOf(root) < 0
+    in.rc();
+    code.Get("getPageList");
+    code.Call(0);
+    code.Get("indexOf");
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get("alias_ThumbnailRenderRoot");
+    code.Call(1);
+    code.Int(0);
+    code.Binary("__lt__");
+    const size_t in_context = code.Jump(15);
+    PrepareMark(code, write, kPrepareSceneFile, "6 stood by, but its page isn't in the context");
+    const size_t stood_by = code.Jump(13);
+    code.Land(in_context, code.Here());
+    PrepareMark(code, write, kPrepareSceneFile, "6 stood by");
+    code.Land(stood_by, code.Here());
+    // The tour moves in at once, not at the next menu's scene load (PrepareTakeTourScene does the
+    // same): if (root.defined("alias_SceneFace")) { scene = root.alias_SceneFace; scene.visible = true;
+    // scene.execCommand(kPrepareSceneCommand) }
+    code.Eval({"rygt_tour_host"}, host);
+    code.Get("alias_ThumbnailRenderRoot");
+    code.Store("rygt_tour_service", service);
+    code.Eval({"rygt_tour_service"}, service);
+    code.Get("defined");
+    code.Text("alias_SceneFace");
+    code.Call(1);
+    to_end.push_back(code.Jump(15));
+    code.Eval({"rygt_tour_service"}, service);
+    code.Get("alias_SceneFace");
+    code.Store("rygt_tour_service", service);
+    code.Bool(true);
+    code.Eval({"rygt_tour_service"}, service);
+    code.Attr(3, "visible");
+    code.Op(57);
+    code.Eval({"rygt_tour_service"}, service);
+    code.Get("execCommand");
+    code.Text(kPrepareSceneCommand);
+    code.Call(1);
+    code.Op(54);
+    PrepareMark(code, write, kPrepareSceneFile, "7 the tour moved in");
+    to_end.push_back(code.Jump(13));
+    for (const size_t jump : to_unload) {
+        code.Land(jump, code.Here());
+    }
+    PrepareMark(code, write, kPrepareSceneFile, "no page there: unloaded");
+    code.Eval({"main", "main"}, main);
+    code.Get("manager");
+    code.Get("unloadProject");
+    code.Eval({"rygt_tour_host"}, host);
+    code.Call(1);
+    code.Op(54);
+}
+
 void MakeTourScene(AdhocCode& code, const ArcadeSite& site) {
     const u32 exist = site.statics, write = site.statics + 1, klass = site.statics + 2;
     const u32 optional = site.statics + 3, conditional = site.statics + 4, proto = site.statics + 5;
@@ -2146,7 +2503,26 @@ void MakeTourScene(AdhocCode& code, const ArcadeSite& site) {
         const size_t ready = code.Jump(14); // JUMP_IF_TRUE
         PrepareSceneLive(code, exist);
         const size_t live = code.Jump(14);
-        PrepareMark(code, write, kPrepareSceneFile, "0 the game has no scene yet: none made before it");
+        // FIX-SGT-386: the app's inputs are kept, and the world map's loadScene makes the scene once
+        // the game's own has loaded (the world map's app is the first one, the title over it):
+        // holder = main.rygt_tour_wait; holder.resize(0); holder.push(self), push(renderContext),
+        // push(sequenceContext)
+        PrepareSceneWaitList(code, main, "rygt_tour_holder", holder);
+        code.Eval({"rygt_tour_holder"}, holder);
+        code.Get("resize");
+        code.Int(0);
+        code.Call(1);
+        code.Op(54);
+        for (const auto& [name, slot] : {std::pair{"self", 0u}, std::pair{"renderContext", 1u},
+                                          std::pair{"sequenceContext", 3u}}) {
+            code.Eval({"rygt_tour_holder"}, holder);
+            code.Get("push");
+            code.Eval({name}, slot);
+            code.Call(1);
+            code.Op(54);
+        }
+        PrepareMark(code, write, kPrepareSceneFile,
+                    "0 the game has no scene yet: made once the world map's has loaded");
         to_end.push_back(code.Jump(13));
         code.Land(ready, code.Here());
         code.Land(live, code.Here());
@@ -2495,151 +2871,13 @@ void MakeTourScene(AdhocCode& code, const ArcadeSite& site) {
     code.Land(menu_app, code.Here());
     PrepareMark(code, write, kPrepareSceneFile, "1 loading the project");
     code.Land(to_load, code.Here());
-    // host = main.manager.loadProject("/" + PROJECT_ROOT_DIR + kPrepareSceneProjectPath)
-    code.Eval({"main", "main"}, main);
-    code.Get("manager");
-    code.Get("loadProject");
-    code.Text("/");
-    code.Eval({"main", "PROJECT_ROOT_DIR", "main::PROJECT_ROOT_DIR"}, root);
-    code.Text(kPrepareSceneProjectPath);
-    code.Op(30); // STRING_PUSH 3
-    code.U32(3);
-    code.Call(1);
-    code.Store("rygt_tour_host", host);
-    // if (host == nil) nothing
-    code.Eval({"rygt_tour_host"}, host);
-    code.Op(22);
-    code.Binary("__eq__");
-    const size_t loaded = code.Jump(15);
-    PrepareMark(code, write, kPrepareSceneFile, "1 not loaded");
-    to_end.push_back(code.Jump(13));
-    code.Land(loaded, code.Here());
-    code.Land(kept, code.Here());
-    PrepareMark(code, write, kPrepareSceneFile, "2 project loaded");
-    // if (!host.defined("ThumbnailRenderRoot") || !__projects__.defined(kPrepareSceneProject)):
-    // it's unloaded again, nothing
-    std::vector<size_t> to_unload;
-    code.Eval({"rygt_tour_host"}, host);
-    code.Get("defined");
-    code.Text("ThumbnailRenderRoot");
-    code.Call(1);
-    to_unload.push_back(code.Jump(15));
-    PrepareMark(code, write, kPrepareSceneFile, "2a page there");
-    PrepareSceneProjectDefined(code, projects);
-    to_unload.push_back(code.Jump(15));
-    PrepareMark(code, write, kPrepareSceneFile, "3 project registered");
-    // service = CommonServices::ThumbnailRenderService.new([binding_, bindDelegates_, bindData_])
-    code.Eval({"CommonServices", "ThumbnailRenderService", "CommonServices::ThumbnailRenderService"}, klass);
-    code.Get("new");
-    code.Op(50);
-    code.U32(3);
-    for (const char* binding : {"binding_", "bindDelegates_", "bindData_"}) {
-        code.Eval({"self"}, 0);
-        code.Get(binding);
-        code.Op(51);
+    {
+        const TourSceneInputs in{exist, write, klass, main, root, projects, service, host, holder,
+                                 [&code] { code.Eval({"self"}, 0); },
+                                 [&code] { code.Eval({"renderContext"}, 1); },
+                                 [&code] { code.Eval({"sequenceContext"}, 3); }};
+        MakeTourSceneLoad(code, in, {kept}, to_end);
     }
-    code.Call(1);
-    code.Store("rygt_tour_service", service);
-    // if (!host.defined(kPrepareSceneHolder)) host.defineStatic(kPrepareSceneHolder, []);
-    // holder = host.rygt_tour; holder.resize(0); holder.push(service), push(renderContext), push(self)
-    code.Eval({"rygt_tour_host"}, host);
-    code.Get("defined");
-    code.Text(kPrepareSceneHolder);
-    code.Call(1);
-    const size_t has_holder = code.Jump(14);
-    code.Eval({"rygt_tour_host"}, host);
-    code.Get("defineStatic");
-    code.Text(kPrepareSceneHolder);
-    code.Op(50);
-    code.U32(0);
-    code.Call(2);
-    code.Op(54);
-    code.Land(has_holder, code.Here());
-    code.Eval({"rygt_tour_host"}, host);
-    code.Get(kPrepareSceneHolder);
-    code.Store("rygt_tour_holder", holder);
-    code.Eval({"rygt_tour_holder"}, holder);
-    code.Get("resize");
-    code.Int(0);
-    code.Call(1);
-    code.Op(54);
-    for (const auto& [name, slot] : {std::pair{"rygt_tour_service", service}, std::pair{"renderContext", 1u},
-                                      std::pair{"self", 0u}}) {
-        code.Eval({"rygt_tour_holder"}, holder);
-        code.Get("push");
-        code.Eval({name}, slot);
-        code.Call(1);
-        code.Op(54);
-    }
-    PrepareMark(code, write, kPrepareSceneFile, "4 service made");
-    // service.Initialize(renderContext, host, sequenceContext)
-    code.Eval({"rygt_tour_service"}, service);
-    code.Get("Initialize");
-    code.Eval({"renderContext"}, 1);
-    code.Eval({"rygt_tour_host"}, host);
-    code.Eval({"sequenceContext"}, 3);
-    code.Call(3);
-    code.Op(54);
-    PrepareMark(code, write, kPrepareSceneFile, "5 service initialized");
-    // service.ThumnailRenderStandBy(renderContext); it's live
-    code.Eval({"rygt_tour_service"}, service);
-    code.Get("ThumnailRenderStandBy");
-    code.Eval({"renderContext"}, 1);
-    code.Call(1);
-    code.Op(54);
-    PrepareMark(code, write, kPrepareSceneLiveFile, "1");
-    // Whether the page is in the render context now (standbyPage pushes it, unless the service
-    // had no app or root event to stand by with): renderContext.getPageList().indexOf(root) < 0
-    code.Eval({"renderContext"}, 1);
-    code.Get("getPageList");
-    code.Call(0);
-    code.Get("indexOf");
-    code.Eval({"rygt_tour_host"}, host);
-    code.Get("alias_ThumbnailRenderRoot");
-    code.Call(1);
-    code.Int(0);
-    code.Binary("__lt__");
-    const size_t in_context = code.Jump(15);
-    PrepareMark(code, write, kPrepareSceneFile, "6 stood by, but its page isn't in the context");
-    const size_t stood_by = code.Jump(13);
-    code.Land(in_context, code.Here());
-    PrepareMark(code, write, kPrepareSceneFile, "6 stood by");
-    code.Land(stood_by, code.Here());
-    // The tour moves in at once, not at the next menu's scene load (PrepareTakeTourScene does the
-    // same): if (root.defined("alias_SceneFace")) { scene = root.alias_SceneFace; scene.visible = true;
-    // scene.execCommand(kPrepareSceneCommand) }
-    code.Eval({"rygt_tour_host"}, host);
-    code.Get("alias_ThumbnailRenderRoot");
-    code.Store("rygt_tour_service", service);
-    code.Eval({"rygt_tour_service"}, service);
-    code.Get("defined");
-    code.Text("alias_SceneFace");
-    code.Call(1);
-    to_end.push_back(code.Jump(15));
-    code.Eval({"rygt_tour_service"}, service);
-    code.Get("alias_SceneFace");
-    code.Store("rygt_tour_service", service);
-    code.Bool(true);
-    code.Eval({"rygt_tour_service"}, service);
-    code.Attr(3, "visible");
-    code.Op(57);
-    code.Eval({"rygt_tour_service"}, service);
-    code.Get("execCommand");
-    code.Text(kPrepareSceneCommand);
-    code.Call(1);
-    code.Op(54);
-    PrepareMark(code, write, kPrepareSceneFile, "7 the tour moved in");
-    to_end.push_back(code.Jump(13));
-    for (const size_t jump : to_unload) {
-        code.Land(jump, code.Here());
-    }
-    PrepareMark(code, write, kPrepareSceneFile, "no page there: unloaded");
-    code.Eval({"main", "main"}, main);
-    code.Get("manager");
-    code.Get("unloadProject");
-    code.Eval({"rygt_tour_host"}, host);
-    code.Call(1);
-    code.Op(54);
     for (const size_t jump : to_end) {
         code.Land(jump, code.Here());
     }
@@ -2717,6 +2955,37 @@ void MakeTourSceneRelease(AdhocCode& code, const ArcadeSite& site) {
     const u32 unbind = site.statics + 6, exist = site.statics + 7, remove = site.statics + 8;
     const u32 p = site.locals, holder = site.locals + 1, scene = site.locals + 2;
     std::vector<size_t> to_end;
+    // FIX-SGT-386: an app ending with its inputs still kept (no scene made for it) lets them go:
+    // if (main.defined(kPrepareSceneWait)) { holder = main.rygt_tour_wait;
+    //     if (holder.size == 3 && holder[0] == self) holder.resize(0) }
+    {
+        std::vector<size_t> not_kept;
+        code.Eval({"main", "main"}, main);
+        code.Get("defined");
+        code.Text(kPrepareSceneWait);
+        code.Call(1);
+        not_kept.push_back(code.Jump(15));
+        code.Eval({"main", "main"}, main);
+        code.Get(kPrepareSceneWait);
+        code.Store("rygt_tour_holder", holder);
+        code.Eval({"rygt_tour_holder"}, holder);
+        code.Get("size");
+        code.Int(3);
+        code.Binary("__eq__");
+        not_kept.push_back(code.Jump(15));
+        code.Element(0, "rygt_tour_holder", holder);
+        code.Eval({"self"}, 0);
+        code.Binary("__eq__");
+        not_kept.push_back(code.Jump(15));
+        code.Eval({"rygt_tour_holder"}, holder);
+        code.Get("resize");
+        code.Int(0);
+        code.Call(1);
+        code.Op(54);
+        for (const size_t jump : not_kept) {
+            code.Land(jump, code.Here());
+        }
+    }
     // if (!pdistd::Exist(kPrepareSceneLiveFile)) nothing: no live scene of the tour's
     PrepareSceneLive(code, exist);
     to_end.push_back(code.Jump(15));
@@ -2873,6 +3142,7 @@ void PrepareTakeTourScene(AdhocCode& code, const PrepareFrame& f, std::vector<si
     // The app's first page start clears the context's pages (MenuSystem._start_page, clearPage), the
     // page stood by at the app's Initialize with them: if (rc.getPageList().indexOf(root) < 0)
     // rc.pushPage(root), as standbyPage pushes it.
+    TourPageBehind(code, [&] { code.Eval({"rygt_tour_tsf"}, f.tsf); });
     code.Eval({"rygt_tour_scene"}, f.sf);
     code.Get("getPageList");
     code.Call(0);
@@ -2922,7 +3192,57 @@ void PrepareTakeTourScene(AdhocCode& code, const PrepareFrame& f, std::vector<si
 void MakePrepareTour(AdhocCode& code, const ArcadeSite& site) {
     const PrepareFrame f = MakePrepareFrame(site);
     const auto parts = PrepareParts();
-    std::vector<size_t> to_cars, to_extras, to_courses, to_all, to_reward, to_end;
+    std::vector<size_t> to_cars, to_extras, to_courses, to_showroom, to_all, to_reward, to_end;
+    // FIX-SGT-386: the app that started before the game had a scene (the world map's, the title over
+    // it) gets the tour's scene now, its own having loaded: if (pdistd::Exist(kPrepareSceneOnFile) &&
+    // !pdistd::Exist(kPrepareSceneLiveFile) && pdistd::Exist(kPrepareSceneReadyFile) &&
+    // !__projects__.defined(kPrepareSceneProject) && main.defined(kPrepareSceneWait)) {
+    //     wait = main.rygt_tour_wait; if (wait.size == 3) { MakeTourSceneLoad(wait[0..2]);
+    //     wait.resize(0) } }
+    {
+        std::vector<size_t> skip, made;
+        const auto exist = [&](const char* file, u8 jump) {
+            code.Eval({"pdistd", "Exist", "pdistd::Exist"}, f.exist);
+            code.Text(file);
+            code.Call(1);
+            skip.push_back(code.Jump(jump));
+        };
+        exist(kPrepareSceneOnFile, 15);
+        exist(kPrepareSceneLiveFile, 14);
+        exist(kPrepareSceneReadyFile, 15);
+        PrepareSceneProjectDefined(code, f.projects);
+        skip.push_back(code.Jump(14));
+        code.Eval({"main", "main"}, f.main);
+        code.Get("defined");
+        code.Text(kPrepareSceneWait);
+        code.Call(1);
+        skip.push_back(code.Jump(15));
+        code.Eval({"main", "main"}, f.main);
+        code.Get(kPrepareSceneWait);
+        code.Store("rygt_tour_wait", f.wait);
+        code.Eval({"rygt_tour_wait"}, f.wait);
+        code.Get("size");
+        code.Int(3);
+        code.Binary("__eq__");
+        skip.push_back(code.Jump(15));
+        PrepareMark(code, f.write, kPrepareSceneFile, "1 the game's scene has loaded: the tour's made now");
+        const TourSceneInputs in{f.exist, f.write, f.klass, f.main, f.root, f.projects, f.service, f.host, f.holder,
+                                 [&] { code.Element(0, "rygt_tour_wait", f.wait); },
+                                 [&] { code.Element(1, "rygt_tour_wait", f.wait); },
+                                 [&] { code.Element(2, "rygt_tour_wait", f.wait); }};
+        MakeTourSceneLoad(code, in, {}, made);
+        for (const size_t jump : made) {
+            code.Land(jump, code.Here());
+        }
+        code.Eval({"rygt_tour_wait"}, f.wait);
+        code.Get("resize");
+        code.Int(0);
+        code.Call(1);
+        code.Op(54);
+        for (const size_t jump : skip) {
+            code.Land(jump, code.Here());
+        }
+    }
     // FEAT-SGT-327: the tour's own scene, taken (and the feed told) even while a part runs.
     PrepareTakeTourScene(code, f, to_end);
     // FEAT-SGT-322: if (pdistd::Exist(kPrepareOffFile)) nothing
@@ -2956,6 +3276,11 @@ void MakePrepareTour(AdhocCode& code, const ArcadeSite& site) {
         case PreparePart::Courses:
             to_courses.push_back(code.Jump(13));
             break;
+        case PreparePart::Showroom: // FEAT-SGT-385
+            code.Int(part.from);
+            code.Store("rygt_tour_from", f.from);
+            to_showroom.push_back(code.Jump(13));
+            break;
         case PreparePart::All:
             to_all.push_back(code.Jump(13));
             break;
@@ -2981,6 +3306,7 @@ void MakePrepareTour(AdhocCode& code, const ArcadeSite& site) {
     body(to_cars, MakePrepareCars);
     body(to_extras, MakePrepareExtras);
     body(to_courses, MakePrepareCourses);
+    body(to_showroom, MakePrepareShowroom);
     body(to_all, MakePrepareAll);
     body(to_reward, MakePrepareReward);
     for (const size_t jump : to_end) {
@@ -3359,10 +3685,11 @@ u64 ReadScriptCopy(ScriptCopy& copy, u8* to, u64 size) {
                 std::fprintf(stderr,
                              "[patch] FEAT-SGT-127 preparation tour added to the menus' car change "
                              "(%zu bytes added, %zu parts, FEAT-SGT-129: drivers %s, crowds %s, spare rims %s, "
-                             "reward screen %s): change car in a menu to run its next part\n",
+                             "reward screen %s, FEAT-SGT-385: showroom %s): change car in a menu to run its next part\n",
                              changed.size() - data.size(), PrepareParts().size(),
                              g_prepare_choices.drivers ? "on" : "off", g_prepare_choices.crowds ? "on" : "off",
-                             g_prepare_choices.wheels ? "on" : "off", g_prepare_choices.reward ? "on" : "off");
+                             g_prepare_choices.wheels ? "on" : "off", g_prepare_choices.reward ? "on" : "off",
+                             g_prepare_choices.showroom ? "on" : "off");
                 data.swap(changed);
             } else if (patch.Placed() != 0 || patch.Seen()) {
                 std::fprintf(stderr, "[patch] FEAT-SGT-127: the menus' car change or stage load differs, no "
@@ -3432,7 +3759,7 @@ void InstallGt7ScriptDump(u8* base) {
         g_prepare_choices = PrepareTour::ParseLeaveOut(leave ? leave : "");
         if (g_prepare_choices.unknown != 0) {
             std::fprintf(stderr, "[patch] FEAT-SGT-129: SHADGT_PREPARE_LEAVE_OUT has %u word(s) it doesn't know; "
-                         "it knows drivers, crowds, wheels, reward\n",
+                         "it knows drivers, crowds, wheels, reward, showroom\n",
                          g_prepare_choices.unknown);
         }
         // FEAT-SGT-322: the tour a fresh store runs by itself has no reward screen, which would
@@ -3505,6 +3832,8 @@ constexpr u64 kGt7LoadLodCarJump = 0x21c1457;
 constexpr u64 kGt7LoadLodCarWithInteriorJump = 0x21c146a;
 constexpr u64 kGt7LoadInteriorWithLodCarJump = 0x21c147d;
 constexpr u64 kGt7CarCommand = 0x208d0d0; // void (scene, args, model type, interior, x)
+// FEAT-SGT-385: loadCar's tail jump (type 1, with interior: the showroom's model), to the same command.
+constexpr u64 kGt7LoadCarJump = 0x21c143d;
 constexpr u64 kGt7LoadCourseJump = 0x21bd872;
 constexpr u64 kGt7LoadCourseWithCrowdJump = 0x21be3c5;
 constexpr u64 kGt7LoadCourseHandler = 0x21bd880; // void (scene, args, crowd)
@@ -3634,17 +3963,28 @@ bool g_prepare_shown_off = false;
 // FEAT-SGT-315: under g_prepare.mutex, at each event and every second (PrepareWatch).
 // FEAT-SGT-327: one line for the player, and the bar; the details go to the log.
 bool TourPausedInOwnRenderer(); // FEAT-SGT-330, with the feed below
+// FEAT-SGT-388: the share of the tour's loads run, the last time a part ran (below 0: none ran yet,
+// no bar).
+float g_prepare_load_fraction = -1.0f; // under g_prepare.mutex
 void ShowPrepareStatus() {
     auto& state = g_prepare;
     const auto parts = PrepareParts();
     std::string title, detail;
     float fraction = -1.0f;
     bool paused = false;
+    // FEAT-SGT-388: the tour hands its loads out far faster than its pipelines compile (65,000
+    // builds queued when its loads were at 100%, 2026-12-07): the bar is the loads' share, held
+    // below 100% while builds the tour asked for are left, and says how many are left.
+    const u64 builds_queued = Vulkan::g_tour_builds_queued.load(std::memory_order_relaxed);
+    const u64 builds_done = std::min(builds_queued, Vulkan::g_tour_builds_done.load(std::memory_order_relaxed));
+    const u64 builds_left = builds_queued - builds_done;
     if (!g_prepare_shown_off) {
         title = "Preparing Shaders";
         if (TourPausedInOwnRenderer()) { // FEAT-SGT-330
             detail = "Paused: leave GT Auto to resume";
             paused = true;
+        } else if (builds_left != 0) {
+            detail = fmt::format("{} shaders left to compile", builds_left);
         }
     }
     if (!g_prepare_shown_off && state.slice.open && state.marker && state.marker->part < parts.size()) {
@@ -3653,13 +3993,15 @@ void ShowPrepareStatus() {
         }
         const u32 loads = state.slice.loads + g_prepare_skipped.load(); // FEAT-SGT-324: with earlier runs'
         if (g_prepare_queued && *g_prepare_queued != 0) {
-            fraction = std::min(1.0f, float(loads) / float(*g_prepare_queued));
+            g_prepare_load_fraction = std::min(1.0f, float(loads) / float(*g_prepare_queued));
         }
     }
-    std::scoped_lock lock{g_prepare_shown.mutex};
-    if (fraction < 0.0f && !title.empty()) {
-        fraction = g_prepare_shown.fraction; // between parts: the bar stays where it was
+    if (!g_prepare_shown_off && g_prepare_load_fraction >= 0.0f) { // between parts: the loads' share stays
+        // FEAT-SGT-389: with the build cap the loads go no faster than their builds compile, so
+        // the loads' share is the progress; it stays below 100% while any build is left.
+        fraction = builds_left != 0 ? std::min(g_prepare_load_fraction, 0.99f) : g_prepare_load_fraction;
     }
+    std::scoped_lock lock{g_prepare_shown.mutex};
     if (fraction < 0.0f) {
         title.clear(); // not before the tour's first part runs (the splash, the first menus' loading)
     } else if (!title.empty()) {
@@ -3708,8 +4050,14 @@ bool g_prepare_racing = false;
 // FIX-SGT-360: a race's app has started (kPrepareSceneRaceCommand), and no menu's since; GT7's race
 // flag may not be up yet (GAME-002 rises at the event's entry). The tour waits as in a race.
 std::atomic<bool> g_tour_race_app{false};
+// FEAT-SGT-387: the race flag is up for GT7's idle demo (NoteGt7Race): no race for the tour.
+std::atomic<bool> g_idle_demo{false};
+void NoteRaceAppSeen(); // FEAT-SGT-387, with NoteGt7Race
+bool TourRaceFlag() {
+    return Vulkan::RytyGtsInRace() && !g_idle_demo.load(std::memory_order_relaxed);
+}
 bool TourInRace() {
-    return Vulkan::RytyGtsInRace() || g_tour_race_app.load(std::memory_order_relaxed);
+    return TourRaceFlag() || g_tour_race_app.load(std::memory_order_relaxed);
 }
 constexpr double kPrepareStallSeconds = 300.0;
 bool TourFeedHasMore(); // with the feed below
@@ -3824,6 +4172,7 @@ void CheckTourStep() {
 
 // Under g_prepare.mutex. `cut`: another part was queued meanwhile, this one can't have run whole.
 void EndPrepareSlice(bool cut) {
+    Vulkan::g_tour_step_retire.store(0, std::memory_order_relaxed); // FEAT-SGT-392: the trim as before
     auto& state = g_prepare;
     const PrepareMarker marker = *state.marker;
     const auto parts = PrepareParts();
@@ -3910,7 +4259,7 @@ u64 GamePushes();           // FEAT-SGT-327, with the feed below
 
 void PrepareLoad(bool from_tour) {
     // FEAT-SGT-325: only the tour's own loads count, never a race's.
-    if (!g_prepare_tour || !from_tour || Vulkan::RytyGtsInRace()) {
+    if (!g_prepare_tour || !from_tour || TourRaceFlag()) { // FEAT-SGT-387: the idle demo's are
         return;
     }
     bool scan = false;
@@ -3969,8 +4318,11 @@ void PrepareLoad(bool from_tour) {
         // The part's previous car or course, whole and in memory. FEAT-SGT-323: the wait ends when
         // a menu has commands of its own waiting behind this load, so the tour doesn't hold them.
         // FEAT-SGT-327: or as soon as the game pushes a command into any other scene's queue.
-        const u64 pushes = GamePushes();
-        Vulkan::ShaderCapture::ScanNowAndWait([pushes] { return GameCommandsWaiting() || GamePushes() != pushes; });
+        // FEAT-SGT-385: asked for, never waited for: the scan runs at low priority, and while the
+        // tour's builds took seven cores (2026-12-07) it never ended within its 5 s, which every
+        // load then held the game's scene thread for ("Loading 5 s" after each car). The cars
+        // alternate between two entities, so the previous one stays loaded through the next load.
+        Vulkan::ShaderCapture::RequestScan();
     }
 }
 
@@ -4113,6 +4465,7 @@ void AdoptQueueLocked(void* queue) {
                  queue, feed.queue, feed.loads_started + 1, setup.size());
     feed.queue = queue;
     feed.queue_gone = false;
+    SetTourFaceCull(true); // FEAT-SGT-384
     feed.next = from;
     feed.all_handed = false;
     feed.last_progress = PrepareNow();
@@ -4245,6 +4598,52 @@ std::vector<u8> TourStepsPassedBefore() {
     return g_feed.passed_before;
 }
 
+// FEAT-SGT-389: the tour hands its loads out far faster than their pipelines compile: on 2026-12-07
+// the build queue held 65,000 jobs when its loads were done, RAM ran out (121 MiB free, 550 MiB of
+// commit left) and the GPU device was lost. Past SHADGT_PREPARE_BUILD_CAP queued builds (2000; 0:
+// no cap) the tour hands nothing more until the queue is down to half of it; its time counts as
+// busy, not quiet (WatchTourCap). The build queue's jobs are counted, whoever asked for them: the
+// memory is the same.
+u32 PrepareBuildCap() {
+    static const u32 cap = [] {
+        const char* env = std::getenv("SHADGT_PREPARE_BUILD_CAP");
+        return env && *env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 2000u;
+    }();
+    return cap;
+}
+std::atomic<bool> g_tour_capped{false};
+// FEAT-SGT-391: SHADGT_PREPARE_STEP_FLUSH (on unless 0): each of the tour's loads waits until the
+// build queue is empty, so a step's pipelines are built before the next car or course comes. With the
+// cap alone (FEAT-SGT-389) the queue stood at 2,000 jobs through the showroom pass: on 2026-12-07 the
+// system's commit filled (51.8 of 52.5 GB, GT7 21 GB) and the GPU device was lost. A load is handed
+// when the one before it starts, so the queue checked is the step before that one's.
+bool PrepareStepFlush() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_PREPARE_STEP_FLUSH");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+bool TourOverBuildCap() {
+    const u32 jobs = Vulkan::g_build_jobs.load(std::memory_order_relaxed);
+    if (PrepareStepFlush() && g_tour_capped.load(std::memory_order_relaxed)) {
+        return jobs != 0; // FEAT-SGT-391: held until the queue is empty
+    }
+    const u32 cap = PrepareBuildCap();
+    if (cap == 0) {
+        return false;
+    }
+    return jobs >= (g_tour_capped.load(std::memory_order_relaxed) ? cap / 2 : cap);
+}
+
+// Under g_feed.mutex: the tour's own scene ran dry with commands left, none of its loads in flight
+// (a race or the build cap kept the next one back): only a call from the game tops it up again.
+bool TourRanDryLocked() {
+    const auto& feed = g_feed;
+    return !feed.tour_queues.empty() && feed.queue && !feed.queue_gone && feed.next < feed.lines.size() &&
+           feed.loads_started >= feed.loads_handed && QueueWaiting(feed.queue) == 0;
+}
+
 // Under g_feed.mutex; `queue` is a live one (the game's call's own, or a loading scene's).
 void FeedLocked(void* queue) {
     auto& feed = g_feed;
@@ -4256,12 +4655,40 @@ void FeedLocked(void* queue) {
     if (TourInRace() || (feed.queue_gone && queue == feed.queue)) {
         return;
     }
+    // FEAT-SGT-389: nor while the build queue is over the cap.
+    if (feed.next < feed.lines.size()) {
+        const bool over = TourOverBuildCap();
+        // FEAT-SGT-391: each step's own hold isn't logged when it ends (its start is, a few times)
+        if (over != g_tour_capped.exchange(over, std::memory_order_relaxed) && (over || !PrepareStepFlush())) {
+            std::fprintf(stderr, "[prepare] FEAT-SGT-389: %u builds queued: the tour %s\n",
+                         Vulkan::g_build_jobs.load(std::memory_order_relaxed),
+                         over ? "holds its next loads until half of them are built" : "goes on");
+        }
+        if (over) {
+            return;
+        }
+    }
     // FEAT-SGT-323: past the depth only to hand over the next load, if none is waiting yet.
     while (feed.next < feed.lines.size() &&
            (waiting() < kPrepareFeedDepth || feed.loads_handed <= feed.loads_started)) {
         const std::string& line = feed.lines[feed.next];
+        // FEAT-SGT-391: the next load waits for an empty build queue (the frame tick goes on).
+        if (PrepareStepFlush() && IsHookedLoad(line) &&
+            Vulkan::g_build_jobs.load(std::memory_order_relaxed) != 0) {
+            g_tour_capped.store(true, std::memory_order_relaxed);
+            static std::atomic<u32> logged{};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+                std::fprintf(stderr, "[prepare] FEAT-SGT-391: %u builds queued: the tour's next load waits until "
+                                     "they are built\n",
+                             Vulkan::g_build_jobs.load(std::memory_order_relaxed));
+            }
+            break;
+        }
         g_queue_push(queue, feed.a, line.c_str(), feed.c, feed.d);
         if (IsHookedLoad(line)) {
+            // FEAT-SGT-392: a new step: the pipelines no draw used since go (the pipeline trim).
+            Vulkan::g_tour_step_retire.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                                             std::memory_order_relaxed);
             feed.load_lines.push_back(feed.next);
             feed.load_steps.push_back(static_cast<u32>(feed.line_step[feed.next]));
             ++feed.loads_handed;
@@ -4299,7 +4726,7 @@ std::vector<std::string> TourStateLocked() {
 // Auto next.
 void ClearTourForRaceLocked() {
     auto& feed = g_feed;
-    if (!Vulkan::RytyGtsInRace()) {
+    if (!TourRaceFlag()) { // FEAT-SGT-387: the idle demo keeps them
         // FEAT-SGT-330: after the race, the tour sets its scene's state (the mirror) again.
         if (feed.race_cleared && feed.queue && !feed.queue_gone && feed.tour_queues.contains(feed.queue)) {
             for (const auto& line : TourStateLocked()) {
@@ -4332,6 +4759,9 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
         // there; the menus' own scenes are never taken (the tour stays out of them).
         const bool race_app = std::strcmp(text, kPrepareSceneRaceCommand) == 0; // FIX-SGT-360
         if (race_app || std::strcmp(text, kPrepareSceneCommand) == 0) {
+            if (!race_app) {
+                NoteRaceAppSeen(); // FEAT-SGT-387: a menu's app
+            }
             if (race_app != g_tour_race_app.exchange(race_app, std::memory_order_relaxed) && race_app) {
                 std::fprintf(stderr, "[prepare] FIX-SGT-360: a race's app (its project), GT7's race flag "
                                      "%s: the tour waits, its scene clears before the race loads\n",
@@ -4384,6 +4814,7 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
             const bool tours = queue && queue == feed.queue;
             if (tours) {
                 feed.queue_gone = true;
+                SetTourFaceCull(false); // FEAT-SGT-384
             }
             // The script's pdistd::RemoveFile leaves the file there: the host removes it, so the next
             // app makes the tour's scene again.
@@ -4437,6 +4868,7 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
             PlanSteps(feed); // FEAT-SGT-324
             feed.queue = queue;
             feed.queue_gone = false;
+            SetTourFaceCull(true); // FEAT-SGT-384
             feed.a = a;
             feed.c = c;
             feed.d = d;
@@ -4457,7 +4889,8 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
         if (queue && !feed.tour_queues.contains(queue) && !g_game_scene_seen.exchange(true)) {
             SetPrepareSceneFile(kPrepareSceneReadyFile, true);
             std::fprintf(stderr, "[prepare] FEAT-SGT-327: the game's first scene (queue %p): the tour's "
-                                 "scene may be made from the next app on\n", queue);
+                                 "scene may be made from now on (FIX-SGT-386: in this app once its scene "
+                                 "has loaded)\n", queue);
         }
     }
     if (queue && (feed.game_queues.contains(queue) || feed.game_queues.size() < 256)) {
@@ -4485,8 +4918,7 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
     }
     if (feed.queue == queue) {
         FeedLocked(queue); // a command of the game's into the same queue: top it up meanwhile
-    } else if (!feed.tour_queues.empty() && feed.queue && !feed.queue_gone && feed.next < feed.lines.size() &&
-               feed.loads_started >= feed.loads_handed && QueueWaiting(feed.queue) == 0) {
+    } else if (TourRanDryLocked()) {
         // FEAT-SGT-327: the tour's own scene ran dry, nothing of it in flight (a race kept the next
         // load back, and the game never pushes into that scene): topped up at a push of the game's.
         FeedLocked(feed.queue);
@@ -4838,6 +5270,16 @@ void WatchTourRaceClear() {
     feed.clearing = nullptr;
 }
 
+// FEAT-SGT-389: every second: while the cap holds the tour, its time counts as progress (not quiet:
+// the part doesn't end, and no other queue is taken for standing still).
+void WatchTourCap() {
+    if (!g_tour_capped.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::scoped_lock lock{g_feed.mutex};
+    g_feed.last_progress = PrepareNow();
+}
+
 void PrepareWatch() {
     Common::SetCurrentThreadName("shadGT:PrepareTour");
     for (;;) {
@@ -4847,6 +5289,9 @@ void PrepareWatch() {
             std::scoped_lock lock{g_prepare.mutex};
             WatchPrepareRace(); // FEAT-SGT-325
             const double now = PrepareNow();
+            if (g_tour_capped.load(std::memory_order_relaxed) && g_prepare.slice.open) {
+                g_prepare.slice.last = now; // FEAT-SGT-389: the cap's hold isn't quiet
+            }
             if (PrepareTour::WentQuiet(g_prepare.slice, now) &&
                 (!TourFeedHasMore() ||
                  // FEAT-SGT-327: a tour with scenes of its own waits for the next app that has one,
@@ -4867,6 +5312,7 @@ void PrepareWatch() {
         }
         LogTourQueue(); // FEAT-SGT-327
         WatchTourRaceClear(); // FEAT-SGT-333
+        WatchTourCap();       // FEAT-SGT-389
         if (read_back) {
             // FEAT-SGT-324: the disk is read out of the lock (the loads' hooks take it).
             const auto back = Vulkan::ShaderCapture::ReadBackTourWrites();
@@ -5133,6 +5579,13 @@ void InstallPrepareTour(u8* base) {
                                      "are told by their scene's queue\n");
             }
         }
+    }
+    // FEAT-SGT-385: the showroom's loads; without the hook, no showroom pass.
+    if (g_prepare_choices.showroom &&
+        !RedirectCall(base, stub + 224, kGt7LoadCarJump, kGt7CarCommand, const_cast<void*>(car),
+                      "FEAT-SGT-385 loadCar")) {
+        g_prepare_choices.showroom = false;
+        std::fprintf(stderr, "[patch] FEAT-SGT-385: no showroom pass\n");
     }
     if (g_prepare_choices.crowds &&
         !RedirectCall(base, stub + 64, kGt7LoadCourseWithCrowdJump, kGt7LoadCourseHandler, const_cast<void*>(course),
@@ -5472,9 +5925,46 @@ void InstallGt7ShapePump(u8* base) {
                  reinterpret_cast<void*>(&Gt7ShapePumpHook), "PERF-GT7-260 (shape loaders' pump)");
 }
 
+// FEAT-SGT-387: GT7's idle demo (the race it plays by itself after a while at the menus) runs its
+// race in the menu's own app: the race flag rises with no race's app started (seen 2026-12-07: no
+// kPrepareSceneRaceAppFile written, no app's mark at all). Every race the player starts goes through
+// a race's app first (kRaceProjects), whose script writes kPrepareSceneRaceAppFile at its start. So a
+// flag that rises with that file no newer than at the last menu's app or the last race's end is the
+// demo: the tour goes on through it (its scene keeps its cars and courses, the capture scans).
+// g_idle_demo is with the tour's race state (TourInRace).
+std::atomic<s64> g_race_app_seen{std::numeric_limits<s64>::min()}; // the file's time then
+
+s64 RaceAppWritten() {
+    s64 newest = std::numeric_limits<s64>::min();
+    for (const auto& folder : PrepareFolders()) {
+        std::error_code ec;
+        const auto written = std::filesystem::last_write_time(PrepareFile(folder, kPrepareSceneRaceAppFile), ec);
+        if (!ec) newest = std::max<s64>(newest, written.time_since_epoch().count());
+    }
+    return newest;
+}
+
+// A menu's app started, or a race ended: a race's app written before now doesn't make the next
+// rise a race.
+void NoteRaceAppSeen() {
+    g_race_app_seen.store(RaceAppWritten(), std::memory_order_relaxed);
+}
+
 void NoteGt7Race(bool race, const char* why) {
     if (g_in_race.exchange(race) == race) {
         return;
+    }
+    if (race) {
+        const bool demo = !g_tour_race_app.load(std::memory_order_relaxed) &&
+                          RaceAppWritten() <= g_race_app_seen.load(std::memory_order_relaxed);
+        g_idle_demo.store(demo, std::memory_order_relaxed);
+        if (demo) {
+            std::fprintf(stderr, "[patch] FEAT-SGT-387: no race's app started since the menus: the "
+                                 "idle demo (the tour goes on)\n");
+        }
+    } else {
+        g_idle_demo.store(false, std::memory_order_relaxed);
+        NoteRaceAppSeen();
     }
     SYSTEMTIME now;
     GetLocalTime(&now);
@@ -5582,6 +6072,7 @@ void InstallGt7RaceSignal(u8* base) {
     VirtualProtect(entry, kMoved, old_protect, &ignored);
     FlushInstructionCache(GetCurrentProcess(), entry, kMoved);
     g_gt7_race_hook_installed.store(true, std::memory_order_relaxed);
+    NoteRaceAppSeen(); // FEAT-SGT-387: a race's app from an earlier game makes no race
     // The flag falls when the module stops running.
     std::thread([] {
         for (;;) {
@@ -5968,6 +6459,28 @@ void RytyPrepareCleanExit() {
     ArmPrepareSafety(false);
 }
 
+// FEAT-SGT-385: whether the tour still has loads to hand or running, for the pipeline cache (its
+// idle builds aren't dropped meanwhile): read under the feed's lock at most every 50 ms, else the
+// last answer.
+bool RytyPrepareTourBusy() {
+    static std::atomic<bool> busy{false};
+    static std::atomic<s64> checked{0};
+    const s64 now = std::chrono::steady_clock::now().time_since_epoch().count();
+    s64 last = checked.load(std::memory_order_relaxed);
+    if (now - last < std::chrono::nanoseconds{std::chrono::milliseconds{50}}.count() ||
+        !checked.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+        return busy.load(std::memory_order_relaxed);
+    }
+    std::unique_lock lock{g_feed.mutex, std::try_to_lock};
+    if (lock.owns_lock()) {
+        const auto& feed = g_feed;
+        busy.store(feed.queue && !feed.queue_gone &&
+                       (feed.next < feed.lines.size() || feed.loads_started < feed.loads_handed),
+                   std::memory_order_relaxed);
+    }
+    return busy.load(std::memory_order_relaxed);
+}
+
 // FEAT-SGT-332: a GPU crash (Instance::LogDeviceFault; the fault handler, for a fault in the GPU
 // driver's code), once per game: counted if the tour runs in this game.
 void RytyPrepareGpuCrash(const char* what) {
@@ -5985,6 +6498,25 @@ void RytyPrepareGpuCrash(const char* what) {
                  what, count, kPrepareSafetyCrashes,
                  count >= kPrepareSafetyCrashes ? "; the safety check stops it from the next game" : "");
     std::fflush(stderr);
+}
+
+// FEAT-SGT-389: at each frame the game submits (on its own thread, as its pushes are): a tour the
+// build cap held, whose scene ran dry, is topped up once the queue is down to half the cap. Without
+// it, only the game's next push into a scene would (a player standing still in a menu: never).
+void RytyPrepareFrameTick() {
+    if (!g_tour_capped.load(std::memory_order_relaxed) || TourOverBuildCap()) {
+        return;
+    }
+    std::unique_lock lock{g_feed.mutex, std::try_to_lock};
+    if (!lock.owns_lock() || !TourRanDryLocked()) {
+        return;
+    }
+    static std::atomic<u32> logged{};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+        std::fprintf(stderr, "[prepare] FEAT-SGT-389: the tour goes on from a frame of the game's (%u builds "
+                             "queued)\n", Vulkan::g_build_jobs.load(std::memory_order_relaxed));
+    }
+    FeedLocked(g_feed.queue);
 }
 
 // FEAT-SGT-315: the preparation tour's progress, for the overlay (DrawPrepareProgress). False when
@@ -6696,6 +7228,7 @@ void InstallTriggerTelemetryGt7(u8* base) {
     VirtualProtect(slot, sizeof(*slot), protection, &ignored);
     std::fprintf(stderr, "[triggers] GT7 adaptive triggers on (telemetry hook installed)\n");
 }
+
 } // namespace
 
 namespace {
@@ -9012,6 +9545,10 @@ bool RytyGt7MenuActive() {
 // GAME-006: the race runs (from its start countdown to its finish), and whether a hook reads it.
 bool RytyRaceRunning() {
     return g_race_running.load(std::memory_order_relaxed);
+}
+// FEAT-SGT-387: GT7's idle demo plays its race (not one the player drives).
+bool RytyIdleDemo() {
+    return g_idle_demo.load(std::memory_order_relaxed);
 }
 bool RytyRaceStartSignal() {
     return RaceStartSignalOn() && g_race_signal.load(std::memory_order_relaxed);

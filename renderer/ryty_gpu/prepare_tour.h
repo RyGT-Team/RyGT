@@ -59,12 +59,14 @@ inline bool RanWhole(std::uint32_t loads, std::optional<std::uint32_t> queued) {
 }
 
 /// FEAT-SGT-129: what the tour loads besides the cars and courses. SHADGT_PREPARE_LEAVE_OUT lists, with
-/// commas, what it leaves out: drivers, crowds, wheels (the spare rims), reward (the reward screen).
+/// commas, what it leaves out: drivers, crowds, wheels (the spare rims), reward (the reward screen),
+/// FEAT-SGT-385: showroom (each car's full model, as Brand Central and the dealerships show it).
 struct Choices {
     bool drivers = true;
     bool crowds = true;
     bool wheels = true;
     bool reward = true;
+    bool showroom = true;
     unsigned unknown = 0; // words that name none of them
 };
 
@@ -91,6 +93,8 @@ inline Choices ParseLeaveOut(std::string_view text) {
             choices.wheels = false;
         } else if (word == "reward") {
             choices.reward = false;
+        } else if (word == "showroom") {
+            choices.showroom = false;
         } else {
             ++choices.unknown;
         }

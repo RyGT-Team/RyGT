@@ -75,6 +75,13 @@ TEST(PrepareTour, WholeOnlyWhenEveryQueuedLoadStarted) {
 
 TEST(PrepareTourChoices, NothingLeftOutByDefault) {
     const auto choices = PrepareTour::ParseLeaveOut("");
+    EXPECT_TRUE(choices.drivers && choices.crowds && choices.wheels && choices.reward && choices.showroom);
+    EXPECT_EQ(choices.unknown, 0u);
+}
+
+TEST(PrepareTourChoices, LeavesOutTheShowroom) { // FEAT-SGT-385
+    const auto choices = PrepareTour::ParseLeaveOut("showroom");
+    EXPECT_FALSE(choices.showroom);
     EXPECT_TRUE(choices.drivers && choices.crowds && choices.wheels && choices.reward);
     EXPECT_EQ(choices.unknown, 0u);
 }

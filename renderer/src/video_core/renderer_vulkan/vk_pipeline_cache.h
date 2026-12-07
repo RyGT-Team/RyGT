@@ -777,6 +777,9 @@ private:
     /// nothing uses them; a draw lists them from the store again (GetProgram).
     std::vector<u64> prewarm_programs;
     void ReleasePrewarmModules();
+    /// FEAT-SGT-392: the preparation tour's step: store-loaded modules nothing uses go back to
+    /// the stored state (lookup mutex held).
+    void ReleaseIdleStoredModules();
     /// PERF-076: new graphics pipelines build in the background while their draws are skipped.
     static bool AsyncPipelines();
     static bool WritesMemory(const std::array<const Shader::Info*, MaxShaderStages>& infos);

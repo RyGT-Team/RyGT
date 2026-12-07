@@ -127,6 +127,8 @@ void Start(const std::filesystem::path& programs_dir, const std::filesystem::pat
 /// once (false) when the capture is off. Never scans during a race.
 /// FEAT-SGT-323: `give_up`, checked every 100 ms while waiting, ends the wait early (false).
 bool ScanNowAndWait(const std::function<bool()>& give_up = {});
+/// FEAT-SGT-385: asks for a scan as soon as the capture thread can; doesn't wait for it.
+void RequestScan();
 
 /// FEAT-SGT-127: set while a slice of the preparation tour runs. Nothing new is translated then, and
 /// a draw that would need it is skipped: the tour stores no permutation and builds no menu pipeline,

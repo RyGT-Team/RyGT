@@ -20,10 +20,22 @@ namespace Vulkan {
 /// FIX-GT7-100: pipeline builds queued or running, for the compile notice.
 inline std::atomic<u32> g_build_jobs{0};
 
+/// FEAT-SGT-392: set by the preparation tour at each step (steady_clock ticks; 0: none). The
+/// pipeline trim then retires every pipeline unused since a little before it, pressure or not.
+inline std::atomic<s64> g_tour_step_retire{0};
+
 /// FIX-GT7-109: the game is in play (a race: slow frames for a second; FIX-GT7-120: kept by a
 /// heavy scene), as PipelineCache::UpdateCatchUp measures it. Compile work then stays on its
 /// cores at its usual width, and background compiles that read it pause.
 inline std::atomic<bool> g_game_in_play{false};
+
+/// FEAT-SGT-385: the preparation tour runs (or its builds are still queued): its jobs yield to the
+/// others in menus too, so a menu's draws skipped meanwhile get their pipelines first.
+inline std::atomic<bool> g_tour_yields{false};
+/// FEAT-SGT-388: the build jobs a tour step asked for, and how many of them are over (run or
+/// dropped): the preparation's bar shows what's left to compile, not only the tour's loads.
+inline std::atomic<u64> g_tour_builds_queued{0};
+inline std::atomic<u64> g_tour_builds_done{0};
 
 /// The pipeline build workers' jobs (PERF-019). Urgent jobs (a draw waits) run last-first,
 /// then FIX-GT7-009's Screen jobs (draws skipped again) in order, then Soon jobs (a draw went
@@ -273,7 +285,8 @@ private:
     // FEAT-SGT-327: in play, the tour's jobs come after all the others (`tour_ok` false while
     // another is found).
     std::deque<Entry>* RunnableForeground(bool& tour_ok) {
-        const bool yield = g_game_in_play.load(std::memory_order_relaxed);
+        const bool yield = g_game_in_play.load(std::memory_order_relaxed) ||
+                           g_tour_yields.load(std::memory_order_relaxed); // FEAT-SGT-385
         for (const bool tour : {false, true}) {
             if (tour && !yield) {
                 break;

@@ -281,6 +281,7 @@ struct TranslationActivity {
 bool RytyGtsInRace(); // FIX-110, ryty_game_patch.cpp
 bool RytyRaceRunning();     // GAME-006, ryty_game_patch.cpp
 bool RytyRaceStartSignal(); // GAME-006
+bool RytyPrepareTourBusy(); // FEAT-SGT-385, ryty_game_patch.cpp
 bool RytyReplayPlaying();   // FIX-GTS-531, ryty_game_patch.cpp
 bool RytyGtsProjectHooks(); // FIX-GT7-140
 bool RytyGtsMenuCaptureCanContinue();
@@ -1027,8 +1028,22 @@ public:
     // FEAT-SGT-324: a job runs for the tour step it was queued in (its files and failures are that
     // step's, however late it runs).
     // FEAT-SGT-327: a job of a tour step yields to the others in a race (BuildQueue::Push).
-    void Push(std::function<void()>&& job, BuildQueue::Kind kind, bool heavy = false) {
-        const bool tour = ShaderCapture::TourStep().has_value();
+    void NotifyAll() { queue.NotifyAll(); } // FEAT-SGT-385
+    // FEAT-SGT-385: `on_screen`: a draw skipped again asks for it, so it's on screen, the menu's
+    // as much as the tour's: never one of the tour's jobs that yield.
+    void Push(std::function<void()>&& job, BuildQueue::Kind kind, bool heavy = false, bool on_screen = false) {
+        // An urgent job is one the game waits for (a compute dispatch out of a race, a draw that
+        // isn't skipped): never one that yields, or the game hung seconds behind the others.
+        const bool of_step = ShaderCapture::TourStep().has_value();
+        const bool tour = !on_screen && kind != BuildQueue::Kind::Urgent && of_step;
+        if (of_step) {
+            // FEAT-SGT-388: counted over when the job ends, whether it ran or was dropped.
+            g_tour_builds_queued.fetch_add(1, std::memory_order_relaxed);
+            std::shared_ptr<void> over{nullptr, [](void*) {
+                g_tour_builds_done.fetch_add(1, std::memory_order_relaxed);
+            }};
+            job = [over = std::move(over), job = std::move(job)] { job(); };
+        }
         queue.Push(ShaderCapture::WithTourStep(std::move(job)), kind, heavy, tour);
     }
     void PushBackground(std::function<void()>&& job, bool heavy = false) {

@@ -29,10 +29,16 @@
 
 namespace Vulkan {
 bool RytyRaceRunning(); // GAME-006, ryty_game_patch.cpp
+bool RytyIdleDemo();    // FEAT-SGT-387, ryty_game_patch.cpp
 } // namespace Vulkan
 
 namespace Vulkan::ShaderCapture {
 namespace {
+
+// FEAT-SGT-387: a race the player drives: GT7's idle demo is none (the capture scans through it).
+bool PlayerRace() {
+    return RytyRaceRunning() && !RytyIdleDemo();
+}
 
 using Clock = std::chrono::steady_clock;
 
@@ -163,7 +169,7 @@ void Scan(std::unordered_map<u64, Pending>& pending, Totals& totals, std::vector
         const size_t size = mbi.RegionSize;
         if (ReadableView(mbi) && size >= Footer) {
             for (size_t offset = 0; offset < size && !pending.empty(); offset += Chunk) {
-                if (RytyRaceRunning()) return; // never during a race, not even to finish a pass
+                if (PlayerRace()) return; // never during a race, not even to finish a pass
                 MEMORY_BASIC_INFORMATION now{};
                 if (VirtualQuery(base + offset, &now, sizeof(now)) != sizeof(now) || !ReadableView(now)) {
                     continue;
@@ -244,7 +250,7 @@ void Loop() {
             if (g_requested > g_served) asked = g_requested;
         }
         bool scanned = false;
-        if ((asked != 0 || Clock::now() >= next_scan) && !RytyRaceRunning() && !pending.empty() &&
+        if ((asked != 0 || Clock::now() >= next_scan) && !PlayerRace() && !pending.empty() &&
             !totals.stopped) {
             const auto started = Clock::now();
             Scan(pending, totals, buffer);
@@ -460,6 +466,13 @@ void Start(const std::filesystem::path& programs_dir, const std::filesystem::pat
     });
 }
 
+void RequestScan() { // FEAT-SGT-385
+    if (!g_running.load(std::memory_order_acquire)) return;
+    std::scoped_lock lk{g_request_mutex};
+    ++g_requested;
+    g_request_cv.notify_all();
+}
+
 bool ScanNowAndWait(const std::function<bool()>& give_up) {
     if (!g_running.load(std::memory_order_acquire)) return false;
     // As long as the last scans took, with a margin: a slow PC scans slower, and waits longer.
@@ -493,10 +506,13 @@ std::atomic<u64> g_tour_refused{0};           // FEAT-SGT-314: its translations 
 // interior, driver and rims, each course's load, the reward screen), not only the code of what was
 // recorded before. Frames are held while it compiles, which a preparation run can afford.
 // SHADGT_PREPARE_RECORD=0: the hold of FEAT-SGT-127 (nothing new translated while a part runs).
+// FEAT-SGT-393: off unless SHADGT_PREPARE_RECORD=1. The tour is for each player's PC to build its
+// own pipelines from the translations it already has, not to record new ones: held, nothing new is
+// translated, and so no manifest record is written while a part runs.
 bool RecordsDuringTour() {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_PREPARE_RECORD");
-        return !(env && env[0] == '0');
+        return env && env[0] == '1';
     }();
     return Enabled() && on;
 }
@@ -539,7 +555,7 @@ u64 TourRefusals() {
 }
 
 bool HoldsTranslations() {
-    return g_hold_translations.load(std::memory_order_relaxed) && !RytyRaceRunning();
+    return g_hold_translations.load(std::memory_order_relaxed) && !PlayerRace();
 }
 
 } // namespace Vulkan::ShaderCapture
@@ -580,6 +596,7 @@ void Start(const std::filesystem::path&, const std::filesystem::path&, const std
 bool ScanNowAndWait(const std::function<bool()>&) {
     return false;
 }
+void RequestScan() {}
 void HoldTranslations(bool) {}
 bool HoldsTranslations() {
     return false;
@@ -611,6 +628,7 @@ void SetTourBoost(std::function<void(bool)>) {}
 
 namespace Vulkan::ShaderCapture {
 namespace {
+
 constexpr s64 NoStep = -1;
 constexpr s64 HostStep = -2; // a thread out of any job: the host's step
 std::atomic<s64> g_tour_step{NoStep};
