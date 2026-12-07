@@ -260,6 +260,11 @@ public:
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
     /// Release whole sparse allocations covered by an explicit guest unmap, on the recorder.
     void ReleaseUnmappedArenaMemory(VAddr address, u64 size);
+    /// PERF-SGT-378 (any thread): whether arena memory is bound anywhere. Without any,
+    /// ReleaseUnmappedArenaMemory has nothing to release.
+    bool HasResidentArenaMemory() const {
+        return arena_resident.load(std::memory_order_acquire);
+    }
 
     /// FIX-017: before a quad-list draw's uploads, compares its vertex pages with the guest
     /// bytes they were last uploaded from and uploads again the ones that changed unnoticed.
@@ -669,6 +674,7 @@ private:
         }
     };
     IntervalList<Backing> resident_ranges;
+    std::atomic<bool> arena_resident{false}; // PERF-SGT-378: !resident_ranges.Empty()
     // Map callbacks hold the guest registry: never take the buffer lock there.
     std::mutex arena_unmap_mutex;
     RangeSet unmapped_arena_bytes;
