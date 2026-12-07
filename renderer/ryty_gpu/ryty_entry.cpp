@@ -931,6 +931,17 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
         // Vulkan loader reads this when the renderer creates its instance, later.
         if (GetEnvironmentVariableW(L"VK_LOADER_LAYERS_DISABLE", nullptr, 0) == 0) {
             SetEnvironmentVariableW(L"VK_LOADER_LAYERS_DISABLE", L"~implicit~");
+            // FIX-SGT-361: Steam's overlay is the implicit layer VK_LAYER_VALVE_steam_overlay, so
+            // the line above kept it out and Shift+Tab never showed the overlay in GT7 or GT Sport
+            // started from Steam (as a non-Steam game, directly or through the launcher). The allow
+            // filter exempts that one layer from the disable filter; the layer still loads only when
+            // Steam started the game (its manifest needs ENABLE_VK_LAYER_VALVE_steam_overlay_1=1,
+            // which Steam sets). The game now ends with TerminateProcess, without a Vulkan teardown.
+            // A loader without the allow filter ignores it and leaves the layer out, as before.
+            // DISABLE_VK_LAYER_VALVE_steam_overlay_1=1 keeps it out.
+            if (GetEnvironmentVariableW(L"VK_LOADER_LAYERS_ALLOW", nullptr, 0) == 0) {
+                SetEnvironmentVariableW(L"VK_LOADER_LAYERS_ALLOW", L"VK_LAYER_VALVE_steam_overlay");
+            }
         }
         if (HostIsConvertedGame()) {
             RytyProtectGuestRedZones();
