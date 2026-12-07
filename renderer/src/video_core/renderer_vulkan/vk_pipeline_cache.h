@@ -777,6 +777,9 @@ private:
     /// nothing uses them; a draw lists them from the store again (GetProgram).
     std::vector<u64> prewarm_programs;
     void ReleasePrewarmModules();
+    /// FIX-SGT-396: pipelines or builds went since the last release of idle store-read modules.
+    bool stored_modules_dirty{};
+    void ReleaseIdleStoredModules();
     /// PERF-076: new graphics pipelines build in the background while their draws are skipped.
     static bool AsyncPipelines();
     static bool WritesMemory(const std::array<const Shader::Info*, MaxShaderStages>& infos);
