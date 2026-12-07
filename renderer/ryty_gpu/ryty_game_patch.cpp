@@ -1984,12 +1984,27 @@ constexpr const char* kPrepareSceneTourFile = "/APP_DATA/rygt_prepare_scene_tour
 constexpr const char* kPrepareSceneReleaseFile = "/APP_DATA/rygt_prepare_scene_release.txt";
 constexpr const char* kPrepareSceneContextFile = "/APP_DATA/rygt_prepare_scene_context.txt";
 constexpr const char* kPrepareSceneWaitFile = "/APP_DATA/rygt_prepare_scene_wait.txt"; // FEAT-SGT-333
+constexpr const char* kPrepareSceneRaceAppFile = "/APP_DATA/rygt_prepare_scene_race_app.txt"; // FIX-SGT-360
 // While the tour may run (from OnTourDecided, until it's done): unlike kPrepareOffFile,
 // it stays while a part runs, so each app the player goes to meanwhile makes its scene.
 constexpr const char* kPrepareSceneOnFile = "/APP_DATA/rygt_scene.on";
 // The host's mark (not a scene command): the script pushes it into the tour's scene at each menu
 // load, so the feed takes the scene of the app the player went to (PrepareQueuePush).
 constexpr const char* kPrepareSceneCommand = "rygt_tour_scene";
+// FIX-SGT-360: kPrepareSceneCommand from a race's app (kRaceProjects). GT7's race flag (GAME-002)
+// rises at the event's entry, which for a License test (and maybe others) is a second after its
+// app's Initialize: told only by the flag, the app took the scene as a menu's, the feed went on
+// handing it loads, nothing was cleared, and the race's load hung (2026-12-06).
+constexpr const char* kPrepareSceneRaceCommand = "rygt_tour_scene_race";
+// FIX-SGT-360: the race apps' projects, by their names in main::__projects__.
+constexpr const char* kRaceProjects[] = {
+    "GT7RaceCircuitExperienceProject", "GT7RaceDriftTrialProject",       "GT7RaceGrandPrixProject",
+    "GT7RaceLicenseProject",           "GT7RaceMachineLearningProject",  "GT7RaceMissionProject",
+    "GT7RaceMissionSophyProject",      "GT7RaceOnlineDailyProject",      "GT7RaceOnlineDriftTrialProject",
+    "GT7RaceOnlineLiveProject",        "GT7RaceOnlineLobbyProject",      "GT7RaceOnlineTimeTrialProject",
+    "GT7RaceReplayProject",            "GT7RaceSingleProject",           "GT7RaceSplitScreenProject",
+    "GT7RaceTimeTrialProject",         "GT7RaceTutorialProject",         "GT7RaceWeeklyTimeTrialProject",
+};
 // The project with the page, by its name in main::__projects__ and its folder.
 constexpr const char* kPrepareSceneProject = "GTAutoProject";
 constexpr const char* kPrepareSceneProjectPath = "/gtauto/gtauto";
@@ -2110,6 +2125,7 @@ void MakeTourScene(AdhocCode& code, const ArcadeSite& site) {
     const u32 optional = site.statics + 3, conditional = site.statics + 4, proto = site.statics + 5;
     const u32 main = site.statics + 6, root = site.statics + 7, projects = site.statics + 8;
     const u32 service = site.locals, host = site.locals + 1, holder = site.locals + 2;
+    const u32 race = site.locals + 3; // FIX-SGT-360
     std::vector<size_t> to_end;
     // if (!pdistd::Exist(kPrepareSceneOnFile) && !pdistd::Exist(kPrepareSceneLiveFile)) nothing.
     // FEAT-SGT-327: a tour that ends within an app leaves its page live: the next app (a race) has
@@ -2134,6 +2150,36 @@ void MakeTourScene(AdhocCode& code, const ArcadeSite& site) {
         to_end.push_back(code.Jump(13));
         code.Land(ready, code.Here());
         code.Land(live, code.Here());
+    }
+    // FIX-SGT-360: whether this is a race's app, by its project, before GT7's race flag can tell:
+    // rygt_tour_race = false; for (name : kRaceProjects) if (__projects__.defined(name) &&
+    // __projects__[name] == project) rygt_tour_race = true
+    {
+        code.Bool(false);
+        code.Store("rygt_tour_race", race);
+        std::vector<size_t> is_race;
+        for (const char* name : kRaceProjects) {
+            code.Eval({"main", "__projects__", "main::__projects__"}, projects);
+            code.Get("defined");
+            code.Text(name);
+            code.Call(1);
+            const size_t undefined = code.Jump(15);
+            code.Eval({"main", "__projects__", "main::__projects__"}, projects);
+            code.Text(name);
+            code.Op(62);
+            code.Eval({"project"}, 2);
+            code.Binary("__eq__");
+            is_race.push_back(code.Jump(14)); // JUMP_IF_TRUE
+            code.Land(undefined, code.Here());
+        }
+        const size_t not_race = code.Jump(13);
+        for (const size_t jump : is_race) {
+            code.Land(jump, code.Here());
+        }
+        code.Bool(true);
+        code.Store("rygt_tour_race", race);
+        PrepareMark(code, write, kPrepareSceneRaceAppFile, "a race's app (its project)");
+        code.Land(not_race, code.Here());
     }
     // if (__projects__.defined(kPrepareSceneProject) && __projects__[...] == project): the app is GT
     // Auto's (its top menu has no renderer; it unloads the project when the player leaves): as one
@@ -2240,7 +2286,16 @@ void MakeTourScene(AdhocCode& code, const ArcadeSite& site) {
     code.Get("alias_ThumbnailRenderRoot");
     code.Get("alias_SceneFace");
     code.Get("execCommand");
-    code.Text(kPrepareSceneCommand);
+    // FIX-SGT-360: a race's app says so (rygt_tour_race ? kPrepareSceneRaceCommand : kPrepareSceneCommand)
+    {
+        code.Eval({"rygt_tour_race"}, race);
+        const size_t menu_app = code.Jump(15);
+        code.Text(kPrepareSceneRaceCommand);
+        const size_t chosen = code.Jump(13);
+        code.Land(menu_app, code.Here());
+        code.Text(kPrepareSceneCommand);
+        code.Land(chosen, code.Here());
+    }
     code.Call(1);
     code.Op(54);
     // FEAT-SGT-333: in a race, the scene's work is over before it's hidden and its page closed: a
@@ -2398,6 +2453,11 @@ void MakeTourScene(AdhocCode& code, const ArcadeSite& site) {
     code.Text(kPrepareSceneOnFile);
     code.Call(1);
     to_end.push_back(code.Jump(15));
+    // FIX-SGT-360: none in a race's app either: the race loads its own world now.
+    // if (rygt_tour_race) nothing
+    std::vector<size_t> race_app;
+    code.Eval({"rygt_tour_race"}, race);
+    race_app.push_back(code.Jump(14)); // JUMP_IF_TRUE
     PrepareSceneProject(code, projects);
     code.Store("rygt_tour_host", host);
     code.Eval({"rygt_tour_host"}, host);
@@ -2425,6 +2485,14 @@ void MakeTourScene(AdhocCode& code, const ArcadeSite& site) {
     code.Text(kPrepareSceneOnFile);
     code.Call(1);
     to_end.push_back(code.Jump(15));
+    code.Eval({"rygt_tour_race"}, race); // FIX-SGT-360
+    const size_t menu_app = code.Jump(15);
+    for (const size_t jump : race_app) {
+        code.Land(jump, code.Here());
+    }
+    PrepareMark(code, write, kPrepareSceneFile, "0 a race's app: no scene made in it");
+    to_end.push_back(code.Jump(13));
+    code.Land(menu_app, code.Here());
     PrepareMark(code, write, kPrepareSceneFile, "1 loading the project");
     code.Land(to_load, code.Here());
     // host = main.manager.loadProject("/" + PROJECT_ROOT_DIR + kPrepareSceneProjectPath)
@@ -2936,7 +3004,7 @@ const ArcadeSite kPrepareTourSites[] = {
     {"gt7/menu/app/mapview/events/MapFaceEvent.swift", "loadScene", 94, 8, 5, 92, MakePrepareTour,
      5, 0, 12, kPrepareLocals, kPrepareStatics, 56},
     // FEAT-SGT-327: Projects::ServiceBase.Initialize at its end, and Finalize at its start.
-    {"gt7/menu/system/projects.swift", "Initialize", 130, 20, 1, 128, MakeTourScene, 0, 0, 12, 3, 9, 56},
+    {"gt7/menu/system/projects.swift", "Initialize", 130, 20, 1, 128, MakeTourScene, 0, 0, 12, 4, 9, 56},
     {"gt7/menu/system/projects.swift", "Finalize", 35, 1, 2, 0, MakeTourSceneRelease, 0, 0, 12, 3, 9, 38},
 };
 
@@ -3637,6 +3705,12 @@ constexpr double kPrepareVerifyIdleSeconds = 5.0;
 // going quiet (the player went to another menu: the feed takes its queue), unless it stays still
 // this long out of a race. Under g_prepare.mutex.
 bool g_prepare_racing = false;
+// FIX-SGT-360: a race's app has started (kPrepareSceneRaceCommand), and no menu's since; GT7's race
+// flag may not be up yet (GAME-002 rises at the event's entry). The tour waits as in a race.
+std::atomic<bool> g_tour_race_app{false};
+bool TourInRace() {
+    return Vulkan::RytyGtsInRace() || g_tour_race_app.load(std::memory_order_relaxed);
+}
 constexpr double kPrepareStallSeconds = 300.0;
 bool TourFeedHasMore(); // with the feed below
 bool TourHasOwnScenes(); // FEAT-SGT-327, with the feed below
@@ -4050,7 +4124,7 @@ void AdoptQueueLocked(void* queue) {
 bool TourStillLocked() {
     const auto& feed = g_feed;
     if (!feed.queue || feed.keeping ||
-        (feed.next >= feed.lines.size() && feed.loads_started >= feed.loads_handed) || Vulkan::RytyGtsInRace()) {
+        (feed.next >= feed.lines.size() && feed.loads_started >= feed.loads_handed) || TourInRace()) {
         return false;
     }
     const double still = PrepareNow() - feed.last_progress;
@@ -4178,8 +4252,8 @@ void FeedLocked(void* queue) {
         return *reinterpret_cast<const volatile u64*>(static_cast<const u8*>(queue) + kGt7SceneQueueCount);
     };
     // FEAT-SGT-325: nothing is handed over during a race; the tour goes on in the menus after it.
-    // FEAT-SGT-327: nor to a released scene.
-    if (Vulkan::RytyGtsInRace() || (feed.queue_gone && queue == feed.queue)) {
+    // FEAT-SGT-327: nor to a released scene. FIX-SGT-360: nor in a race's app before the flag.
+    if (TourInRace() || (feed.queue_gone && queue == feed.queue)) {
         return;
     }
     // FEAT-SGT-323: past the depth only to hand over the next load, if none is waiting yet.
@@ -4256,14 +4330,20 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
         // FEAT-SGT-327: the script's mark at a menu's load: `queue` is the tour's own scene's, in the
         // app the player is in (live: the script pushes into it now). A tour with work left goes on
         // there; the menus' own scenes are never taken (the tour stays out of them).
-        if (std::strcmp(text, kPrepareSceneCommand) == 0) {
-            SetPrepareSceneFile(kPrepareSceneRaceFile, Vulkan::RytyGtsInRace());
+        const bool race_app = std::strcmp(text, kPrepareSceneRaceCommand) == 0; // FIX-SGT-360
+        if (race_app || std::strcmp(text, kPrepareSceneCommand) == 0) {
+            if (race_app != g_tour_race_app.exchange(race_app, std::memory_order_relaxed) && race_app) {
+                std::fprintf(stderr, "[prepare] FIX-SGT-360: a race's app (its project), GT7's race flag "
+                                     "%s: the tour waits, its scene clears before the race loads\n",
+                             Vulkan::RytyGtsInRace() ? "up" : "not up yet");
+            }
+            SetPrepareSceneFile(kPrepareSceneRaceFile, TourInRace());
             if (queue && feed.tour_queues.insert(queue).second) {
                 std::fprintf(stderr, "[prepare] FEAT-SGT-327: the tour's own scene has queue %p\n", queue);
             }
             const bool more = feed.next < feed.lines.size() || feed.loads_started < feed.loads_handed;
             if (queue && feed.queue && !feed.keeping && (queue != feed.queue || feed.queue_gone) && more &&
-                !Vulkan::RytyGtsInRace()) {
+                !TourInRace()) {
                 // FEAT-SGT-331: with car loads left, only a scene given the cars: the app's own
                 // start (MakeTourScene) moves the tour in without them; the tour's code at the
                 // app's next stage load or car change (PrepareTakeTourScene) gives them, then says so.
@@ -4718,7 +4798,15 @@ void FinishPrepareVerify(const Vulkan::ShaderCapture::TourReadBack& back) {
 // after it.
 void WatchPrepareRace() {
     auto& state = g_prepare;
-    const bool racing = state.slice.open && Vulkan::RytyGtsInRace();
+    // FIX-SGT-360: a race's app counts as a race until a menu's app says otherwise, or the race's
+    // flag, once up, falls again (the race is over: its next app may start no scene of the tour's).
+    static bool flag_was_up = false;
+    const bool flag_up = Vulkan::RytyGtsInRace();
+    if (flag_was_up && !flag_up) {
+        g_tour_race_app.store(false, std::memory_order_relaxed);
+    }
+    flag_was_up = flag_up;
+    const bool racing = state.slice.open && TourInRace();
     if (racing != g_prepare_racing) {
         g_prepare_racing = racing;
         Vulkan::ShaderCapture::HoldTranslations(!racing);
@@ -5905,7 +5993,7 @@ bool RytyPrepareStatus(std::string& title, std::string& detail, float& fraction,
     if (!g_prepare_tour || !Vulkan::ShaderCapture::Enabled()) { // FEAT-SGT-322: not while the store says no
         return false;
     }
-    if (Vulkan::RytyGtsInRace()) { // FEAT-SGT-325: not in a race; it shows again in the menus
+    if (TourInRace()) { // FEAT-SGT-325: not in a race; it shows again in the menus
         return false;
     }
     std::unique_lock lock{g_prepare_shown.mutex, std::try_to_lock};
