@@ -1451,7 +1451,8 @@ inline bool ParallelRingOn() {
     return on;
 }
 
-// PERF-SGT-284 (GT7; SHADGT_GT7_GRID_VRAM=0 turns it off): GT7's occlusion pass works on one
+// PERF-SGT-284 (GT7; SHADGT_GT7_GRID_VRAM=1 turns it on, off by default since FIX-SGT-357):
+// GT7's occlusion pass works on one
 // 855 KB block of its per-frame memory (two places, used every other frame). Eight compute
 // programs use it in a row: 0x5ddb85fd clears the depth grid at its start, 0x1efca59c rasterizes
 // triangles into it with atomicMin/Max, 0x02fd4648 reduces it into the upper part, three write a
@@ -1467,12 +1468,13 @@ inline namespace NativeRendererShared {
 
 /// GT7's 512x256 depth grid and its mips, at the block's start.
 constexpr u64 GridTextureSize = 0xaae00;
-/// 0 off, 1 on with changed-word write-backs (GT7's default), 2 on with whole-block write-backs.
+/// 0 off (the default: FIX-SGT-357, it hitched GT7 races on an RTX 5070 Ti, RyGT #244), 1 on with
+/// changed-word write-backs, 2 on with whole-block write-backs.
 inline int GridVramMode() {
     static const int mode = [] {
         const char* env = std::getenv("SHADGT_GT7_GRID_VRAM");
         if (env && *env) return std::atoi(env);
-        return Common::IsGt7() ? 1 : 0;
+        return 0;
     }();
     return mode;
 }
