@@ -213,6 +213,13 @@ namespace Vulkan {
 
 
 #ifdef SHADGT_DIAGNOSTICS
+// DIAG-237 (SHADGT_DIAG_STALE_FLATS): checked where each flattened constant buffer is bound,
+// before NoteStaleFlats is called (PERF-SGT-367: the call cost 0.6 % of the recorder thread in a
+// GT7 replay with the switch unset).
+inline constinit Common::DiagSwitch g_note_stale_flats{[] {
+    return Common::DiagEnv("SHADGT_DIAG_STALE_FLATS") != nullptr;
+}};
+
 // PERF-SGT-257 (diagnostics builds only): binds of slots translated without the direct path that
 // the page table would have read in place, by how they were bound: 0 one imported view, 1 a span
 // alias, 2 neither (left to GuestBuffer, which may copy). A line every 10 s while any happen.
