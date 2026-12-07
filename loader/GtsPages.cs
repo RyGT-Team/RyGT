@@ -1221,8 +1221,9 @@ namespace RyGT
                     // a record (shaders\<serial>.manifest) and its code (shaders\<serial>.capture, this
                     // PC's only); at start, the ones the shader store lacks (after a renderer update)
                     // are translated again in the background.
-                    // FEAT-GTS-285: on by default (the renderer's default too), so unchecked turns
-                    // it off.
+                    // FEAT-GTS-285: on by default, so unchecked turns it off. FIX-SGT-364: the renderer
+                    // no longer records unless SHADGT_MANIFEST_RECORD=1, so only this option turns
+                    // recording on (pre-translation stays on in the renderer unless =0).
                     if (shaderPretranslate)
                     {
                         start.EnvironmentVariables["SHADGT_MANIFEST_RECORD"] = "1";
