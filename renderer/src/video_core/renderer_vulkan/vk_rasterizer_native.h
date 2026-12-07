@@ -51,6 +51,7 @@
 #include "ryty_gpu/native/retired_snapshot_pool.h"
 #include "ryty_gpu/native/poll_stride.h"
 #include "ryty_gpu/native/writeback_plan.h"
+#include "ryty_gpu/native/page_download_ranges.h"
 #include "ryty_gpu/ryty_upscale.h"
 #include "video_core/renderer_vulkan/pipeline_binding_state.h"
 #include "video_core/renderer_vulkan/kept_texture_set.h"
@@ -771,7 +772,8 @@ private:
     };
     std::unordered_map<VAddr, DiagRegionRefresh> diag_region_refresh; ///< recorder, by begin
     std::unordered_map<VAddr, u64> fault_chunks; ///< under region_dirty_mutex
-    std::unordered_map<VAddr, std::vector<std::pair<VAddr, VAddr>>> downloaded_ranges;
+    /// PERF-SGT-373: flat, and a page's ranges held in place (no allocation per page).
+    tsl::robin_map<VAddr, Native::PageDownloadRanges, Common::AddressHash> downloaded_ranges;
     void FaultAhead(VAddr begin, VAddr end);
     struct WrittenBefore {
         VAddr address{}, begin{}, end{};

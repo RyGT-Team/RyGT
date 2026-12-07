@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <cstdint>
 #include <utility>
-#include <vector>
+#include "common/small_vector.h"
 namespace Native {
 using PageDownloadRange = std::pair<std::uint64_t, std::uint64_t>;
-inline void AddPageDownloadRange(std::vector<PageDownloadRange>& ranges,
-                                 std::uint64_t begin, std::uint64_t end) {
+/// PERF-SGT-373: a page's download ranges, apart and sorted. Merged as they come, a page
+/// mostly has one or two, held without an allocation.
+using PageDownloadRanges = SmallVector<PageDownloadRange, 2>;
+template <typename Ranges>
+inline void AddPageDownloadRange(Ranges& ranges, std::uint64_t begin, std::uint64_t end) {
     if (begin >= end) return;
     auto it = ranges.begin();
     while (it != ranges.end() && it->second < begin) ++it;
@@ -16,6 +19,6 @@ inline void AddPageDownloadRange(std::vector<PageDownloadRange>& ranges,
         end = std::max(end, it->second);
         it = ranges.erase(it);
     }
-    ranges.insert(it, {begin, end});
+    ranges.insert(it, PageDownloadRange{begin, end});
 }
 }

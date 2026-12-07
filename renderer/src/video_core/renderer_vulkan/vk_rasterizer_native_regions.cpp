@@ -1437,8 +1437,8 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     }
     struct RefreshPagePlan {
         std::vector<VideoCore::DirectMemory::LeasedPart> whole;
-        std::vector<std::pair<VAddr, VAddr>> downloads;
-        std::vector<std::vector<VideoCore::DirectMemory::LeasedPart>> download_parts;
+        Native::PageDownloadRanges downloads; // PERF-SGT-373: copied without an allocation
+        SmallVector<std::vector<VideoCore::DirectMemory::LeasedPart>, 2> download_parts;
         vk::Buffer upload{};
         u64 upload_offset{};
         u8* mapped{};
@@ -1553,7 +1553,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     // next refresh, rather than have its snapshot consumed by this one.
     std::vector<std::unique_ptr<std::array<u8, 4096>>> snapshots(pages.size());
     std::vector<bool> opened_ahead(pages.size());
-    std::vector<std::vector<std::pair<VAddr, VAddr>>> downloads(pages.size());
+    std::vector<Native::PageDownloadRanges> downloads(pages.size());
     {
         std::scoped_lock lock{region_dirty_mutex};
         for (size_t i = 0; i < pages.size(); ++i) {
@@ -1573,7 +1573,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
             opened_ahead[i] = ahead_pages.erase(pages[i]) != 0;
             if (refresh[i].remapped) remapped_pages.erase(pages[i]);
             if (auto it = downloaded_ranges.find(pages[i]); it != downloaded_ranges.end()) {
-                downloads[i] = std::move(it->second);
+                downloads[i] = std::move(it.value()); // the iterator's pair is const
                 downloaded_ranges.erase(it);
             }
         }
