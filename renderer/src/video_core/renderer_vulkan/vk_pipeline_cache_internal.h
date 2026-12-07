@@ -584,6 +584,7 @@ public:
             const u32 every = std::max(2u, std::thread::hardware_concurrency());
             for (u32 i = static_cast<u32>(threads.size()); i < every; ++i) {
                 try {
+                    grown.store(true, std::memory_order_relaxed); // before the worker can wait
                     threads.emplace_back([this, i](std::stop_token stop) { Run(stop, i); });
                 } catch (const std::system_error&) {
                     break;
@@ -608,7 +609,7 @@ public:
             std::scoped_lock lk{mutex};
             RequireTranslation(queue, job);
         }
-        cv.notify_one();
+        Wake();
     }
 
     void Queue(std::shared_ptr<TranslateJob> job) {
@@ -630,10 +631,21 @@ public:
                 EnqueueTranslation(queue, std::move(job), MaxAge().count() > 0);
             }
         }
-        cv.notify_one();
+        Wake();
     }
 
 private:
+    // FEAT-SGT-401: once SetWide made extra workers, one woken while not wide goes back to sleep:
+    // a single wake-up could land on it and leave the job for the next one queued (a race's draw
+    // waiting on its translation), so every worker is woken then.
+    void Wake() {
+        if (grown.load(std::memory_order_relaxed)) {
+            cv.notify_all();
+        } else {
+            cv.notify_one();
+        }
+    }
+
     static std::chrono::milliseconds MaxAge() {
         static const auto max_age = [] {
             return ParseTranslationMaxAge(std::getenv("SHADGT_TRANSLATE_MAX_AGE_MS"));
@@ -768,6 +780,7 @@ private:
     std::vector<std::jthread> threads;
     u32 usual_count{};          // FEAT-SGT-401: the workers made at start
     std::atomic<bool> wide{};   // FEAT-SGT-401: the ones past usual_count work
+    std::atomic<bool> grown{};  // FEAT-SGT-401: there are workers past usual_count (Wake)
     std::mutex grow_mutex;      // FEAT-SGT-401: SetWide adds to `threads`
 };
 
