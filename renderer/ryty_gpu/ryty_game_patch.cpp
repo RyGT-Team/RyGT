@@ -2694,6 +2694,36 @@ void MakeTourSceneRelease(AdhocCode& code, const ArcadeSite& site) {
     PrepareMark(code, write, kPrepareSceneReleaseFile, "0 the tour goes on: its scene stays");
     to_end.push_back(code.Jump(13));
     code.Land(tour_on, code.Here());
+    // FEAT-SGT-358: nor while the scene's work still runs (FEAT-SGT-333's case, after the tour):
+    // let go under a load, the worker that frees it crashed (FWRKR). This runs in Finalize, where
+    // the game doesn't wait a frame, so the scene stays as it does while the tour runs, and the
+    // next app finds it live. if (p.defined("alias_ThumbnailRenderRoot") &&
+    // p.alias_ThumbnailRenderRoot.defined("alias_SceneFace") &&
+    // p.alias_ThumbnailRenderRoot.alias_SceneFace.isUnderSetup()) nothing
+    {
+        std::vector<size_t> idle;
+        code.Eval({"rygt_tour_p"}, p);
+        code.Get("defined");
+        code.Text("alias_ThumbnailRenderRoot");
+        code.Call(1);
+        idle.push_back(code.Jump(15));
+        code.Eval({"rygt_tour_p"}, p);
+        code.Get("alias_ThumbnailRenderRoot");
+        code.Get("defined");
+        code.Text("alias_SceneFace");
+        code.Call(1);
+        idle.push_back(code.Jump(15));
+        code.Eval({"rygt_tour_p"}, p);
+        code.Get("alias_ThumbnailRenderRoot");
+        code.Get("alias_SceneFace");
+        code.Method("isUnderSetup");
+        idle.push_back(code.Jump(15));
+        PrepareMark(code, write, kPrepareSceneReleaseFile, "0 the scene's work runs: its scene stays");
+        to_end.push_back(code.Jump(13));
+        for (const size_t jump : idle) {
+            code.Land(jump, code.Here());
+        }
+    }
     PrepareMark(code, write, kPrepareSceneReleaseFile, "1 releasing");
     PrepareSceneLetGo(code, write, kPrepareSceneReleaseFile, p, holder, scene);
     code.Eval({"pdistd", "RemoveFile", "pdistd::RemoveFile"}, remove);
