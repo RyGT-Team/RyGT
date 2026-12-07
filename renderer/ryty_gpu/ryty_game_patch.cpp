@@ -3983,9 +3983,9 @@ void ShowPrepareStatus() {
         if (TourPausedInOwnRenderer()) { // FEAT-SGT-330
             detail = "Paused: leave GT Auto to resume";
             paused = true;
-        } else if (builds_left != 0) {
-            detail = fmt::format("{} shaders left to compile", builds_left);
         }
+        // FEAT-SGT-402: no count of shaders left: while a step runs every build in the menus is
+        // counted with the tour's (the player's own menus' too), so the number wasn't the tour's.
     }
     if (!g_prepare_shown_off && state.slice.open && state.marker && state.marker->part < parts.size()) {
         if (!g_prepare_queued) {
