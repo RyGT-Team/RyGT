@@ -248,3 +248,27 @@ TEST(ShaderStorePolicy, ConcurrentSamePolicyCreatorsPreserveOriginalAndReuseACom
     std::filesystem::remove(original/"store-version.txt");
     std::filesystem::remove(original); std::filesystem::remove(parent);
 }
+
+// FIX-SGT-394: a compatible sibling is found even when an earlier name is missing; no new store.
+TEST(ShaderStorePolicy, CompatibleSiblingAfterAMissingNameIsUsed) {
+    const auto parent=std::filesystem::temp_directory_path() /
+        ("ryty-store-gap-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ASSERT_TRUE(std::filesystem::create_directory(parent));
+    const auto original=parent/"store";
+    auto v2=original; v2+=".v2";
+    auto v6=original; v6+=".v6";
+    ASSERT_TRUE(std::filesystem::create_directory(v2));
+    ASSERT_TRUE(std::filesystem::create_directory(v6));
+    { std::ofstream(v2/"store-version.txt") << "other\n"; }
+    { std::ofstream(v6/"store-version.txt") << "current\n"; }
+    const auto chosen=VideoCore::OpenCompatibleShaderStore(original,"current");
+    ASSERT_TRUE(chosen);
+    EXPECT_EQ(*chosen,v6);
+    EXPECT_FALSE(std::filesystem::exists(original));
+    // A version nobody has: the first free name, the base one.
+    const auto fresh=VideoCore::OpenCompatibleShaderStore(original,"new");
+    ASSERT_TRUE(fresh);
+    EXPECT_EQ(*fresh,original);
+    EXPECT_EQ(VideoCore::OpenCompatibleShaderStore(original,"current"),chosen);
+    std::filesystem::remove_all(parent);
+}
