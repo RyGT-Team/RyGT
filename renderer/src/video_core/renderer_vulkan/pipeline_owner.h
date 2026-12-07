@@ -4,8 +4,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <vector>
-#include <unordered_set>
 #include <utility>
+#include <tsl/robin_set.h>
+#include "common/fast_hash.h"
 
 namespace Vulkan {
 template <typename Pipeline>
@@ -15,6 +16,10 @@ bool PipelineOwnerMatches(const Pipeline* pipeline, const std::shared_ptr<const 
 
 // Recorder-owned: a list holds one reference per distinct pipeline. A completed
 // splice transfers those references to the GPU retirement tick.
+// PERF-SGT-371: Hold and Retire allocate nothing per frame once their containers have grown.
+// The distinct pipelines were a std::unordered_set (a node per pipeline of every frame, all
+// freed at each retirement), and Retire reserved `pending` to its exact new size, so each new
+// peak reallocated it by a few entries. Under Wine that churn fragments the heap (PERF-SGT-370).
 class PipelineOwnerRetirement {
 public:
     void Hold(const std::shared_ptr<const void>& owner) {
@@ -28,7 +33,10 @@ public:
         last = owner.get();
     }
     void Retire(std::uint64_t tick) {
-        pending.reserve(pending.size() + active.size());
+        // Reserved before any owner moves, as before, but growing geometrically.
+        if (const auto needed = pending.size() + active.size(); needed > pending.capacity()) {
+            pending.reserve(std::max(needed, pending.capacity() * 2));
+        }
         for (auto& owner : active) pending.emplace_back(tick, std::move(owner));
         active.clear();
         identities.clear();
@@ -53,7 +61,7 @@ public:
 private:
     std::vector<std::shared_ptr<const void>> active;
     std::vector<std::pair<std::uint64_t, std::shared_ptr<const void>>> pending;
-    std::unordered_set<const void*> identities;
+    tsl::robin_set<const void*, Common::PointerHash> identities;
     const void* last{};
 };
 } // namespace Vulkan
