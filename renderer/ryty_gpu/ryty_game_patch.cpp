@@ -4092,12 +4092,17 @@ bool TourInRace() {
 // of their own, and the world map comes back from a race already on the page, so no count of apps
 // tells it. Cam_Region_Location (to the page) and Cam_Location_None (back from a race, on it) hold
 // the tour; any other of its cameras (Cam_Start, Cam_Global_Region, Cam_Location_Region...) lets it
-// go on. A player who leaves the page for another menu keeps the tour waiting until the world map
-// shows elsewhere.
+// go on.
+// FIX-SGT-427: the page left for another menu (the top bar's) moves no camera: the menu's app ends the
+// wait. Held, the first menu's app after the camera is the page's own (it starts after the world map
+// clears its stage, up to 8 s after the camera); a race's app keeps the wait through its results and
+// the world map's return, until the world map's next camera; any other menu's app lets the tour go on.
 constexpr const char* kWorldMapCamera = "requestEntitySequence Cam_";
 constexpr const char* kWorldMapToPlace = "requestEntitySequence Cam_Region_Location ";
 constexpr const char* kWorldMapAtPlace = "requestEntitySequence Cam_Location_None ";
 std::atomic<bool> g_tour_place_page{false};
+bool g_place_app_due = false;  // FIX-SGT-427: the page's own app is still to start (under g_feed.mutex)
+bool g_place_race_back = false; // FIX-SGT-427: a race from the page, the world map not back yet (same)
 bool TourHeldForPlace() {
     return g_tour_place_page.load(std::memory_order_relaxed);
 }
@@ -4846,6 +4851,8 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
                                       : "the world map elsewhere: the tour goes on",
                              text);
             }
+            g_place_app_due = to_place; // FIX-SGT-427
+            g_place_race_back = false;
         }
         ClearTourForRaceLocked();
         // FEAT-SGT-327: the script's mark at a menu's load: `queue` is the tour's own scene's, in the
@@ -4853,6 +4860,17 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
         // there; the menus' own scenes are never taken (the tour stays out of them).
         const bool race_app = std::strcmp(text, kPrepareSceneRaceCommand) == 0; // FIX-SGT-360
         if (race_app || std::strcmp(text, kPrepareSceneCommand) == 0) {
+            if (TourHeldForPlace()) { // FIX-SGT-427
+                if (race_app) {
+                    g_place_race_back = true;
+                } else if (g_place_app_due) {
+                    g_place_app_due = false;
+                    std::fprintf(stderr, "[prepare] FIX-SGT-427: the place's page's own app: the tour waits\n");
+                } else if (!g_place_race_back) {
+                    g_tour_place_page.store(false, std::memory_order_relaxed);
+                    std::fprintf(stderr, "[prepare] FIX-SGT-427: another menu's app: the tour goes on\n");
+                }
+            }
             if (!race_app) {
                 NoteRaceAppSeen(); // FEAT-SGT-387: a menu's app
             }
