@@ -140,13 +140,27 @@ bool WaitStartGate(std::chrono::seconds limit) {
     if (!Gate().closed) {
         return false;
     }
+    if (limit.count() == 0) {
+        // FIX-SGT-440: opened by the precompile's release, which also comes when it stalls
+        // (SHADGT_PRECOMPILE_STALL_S) and on shutdown.
+        Gate().opened.wait(lock, [] { return !Gate().closed; });
+        return true;
+    }
     if (!Gate().opened.wait_for(lock, limit, [] { return !Gate().closed; })) {
-        // Never left closed for good: the precompile's own limit is the same (900 s).
+        // Never left closed for good: the precompile's own limit is the same.
         Gate().closed = false;
         LOG_ERROR(Common, "FIX-SGT-134: the start gate stayed closed {} s; the game goes on",
                   limit.count());
     }
     return true;
+}
+
+std::chrono::seconds PrecompileHoldMax() {
+    static const std::chrono::seconds limit = [] {
+        const char* env = std::getenv("SHADGT_PRECOMPILE_HOLD_MAX_S");
+        return std::chrono::seconds{env && *env ? std::strtoul(env, nullptr, 10) : 0ul};
+    }();
+    return limit;
 }
 
 CompilePause::CompilePause(HoldSite site_) : active{is_gpu_command_thread && Enabled()}, site{site_} {

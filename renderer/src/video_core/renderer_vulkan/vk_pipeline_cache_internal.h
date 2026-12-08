@@ -1244,6 +1244,8 @@ struct PipelineCache::PipelineBuild {
     bool preloading{};
     // FEAT-GTS-470: a precompile build of only the stage libraries (PrecompileLibrariesOnly).
     bool libraries_only{};
+    // FIX-SGT-440: the precompile's stored key name, for the record of builds finished so far.
+    std::string stored_name;
     // FIX-SGT-086: built for a draw of the game (on demand or read ahead from the command stream,
     // not a legacy key): its key is stored once it is built, whether or not a draw installs it.
     bool remember{};
@@ -1439,6 +1441,7 @@ inline size_t UnoccupiedShaderSlot(u64 pgm_hash, size_t candidate) {
 
 // PERF-038: one stored pipeline, read and parsed by the reader thread.
 struct PipelineCache::PrewarmRecord {
+    std::string name; // FIX-SGT-440: the stored key's name (g_<hash>)
     GraphicsPipelineKey key{};
     GraphicsPipeline::SerializationSupport sdata{};
     std::array<u64, MaxShaderStages> pgm{};

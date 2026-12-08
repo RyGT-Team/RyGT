@@ -410,6 +410,12 @@ target_compile_features(shadps4_driver_cache_file_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_driver_cache_file_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_driver_cache_file_test)
 
+add_executable(shadgt_precompile_record_test test_precompile_record.cpp) # FIX-SGT-440
+target_include_directories(shadgt_precompile_record_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_precompile_record_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_precompile_record_test PRIVATE GTest::gtest_main fmt::fmt xxHash::xxhash)
+gtest_discover_tests(shadgt_precompile_record_test)
+
 add_executable(shadps4_shared_build_map_test test_shared_build_map.cpp)
 target_include_directories(shadps4_shared_build_map_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(shadps4_shared_build_map_test PRIVATE cxx_std_23)
