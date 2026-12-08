@@ -42,16 +42,25 @@ void Log(const char* format, ...) {
     va_end(args);
 }
 
-bool Requested() {
-    const char* env = std::getenv("RYGT_DMABUF");
-    return env && env[0] == '1';
+// FEAT-RT-161: SHARED_DMABUF=1 forces dma-bufs on, any other set value turns them off, and unset
+// leaves the default: on under Wine/Proton when the GPU is AMD (vendor 0x1002), off elsewhere.
+enum class Mode { Off, Forced, Default };
+
+Mode Requested() {
+    const char* env = std::getenv("SHARED_DMABUF");
+    if (!env || !env[0]) return Mode::Default;
+    return env[0] == '1' ? Mode::Forced : Mode::Off;
 }
 
 Gpu& Init() {
     static Gpu gpu;
     static std::once_flag once;
     std::call_once(once, [] {
-        const auto fail = [](const char* why) { Log("off: %s; direct memory stays in pagefile sections", why); };
+        const Mode mode = Requested();
+        const auto fail = [mode](const char* why) {
+            Log("off (%s): %s; direct memory stays in pagefile sections",
+                mode == Mode::Forced ? "SHARED_DMABUF=1" : "default", why);
+        };
         const HMODULE ntdll = GetModuleHandleA("ntdll.dll");
         gpu.fdToHandle = ntdll ? reinterpret_cast<Gpu::FdToHandle>(GetProcAddress(ntdll, "wine_server_fd_to_handle")) : nullptr;
         if (!gpu.fdToHandle) return fail("not running under Wine");
@@ -79,6 +88,27 @@ Gpu& Init() {
         }
         VkPhysicalDeviceProperties chosen{};
         properties(physical, &chosen);
+        if (mode == Mode::Default) {
+            // The renderer picks its device later, from its own settings (device UUID, gpu_id), which
+            // this module cannot read. Only with one GPU (CPU renderers such as lavapipe aside) is it
+            // certain both use the same one; the renderer also checks the UUID before importing.
+            uint32_t gpus = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                VkPhysicalDeviceProperties p{};
+                properties(devices[i], &p);
+                if (p.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) { ++gpus; physical = devices[i]; chosen = p; }
+            }
+            const char* why = gpus > 1 ? "on by default only with a single GPU, and this machine has several"
+                              : gpus == 0 ? "on by default only with a GPU, and Vulkan lists only CPU renderers"
+                              : chosen.vendorID != 0x1002 ? "on by default only under Wine with an AMD GPU"
+                                                          : nullptr;
+            if (why) {
+                if (const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(gipa(gpu.instance, "vkDestroyInstance"))) destroy(gpu.instance, nullptr);
+                gpu.instance = VK_NULL_HANDLE;
+                Log("off (default): %s (%s); SHARED_DMABUF=1 forces it", why, gpus == 1 ? chosen.deviceName : "-");
+                return;
+            }
+        }
         std::memcpy(gpu.name, chosen.deviceName, sizeof(gpu.name));
         if (const auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(gipa(gpu.instance, "vkGetPhysicalDeviceProperties2"))) {
             VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
@@ -117,7 +147,8 @@ Gpu& Init() {
         gpu.getFd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(deviceProc(gpu.device, "vkGetMemoryFdKHR"));
         if (!gpu.allocate || !gpu.free || !gpu.getFd) return fail("missing device functions");
         gpu.ok = true;
-        Log("on: guest direct memory is GPU-shared (dma-buf) on %s, memory type %u", chosen.deviceName, gpu.memoryType);
+        Log("on (%s): guest direct memory is GPU-shared (dma-buf) on %s, memory type %u",
+            mode == Mode::Forced ? "SHARED_DMABUF=1" : "default under Wine with an AMD GPU", chosen.deviceName, gpu.memoryType);
     });
     return gpu;
 }
@@ -125,7 +156,13 @@ Gpu& Init() {
 }
 
 bool Enabled() {
-    static const bool enabled = Requested() && Init().ok;
+    static const bool enabled = [] {
+        if (Requested() == Mode::Off) {
+            Log("off (SHARED_DMABUF set, not 1): direct memory stays in pagefile sections");
+            return false;
+        }
+        return Init().ok;
+    }();
     return enabled;
 }
 

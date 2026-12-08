@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 
 #include <array>
 #include <boost/container/static_vector.hpp>
@@ -970,9 +971,53 @@ bool Instance::CreateDevice() {
     }
     // P1 (prototype): guest memory imported into Vulkan, for the GPU to read in place.
     external_memory_host = add_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
-    if (const char* env = std::getenv("RYGT_DMABUF"); env && env[0] == '1') {
-        external_memory_dma_buf = add_extension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
-                                  add_extension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+    // FEAT-RT-161: SHARED_DMABUF=1 forces dma-bufs, another set value turns them off; unset, they
+    // are on when the runtime turned them on by default (under Wine, one GPU, AMD) and the device
+    // picked here is AMD and the one the runtime exports its dma-bufs from (same UUID).
+    {
+        const char* env = std::getenv("SHARED_DMABUF");
+        const bool set = env && env[0];
+        bool runtime_on = false, same_device = false;
+#ifdef _WIN32
+        if (!set) {
+            using EnabledFn = int (*)();
+            using DeviceFn = int (*)(std::uint8_t*, char*, std::uint64_t);
+            const HMODULE kernel = GetModuleHandleA("libkernel.prx");
+            const auto enabled =
+                kernel ? reinterpret_cast<EnabledFn>(GetProcAddress(kernel, "RygtDmabufEnabled"))
+                       : EnabledFn{};
+            const auto device =
+                kernel ? reinterpret_cast<DeviceFn>(GetProcAddress(kernel, "RygtDmabufDevice"))
+                       : DeviceFn{};
+            runtime_on = enabled && enabled() == 1;
+            std::uint8_t uuid[VK_UUID_SIZE]{};
+            char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE]{};
+            if (runtime_on && device && device(uuid, name, sizeof(name)) == 1) {
+                const auto ours = physical_device
+                                      .getProperties2<vk::PhysicalDeviceProperties2,
+                                                      vk::PhysicalDeviceIDProperties>()
+                                      .get<vk::PhysicalDeviceIDProperties>();
+                same_device = std::memcmp(uuid, ours.deviceUUID.data(), VK_UUID_SIZE) == 0;
+            }
+        }
+#endif
+        const bool amd = properties.vendorID == 0x1002;
+        const bool wanted = set ? env[0] == '1' : runtime_on && amd && same_device;
+        if (wanted) {
+            external_memory_dma_buf = add_extension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
+                                      add_extension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+        }
+        LOG_WARNING(Render_Vulkan, "FEAT-RT-161: dma-buf imports {} ({})",
+                    external_memory_dma_buf ? "on" : "off",
+                    set ? (env[0] == '1' ? (external_memory_dma_buf
+                                                ? "SHARED_DMABUF=1"
+                                                : "SHARED_DMABUF=1, but this device lacks the extensions")
+                                         : "SHARED_DMABUF set, not 1")
+                    : !runtime_on  ? "default: the runtime has them off (on by default only under Wine with one AMD GPU; see stderr [FEAT-RT-087])"
+                    : !amd         ? "default: this device is not AMD"
+                    : !same_device ? "default: this is not the device the runtime's dma-bufs come from"
+                    : external_memory_dma_buf ? "default under Wine with an AMD GPU"
+                                              : "default, but this device lacks the extensions");
     }
     workgroup_memory_explicit_layout =
         add_extension(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
