@@ -112,6 +112,18 @@ void PipelineCache::RebuildFromPrograms() {
     if (!std::filesystem::is_directory(dir, ec)) {
         return;
     }
+    // PERF-SGT-432: with no program in the folder nothing can be translated, so the store's
+    // records are not read (GT7's 208,786 records are 3 GB, about 2 minutes under the splash
+    // screen from a cold disk).
+    bool has_program = false;
+    for (std::filesystem::directory_iterator it{dir, ec}, end; !ec && it != end && !has_program;
+         it.increment(ec)) {
+        has_program = it->path().extension() == ".bin";
+    }
+    if (!has_program) {
+        LOG_INFO(Render_Vulkan, "PERF-SGT-432: no programs in {}: PB-1 skipped", dir.string());
+        return;
+    }
     auto& store = Storage::DataBase::Instance();
     const auto start = std::chrono::steady_clock::now();
     const auto metas = store.ListBlobs(Storage::BlobType::ShaderMeta);
