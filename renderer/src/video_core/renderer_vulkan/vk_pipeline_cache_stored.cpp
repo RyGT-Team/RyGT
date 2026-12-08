@@ -263,6 +263,7 @@ void PipelineCache::ListStoredPermutations(u64 pgm_hash, Program& program) {
 // Once per foreign key count and mapping size (recipe-imports.txt). SHADGT_PIPELINE_RECIPES=0: off.
 static std::optional<std::vector<PipelineCache::PipelineRecipe>> ReadPipelineRecipes(
     const std::filesystem::path& file, std::string* switches);
+static constexpr char RecipeMagic[8] = {'R', 'Y', 'G', 'T', 'R', 'C', 'P', '1'};
 
 // FIX-SGT-268: the recipe file a store writes, named by this GPU and the store's switches, so a
 // store with other switches (a new one, nearly empty) never overwrites another store's list. The
@@ -327,17 +328,43 @@ void PipelineCache::ImportForeignPipelines(std::stop_token stop) {
     // starts a store of its own, empty of pipelines, and a start can't compile a pipeline without
     // its draw's state, which only these recipes hold: with PERF-SGT-257/262/263/264 on, GT Sport's
     // store had 5 stored pipelines and the 22,710 of this GPU's recipe file were never imported.
-    // Only the file this store writes itself is left out.
+    // FIX-SGT-312: the file this store writes itself is read too when the store didn't write it: it
+    // has no export mark (recipe-export.txt), or one with fewer pipelines than the file lists (an
+    // export lists at most the store's pipelines). A store made again under the same name (the first
+    // one deleted) has the same switches, so the same file name: it was left out, the store started
+    // nearly empty, and its first export wrote the file again with that nearly empty list.
     std::vector<fs::path> recipe_files;
     const std::string own_recipes = RecipeFileName(switches(local_version));
     if (!g_manifest_dir.empty()) {
         for (const auto& entry : fs::directory_iterator(g_manifest_dir, ec)) {
             const auto name = entry.path().filename().string();
-            if (name.starts_with("pipelines-") && entry.path().extension() == ".rcp" &&
-                name != own_recipes) {
+            if (name.starts_with("pipelines-") && entry.path().extension() == ".rcp") {
                 recipe_files.push_back(entry.path());
             }
         }
+    }
+    const auto own_recipe_count = [&](const fs::path& file) -> std::optional<u32> {
+        std::ifstream in{file, std::ios::binary};
+        char magic[8]{};
+        u32 length{}, count{};
+        in.read(magic, sizeof(magic));
+        in.read(reinterpret_cast<char*>(&length), sizeof(length));
+        if (!in || std::memcmp(magic, RecipeMagic, 8) != 0 || length > 4096) return std::nullopt;
+        in.seekg(length, std::ios::cur);
+        in.read(reinterpret_cast<char*>(&count), sizeof(count));
+        if (!in) return std::nullopt;
+        return count;
+    };
+    if (const auto own = std::ranges::find_if(recipe_files, [&](const fs::path& file) {
+            return file.filename().string() == own_recipes;
+        });
+        own != recipe_files.end()) {
+        // The export's mark: "<store pipelines> <records> <mapped permutations>".
+        const std::string exported = read_text(local / "recipe-export.txt");
+        unsigned long long exported_keys{};
+        const bool has_mark = std::sscanf(exported.c_str(), "%llu", &exported_keys) == 1;
+        const auto listed = own_recipe_count(*own);
+        if (!listed || (has_mark && exported_keys >= *listed)) recipe_files.erase(own);
     }
     if (foreign.empty() && recipe_files.empty()) return;
     std::unordered_map<u64, size_t> local_perm; // HashCombine(program, record SPIR-V hash)
@@ -460,6 +487,7 @@ void PipelineCache::ImportForeignPipelines(std::stop_token stop) {
                         file.filename().string());
             continue;
         }
+        const bool own = file.filename().string() == own_recipes; // FIX-SGT-312
         const std::string mark = fmt::format("{} {} {}\n", file.filename().string(), recipes->size(),
                                              local_perm.size());
         if (done.find(mark) != std::string::npos) continue;
@@ -482,7 +510,8 @@ void PipelineCache::ImportForeignPipelines(std::stop_token stop) {
                     "{} present already, {} with a shader no record maps here, {} unreadable{}",
                     recipes->size(), file.filename().string(), imported, present, unresolved,
                     unreadable,
-                    their_switches == switches(local_version)
+                    own ? " (FIX-SGT-312: this store's own list, which it didn't write)"
+                    : their_switches == switches(local_version)
                         ? ""
                         : " (FIX-SGT-268: from a store with other switches)");
         done += mark;
@@ -500,10 +529,11 @@ void PipelineCache::ImportForeignPipelines(std::stop_token stop) {
 // them (ImportForeignPipelines) once its pre-translation has made the records' translations.
 // Pipelines with helper shaders made for the host are left out. Written after the splash
 // precompile, at low priority, when the store's pipeline count or the records changed.
+// FIX-SGT-135: the key file's bytes that nothing reads (free table slots, padding) are zeroed:
+// they were this PC's memory. A file that can't be told apart that way is left out.
 //
 // File: "RYGTRCP1", u32 switches length, the store's switches, u32 count, then per recipe
 // MaxShaderStages (u64 program, u64 SPIR-V hash) pairs (0 for none), u32 length, key file bytes.
-static constexpr char RecipeMagic[8] = {'R', 'Y', 'G', 'T', 'R', 'C', 'P', '1'};
 
 // FIX-SGT-268: a file from a store with other switches is read too (its switches are returned in
 // *switches). Those switches change only translations; a recipe's key holds the draw's state, and
@@ -605,7 +635,9 @@ void PipelineCache::ExportPipelineRecipes(std::stop_token stop) {
     }
     const auto target = g_manifest_dir / RecipeFileName(switches); // FIX-SGT-268
     const fs::path marker = local / "recipe-export.txt";
-    const std::string mark = fmt::format("{} {} {}", keys.size(), records.size(), record_of_perm.size());
+    // FIX-SGT-135: a recipe file exported before the zeroing has another mark: written again once.
+    const std::string mark = fmt::format("{} {} {} FIX-SGT-135", keys.size(), records.size(),
+                                         record_of_perm.size());
     if (const auto old = read_bytes(marker);
         std::string{old.begin(), old.end()} == mark && fs::exists(target, ec)) {
         return;
@@ -625,15 +657,19 @@ void PipelineCache::ExportPipelineRecipes(std::stop_token stop) {
     out.insert(out.end(), switches.begin(), switches.end());
     const size_t count_at = out.size();
     put(u32{0});
-    u32 written = 0, helpers = 0, unnamed = 0;
+    u32 written = 0, helpers = 0, unnamed = 0, uncleared = 0;
     for (const auto& [file, time] : keys) {
         if (stop.stop_requested()) return;
-        const auto blob = read_bytes(file);
+        auto blob = read_bytes(file);
         GraphicsPipelineKey key{};
         GraphicsPipeline::SerializationSupport sdata{};
         if (!LoadStoredGraphicsPipeline(std::vector<u8>{blob}, key, sdata)) continue;
         if (!sdata.tcs.empty() || !sdata.tes.empty() || !sdata.fragment.empty()) {
             ++helpers;
+            continue;
+        }
+        if (!ClearStoredPipelineSlack<GraphicsPipelineKey>(blob, sdata)) { // FIX-SGT-135
+            ++uncleared;
             continue;
         }
         std::array<std::pair<u64, u64>, MaxShaderStages> stage_names{};
@@ -691,10 +727,11 @@ void PipelineCache::ExportPipelineRecipes(std::stop_token stop) {
         std::fclose(f);
     }
     LOG_WARNING(Render_Vulkan, "FEAT-GTS-471: {} pipeline recipes written to {} ({} KB) in {:.1f} s; "
-                "{} with host helper shaders, {} with a shader no record names",
+                "{} with host helper shaders, {} with a shader no record names, {} whose unread bytes "
+                "could not be told apart (FIX-SGT-135)",
                 written, target.filename().string(), out.size() / 1024,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count(),
-                helpers, unnamed);
+                helpers, unnamed, uncleared);
 }
 
 } // namespace Vulkan

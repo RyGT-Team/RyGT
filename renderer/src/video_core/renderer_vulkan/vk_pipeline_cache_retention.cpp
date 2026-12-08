@@ -1,7 +1,25 @@
 // REFACTOR-SGT-308: PipelineCache's pipeline owner release and trimming, moved from vk_pipeline_cache.cpp.
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
+#include "video_core/renderer_vulkan/stale_pipeline_builds.h" // FIX-SGT-395
+#include "common/ryty_config.h"
 
 namespace Vulkan {
+
+namespace {
+// FIX-SGT-404: FIX-SGT-395 and FIX-SGT-396 free memory by building or reading shaders again later,
+// which costs a PC with RAM to spare: on with the launcher's 16 GB setting (GPU.system_ram_gb 16),
+// off otherwise. SHADGT_PLAY_BUILD_MEMORY=1 or 0 decides instead.
+bool PlayBuildMemory() {
+    static const bool on = [] {
+        if (const char* env = std::getenv("SHADGT_PLAY_BUILD_MEMORY"); env && *env) {
+            return env[0] == '1';
+        }
+        const auto ram = Common::RytyGameConfigValue("system_ram_gb");
+        return ram && std::strtoul(ram->c_str(), nullptr, 10) == 16;
+    }();
+    return on;
+}
+} // namespace
 
 void PipelineCache::ReleaseCompletedPipelineOwners(std::vector<std::shared_ptr<const void>> owners) {
     static const bool batched = [] { // PERF-SGT-017
@@ -124,11 +142,11 @@ void PipelineCache::TrimUnusedPipelines() {
     // done (beyond SHADGT_PRECOMPILE_KEEP); the driver's cache rebuilds one quickly if needed.
     RetireUnclaimedPrewarm(retired);
     if (tour_step != 0) {
-        // FEAT-SGT-392: a build done in the background is installed only when a draw of its key
-        // comes again; the tour's car is gone by then, and its builds stayed in pending_builds with
-        // their pipelines and stages (11,748 after 103 showroom loads, 2026-12-07). One done before
-        // the step goes (its key is stored once built, FIX-SGT-086; a draw would build it again
-        // from the driver's cache).
+        // FEAT-SGT-392: at the preparation tour's step, a build done in the background before it goes
+        // at once, not after FIX-SGT-395's idle time: it is installed only when a draw of its key
+        // comes again, and the tour's car is gone by then (11,748 stayed after 103 showroom loads,
+        // 2026-12-07). Its key is stored once built (FIX-SGT-086); a draw would build it again from
+        // the driver's cache.
         const auto step_time = steady_clock::time_point{steady_clock::duration{tour_step}} - seconds{2};
         size_t dropped = 0;
         for (auto it = pending_builds.begin(); it != pending_builds.end();) {
@@ -143,20 +161,51 @@ void PipelineCache::TrimUnusedPipelines() {
                 ++it;
             }
         }
-        static u64 dropped_total = 0;
-        if (dropped != 0 && (dropped_total += dropped) % 1024 < dropped) {
-            LOG_INFO(Render_Vulkan, "FEAT-SGT-392: {} built pipelines no draw took dropped, {} builds pending",
-                     dropped_total, pending_builds.size());
+        if (dropped != 0) {
+            stored_modules_dirty = true; // FIX-SGT-396 then releases the step's store-read modules
+            static u64 dropped_total = 0;
+            if ((dropped_total += dropped) % 1024 < dropped) {
+                LOG_INFO(Render_Vulkan, "FEAT-SGT-392: {} built pipelines no draw took dropped at the tour's "
+                         "steps, {} builds pending", dropped_total, pending_builds.size());
+            }
         }
-        // Then, in a later scan than any retirement (the stage-library cache keys libraries by module
-        // handle: a module is destroyed only once the pipelines built from it are), the step's
-        // store-loaded modules nothing uses any more go back to the stored state.
-        static s64 released_step = 0;
-        if (released_step != tour_step && retired.empty() && PipelineRetirementWorker().PendingCount() == 0 &&
-            scheduler.PendingOperationCount() == 0) {
-            released_step = tour_step;
-            ReleaseIdleStoredModules();
+    }
+    // FIX-SGT-395: finished builds no draw took go once no draw has asked for them for
+    // SHADGT_BUILT_UNCLAIMED_S (60; 0 keeps them), or for the RAM time under RAM or commit pressure.
+    static const auto built_idle = [] {
+        const char* env = std::getenv("SHADGT_BUILT_UNCLAIMED_S");
+        return seconds{env && *env ? std::max<long long>(0, std::strtoll(env, nullptr, 10)) : 60};
+    }();
+    if (built_idle.count() != 0 && PlayBuildMemory()) { // FIX-SGT-404
+        const auto unclaimed_idle = system_pressure ? std::min(built_idle, idle_ram) : built_idle;
+        const size_t dropped = ExpireUnclaimedBuiltPipelines(
+            pending_builds, S().graphics_key, now, duration_cast<milliseconds>(unclaimed_idle),
+            retire_batch - std::min(retire_batch, retired.size()),
+            [&](const GraphicsPipelineKey& key, const std::shared_ptr<PipelineBuild>& build) {
+                NoteReleased(key); // FIX-GTS-498
+                retired.emplace_back(build);
+            });
+        if (dropped != 0) {
+            stored_modules_dirty = true;
+            static u64 dropped_total = 0;
+            if ((dropped_total += dropped) % 1024 < dropped) {
+                LOG_INFO(Render_Vulkan, "FIX-SGT-395: {} built pipelines no draw took dropped, {} builds pending",
+                         dropped_total, pending_builds.size());
+            }
         }
+    }
+    // FIX-SGT-396: then, in a later pass than any retirement (the stage-library cache keys
+    // libraries by module handle: a module is destroyed only once the pipelines built from it are),
+    // store-read modules and programs nothing uses any more go back to the stored state. At most
+    // every 5 s, after pipelines or builds went. FEAT-SGT-392: during the preparation tour too, whatever
+    // FIX-SGT-404 says: its showroom pass held 26,000 programs after 140 loads (about 12 MB a load).
+    static steady_clock::time_point stored_released_at{};
+    if (stored_modules_dirty && (PlayBuildMemory() || tour_step != 0) && retired.empty() &&
+        PipelineRetirementWorker().PendingCount() == 0 &&
+        scheduler.PendingOperationCount() == 0 && now - stored_released_at >= seconds{5}) {
+        stored_modules_dirty = false;
+        stored_released_at = now;
+        ReleaseIdleStoredModules();
     }
     // Modules only in a later pass than the last retirement: the cleanup worker is FIFO, so they
     // are destroyed after the pipelines and stage libraries built from them.
@@ -214,6 +263,7 @@ void PipelineCache::TrimUnusedPipelines() {
         if (system_pressure && !vram_pressure) trim(compute_pipelines);
     }
     if (retired.empty()) return;
+    if (under_pressure) stored_modules_dirty = true; // FIX-SGT-396: the trim's pipelines went
     const auto count = retired.size();
     // Includes commands already recorded in the current, not-yet-submitted batch.
     // GPU completion on the scheduler only delivers ownership to a separate worker.
@@ -325,8 +375,9 @@ void PipelineCache::ReleasePrewarmModules() {
     });
 }
 
-// FEAT-SGT-392: as ReleasePrewarmModules, for every module read from the store (a draw that
-// matches it reads it again, PERF-032). Lookup mutex held.
+// FIX-SGT-396: as ReleasePrewarmModules, for every module read from the store (a draw that matches
+// it reads it again, PERF-032), once the pipelines and builds made from it are gone. Lookup mutex
+// held.
 void PipelineCache::ReleaseIdleStoredModules() {
     std::unordered_set<const Shader::Info*> in_use;
     const auto add = [&](const auto& pipeline) {
@@ -370,9 +421,9 @@ void PipelineCache::ReleaseIdleStoredModules() {
             program->last_match = program->ahead_last_match = ~size_t{0};
         }
     }
-    // Then the programs left with nothing but stored translations nothing uses: their metadata too
-    // (26,000 programs after 140 showroom loads held about 12 MB a load). As the precompile's
-    // (ReleasePrewarmModules), a draw that needs one lists it from the store again (GetProgram).
+    // Then the programs left with nothing but stored translations nothing uses: their metadata too.
+    // As the precompile's (ReleasePrewarmModules), a draw that needs one lists it from the store
+    // again (GetProgram).
     size_t dropped_programs = 0;
     for (auto it = program_cache.begin(); it != program_cache.end();) {
         const auto& program = it->second;
@@ -390,8 +441,8 @@ void PipelineCache::ReleaseIdleStoredModules() {
     static u64 released_total = 0, dropped_total = 0;
     dropped_total += dropped_programs;
     if (!doomed.empty() && (released_total += doomed.size()) % 4096 < doomed.size()) {
-        LOG_INFO(Render_Vulkan, "FEAT-SGT-392: the tour's steps unloaded {} store-read shader modules and dropped {} "
-                 "programs ({} stages in use, {} programs listed)", released_total, dropped_total, in_use.size(),
+        LOG_INFO(Render_Vulkan, "FIX-SGT-396: unloaded {} store-read shader modules and dropped {} programs "
+                 "({} stages in use, {} programs listed)", released_total, dropped_total, in_use.size(),
                  program_cache.size());
     }
     if (doomed.empty()) return;

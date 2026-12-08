@@ -365,7 +365,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             }(),
         // FIX-SGT-139: GCN code leaves out the shared memory barriers of a 64-thread workgroup,
         // one wave there. RX 7000/9000 on AMD's driver (LLPC) need them too, though their compute
-        // runs 64 wide (RyGT #92: GT7 sky flicker on an RX 9050, gone with them).
+        // runs 64 wide (RyGT #92: GT7 sky flicker on an RX 9050, gone with them); so do they on
+        // RADV (FIX-SGT-410).
         // SHADGT_LDS_BARRIERS=1: on for any GPU, other value: off; part of the store key.
         .needs_lds_barriers =
             [&] {
