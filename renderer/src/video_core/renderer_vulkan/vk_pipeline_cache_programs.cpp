@@ -110,6 +110,7 @@ std::optional<PipelineCache::Result> PipelineCache::TryLegacyProgram(
         if (permutation.stored) {
             permutation.stored = false;
             permutation.module = LoadStoredModule(params.hash, perm_idx, store);
+            permutation.reloadable = static_cast<bool>(permutation.module); // FIX-SGT-396
             if (!permutation.module) {
                 permutation.info.reset();
                 continue;
@@ -710,6 +711,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
             // PERF-032: a stored translation matched; its SPIR-V is read now.
             permutation.stored = false;
             permutation.module = LoadStoredModule(params.hash, perm_idx);
+            permutation.reloadable = static_cast<bool>(permutation.module); // FIX-SGT-396
             if (!permutation.module) {
                 permutation.info.reset();
                 if (memo_usable) {
