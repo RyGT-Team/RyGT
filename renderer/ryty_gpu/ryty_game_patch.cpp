@@ -2133,6 +2133,8 @@ constexpr const char* kPrepareCarsGivenCommand = "rygt_tour_cars_given";
 // scene's cars, courses and stage, and keeps kPrepareSceneBusyFile until its queue has run them.
 constexpr const char* kPrepareRaceClearCommand = "rygt_tour_race_clear";
 constexpr const char* kPrepareSceneBusyFile = "/APP_DATA/rygt_scene.busy";
+// FIX-SGT-406: the host gave up on those clears (10 s, some never ran): the race's app goes on.
+constexpr const char* kPrepareSceneStuckFile = "/APP_DATA/rygt_scene.stuck";
 // What a released scene's holder holds alone while its project stays loaded for the next app.
 constexpr const char* kPrepareSceneKept = "kept";
 // FEAT-SGT-327: there while a race's app runs (the host makes it at the app's kPrepareSceneCommand):
@@ -2727,10 +2729,29 @@ void MakeTourScene(AdhocCode& code, const ArcadeSite& site) {
         code.Get("alias_SceneFace");
         code.Method("isUnderSetup");
         const size_t settled = code.Jump(15);
+        // FIX-SGT-406: if (pdistd::Exist(kPrepareSceneStuckFile)) { scene.resetCommandQueue();
+        // scene.cancelCommandFile(); and on }: a scene whose clears never ran (2026-12-07: 4 of 5
+        // left, a race's app started during the tour's course loads) kept this loop, and the race's
+        // load, waiting for good.
+        code.Eval({"pdistd", "Exist", "pdistd::Exist"}, exist);
+        code.Text(kPrepareSceneStuckFile);
+        code.Call(1);
+        const size_t not_stuck = code.Jump(15);
+        for (const char* name : {"resetCommandQueue", "cancelCommandFile"}) {
+            code.Eval({"rygt_tour_host"}, host);
+            code.Get("alias_ThumbnailRenderRoot");
+            code.Get("alias_SceneFace");
+            code.Method(name);
+            code.Op(54);
+        }
+        PrepareMark(code, write, kPrepareSceneWaitFile, "a race: the scene's clears never ran: dropped");
+        const size_t gave_up = code.Jump(13);
+        code.Land(not_stuck, code.Here());
         code.YieldTick();
         code.Land(code.Jump(13), settling);
         code.Land(settled, code.Here());
         PrepareMark(code, write, kPrepareSceneWaitFile, "a race: the scene's work is over");
+        code.Land(gave_up, code.Here());
         code.Land(not_race, code.Here());
     }
     // scene.visible = !pdistd::Exist(kPrepareSceneRaceFile): hidden in a race, shown again after it
@@ -4837,6 +4858,7 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
                 }
                 feed.clearing = queue;
                 feed.clearing_since = PrepareNow();
+                SetPrepareSceneFile(kPrepareSceneStuckFile, false); // FIX-SGT-406
                 SetPrepareSceneFile(kPrepareSceneBusyFile, true);
                 std::fprintf(stderr, "[prepare] FEAT-SGT-333: a race: the tour's scene clears its cars, courses and "
                                      "stage before it closes (queue %p)\n",
@@ -5306,6 +5328,17 @@ void WatchTourRaceClear() {
     }
     std::fprintf(stderr, "[prepare] FEAT-SGT-333: the tour's scene cleared for the race (%llu waiting, %.0f s)\n",
                  static_cast<unsigned long long>(waiting), waited);
+    if (waiting != 0) {
+        // FIX-SGT-406: its clears never ran: the race's app drops them and goes on. Which load was
+        // the scene's last, for the log.
+        const size_t last = feed.loads_started != 0 && feed.loads_started - 1 < feed.load_lines.size()
+                                ? feed.load_lines[feed.loads_started - 1]
+                                : feed.lines.size();
+        std::fprintf(stderr, "[prepare] FIX-SGT-406: the scene's clears never ran (its last load: \"%.64s\"): "
+                             "the race's app drops them\n",
+                     last < feed.lines.size() ? feed.lines[last].c_str() : "none");
+        SetPrepareSceneFile(kPrepareSceneStuckFile, true);
+    }
     SetPrepareSceneFile(kPrepareSceneBusyFile, false);
     feed.clearing = nullptr;
 }
@@ -5650,6 +5683,7 @@ void InstallPrepareTour(u8* base) {
     // starts the tour over: the markers of an earlier store's tour go.
     SetPrepareOff(true);
     SetPrepareSceneOn(false); // FEAT-SGT-327: until the store decides
+    SetPrepareSceneFile(kPrepareSceneStuckFile, false); // FIX-SGT-406: an earlier game's
     SetPrepareSceneFile(kPrepareSceneBusyFile, false); // FEAT-SGT-333: an earlier game's
     for (const auto& folder : PrepareFolders()) {
         std::error_code ec; // and no scene of an earlier game's is live
