@@ -44,25 +44,69 @@ namespace RyGT
             return Folder(root, serial);
         }
 
-        /// FIX-RT-073: RecompLauncher (RECOMPLAUNCHER=1, RyGT #181) shows and sends the newest .log in logs\, but
-        /// each game's logs are a folder down (logs\<serial>). Under it, the session that just ended is also
-        /// logs\last-session.log: a hard link to its stdout.log (no copy; it stays that session's log when the
-        /// next start renames stdout.log), or a copy on a drive without hard links. Nothing otherwise.
+        /// FIX-RT-073, FIX-RT-166: RecompLauncher (RECOMPLAUNCHER=1, RyGT #181) quotes the newest .log under logs\,
+        /// subfolders included, in its crash report. Under it, the session that just ended is logs\last-session.log:
+        /// one file with the session's setup.log, stdout.log and stderr.log, then the exit code, written after the
+        /// launcher's last setup.log line so it is the newest .log. FIX-RT-073 made it a hard link to stdout.log,
+        /// which kept stdout.log's write time: setup.log, written later, was the newest, and RyGT #321's report
+        /// quoted its three lines only. Nothing otherwise.
         internal const string LastSessionName = "last-session.log";
 
-        internal static string ShowLastSession(string root, string serial)
+        /// FIX-RT-166: the most of one log that goes into last-session.log, from its end (a Trace stdout.log
+        /// runs to gigabytes; the end is where a session failed). The whole log stays in logs\<serial>.
+        internal const long LastSessionPartLimit = 4L << 20;
+
+        /// FIX-RT-166: the runtime's crash report (CrashReport.cpp's "FATAL ...") goes to stderr.log, so that
+        /// comes last, before the exit line: a report that quotes only the end of the file still has it.
+        internal static string WriteLastSession(string root, string serial, string title, string exitLine)
         {
             if (Environment.GetEnvironmentVariable("RECOMPLAUNCHER") != "1") return null;
-            string log = Path.Combine(Folder(root, serial), "stdout.log");
-            if (!File.Exists(log)) return null;
+            string folder = Folder(root, serial);
             string target = Path.Combine(root, "logs", LastSessionName);
+            Directory.CreateDirectory(Path.GetDirectoryName(target));
+            // Deleted, not truncated: FIX-RT-073's last-session.log is a hard link to a session's (since archived)
+            // stdout.log, which writing through the link would overwrite.
             if (File.Exists(target)) File.Delete(target);
-            if (!CreateHardLink(target, log, IntPtr.Zero)) File.Copy(log, target);
+            using (var writer = new StreamWriter(new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.Read),
+                                                 new System.Text.UTF8Encoding(false)))
+            {
+                writer.WriteLine(title + ", ended " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) + ".");
+                writer.WriteLine("This session's logs in one file; each one whole is in logs\\" + serial + " (renamed <name>-<UTC time>.log at the next start).");
+                foreach (string name in new[] { "setup.log", "stdout.log", "stderr.log" })
+                {
+                    writer.WriteLine();
+                    writer.WriteLine("==== " + name + " ====");
+                    AppendPart(writer, Path.Combine(folder, name));
+                }
+                writer.WriteLine();
+                writer.WriteLine("==== end ====");
+                writer.WriteLine(exitLine);
+            }
             return target;
         }
 
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
-        static extern bool CreateHardLink(string fileName, string existingFileName, IntPtr securityAttributes);
+        static void AppendPart(StreamWriter writer, string path)
+        {
+            if (!File.Exists(path)) { writer.WriteLine("(none)"); return; }
+            // The game may still hold it (a child process): read what is there.
+            using (var log = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                if (log.Length == 0) { writer.WriteLine("(empty)"); return; }
+                if (log.Length > LastSessionPartLimit)
+                {
+                    writer.WriteLine("(its last " + (LastSessionPartLimit >> 20) + " MiB of " + (log.Length >> 20) + " MiB)");
+                    log.Seek(-LastSessionPartLimit, SeekOrigin.End);
+                    for (int b = log.ReadByte(); b >= 0 && b != '\n'; b = log.ReadByte()) { } // from a whole line
+                }
+                writer.Flush();
+                log.CopyTo(writer.BaseStream);
+                if (log.Length > 0)
+                {
+                    log.Seek(-1, SeekOrigin.End);
+                    if (log.ReadByte() != '\n') writer.WriteLine();
+                }
+            }
+        }
 
         internal static string Prepare(string root, string name, string serial)
         {

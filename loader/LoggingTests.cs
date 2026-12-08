@@ -6,6 +6,9 @@ namespace RyGT
 {
     static class LoggingTests
     {
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern bool CreateHardLink(string fileName, string existingFileName, IntPtr securityAttributes);
+
         static void Check(bool value, string message)
         {
             if (!value) throw new Exception(message);
@@ -100,24 +103,55 @@ namespace RyGT
                     Check(!File.Exists(Path.Combine(sameMillisecond, inOrder[inOrder.Length - 1 - left])) &&
                           File.Exists(Path.Combine(sameMillisecond, inOrder[inOrder.Length - left])), "archives go in the order they were made");
                 }
-                // FIX-RT-073: under RecompLauncher the last session's log is logs\last-session.log; never otherwise.
+                // FIX-RT-073, FIX-RT-166: under RecompLauncher the last session's logs are logs\last-session.log, one
+                // newer file with setup.log, stdout.log and stderr.log, the crash report and exit line last; never otherwise.
                 string session = Path.Combine(root, "session"), lastSession = Path.Combine(session, "logs", LogFiles.LastSessionName);
+                string sessionLogs = Path.Combine(session, "logs", "CUSA24769");
                 string before = Environment.GetEnvironmentVariable("RECOMPLAUNCHER");
                 try
                 {
                     LogFiles.PrepareRuntimeLogs(session, "CUSA24769");
-                    File.WriteAllText(Path.Combine(session, "logs", "CUSA24769", "stdout.log"), "first session");
+                    File.WriteAllText(Path.Combine(sessionLogs, "stdout.log"), "first session\n");
+                    File.WriteAllText(Path.Combine(sessionLogs, "setup.log"), "launcher lines\n");
+                    File.WriteAllText(Path.Combine(sessionLogs, "stderr.log"), "FATAL (no handler took it): exception 0xc0000005");
                     Environment.SetEnvironmentVariable("RECOMPLAUNCHER", null);
-                    Check(LogFiles.ShowLastSession(session, "CUSA24769") == null && !File.Exists(lastSession), "no last-session.log without RecompLauncher");
+                    Check(LogFiles.WriteLastSession(session, "CUSA24769", "title", "exit line") == null && !File.Exists(lastSession), "no last-session.log without RecompLauncher");
                     Environment.SetEnvironmentVariable("RECOMPLAUNCHER", "1");
-                    Check(LogFiles.ShowLastSession(session, "CUSA24769") == lastSession && File.ReadAllText(lastSession) == "first session", "last-session.log is the session's log");
+                    Check(LogFiles.WriteLastSession(session, "CUSA24769", "title", "exit line") == lastSession, "last-session.log is written");
+                    string text = File.ReadAllText(lastSession);
+                    int setup = text.IndexOf("launcher lines"), stdout = text.IndexOf("first session"), stderr = text.IndexOf("FATAL"), exit = text.IndexOf("exit line");
+                    Check(text.StartsWith("title") && setup > 0 && stdout > setup && stderr > stdout && exit > stderr &&
+                          text.TrimEnd().EndsWith("exit line"), "last-session.log holds setup.log, stdout.log, stderr.log, then the exit line");
+                    Check(File.GetLastWriteTimeUtc(lastSession) >= File.GetLastWriteTimeUtc(Path.Combine(sessionLogs, "setup.log")),
+                          "last-session.log is newer than setup.log");
                     LogFiles.PrepareRuntimeLogs(session, "CUSA24769"); // the next start archives stdout.log
-                    Check(File.ReadAllText(lastSession) == "first session", "last-session.log keeps its session when the next one starts");
-                    File.WriteAllText(Path.Combine(session, "logs", "CUSA24769", "stdout.log"), "second session");
-                    LogFiles.ShowLastSession(session, "CUSA24769");
-                    Check(File.ReadAllText(lastSession) == "second session", "last-session.log follows the newest session");
-                    Check(Array.Exists(Directory.GetFiles(Path.Combine(session, "logs", "CUSA24769")), path => File.ReadAllText(path) == "first session"),
+                    Check(File.ReadAllText(lastSession).Contains("first session"), "last-session.log keeps its session when the next one starts");
+                    File.WriteAllText(Path.Combine(sessionLogs, "stdout.log"), "second session");
+                    LogFiles.WriteLastSession(session, "CUSA24769", "title", "exit line");
+                    text = File.ReadAllText(lastSession);
+                    Check(text.Contains("second session") && !text.Contains("first session") && text.Contains("(empty)"),
+                          "last-session.log follows the newest session; an empty stderr.log says so");
+                    Check(Array.Exists(Directory.GetFiles(sessionLogs), path => File.ReadAllText(path) == "first session\n"),
                           "the archived log is untouched");
+                    // An older launcher's last-session.log, a hard link to a session's stdout.log since archived, is
+                    // replaced; the archive keeps its text.
+                    string linked = Path.Combine(sessionLogs, "stdout-20261201T000000000Z.log");
+                    File.WriteAllText(linked, "linked session\n");
+                    File.Delete(lastSession);
+                    Check(CreateHardLink(lastSession, linked, IntPtr.Zero), "test setup: hard link");
+                    LogFiles.WriteLastSession(session, "CUSA24769", "title", "exit line");
+                    Check(File.ReadAllText(linked) == "linked session\n" && File.ReadAllText(lastSession).Contains("second session"),
+                          "an old hard-linked last-session.log is replaced, its archive untouched");
+                    // A log over the limit goes in from its end, from a whole line.
+                    var big = new System.Text.StringBuilder();
+                    big.Append("old line\n");
+                    while (big.Length <= LogFiles.LastSessionPartLimit) big.Append(new string('x', 1023)).Append('\n');
+                    big.Append("last line\n");
+                    File.WriteAllText(Path.Combine(sessionLogs, "stdout.log"), big.ToString());
+                    LogFiles.WriteLastSession(session, "CUSA24769", "title", "exit line");
+                    text = File.ReadAllText(lastSession);
+                    Check(!text.Contains("old line") && text.Contains("last line") && text.Contains("(its last 4 MiB of 4 MiB)") &&
+                          new FileInfo(lastSession).Length < LogFiles.LastSessionPartLimit + 4096, "a long log goes in from its end");
                 }
                 finally { Environment.SetEnvironmentVariable("RECOMPLAUNCHER", before); }
             }

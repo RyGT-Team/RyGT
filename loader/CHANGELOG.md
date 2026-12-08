@@ -9,6 +9,11 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FIX-RT-166: under RecompLauncher, its crash report quotes the session's logs, not three lines of setup.log
+  (RyGT #321). It quotes the newest .log under `logs`, and `logs\last-session.log` was a link to the game's
+  stdout.log with that file's older time, so setup.log, written after the game ended, came first. last-session.log is
+  now written last, one file with the session's setup.log, stdout.log and stderr.log (the game's crash report) and
+  the exit code at the end; a log over 4 MiB goes in from its end. The whole logs stay in `logs\<serial>`.
 * FIX-RT-157: GT Sport's "Rebuild translated shaders in the background after a renderer update" is off by default,
   as GT7's is. Checked, the game records each shader it translates for later rebuilds, which costs some time while
   playing (the renderer no longer records unless asked, FIX-SGT-364). Unchecked, shaders already recorded are still
