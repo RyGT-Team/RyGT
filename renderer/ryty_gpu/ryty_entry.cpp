@@ -374,18 +374,29 @@ void DrawPrepareProgress() {
                                               : font->CalcTextSizeA(detail_px, FLT_MAX, 0.0f, detail.c_str());
     const float pad = title_px * 0.6f;
     const float bar_height = fraction >= 0.0f ? title_px * 0.25f : 0.0f;
-    const float width = std::max(title_size.x, detail_size.x) + 2.0f * pad;
+    // The compile notice's spinner (compile_notice_layer.cpp) before the title: a three-quarter
+    // ring turning once a second; still and grey while the tour is paused.
+    const float spin_radius = title_size.y * 0.45f;
+    const float spin_width = spin_radius * 3.0f;
+    const float width = std::max(spin_width + title_size.x, detail_size.x) + 2.0f * pad;
     const float height = title_size.y + (detail.empty() ? 0.0f : detail_size.y + pad * 0.3f) + 2.0f * pad +
                          (bar_height > 0.0f ? bar_height + pad * 0.6f : 0.0f);
-    // Where it sat above PERF-100's compile notice, gone with FIX-SGT-411 (whose notice is
-    // bottom right): the box stays put.
+    // In the bottom-left corner: PERF-100's compile notice it sat above is gone (FIX-SGT-411's
+    // notice is bottom right).
     const float margin = 18.0f;
-    const float above = margin + ImGui::GetTextLineHeight() + 4.0f + 14.0f;
-    const ImVec2 box_min{viewport->Pos.x + margin, viewport->Pos.y + viewport->Size.y - above - height};
+    const ImVec2 box_min{viewport->Pos.x + margin, viewport->Pos.y + viewport->Size.y - margin - height};
     const ImVec2 box_max{box_min.x + width, box_min.y + height};
     draw->AddRectFilled(box_min, box_max, IM_COL32(15, 15, 20, 190), pad * 0.5f);
     float y = box_min.y + pad;
-    draw->AddText(font, title_px, {box_min.x + pad, y}, IM_COL32(255, 255, 255, 240), title.c_str());
+    {
+        const ImVec2 center{box_min.x + pad + spin_radius, y + title_size.y * 0.5f};
+        const float turn = paused ? 0.0f : static_cast<float>(std::fmod(ImGui::GetTime(), 1.0)) * 6.2831853f;
+        draw->PathArcTo(center, spin_radius, turn, turn + 4.7f, 16);
+        draw->PathStroke(paused ? IM_COL32(150, 150, 155, 200) : IM_COL32(255, 255, 255, 230), 0,
+                         spin_radius * 0.35f);
+    }
+    draw->AddText(font, title_px, {box_min.x + pad + spin_width, y}, IM_COL32(255, 255, 255, 240),
+                  title.c_str());
     y += title_size.y;
     if (!detail.empty()) {
         y += pad * 0.3f;

@@ -22,6 +22,7 @@
 #include <cmath>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <cstdlib>
 #include <cstring>
 #include <cwctype>
@@ -3986,9 +3987,57 @@ bool g_prepare_shown_off = false;
 // FEAT-SGT-315: under g_prepare.mutex, at each event and every second (PrepareWatch).
 // FEAT-SGT-327: one line for the player, and the bar; the details go to the log.
 bool TourPausedInOwnRenderer(); // FEAT-SGT-330, with the feed below
+bool TourInRace();              // FIX-SGT-360, below
+bool TourHeldForPlace();        // FIX-SGT-426, below
 // FEAT-SGT-388: the share of the tour's loads run, the last time a part ran (below 0: none ran yet,
 // no bar).
 float g_prepare_load_fraction = -1.0f; // under g_prepare.mutex
+
+// FEAT-SGT-428: the time left, from the tour's own pace: each load waits until its builds are built
+// (FEAT-SGT-391), so a load's time is its builds' time, and the builds of the loads to come are known
+// only once they run. Seconds per load over the last kPaceLoads loads, counted only while the tour runs
+// (not in a race, on a place's page or paused in GT Auto), times the loads left. Under g_prepare.mutex.
+struct TourPace {
+    static constexpr size_t kPaceLoads = 40;
+    static constexpr size_t kPaceMinLoads = 5;
+    std::chrono::steady_clock::time_point last{};
+    double active = 0.0;                         // seconds the tour has run
+    std::deque<std::pair<u32, double>> marks;   // (loads, active) at each new load
+    std::optional<double> SecondsLeft(u32 loads, u32 total, bool running) {
+        const auto now = std::chrono::steady_clock::now();
+        if (last != std::chrono::steady_clock::time_point{} && running) {
+            active += std::min(std::chrono::duration<double>(now - last).count(), 5.0); // a stall isn't pace
+        }
+        last = now;
+        if (marks.empty() || loads > marks.back().first) {
+            marks.emplace_back(loads, active);
+            while (marks.size() > kPaceLoads + 1) {
+                marks.pop_front();
+            }
+        } else if (loads < marks.back().first) {
+            marks.clear(); // another part, or a new count
+            marks.emplace_back(loads, active);
+        }
+        if (marks.size() <= kPaceMinLoads || loads >= total) {
+            return std::nullopt;
+        }
+        const double per_load = (active - marks.front().second) / double(loads - marks.front().first);
+        return per_load * double(total - loads);
+    }
+};
+TourPace g_tour_pace;
+
+std::string TimeLeftText(double seconds) {
+    const auto minutes = static_cast<u64>(std::ceil(seconds / 60.0));
+    if (minutes <= 1) {
+        return "about a minute left";
+    }
+    if (minutes < 60) {
+        return fmt::format("about {} min left", minutes);
+    }
+    return fmt::format("about {} h {} min left", minutes / 60, minutes % 60);
+}
+
 void ShowPrepareStatus() {
     auto& state = g_prepare;
     const auto parts = PrepareParts();
@@ -4017,6 +4066,11 @@ void ShowPrepareStatus() {
         const u32 loads = state.slice.loads + g_prepare_skipped.load(); // FEAT-SGT-324: with earlier runs'
         if (g_prepare_queued && *g_prepare_queued != 0) {
             g_prepare_load_fraction = std::min(1.0f, float(loads) / float(*g_prepare_queued));
+            // FEAT-SGT-428: the time left, shown once the pace is known
+            const bool running = !paused && !TourInRace() && !TourHeldForPlace();
+            if (const auto left = g_tour_pace.SecondsLeft(loads, *g_prepare_queued, running); left && !paused) {
+                detail = TimeLeftText(*left);
+            }
         }
     }
     if (!g_prepare_shown_off && g_prepare_load_fraction >= 0.0f) { // between parts: the loads' share stays
@@ -4278,6 +4332,11 @@ void EndPrepareSlice(bool cut) {
             // is (a load that never finished, twice) stays pending, past that load.
             // The load that never finished (twice) is left out; the rest is checked the same way.
             g_prepare_verify = PrepareVerify{};
+            // FEAT-SGT-429: the tour's part is over: the box goes now. The check waits until no
+            // pipeline is built for 5 s, which a menu can hold off for minutes, and the box sat at
+            // 100% meanwhile. A check that has steps made again in this game shows it again
+            // (FinishPrepareVerify).
+            g_prepare_shown_off = true;
             if (end != PrepareTour::End::Done) {
                 g_prepare_verify->stuck = StartedTourStep();
             }
