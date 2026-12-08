@@ -1,8 +1,25 @@
 // REFACTOR-SGT-308: PipelineCache's pipeline owner release and trimming, moved from vk_pipeline_cache.cpp.
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 #include "video_core/renderer_vulkan/stale_pipeline_builds.h" // FIX-SGT-395
+#include "common/ryty_config.h"
 
 namespace Vulkan {
+
+namespace {
+// FIX-SGT-404: FIX-SGT-395 and FIX-SGT-396 free memory by building or reading shaders again later,
+// which costs a PC with RAM to spare: on with the launcher's 16 GB setting (GPU.system_ram_gb 16),
+// off otherwise. SHADGT_PLAY_BUILD_MEMORY=1 or 0 decides instead.
+bool PlayBuildMemory() {
+    static const bool on = [] {
+        if (const char* env = std::getenv("SHADGT_PLAY_BUILD_MEMORY"); env && *env) {
+            return env[0] == '1';
+        }
+        const auto ram = Common::RytyGameConfigValue("system_ram_gb");
+        return ram && std::strtoul(ram->c_str(), nullptr, 10) == 16;
+    }();
+    return on;
+}
+} // namespace
 
 void PipelineCache::ReleaseCompletedPipelineOwners(std::vector<std::shared_ptr<const void>> owners) {
     static const bool batched = [] { // PERF-SGT-017
@@ -123,7 +140,7 @@ void PipelineCache::TrimUnusedPipelines() {
         const char* env = std::getenv("SHADGT_BUILT_UNCLAIMED_S");
         return seconds{env && *env ? std::max<long long>(0, std::strtoll(env, nullptr, 10)) : 60};
     }();
-    if (built_idle.count() != 0) {
+    if (built_idle.count() != 0 && PlayBuildMemory()) { // FIX-SGT-404
         const auto unclaimed_idle = system_pressure ? std::min(built_idle, idle_ram) : built_idle;
         const size_t dropped = ExpireUnclaimedBuiltPipelines(
             pending_builds, S().graphics_key, now, duration_cast<milliseconds>(unclaimed_idle),
@@ -146,7 +163,7 @@ void PipelineCache::TrimUnusedPipelines() {
     // store-read modules and programs nothing uses any more go back to the stored state. At most
     // every 5 s, after pipelines or builds went.
     static steady_clock::time_point stored_released_at{};
-    if (stored_modules_dirty && retired.empty() && PipelineRetirementWorker().PendingCount() == 0 &&
+    if (stored_modules_dirty && PlayBuildMemory() && retired.empty() && PipelineRetirementWorker().PendingCount() == 0 &&
         scheduler.PendingOperationCount() == 0 && now - stored_released_at >= seconds{5}) {
         stored_modules_dirty = false;
         stored_released_at = now;
