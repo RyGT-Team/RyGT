@@ -971,11 +971,11 @@ bool Instance::CreateDevice() {
     }
     // P1 (prototype): guest memory imported into Vulkan, for the GPU to read in place.
     external_memory_host = add_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
-    // FEAT-RT-161: RYGT_DMABUF=1 forces dma-bufs, another set value turns them off; unset, they
+    // FEAT-RT-161: SHARED_DMABUF=1 forces dma-bufs, another set value turns them off; unset, they
     // are on when the runtime turned them on by default (under Wine, one GPU, AMD) and the device
     // picked here is AMD and the one the runtime exports its dma-bufs from (same UUID).
     {
-        const char* env = std::getenv("RYGT_DMABUF");
+        const char* env = std::getenv("SHARED_DMABUF");
         const bool set = env && env[0];
         bool runtime_on = false, same_device = false;
 #ifdef _WIN32
@@ -1010,9 +1010,9 @@ bool Instance::CreateDevice() {
         LOG_WARNING(Render_Vulkan, "FEAT-RT-161: dma-buf imports {} ({})",
                     external_memory_dma_buf ? "on" : "off",
                     set ? (env[0] == '1' ? (external_memory_dma_buf
-                                                ? "RYGT_DMABUF=1"
-                                                : "RYGT_DMABUF=1, but this device lacks the extensions")
-                                         : "RYGT_DMABUF set, not 1")
+                                                ? "SHARED_DMABUF=1"
+                                                : "SHARED_DMABUF=1, but this device lacks the extensions")
+                                         : "SHARED_DMABUF set, not 1")
                     : !runtime_on  ? "default: the runtime has them off (on by default only under Wine with one AMD GPU; see stderr [FEAT-RT-087])"
                     : !amd         ? "default: this device is not AMD"
                     : !same_device ? "default: this is not the device the runtime's dma-bufs come from"

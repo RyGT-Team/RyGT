@@ -42,12 +42,12 @@ void Log(const char* format, ...) {
     va_end(args);
 }
 
-// FEAT-RT-161: RYGT_DMABUF=1 forces dma-bufs on, any other set value turns them off, and unset
+// FEAT-RT-161: SHARED_DMABUF=1 forces dma-bufs on, any other set value turns them off, and unset
 // leaves the default: on under Wine/Proton when the GPU is AMD (vendor 0x1002), off elsewhere.
 enum class Mode { Off, Forced, Default };
 
 Mode Requested() {
-    const char* env = std::getenv("RYGT_DMABUF");
+    const char* env = std::getenv("SHARED_DMABUF");
     if (!env || !env[0]) return Mode::Default;
     return env[0] == '1' ? Mode::Forced : Mode::Off;
 }
@@ -59,7 +59,7 @@ Gpu& Init() {
         const Mode mode = Requested();
         const auto fail = [mode](const char* why) {
             Log("off (%s): %s; direct memory stays in pagefile sections",
-                mode == Mode::Forced ? "RYGT_DMABUF=1" : "default", why);
+                mode == Mode::Forced ? "SHARED_DMABUF=1" : "default", why);
         };
         const HMODULE ntdll = GetModuleHandleA("ntdll.dll");
         gpu.fdToHandle = ntdll ? reinterpret_cast<Gpu::FdToHandle>(GetProcAddress(ntdll, "wine_server_fd_to_handle")) : nullptr;
@@ -105,7 +105,7 @@ Gpu& Init() {
             if (why) {
                 if (const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(gipa(gpu.instance, "vkDestroyInstance"))) destroy(gpu.instance, nullptr);
                 gpu.instance = VK_NULL_HANDLE;
-                Log("off (default): %s (%s); RYGT_DMABUF=1 forces it", why, gpus == 1 ? chosen.deviceName : "-");
+                Log("off (default): %s (%s); SHARED_DMABUF=1 forces it", why, gpus == 1 ? chosen.deviceName : "-");
                 return;
             }
         }
@@ -148,7 +148,7 @@ Gpu& Init() {
         if (!gpu.allocate || !gpu.free || !gpu.getFd) return fail("missing device functions");
         gpu.ok = true;
         Log("on (%s): guest direct memory is GPU-shared (dma-buf) on %s, memory type %u",
-            mode == Mode::Forced ? "RYGT_DMABUF=1" : "default under Wine with an AMD GPU", chosen.deviceName, gpu.memoryType);
+            mode == Mode::Forced ? "SHARED_DMABUF=1" : "default under Wine with an AMD GPU", chosen.deviceName, gpu.memoryType);
     });
     return gpu;
 }
@@ -158,7 +158,7 @@ Gpu& Init() {
 bool Enabled() {
     static const bool enabled = [] {
         if (Requested() == Mode::Off) {
-            Log("off (RYGT_DMABUF set, not 1): direct memory stays in pagefile sections");
+            Log("off (SHARED_DMABUF set, not 1): direct memory stays in pagefile sections");
             return false;
         }
         return Init().ok;
