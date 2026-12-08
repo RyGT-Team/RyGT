@@ -4644,7 +4644,10 @@ void NoteStepActivity() {
     static std::atomic<u64> seen{0};
     const u64 queued = Vulkan::g_tour_builds_queued.load(std::memory_order_relaxed);
     const u64 done = Vulkan::g_tour_builds_done.load(std::memory_order_relaxed);
-    if (seen.exchange(queued, std::memory_order_relaxed) != queued || done < queued) {
+    (void)done;
+    // FEAT-SGT-405: builds asked for, not builds finished: the next car loads while the last one's
+    // compile (two cars overlap, one in each of the tour's slots).
+    if (seen.exchange(queued, std::memory_order_relaxed) != queued) {
         g_step_activity.store(PrepareNow(), std::memory_order_relaxed);
     }
 }
@@ -4658,14 +4661,15 @@ bool StepSettled() {
 }
 bool TourOverBuildCap() {
     const u32 jobs = Vulkan::g_build_jobs.load(std::memory_order_relaxed);
-    if (PrepareStepFlush() && g_tour_capped.load(std::memory_order_relaxed)) {
-        return jobs != 0 || !StepSettled(); // FEAT-SGT-391, FIX-SGT-397: held until the step settles
-    }
     const u32 cap = PrepareBuildCap();
-    if (cap == 0) {
-        return false;
+    const bool capped = g_tour_capped.load(std::memory_order_relaxed);
+    const bool over_cap = cap != 0 && jobs >= (capped ? cap / 2 : cap);
+    if (PrepareStepFlush() && capped) {
+        // FEAT-SGT-391, FIX-SGT-397: held until the step settles. FEAT-SGT-405: not until the build
+        // queue is empty (the workers sat idle between cars, at 44% of the CPU): under half the cap.
+        return over_cap || !StepSettled();
     }
-    return jobs >= (g_tour_capped.load(std::memory_order_relaxed) ? cap / 2 : cap);
+    return over_cap;
 }
 
 // Under g_feed.mutex: the tour's own scene ran dry with commands left, none of its loads in flight
@@ -4704,11 +4708,11 @@ void FeedLocked(void* queue) {
     while (feed.next < feed.lines.size() &&
            (waiting() < kPrepareFeedDepth || feed.loads_handed <= feed.loads_started)) {
         const std::string& line = feed.lines[feed.next];
-        // FEAT-SGT-391: the next load waits for an empty build queue (the frame tick goes on).
-        // FIX-SGT-397: and until the load before has started and the step has settled.
+        // FEAT-SGT-391: the next load waits (the frame tick goes on) until the load before has
+        // started and the step has settled (FIX-SGT-397); FEAT-SGT-405: the build queue needn't be
+        // empty, only under half the cap (TourOverBuildCap, above, once held).
         if (PrepareStepFlush() && IsHookedLoad(line) &&
-            (Vulkan::g_build_jobs.load(std::memory_order_relaxed) != 0 || feed.loads_handed > feed.loads_started ||
-             !StepSettled())) {
+            (feed.loads_handed > feed.loads_started || !StepSettled())) { // FEAT-SGT-405: no empty queue
             g_tour_capped.store(true, std::memory_order_relaxed);
             static std::atomic<u32> logged{};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
