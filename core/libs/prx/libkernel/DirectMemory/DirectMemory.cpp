@@ -436,9 +436,118 @@ void WatchMapping(std::uintptr_t address, std::size_t len) {
 }
 #endif
 
-void AddMapping(std::uintptr_t address, std::size_t len, std::uint64_t phys, int nativeProt) {
+#ifdef _WIN32
+// PERF-RT-162 (RYGT_PRT_KEPT_VIEWS=1 on, experimental; off by default): GT7 streams a track's
+// textures as partially resident textures. It declares an 8 GB window (sceKernelSetPrtAperture,
+// 0x3000000000), keeps a stack of free 64 KB pages cut from 2 MB blocks of direct memory, and
+// maps each texture's pages one by one with sceKernelBatchMap (game 0x271bed0, batches of 512),
+// on a job its render thread waits for. A PS4 changes page table entries; here each page was a
+// native view of its own (MapViewOfFile3, placeholder splits, a protection call, and the unmap
+// later): 32,364 of a race's 32,800 maps, 2.6 s of them, in the frames that stutter, with the
+// rest of the process slowed down while views come and go. A burst of 300 to 760 pages is 4 to
+// 16 runs of addresses; the pages of a run are not contiguous in direct memory, so they could
+// not share a view.
+// With the switch, a fixed direct map inside a declared aperture is backed by views that stay:
+// one section per 32 MB chunk of the window, mapped whole (as 2 MB views) at the first map
+// there and kept across the game's unmaps. The game's map and unmap then change the records only
+// (allocation registry, direct mappings, protections, the renderer's reports), with one
+// protection call per 2 MB of a run. A chunk costs a placeholder query when it is made (7 to
+// 14 ms under Wine): a track's textures follow each other in the window and each has its small
+// mips mapped when the track loads, so its chunks are made then, not while driving. The chunks
+// go when more than 128 MB of them are kept and nothing is mapped in any (the track is unloaded),
+// or, those without a mapping, when more than RYGT_PRT_KEPT_VIEWS_MB (4096) are kept.
+// What changes for the game: a page's bytes belong to its address in the window, not to its
+// direct memory. Direct memory mapped at an address shows what was last written at that address,
+// and mapped outside the window again it shows what it held before it entered. GT7 pops pages
+// from its free stack in no order and fills them from disk once mapped, so it relies on neither.
+// Not with dma-buf direct memory (SHARED_DMABUF, on by default under Wine with an AMD GPU): the
+// renderer asks which direct memory backs an address.
+constexpr std::size_t KeptChunkBytes = 0x2000000;
+constexpr std::size_t KeptViewBytes = 0x200000; // libc cuts native views at 2 MB (FIX-GT7-105)
+std::map<std::uintptr_t, std::shared_ptr<PhysicalBacking>> g_keptChunks; // with g_directLock held
+std::atomic<unsigned long long> g_keptMaps{0};
+
+bool KeptViewsEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("RYGT_PRT_KEPT_VIEWS");
+        const bool on = value && value[0] == '1' && !DmabufBacking::Enabled();
+        if (on) std::fprintf(stderr, "[memory] PERF-RT-162: direct maps inside a PRT aperture use native views that stay (RYGT_PRT_KEPT_VIEWS=1)\n");
+        return on;
+    }();
+    return enabled;
+}
+
+// With g_directLock held: whether the piece of a guest allocation lies in kept views.
+bool KeptPiece(std::uintptr_t address) {
+    return !g_keptChunks.empty() && g_keptChunks.contains(address & ~(KeptChunkBytes - 1));
+}
+
+// With g_directLock held. Whether kept views back the fixed range: all of it inside one declared
+// aperture made of whole chunks, each chunk with its views, made here when it has none. False,
+// with nothing changed, when a chunk cannot be made because something else is mapped in it (an
+// aperture declared after maps into it): the range then goes the usual way.
+bool KeptRange(std::uintptr_t address, std::size_t len) {
+    if (!KeptViewsEnabled() || !PrtApertureContains(address, len, KeptChunkBytes)) return false;
+    const auto end = address + len;
+    auto& arena = KernelArena::Get();
+    for (auto chunk = address & ~(KeptChunkBytes - 1); chunk < end; chunk += KeptChunkBytes) {
+        if (g_keptChunks.contains(chunk)) continue;
+        try {
+            arena.MarkUsed(reinterpret_cast<void*>(chunk), KeptChunkBytes);
+        } catch (const std::exception&) {
+            static std::atomic<unsigned> logged{0};
+            if (logged.fetch_add(1) < 5) std::fprintf(stderr, "[memory] PERF-RT-162: no kept views for 0x%llx+0x%zx (memory already mapped in that part of the aperture)\n", static_cast<unsigned long long>(address), len);
+            return false;
+        }
+        try {
+            auto backing = std::make_shared<PhysicalBacking>(KeptChunkBytes, 0);
+            backing->Map(chunk, KeptChunkBytes, 0, PROT_READ | PROT_WRITE);
+            g_keptChunks.emplace(chunk, std::move(backing));
+        } catch (...) {
+            arena.Release(reinterpret_cast<void*>(chunk), KeptChunkBytes);
+            throw;
+        }
+    }
+    return true;
+}
+
+// With g_directLock held, for a range KeptRange accepted: it takes the protection a new map has
+// (the pages may keep what the game or write tracking set on what was mapped there before;
+// libc's records are reset with them).
+void KeptMap(std::uintptr_t address, std::size_t len, int nativeProt) {
+    const DWORD protection = WinProtFromPosix(nativeProt);
+    const auto end = address + len;
+    // One call per native view; with another view size (RYGT_MAPPING_VIEW_CHUNK) region by region.
+    MapDiagScope protectDiag(MapDiagPhase::KeptProtect);
+    bool whole = true;
+    for (auto view = address & ~(KeptViewBytes - 1); view < end && whole; view += KeptViewBytes) {
+        const auto first = std::max(address, view);
+        DWORD previous;
+        whole = VirtualProtect(reinterpret_cast<void*>(first), std::min(end, view + KeptViewBytes) - first, protection, &previous) != 0;
+    }
+    if (!whole) mprotect(reinterpret_cast<void*>(address), len, nativeProt);
+    protectDiag.Finish();
+    MapDiagScope recordsDiag(MapDiagPhase::KeptRecords);
+    GuestArena::GuestArenaSetProtection_nid_postfix(address, len, protection);
+    recordsDiag.Finish();
+    const auto maps = g_keptMaps.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (maps == 1 || maps % 500 == 0) {
+        std::fprintf(stderr, "[memory] PERF-RT-162: %llu ranges mapped into kept views, %zu MB of views kept\n", maps, g_keptChunks.size() * (KeptChunkBytes >> 20));
+    }
+}
+#else
+bool KeptRange(std::uintptr_t, std::size_t) { return false; }
+bool KeptPiece(std::uintptr_t) { return false; }
+#endif
+
+// keptDone (PERF-RT-162): the range is in kept views the caller saw to (a whole run at once).
+void AddMapping(std::uintptr_t address, std::size_t len, std::uint64_t phys, int nativeProt, bool keptDone = false) {
     ValidatePhysicalRange(phys, len);
     EraseMappings(address, address + len);
+    const bool kept = keptDone || KeptRange(address, len);
+#ifdef _WIN32
+    if (kept && !keptDone) KeptMap(address, len, nativeProt);
+#endif
     for (std::size_t offset = 0; offset < len;) {
         const auto& page = g_physPages.at(phys + offset);
         std::size_t bytes = PS5_PAGE_SIZE;
@@ -447,7 +556,7 @@ void AddMapping(std::uintptr_t address, std::size_t len, std::uint64_t phys, int
             if (next.backing != page.backing || next.offset != page.offset + bytes) break;
             bytes += PS5_PAGE_SIZE;
         }
-        page.backing->Map(address + offset, bytes, page.offset, nativeProt);
+        if (!kept) page.backing->Map(address + offset, bytes, page.offset, nativeProt);
         g_directMappings.emplace(address + offset, DirectMapping{address + offset + bytes, phys + offset, page.backing->MemoryType(), page.backing});
 #ifdef _WIN32
         DmabufIndexAdd(address + offset, bytes, phys + offset);
@@ -784,13 +893,15 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
         std::lock_guard lock(g_directLock);
         direct_wait.Finish();
         ValidatePhysicalRange(static_cast<std::uint64_t>(physStart), len);
-        void* mapped = MapAligned(*addr, len, PROT_NONE, flags, alignment);
+        // PERF-RT-162: a fixed map in kept views places nothing (AddMapping sees to the views).
+        const bool kept = *addr != nullptr && (flags & GuestMapFixedFlag) != 0 && KeptRange(reinterpret_cast<std::uintptr_t>(*addr), len);
+        void* mapped = kept ? *addr : MapAligned(*addr, len, PROT_NONE, flags, alignment);
         try {
             AddMapping(reinterpret_cast<std::uintptr_t>(mapped), len, static_cast<std::uint64_t>(physStart), LinuxProtFromSce(prot));
             mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0);
         } catch (...) {
             EraseMappings(reinterpret_cast<std::uintptr_t>(mapped), reinterpret_cast<std::uintptr_t>(mapped) + len);
-            Unmap(mapped, len);
+            if (!kept) Unmap(mapped, len);
             throw;
         }
         *addr = mapped;
@@ -820,6 +931,16 @@ bool PhysicalRangeAllocated(std::uint64_t phys, std::size_t len) {
 // records stay one per part, as DoMapDirect leaves them (sceKernelVirtualQuery reports each part).
 void AddRunMappings(std::uintptr_t address, const DirectMapPart* parts, std::size_t count, int nativeProt, bool coalesce) {
     std::uintptr_t cursor = address;
+    // PERF-RT-162: the run's kept views and its protection once, not for each part.
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < count; ++i) total += parts[i].length;
+    const bool kept = KeptRange(address, total);
+#ifdef _WIN32
+    if (kept) {
+        for (std::size_t i = 0; i < count; ++i) ValidatePhysicalRange(static_cast<std::uint64_t>(parts[i].phys), parts[i].length);
+        KeptMap(address, total, nativeProt);
+    }
+#endif
     for (std::size_t i = 0; i < count;) {
         const auto phys = static_cast<std::uint64_t>(parts[i].phys);
         std::size_t bytes = parts[i].length;
@@ -829,10 +950,10 @@ void AddRunMappings(std::uintptr_t address, const DirectMapPart* parts, std::siz
             ++next;
         }
         if (next == i + 1) {
-            AddMapping(cursor, bytes, phys, nativeProt);
+            AddMapping(cursor, bytes, phys, nativeProt, kept);
         } else {
             // AddMapping's native views for the group, then its records split at the parts.
-            AddMapping(cursor, bytes, phys, nativeProt);
+            AddMapping(cursor, bytes, phys, nativeProt, kept);
             EraseMappings(cursor, cursor + bytes);
             std::uintptr_t partAddress = cursor;
             for (std::size_t k = i; k < next; ++k) {
@@ -937,7 +1058,8 @@ int DoMapDirectRun(void* addr, size_t len, int prot, int flags, const DirectMapP
     for (std::size_t i = 0; i < count; ++i) {
         if (!PhysicalRangeAllocated(static_cast<std::uint64_t>(parts[i].phys), parts[i].length)) return 1;
     }
-    void* mapped = MapAligned(addr, len, PROT_NONE, flags, 0);
+    const bool kept = KeptRange(address, len); // PERF-RT-162: nothing to place, as in DoMapDirect
+    void* mapped = kept ? addr : MapAligned(addr, len, PROT_NONE, flags, 0);
     bool registeredParts = false;
     try {
         AddRunMappings(reinterpret_cast<std::uintptr_t>(mapped), parts, count, nativeProtection, coalesce);
@@ -949,7 +1071,7 @@ int DoMapDirectRun(void* addr, size_t len, int prot, int flags, const DirectMapP
             try { mutation.Unmap(mapped, len, [](const void*, std::size_t, const void*, bool) {}); } catch (...) {}
         }
         EraseMappings(reinterpret_cast<std::uintptr_t>(mapped), reinterpret_cast<std::uintptr_t>(mapped) + len);
-        Unmap(mapped, len);
+        if (!kept) Unmap(mapped, len);
         throw;
     }
     RecordProtection(mapped, len, prot);
@@ -1031,6 +1153,12 @@ int DoMprotect(const void* addr, size_t len, int prot) {
     return 0;
 }
 
+namespace {
+// PERF-RT-162: queues the release of the kept views nothing is mapped in any more, when the whole
+// window is empty or more than the budget is kept. Call with the GuestAllocations::Mutation held.
+void ReleaseIdleKeptViews();
+}
+
 int DoMunmap(void* addr, size_t len) {
     DependencyScope dependency(94, len);
     Trace("unmap %p+0x%zx", addr, len);
@@ -1065,6 +1193,7 @@ int DoMunmap(void* addr, size_t len) {
 #if defined(__linux__)
         Unmap(pieceAddress, pieceBytes);
 #else
+        if (KeptPiece(reinterpret_cast<std::uintptr_t>(piece))) return; // PERF-RT-162: its views stay
         if (KernelArena::Get().Contains(pieceAddress, pieceBytes) && !mergePieces) {
             munmap(pieceAddress, pieceBytes);
             return;
@@ -1085,6 +1214,7 @@ int DoMunmap(void* addr, size_t len) {
         std::lock_guard lock(g_directLock);
         flushArena();
     }
+    ReleaseIdleKeptViews(); // PERF-RT-162, inside the Mutation
     RecordProtection(addr, len, -1);
     // The renderer was told before the unmap so it stops using the memory; this tells it the
     // pages are gone, so answers it cached in between are dropped.
@@ -1201,6 +1331,14 @@ void UnmapWorker() {
 
 }
 
+namespace {
+// The worker starts with the first deferred unmap.
+void StartUnmapWorker() {
+    static std::once_flag started;
+    std::call_once(started, [] { std::thread(UnmapWorker).detach(); });
+}
+}
+
 bool DeferUnmapEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("RYGT_DEFER_UNMAP");
@@ -1213,6 +1351,11 @@ bool DeferUnmapEnabled() {
 
 void NoteBatchMapActivity() {
     if (DeferUnmapEnabled()) g_lastBatchNs.store(SteadyNs(), std::memory_order_relaxed);
+}
+
+bool KeptViewContains(std::uintptr_t address) {
+    std::lock_guard lock(g_directLock);
+    return KeptPiece(address);
 }
 
 bool PendingUnmapContains(std::uintptr_t address) {
@@ -1255,6 +1398,67 @@ void FlushPendingUnmaps(const void* addr, size_t len) {
     g_flushedEarly.fetch_add(mine.size(), std::memory_order_relaxed);
 }
 
+namespace {
+void ReleaseIdleKeptViews() {
+#ifdef _WIN32
+    if (!KeptViewsEnabled()) return;
+    static const std::size_t budgetChunks = [] {
+        const char* value = std::getenv("RYGT_PRT_KEPT_VIEWS_MB");
+        const auto megabytes = value && *value ? std::strtoull(value, nullptr, 10) : 4096ull;
+        return static_cast<std::size_t>(megabytes / (KeptChunkBytes >> 20));
+    }();
+    std::vector<PendingUnmap> idle;
+    {
+        std::lock_guard lock(g_directLock);
+        if (g_keptChunks.empty()) return;
+        const auto mappedIn = [](std::uintptr_t begin, std::uintptr_t end) {
+            auto it = g_directMappings.lower_bound(begin);
+            if (it != g_directMappings.begin() && std::prev(it)->second.end > begin) return true;
+            return it != g_directMappings.end() && it->first < end;
+        };
+        // Emptied: a track's worth of chunks with nothing mapped in them (the track is unloaded).
+        // Fewer stay: menus map and unmap a few pages there, and a chunk costs more to make again
+        // than it holds.
+        constexpr std::size_t TrackChunks = 4;
+        const bool empty = g_keptChunks.size() > TrackChunks && !mappedIn(g_keptChunks.begin()->first, g_keptChunks.rbegin()->first + KeptChunkBytes);
+        if (!empty && g_keptChunks.size() <= budgetChunks) return;
+        // Over the budget: at most once in 256 unmaps (each look walks the chunks).
+        static unsigned skipped = 0;
+        if (!empty && ++skipped % 256 != 1) return;
+        for (auto it = g_keptChunks.begin(); it != g_keptChunks.end();) {
+            const auto chunk = it->first;
+            if (!empty && mappedIn(chunk, chunk + KeptChunkBytes)) {
+                ++it;
+                continue;
+            }
+            if (idle.empty() || idle.back().end != chunk) {
+                idle.emplace_back();
+                idle.back().begin = chunk;
+                idle.back().queued = std::chrono::steady_clock::now();
+            }
+            idle.back().end = chunk + KeptChunkBytes;
+            idle.back().pieces.emplace_back(reinterpret_cast<void*>(chunk), KeptChunkBytes);
+            it = g_keptChunks.erase(it); // its section goes with the view (libc keeps its own handle)
+        }
+    }
+    if (idle.empty()) return;
+    std::size_t chunks = 0;
+    for (const auto& entry : idle) chunks += entry.pieces.size();
+    std::fprintf(stderr, "[memory] PERF-RT-162: %zu MB of kept views released later (nothing mapped in them)\n", chunks * (KeptChunkBytes >> 20));
+    if (!DeferUnmapEnabled()) {
+        for (auto& entry : idle) CarryOutPending(entry);
+        return;
+    }
+    StartUnmapWorker();
+    {
+        std::lock_guard lock(g_pendingLock);
+        for (auto& entry : idle) g_pendingUnmaps.push_back(std::move(entry));
+    }
+    g_pendingWake.notify_one();
+#endif
+}
+}
+
 int DoMunmapDeferred(void* addr, size_t len) {
     if (!DeferUnmapEnabled()) return DoMunmap(addr, len);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 || !addr) return SCE_KERNEL_ERROR_EINVAL;
@@ -1270,8 +1474,7 @@ int DoMunmapDeferred(void* addr, size_t len) {
     std::lock_guard transition(g_mappingTransitionMutex); // FIX-328
     transitionWait.Finish();
     NotifyRenderer("RytyGpuUnmapMemory", addr, len);
-    static std::once_flag started;
-    std::call_once(started, [] { std::thread(UnmapWorker).detach(); });
+    StartUnmapWorker();
     PendingUnmap entry;
     entry.begin = reinterpret_cast<std::uintptr_t>(addr);
     entry.end = entry.begin + len;
@@ -1287,6 +1490,7 @@ int DoMunmapDeferred(void* addr, size_t len) {
                 std::lock_guard lock(g_directLock);
                 direct_wait.Finish();
                 EraseMappings(reinterpret_cast<std::uintptr_t>(piece), reinterpret_cast<std::uintptr_t>(piece) + pieceBytes);
+                if (KeptPiece(reinterpret_cast<std::uintptr_t>(piece))) return; // PERF-RT-162: its views stay
                 entry.pieces.emplace_back(const_cast<void*>(piece), pieceBytes);
             });
         } catch (...) {
@@ -1301,6 +1505,7 @@ int DoMunmapDeferred(void* addr, size_t len) {
             g_pendingUnmaps.push_back(std::move(entry));
             queued = true;
         }
+        ReleaseIdleKeptViews(); // PERF-RT-162
     }
     RecordProtection(addr, len, -1);
     if (!queued) return 0;

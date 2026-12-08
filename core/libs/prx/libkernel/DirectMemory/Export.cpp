@@ -293,8 +293,9 @@ int APS5_VABI sceKernelVirtualQuery(const void* addr, int flags, VirtualQueryInf
  // region around the address is the honest extent; unmapped memory is an error, as on the PS5.
  #ifdef _WIN32
  MEMORY_BASIC_INFORMATION host{};
- // PERF-GT7-092: unmapped for the game, even while its native views wait for the worker.
- if (PendingUnmapContains(address)) return SCE_KERNEL_ERROR_EACCES;
+ // PERF-GT7-092: unmapped for the game, even while its native views wait for the worker,
+ // or stay for the next map (PERF-RT-162).
+ if (PendingUnmapContains(address) || KeptViewContains(address)) return SCE_KERNEL_ERROR_EACCES;
  if (VirtualQuery(addr, &host, sizeof(host)) == 0 || host.State != MEM_COMMIT) return SCE_KERNEL_ERROR_EACCES;
  info->start = reinterpret_cast<uintptr_t>(host.BaseAddress);
  info->end = info->start + host.RegionSize;
@@ -435,6 +436,17 @@ int APS5_VABI sceKernelBatchMap(KernelBatchMapEntry* entries, int num_entries, i
 
 }
 
+bool PrtApertureContains(std::uintptr_t address, std::size_t len, std::size_t granule) {
+ if (len == 0 || granule == 0) return false;
+ std::lock_guard lock(g_prtLock);
+ for (const auto& aperture : g_prtApertures) {
+  const auto base = reinterpret_cast<std::uintptr_t>(aperture.address);
+  if (aperture.length == 0 || base % granule != 0 || aperture.length % granule != 0) continue;
+  if (address >= base && len <= aperture.length && address - base <= aperture.length - len) return true;
+ }
+ return false;
+}
+
 namespace {
 
 constexpr int BatchOpMapDirect = 0;
@@ -533,10 +545,11 @@ void FlushBatchBurst(BatchBurst& burst, long long frequency, int mode) {
                 burst.shape.unmaps, burst.shape.unmapRunParts, burst.shape.unmapRuns, burst.shape.others, burst.whole, burst.fallback);
             const auto part = [&](MapDiagPhase phase) { return static_cast<double>(burst.times.ns[static_cast<int>(phase)]) / 1e6; };
             const auto count = [&](MapDiagPhase phase) { return burst.times.calls[static_cast<int>(phase)]; };
-            std::fprintf(stderr, "[batchmap] burst parts: renderer notices unmap %.2f ms (%u), map %.2f ms (%u), other %.2f ms (%u) | waits: transition %.2f ms, registry %.2f ms (%u), direct lock %.2f ms (%u)\n",
+            std::fprintf(stderr, "[batchmap] burst parts: renderer notices unmap %.2f ms (%u), map %.2f ms (%u), other %.2f ms (%u) | waits: transition %.2f ms, registry %.2f ms (%u), direct lock %.2f ms (%u) | kept views: protections %.2f ms (%u), records %.2f ms\n",
                 part(MapDiagPhase::UnmapNotice), count(MapDiagPhase::UnmapNotice), part(MapDiagPhase::MapNotice), count(MapDiagPhase::MapNotice),
                 part(MapDiagPhase::OtherNotice), count(MapDiagPhase::OtherNotice), part(MapDiagPhase::TransitionWait),
-                part(MapDiagPhase::RegistryWait), count(MapDiagPhase::RegistryWait), part(MapDiagPhase::DirectWait), count(MapDiagPhase::DirectWait));
+                part(MapDiagPhase::RegistryWait), count(MapDiagPhase::RegistryWait), part(MapDiagPhase::DirectWait), count(MapDiagPhase::DirectWait),
+                part(MapDiagPhase::KeptProtect), count(MapDiagPhase::KeptProtect), part(MapDiagPhase::KeptRecords));
         }
     }
     burst = BatchBurst{};
