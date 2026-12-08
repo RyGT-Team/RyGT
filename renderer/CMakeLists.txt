@@ -1303,6 +1303,12 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/texture_cache/types.h
                src/video_core/cache_storage.cpp
                src/video_core/cache_storage.h
+               src/video_core/shader_store_codec.cpp
+               src/video_core/shader_store_codec.h
+               src/video_core/blob_pack.cpp
+               src/video_core/blob_pack.h
+               src/video_core/pack_dictionary.cpp
+               src/video_core/pack_dictionary.h
                src/video_core/page_manager.cpp
                src/video_core/page_manager.h
                src/video_core/renderdoc.cpp
@@ -1426,7 +1432,7 @@ target_link_libraries(shadps4 PRIVATE Boost::headers GPUOpen::VulkanMemoryAlloca
 target_link_libraries(shadps4 PRIVATE stb::headers lfreist-hwinfo::hwinfo nlohmann_json::nlohmann_json miniz::miniz fdk-aac CLI11::CLI11 OpenAL::OpenAL Cpp_Httplib miniupnpc::miniupnpc)
 target_link_libraries(shadps4 PRIVATE Freetype::Freetype)
 target_link_libraries(shadps4 PRIVATE libprotobuf)
-target_link_libraries(shadps4 PRIVATE ZArchive::zarchive)
+target_link_libraries(shadps4 PRIVATE ZArchive::zarchive shadgt::zstd)
 target_include_directories(shadps4 PRIVATE "${SHADNET_PROTO_OUT}")
 
 target_link_libraries(shadps4 PRIVATE libusb::usb)

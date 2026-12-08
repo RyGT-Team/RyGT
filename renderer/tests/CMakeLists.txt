@@ -299,10 +299,44 @@ target_compile_features(shadgt_compute_ahead_test PRIVATE cxx_std_23)
 target_link_libraries(shadgt_compute_ahead_test PRIVATE GTest::gtest_main xxHash::xxhash)
 gtest_discover_tests(shadgt_compute_ahead_test)
 
-add_executable(shadps4_shader_store_policy_test test_shader_store_policy.cpp)
+add_executable(shadps4_shader_store_policy_test test_shader_store_policy.cpp
+    ${CMAKE_SOURCE_DIR}/src/video_core/shader_store_codec.cpp
+    ${CMAKE_SOURCE_DIR}/src/video_core/blob_pack.cpp) # PERF-SGT-443: versions in packs
 target_include_directories(shadps4_shader_store_policy_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(shadps4_shader_store_policy_test PRIVATE cxx_std_23)
-target_link_libraries(shadps4_shader_store_policy_test PRIVATE GTest::gtest_main)
+target_link_libraries(shadps4_shader_store_policy_test PRIVATE GTest::gtest_main shadgt::zstd xxHash::xxhash fmt::fmt)
+
+add_executable(shadgt_shader_store_codec_test test_shader_store_codec.cpp # PERF-SGT-441
+    ${CMAKE_SOURCE_DIR}/src/video_core/shader_store_codec.cpp)
+target_include_directories(shadgt_shader_store_codec_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_shader_store_codec_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_shader_store_codec_test PRIVATE GTest::gtest_main shadgt::zstd)
+gtest_discover_tests(shadgt_shader_store_codec_test)
+
+add_executable(shadgt_shader_store_prune_test test_shader_store_prune.cpp) # FIX-SGT-442
+target_include_directories(shadgt_shader_store_prune_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_shader_store_prune_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_shader_store_prune_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_shader_store_prune_test)
+
+add_executable(shadgt_blob_pack_test test_blob_pack.cpp # PERF-SGT-443
+    ${CMAKE_SOURCE_DIR}/src/video_core/blob_pack.cpp
+    ${CMAKE_SOURCE_DIR}/src/video_core/pack_dictionary.cpp
+    ${CMAKE_SOURCE_DIR}/src/video_core/shader_store_codec.cpp)
+target_include_directories(shadgt_blob_pack_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_blob_pack_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_blob_pack_test PRIVATE GTest::gtest_main xxHash::xxhash fmt::fmt shadgt::zstd)
+gtest_discover_tests(shadgt_blob_pack_test)
+
+# PERF-SGT-441: compresses an existing shader store's .spv/.meta (the game closed).
+# PERF-SGT-443: --pack moves a store's or driver cache's files into its pack.
+add_executable(shadgt_store_compress tools/store_compress.cpp
+    ${CMAKE_SOURCE_DIR}/src/video_core/shader_store_codec.cpp
+    ${CMAKE_SOURCE_DIR}/src/video_core/blob_pack.cpp
+    ${CMAKE_SOURCE_DIR}/src/video_core/pack_dictionary.cpp)
+target_include_directories(shadgt_store_compress PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_store_compress PRIVATE cxx_std_23)
+target_link_libraries(shadgt_store_compress PRIVATE shadgt::zstd xxHash::xxhash fmt::fmt)
 gtest_discover_tests(shadps4_shader_store_policy_test)
 
 add_executable(shadps4_serdes_inline_list_test test_serdes_inline_list.cpp)

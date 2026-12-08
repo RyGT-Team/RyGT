@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: PipelineCache's construction, destruction and the driver cache, moved from vk_pipeline_cache.cpp.
+#include "video_core/shader_store_prune.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 
 namespace Vulkan {
@@ -935,6 +936,17 @@ void PipelineCache::CreateDriverCache() {
         driver_cache_path = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
             fmt::format("{}-{:04x}-{:04x}-{:08x}-{}.vkpipelinecache", serial,
                         identity.vendorID, identity.deviceID, identity.driverVersion, uuid);
+        {
+            // FIX-SGT-442: this driver's caches are the newest; other drivers' beyond the kept
+            // ones go (a driver update left a whole cache behind each time).
+            const auto driver = fmt::format("{:04x}-{:04x}-{:08x}-{}", identity.vendorID,
+                                            identity.deviceID, identity.driverVersion, uuid);
+            const auto cache_dir = driver_cache_path.parent_path();
+            Storage::Prune::Touch(cache_dir / fmt::format("{}-pipelines-{}", serial, driver));
+            Storage::Prune::Touch(driver_cache_path);
+            Storage::DataBase::Instance().RemoveLater(Storage::Prune::ExtraDriverCaches(
+                cache_dir, serial, driver, Storage::Prune::KeepCount()));
+        }
         // FIX-SGT-192: with every pipeline kept in a file of its own (binaries or a driver
         // cache each), the shared driver cache holds only fast links and pipelines without a
         // key. It gets a file of its own, so the full one of earlier builds is not loaded whole

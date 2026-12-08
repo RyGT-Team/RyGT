@@ -297,13 +297,14 @@ static bool PretranslateStoredOn() {
 // FIX-SGT-119: what earlier starts mapped (recipe-perms.txt: program, record SPIR-V hash, permutation).
 static std::unordered_map<u64, std::vector<std::pair<u64, size_t>>> ReadRecipePerms() {
     std::unordered_map<u64, std::vector<std::pair<u64, size_t>>> mapped;
-    const auto path = Storage::DataBase::Instance().StorePath() / "recipe-perms.txt";
-    if (std::FILE* f = std::fopen(path.string().c_str(), "rb")) {
-        unsigned long long pgm{}, spv{}, perm{};
-        while (std::fscanf(f, "%llx %llx %llu", &pgm, &spv, &perm) == 3) {
-            mapped[u64(pgm)].emplace_back(u64(spv), size_t(perm));
-        }
-        std::fclose(f);
+    // PERF-SGT-443: in the store's pack (a file of earlier builds read too).
+    const std::string text = Storage::DataBase::Instance().ReadStoreText("recipe-perms.txt");
+    const char* at = text.c_str();
+    unsigned long long pgm{}, spv{}, perm{};
+    int used = 0;
+    while (std::sscanf(at, "%llx %llx %llu%n", &pgm, &spv, &perm, &used) == 3) {
+        mapped[u64(pgm)].emplace_back(u64(spv), size_t(perm));
+        at += used;
     }
     return mapped;
 }
@@ -652,15 +653,13 @@ void PipelineCache::PretranslateManifest(std::stop_token stop) {
         if (lines.empty()) {
             return;
         }
-        const auto path = Storage::DataBase::Instance().StorePath() / "recipe-perms.txt";
-        if (std::FILE* f = std::fopen(path.string().c_str(), "ab")) {
-            for (const auto& [pgm, spv_xxh, perm] : lines) {
-                std::fprintf(f, "%016llx %016llx %llu\n", static_cast<unsigned long long>(pgm),
-                             static_cast<unsigned long long>(spv_xxh),
-                             static_cast<unsigned long long>(perm));
-            }
-            std::fclose(f);
+        std::string text;
+        for (const auto& [pgm, spv_xxh, perm] : lines) {
+            text += fmt::format("{:016x} {:016x} {}\n", pgm, spv_xxh, perm);
         }
+        // PERF-SGT-443: into the store's pack.
+        Storage::DataBase::Instance().AppendStoreFile(
+            "recipe-perms.txt", std::span{reinterpret_cast<const u8*>(text.data()), text.size()});
     };
     // FEAT-SGT-118: the compute records' lines wait for their builds (ComputeAheadRecords).
     auto compute_lines = compute_records.TakeLines(recipe_perms);

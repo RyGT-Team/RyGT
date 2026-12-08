@@ -38,6 +38,8 @@ RYGT_SWITCH_EXPORT extern const std::size_t RyGT_SwitchDescriptionCount;
 RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     // Shader objects & caches
     "RYGTSW1|SHADGT_STORE_NAME_INDEX|flag|Shader objects & caches|on|0 = off|Lists the shader store's file names once at start instead of asking the disk for each missing one (slow under Wine/Proton).",
+    "RYGTSW1|SHADGT_STORE_ZSTD_LEVEL|int|Shader objects & caches|3|0 = written uncompressed; 1..22 = zstd level|The zstd level new shader store translations (.spv) and shader info (.meta) are written at; files of either form are read. 0 keeps new ones readable by builds from before PERF-SGT-441.",
+    "RYGTSW1|SHADGT_STORE_KEEP|int|Shader objects & caches|2|0 = keep every one; 1..n|How many shader stores and driver caches a game keeps (the one in use and the most recently used others); extra ones are deleted in the background at start.",
     "RYGTSW1|SHADGT_STORE_REFRESH_SAME|flag|Shader objects & caches|on|0 = off|A shader store file saved again with the same contents only gets a new date instead of being written again (much faster under Wine/Proton).",
     "RYGTSW1|SHADGT_REUSE_FETCH_LAYOUT|flag|Shader objects & caches|on|0 = off|Checks the live words of the last vertex fetch program before reusing its decoded attributes.",
     "RYGTSW1|SHADGT_REUSE_SHADER_FIX_CHECKS|flag|Shader objects & caches|on|0 = off|Remembers each program object's first shader-fix check and skips looking up applied fixes when the stage requires none.",
