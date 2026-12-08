@@ -387,6 +387,8 @@ bool PipelineCache::QueueTranslation(HwStage hw_stage, SwStage sw_stage,
     job->diag_id = ++diag_next_id;
     job->diag_ahead = regs_override != nullptr;
     jobs.push_back(job);
+    // FIX-SGT-411: counted for the compile notice until a worker has translated (or dropped) it.
+    job->new_shader_work.Take();
     try {
         translate_workers->Queue(job);
     } catch (const std::bad_alloc&) {
@@ -505,6 +507,7 @@ bool PipelineCache::TakeReadyTranslation(HwStage hw_stage, SwStage sw_stage, u64
         const u64 spv_hash = XXH3_64bits(job->spv.data(), job->spv.size() * sizeof(u32));
         Vulkan::SetObjectName(instance.GetDevice(), job->module,
                               GetShaderName(job->hw_stage, hash, perm_idx));
+        job->info->new_this_session = true; // FIX-SGT-411
         program.InsertPermut(job->module, std::move(job->spec), std::move(job->info), perm_idx);
         program.modules[perm_idx].spv_hash = spv_hash;
         RegisterShaderBinary(std::move(job->spv), hash, perm_idx);

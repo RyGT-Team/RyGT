@@ -895,7 +895,11 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
     // input). The stored key must use the unmodified runtime info, or it never matches the next
     // lookup and the same module is recompiled for every draw.
     auto compile_runtime_info = runtime_info;
+    NewShaderWork new_shader; // FIX-SGT-411: a store miss translated here, on the command thread
+    new_shader.Take();
     const auto module = CompileModule(*info, compile_runtime_info, params.code, perm_idx, binding);
+    new_shader.Release();
+    info->new_this_session = true;
     if (!module) {
         // A failed allocation/translation must not install a permanently unmatched null module.
         binding = start;

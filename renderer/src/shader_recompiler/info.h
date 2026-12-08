@@ -156,6 +156,9 @@ struct Info : InfoPersistent {
     // False for a shader loaded from a cache entry stored without loads/stores (FIX-012); its
     // flags are recovered when a rect/quad-list helper shader needs them.
     bool attribute_flags_known{true};
+    // FIX-SGT-411: translated in this session for a draw because the shader store had no match
+    // (not read from the store, the manifest or the precompile). Outside the serialized POD.
+    bool new_this_session{};
 
     ReadConstType readconst_types{};
     CopyShaderData gs_copy_data;
