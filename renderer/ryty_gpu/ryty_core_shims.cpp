@@ -2,6 +2,7 @@
 // guest's memory, kernel and event queues belong to Ryty's libkernel and libc, so these forward to
 // them or to Windows directly.
 
+#include "ryty_gpu/protect_pieces.h"
 #include "ryty_gpu/ryty_diag.h"
 #include "ryty_gpu/ryty_pro_mode.h"
 #include "ryty_gpu/ryty_alias_cache.h"
@@ -1062,8 +1063,8 @@ void AddressSpace::Protect(VAddr virtual_addr, u64 size, MemoryPermission perms)
     }
     // Ryty maps guest memory as many separate views; VirtualProtect cannot cross from one to the
     // next, so protect each committed region of the range on its own. When the range is known to
-    // be mapped, try it whole and then in 16 KB pieces (Ryty's view size) before asking Windows
-    // where each region ends.
+    // be mapped, try it whole and then in pieces of one view (16 KB, Ryty's usual view size, or
+    // larger in an area not made of 16 KB views) before asking Windows where each region ends.
     Vulkan::SnapshotLease::ProtectionTransition protection_transition{virtual_addr, size};
     if (const auto clamp = Vulkan::SnapshotLease::published_clamped_protection.load(
             std::memory_order_acquire)) {
@@ -1111,15 +1112,12 @@ void AddressSpace::Protect(VAddr virtual_addr, u64 size, MemoryPermission perms)
             VirtualProtect(reinterpret_cast<void*>(virtual_addr), size, protect, &old_protect)) {
             return;
         }
-        constexpr VAddr ViewSize = 0x4000;
-        while (address < end) {
-            const VAddr piece_end = std::min<VAddr>(end, (address + ViewSize) & ~(ViewSize - 1));
-            if (!VirtualProtect(reinterpret_cast<void*>(address), piece_end - address, protect,
-                                &old_protect)) {
-                break; // not a 16 KB view: walk the regions from here
-            }
-            address = piece_end;
-        }
+        // In pieces of one view each (PERF-SGT-382); where one fails, the regions are walked
+        // from there.
+        address = RytyMemory::ProtectInPieces(address, end, !views, [&](VAddr at, u64 bytes) {
+            return VirtualProtect(reinterpret_cast<void*>(at), bytes, protect, &old_protect) !=
+                   FALSE;
+        });
     }
     while (address < end) {
         MEMORY_BASIC_INFORMATION info{};

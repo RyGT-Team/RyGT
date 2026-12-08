@@ -1115,3 +1115,10 @@ target_include_directories(shadgt_poll_stride_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_compile_features(shadgt_poll_stride_test PRIVATE cxx_std_20)
 target_link_libraries(shadgt_poll_stride_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadgt_poll_stride_test)
+
+# PERF-SGT-382: a protection over views larger than 16 KB takes a call a view.
+add_executable(shadgt_protect_pieces_test protect_pieces_test.cpp)
+target_include_directories(shadgt_protect_pieces_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_compile_features(shadgt_protect_pieces_test PRIVATE cxx_std_20)
+target_link_libraries(shadgt_protect_pieces_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_protect_pieces_test)
