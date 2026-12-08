@@ -390,6 +390,9 @@ private:
     std::string PrecompiledFingerprint();
     void LoadPrecompiled();
     void SavePrecompiled();
+    /// FIX-SGT-440: the record of the builds finished so far, written while a precompile runs.
+    void PrecompiledProgressSaver(std::stop_token stop);
+    bool WritePrecompiled(const std::unordered_set<std::string>& names, bool partial);
     /// FEAT-GTS-470: other GPU families' stored pipelines made this GPU's (see the .cpp).
     void ImportForeignPipelines(std::stop_token stop);
     /// FEAT-GTS-471: this GPU's stored pipelines as the manifest's recipe file (see the .cpp).
@@ -739,6 +742,14 @@ private:
     bool precompiled_on{};       // the record is used and written this start
     bool precompiled_save{};     // this start's reader read every stored pipeline it listed
     std::atomic<bool> precompiled_saved{};
+    /// FIX-SGT-440: names whose build finished (or an earlier record named), not yet taken by
+    /// PrecompiledProgressSaver (precompiled_mutex); set once LoadPrecompiled has run.
+    std::vector<std::string> precompiled_built;
+    std::atomic<bool> precompiled_loaded{};
+    std::filesystem::path precompiled_path; // this store's and fingerprint's record (LoadPrecompiled)
+    std::string precompiled_fingerprint;
+    std::mutex precompiled_write_mutex;
+    std::jthread precompiled_saver;
     /// FIX-GTS-468: stored pipelines the workers finished building. The command thread moves
     /// them from pending_builds into graphics_pipelines (AdoptPrewarmed), where the retention
     /// trim can release the ones no draw uses; left in pending_builds they were never released.

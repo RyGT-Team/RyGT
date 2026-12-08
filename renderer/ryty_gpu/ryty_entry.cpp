@@ -776,7 +776,8 @@ void Ryty::RytyLibraryInitialize() {
     // initialization) returns once the splash precompile is done. The window, the splash screen
     // and the precompile run on their own threads meanwhile.
     const auto gate_start = std::chrono::steady_clock::now();
-    if (Common::GuestClock::WaitStartGate(std::chrono::seconds{900})) {
+    // FIX-SGT-440: as long as the precompile holds the game (no limit unless set).
+    if (Common::GuestClock::WaitStartGate(Common::GuestClock::PrecompileHoldMax())) {
         LOG_WARNING(Lib_GnmDriver, "FIX-SGT-134: the game goes on after the splash precompile ({:.1f} s at "
                     "the start gate)",
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - gate_start).count());
