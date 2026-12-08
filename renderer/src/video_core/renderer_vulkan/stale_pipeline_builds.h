@@ -12,6 +12,9 @@ namespace Vulkan {
 template <typename Build>
 bool CancelUnstartedPipeline(Build& build) {
     if (build.started.exchange(true)) return false;
+    if constexpr (requires { build.new_shader_work.Release(); }) {
+        build.new_shader_work.Release(); // FIX-SGT-411: a cancelled build is not compiling
+    }
     build.promise.set_value();
     return true;
 }
