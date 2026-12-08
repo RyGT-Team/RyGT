@@ -2680,19 +2680,21 @@ void MakeTourScene(AdhocCode& code, const ArcadeSite& site) {
     // scene let go under a course load it still ran hung the race's load (2026-12-05), or crashed
     // the worker that frees it (FWRKR, as in FEAT-SGT-327). As the game's LoadStage drops a scene's
     // work and its WaitUnderSetup waits for it: if (pdistd::Exist(kPrepareSceneRaceFile)) {
-    // scene.resetCommandQueue(); scene.cancelCommandFile(); while (scene.isUnderSetup()) yield }
+    // scene.resetCommandQueue(); while (scene.isUnderSetup()) yield }
     {
         code.Eval({"pdistd", "Exist", "pdistd::Exist"}, exist);
         code.Text(kPrepareSceneRaceFile);
         code.Call(1);
         const size_t not_race = code.Jump(15);
-        for (const char* name : {"resetCommandQueue", "cancelCommandFile"}) {
-            code.Eval({"rygt_tour_host"}, host);
-            code.Get("alias_ThumbnailRenderRoot");
-            code.Get("alias_SceneFace");
-            code.Method(name);
-            code.Op(54);
-        }
+        // FIX-SGT-407: only the queued commands go; the load in flight finishes. A course load cut
+        // by scene.cancelCommandFile() left its slot so that the first clear after it never ended,
+        // and the race's load waited for good (2026-12-07, twice, each a race started during the
+        // tour's course loads; a race with no load in flight cleared in 1 s).
+        code.Eval({"rygt_tour_host"}, host);
+        code.Get("alias_ThumbnailRenderRoot");
+        code.Get("alias_SceneFace");
+        code.Method("resetCommandQueue");
+        code.Op(54);
         PrepareMark(code, write, kPrepareSceneWaitFile, "a race: waiting for the scene's work to end");
         const u32 top = code.Here();
         code.Eval({"rygt_tour_host"}, host);
