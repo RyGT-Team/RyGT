@@ -4082,6 +4082,25 @@ bool TourRaceFlag() {
 bool TourInRace() {
     return TourRaceFlag() || g_tour_race_app.load(std::memory_order_relaxed);
 }
+// FIX-SGT-426: the player is on a place's page of GT7's world map (its events, a race a press away):
+// the tour's scene lets go of its cars and courses there, and is handed nothing more, until the page
+// is left. A race started shortly after one of the tour's course loads hung its own load for good,
+// whatever was done once the race's app had started: the tour's scene kept updated, left untouched
+// until the race was ready, its clears skipped, a single course held, covered faces culled, idle
+// builds dropped (2026-12-08). Cleared on this page, the tour holds nothing when the race comes.
+// The world map's scene tells the page by its camera alone: the page and the race's results are apps
+// of their own, and the world map comes back from a race already on the page, so no count of apps
+// tells it. Cam_Region_Location (to the page) and Cam_Location_None (back from a race, on it) hold
+// the tour; any other of its cameras (Cam_Start, Cam_Global_Region, Cam_Location_Region...) lets it
+// go on. A player who leaves the page for another menu keeps the tour waiting until the world map
+// shows elsewhere.
+constexpr const char* kWorldMapCamera = "requestEntitySequence Cam_";
+constexpr const char* kWorldMapToPlace = "requestEntitySequence Cam_Region_Location ";
+constexpr const char* kWorldMapAtPlace = "requestEntitySequence Cam_Location_None ";
+std::atomic<bool> g_tour_place_page{false};
+bool TourHeldForPlace() {
+    return g_tour_place_page.load(std::memory_order_relaxed);
+}
 constexpr double kPrepareStallSeconds = 300.0;
 bool TourFeedHasMore(); // with the feed below
 bool TourHasOwnScenes(); // FEAT-SGT-327, with the feed below
@@ -4500,7 +4519,8 @@ void AdoptQueueLocked(void* queue) {
 bool TourStillLocked() {
     const auto& feed = g_feed;
     if (!feed.queue || feed.keeping ||
-        (feed.next >= feed.lines.size() && feed.loads_started >= feed.loads_handed) || TourInRace()) {
+        (feed.next >= feed.lines.size() && feed.loads_started >= feed.loads_handed) || TourInRace() ||
+        TourHeldForPlace()) { // FIX-SGT-426
         return false;
     }
     const double still = PrepareNow() - feed.last_progress;
@@ -4711,7 +4731,7 @@ void FeedLocked(void* queue) {
     };
     // FEAT-SGT-325: nothing is handed over during a race; the tour goes on in the menus after it.
     // FEAT-SGT-327: nor to a released scene. FIX-SGT-360: nor in a race's app before the flag.
-    if (TourInRace() || (feed.queue_gone && queue == feed.queue)) {
+    if (TourInRace() || TourHeldForPlace() || (feed.queue_gone && queue == feed.queue)) { // FIX-SGT-426
         return;
     }
     // FEAT-SGT-389: nor while the build queue is over the cap.
@@ -4787,7 +4807,7 @@ std::vector<std::string> TourStateLocked() {
 // Auto next.
 void ClearTourForRaceLocked() {
     auto& feed = g_feed;
-    if (!TourRaceFlag()) { // FEAT-SGT-387: the idle demo keeps them
+    if (!TourRaceFlag() && !TourHeldForPlace()) { // FEAT-SGT-387: the idle demo keeps them; FIX-SGT-426
         // FEAT-SGT-330: after the race, the tour sets its scene's state (the mirror) again.
         if (feed.race_cleared && feed.queue && !feed.queue_gone && feed.tour_queues.contains(feed.queue)) {
             for (const auto& line : TourStateLocked()) {
@@ -4814,6 +4834,19 @@ void PS4_SYSV_ABI PrepareQueuePush(void* queue, u32 a, const char* text, void* c
     if (text) {
         std::scoped_lock lock{g_feed.mutex};
         auto& feed = g_feed;
+        // FIX-SGT-426: the world map's camera goes to a place's page, or anywhere else.
+        if (!(queue && feed.tour_queues.contains(queue)) &&
+            std::strncmp(text, kWorldMapCamera, std::strlen(kWorldMapCamera)) == 0) {
+            const bool to_place = std::strncmp(text, kWorldMapToPlace, std::strlen(kWorldMapToPlace)) == 0 ||
+                                  std::strncmp(text, kWorldMapAtPlace, std::strlen(kWorldMapAtPlace)) == 0;
+            if (to_place != g_tour_place_page.exchange(to_place, std::memory_order_relaxed)) {
+                std::fprintf(stderr, "[prepare] FIX-SGT-426: %s (\"%.64s\")\n",
+                             to_place ? "a place's page: the tour's scene lets go of its cars and courses, "
+                                        "the tour waits"
+                                      : "the world map elsewhere: the tour goes on",
+                             text);
+            }
+        }
         ClearTourForRaceLocked();
         // FEAT-SGT-327: the script's mark at a menu's load: `queue` is the tour's own scene's, in the
         // app the player is in (live: the script pushes into it now). A tour with work left goes on
@@ -6602,7 +6635,9 @@ bool RytyPrepareStatus(std::string& title, std::string& detail, float& fraction,
     if (!g_prepare_tour || !Vulkan::ShaderCapture::Enabled()) { // FEAT-SGT-322: not while the store says no
         return false;
     }
-    if (TourInRace()) { // FEAT-SGT-325: not in a race; it shows again in the menus
+    // FEAT-SGT-325: not in a race; it shows again in the menus. FIX-SGT-426: nor while the tour waits
+    // on a place's page of the world map.
+    if (TourInRace() || TourHeldForPlace()) {
         return false;
     }
     std::unique_lock lock{g_prepare_shown.mutex, std::try_to_lock};
