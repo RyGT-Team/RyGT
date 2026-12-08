@@ -135,8 +135,34 @@ void TracePageEvent(const char* source, u64 addr, u64 size, int op, int read_op,
 // DIAG-196 (diagnosis): what protecting pages costs, reported with DIAG-190.
 struct ProtectCost {
     std::atomic<u64> calls{}, lock_ns{}, imported_ns{}, rest_ns{};
+    // DIAG-SGT-380: the same protections by what they are for (the outermost call of each).
+    struct Cause {
+        std::atomic<u64> calls{}, bytes{}, ns{};
+    };
+    std::array<Cause, static_cast<size_t>(VideoCore::ProtectCause::Count)> causes{};
 };
 static ProtectCost g_protect_cost;
+
+#ifdef SHADGT_DIAGNOSTICS
+/// DIAG-SGT-380: " <cause> <calls> (<MB>, <ms>);" for each cause that protected, then zeroed.
+static std::string TakeProtectCauses() {
+    static constexpr std::array<const char*, static_cast<size_t>(VideoCore::ProtectCause::Count)>
+        names{"other",       "write faults", "file reads",          "unmap reports",
+              "map reports", "reapplied after a map", "reapplied after the game's change"};
+    std::string out;
+    for (size_t i = 0; i < names.size(); ++i) {
+        auto& cause = g_protect_cost.causes[i];
+        const u64 calls = cause.calls.exchange(0);
+        const u64 bytes = cause.bytes.exchange(0);
+        const u64 ns = cause.ns.exchange(0);
+        if (calls != 0) {
+            out += fmt::format(" {} {} ({:.1f} MB, {:.1f} ms);", names[i], calls,
+                               bytes / 1048576.0, ns / 1e6);
+        }
+    }
+    return out;
+}
+#endif
 
 /// DIAG-190/196 (diagnosis, SHADGT_DIAG_FAULT_COST=1): fault and protection costs are timed.
 /// PERF-GT7-051 (diagnosis, SHADGT_PROTECT_MAP=1): protections, unprotections and CPU write
@@ -841,6 +867,26 @@ struct SignalImpl : public PageManager::Impl {
                 }
             }
         } rest{timed, &lap};
+#ifdef SHADGT_DIAGNOSTICS
+        // DIAG-SGT-380: by cause, the outermost call only (a range over imported views calls
+        // this again for each part).
+        thread_local u32 depth = 0;
+        struct ByCause {
+            bool counted;
+            std::chrono::steady_clock::time_point start;
+            size_t bytes;
+            ~ByCause() {
+                --depth;
+                if (counted) {
+                    auto& cause = g_protect_cost.causes[static_cast<size_t>(
+                        ProtectCauseScope::Current())];
+                    ++cause.calls;
+                    cause.bytes += bytes;
+                    cause.ns += u64((std::chrono::steady_clock::now() - start).count());
+                }
+            }
+        } by_cause{depth++ == 0 && timed, protect_start, size};
+#endif
         ++Common::GetWorkCounters().protects;
         Common::GetWorkCounters().protect_bytes += size;
         if (ProtectMapOn()) {
@@ -1146,10 +1192,14 @@ struct SignalImpl : public PageManager::Impl {
                  g_protect_cost.calls.exchange(0), g_protect_cost.lock_ns.exchange(0) / 1e6,
                  g_protect_cost.imported_ns.exchange(0) / 1e6,
                  g_protect_cost.rest_ns.exchange(0) / 1e6);
+#ifdef SHADGT_DIAGNOSTICS
+        LOG_INFO(Render, "DIAG-SGT-380: protections by cause:{}", TakeProtectCauses());
+#endif
         LOG_INFO(Render, "DIAG-190: faults by thread:{}", BusiestFaultThreads());
     }
 
     static bool GuestFaultSignalHandler(void* context, void* fault_address) {
+        ProtectCauseScope cause{ProtectCause::WriteFault}; // DIAG-SGT-380
         const bool timed = FaultCostDiag();
         const auto handler_start =
             timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
