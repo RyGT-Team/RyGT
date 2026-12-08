@@ -623,6 +623,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_A82_INPUT_DIAG|flag|Diagnostics & tracing|off|starts with 1 = on. Debug builds only.|Diagnosis: logs shader 0xa82d2fe's input words from guest memory and from the upload snapshot.",
     "RYGTSW1|SHADGT_ADAPTIVE_TRIGGERS_LOG|flag|Diagnostics & tracing|off|1 (first char) = on|Diagnosis: logs the trigger telemetry and the trigger effects sent to the controller at each change.",
     "RYGTSW1|RYGT_AVP_TRACE|flag|Diagnostics & tracing|off|1 = on|Logs every movie player (AvPlayer) call, with polls counted and summed once a second. For diagnosis only.",
+    "RYGTSW1|RYGT_DIAG_BATCHMAP|flag|Diagnostics & tracing|off|1 = on|Diagnosis: one stderr line per large burst of the game's batch maps, with its shape and where its time went (DIAG-RT-163). Runtime (libkernel).",
     "RYGTSW1|SHADGT_BATCH_MAP_TRACE|flag|Diagnostics & tracing|off|exactly 1 = on, and logs/batch-map-<pid>.capture must exist|Runtime: times the stages of up to 256 batched memory-map calls, only while a logs/batch-map-<pid>.capture file exists. For diagnosis only.",
     "RYGTSW1|SHADGT_DESC_ALLOC_DIAG|flag|Diagnostics & tracing|off|starts with 1 = on. Debug builds only.|Logs descriptor set allocation and bind statistics with thread CPU time. Diagnosis only.",
     "RYGTSW1|SHADGT_DEVICE_FAULT|flag|Diagnostics & tracing|off|1 = on|Keeps a note of the last recorded draws for the report of a lost GPU device (DIAG-243). Diagnosis.",

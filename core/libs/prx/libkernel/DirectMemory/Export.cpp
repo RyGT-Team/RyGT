@@ -461,15 +461,6 @@ int BatchMergeMode() {
     return mode;
 }
 
-// RYGT_DIAG_BATCHMAP=1: one stderr line per large batch (its shape and its time).
-bool BatchDiagEnabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("RYGT_DIAG_BATCHMAP");
-        return value && value[0] == '1';
-    }();
-    return enabled;
-}
-
 // End of the run starting at first: consecutive fixed maps with contiguous addresses and the same
 // protection, or consecutive unmaps of contiguous ranges. first + 1 when the entry has no run.
 int BatchRunEnd(const KernelBatchMapEntry* entries, int first, int count, int flags) {
@@ -528,6 +519,7 @@ struct BatchBurst {
     int whole = 0;
     int fallback = 0;
     BatchShape shape;
+    MapDiagTimes times;
 };
 thread_local BatchBurst g_batchBurst;
 
@@ -539,6 +531,12 @@ void FlushBatchBurst(BatchBurst& burst, long long frequency, int mode) {
             std::fprintf(stderr, "[batchmap] burst: %d calls, %d entries over %.2f ms (%.2f ms in the calls), merge %d | %d maps, %d in %d contiguous runs (%d physical groups) | %d unmaps, %d in %d runs | %d other | %d runs taken whole, %d part by part\n",
                 burst.calls, burst.entries, span, burst.ms, mode, burst.shape.maps, burst.shape.mapRunParts, burst.shape.mapRuns, burst.shape.physGroups,
                 burst.shape.unmaps, burst.shape.unmapRunParts, burst.shape.unmapRuns, burst.shape.others, burst.whole, burst.fallback);
+            const auto part = [&](MapDiagPhase phase) { return static_cast<double>(burst.times.ns[static_cast<int>(phase)]) / 1e6; };
+            const auto count = [&](MapDiagPhase phase) { return burst.times.calls[static_cast<int>(phase)]; };
+            std::fprintf(stderr, "[batchmap] burst parts: renderer notices unmap %.2f ms (%u), map %.2f ms (%u), other %.2f ms (%u) | waits: transition %.2f ms, registry %.2f ms (%u), direct lock %.2f ms (%u)\n",
+                part(MapDiagPhase::UnmapNotice), count(MapDiagPhase::UnmapNotice), part(MapDiagPhase::MapNotice), count(MapDiagPhase::MapNotice),
+                part(MapDiagPhase::OtherNotice), count(MapDiagPhase::OtherNotice), part(MapDiagPhase::TransitionWait),
+                part(MapDiagPhase::RegistryWait), count(MapDiagPhase::RegistryWait), part(MapDiagPhase::DirectWait), count(MapDiagPhase::DirectWait));
         }
     }
     burst = BatchBurst{};
@@ -594,6 +592,7 @@ int APS5_VABI sceKernelBatchMap2(KernelBatchMapEntry* entries, int num_entries, 
  long long started = 0;
  if (diag) {
   shape = MeasureBatch(entries, num_entries, flags);
+  TakeMapDiagTimes(); // what this thread did outside a batch is not the burst's
   started = BatchNowNs();
  }
  int mergedRuns = 0;
@@ -697,6 +696,11 @@ int APS5_VABI sceKernelBatchMap2(KernelBatchMapEntry* entries, int num_entries, 
   burst.last = finished;
   burst.whole += mergedRuns;
   burst.fallback += fallbackRuns;
+  const MapDiagTimes times = TakeMapDiagTimes();
+  for (int phase = 0; phase < static_cast<int>(MapDiagPhase::Count); ++phase) {
+   burst.times.ns[phase] += times.ns[phase];
+   burst.times.calls[phase] += times.calls[phase];
+  }
   burst.shape.maps += shape.maps;
   burst.shape.unmaps += shape.unmaps;
   burst.shape.others += shape.others;

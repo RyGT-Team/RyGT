@@ -51,6 +51,17 @@ int DoMunmap(void* addr, size_t len);
 int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment);
 bool GuestProtection(uintptr_t addr, int* prot);
 
+// RYGT_DIAG_BATCHMAP=1: one stderr line per large burst of batches (its shape and its time), with
+// where the calling thread's time went.
+bool BatchDiagEnabled();
+enum class MapDiagPhase { UnmapNotice, MapNotice, OtherNotice, TransitionWait, RegistryWait, DirectWait, Count };
+struct MapDiagTimes {
+    long long ns[static_cast<int>(MapDiagPhase::Count)]{};
+    unsigned calls[static_cast<int>(MapDiagPhase::Count)]{};
+};
+// The calling thread's times since its last take.
+MapDiagTimes TakeMapDiagTimes();
+
 // PERF-GTS-265: tells the renderer once that a run of adjacent fixed direct maps replaces
 // [addr, addr + len), and holds the mapping transition while the run is mapped; DoMapDirect on
 // this thread does not tell it again for each piece inside the range.

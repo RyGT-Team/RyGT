@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <ctime>
 #include <memory>
 #include <limits>
@@ -156,9 +157,33 @@ namespace {
 
 constexpr int GuestMapFixedFlag = 0x10;
 
+thread_local MapDiagTimes g_mapDiagTimes;
+
+// RYGT_DIAG_BATCHMAP: the time of a scope, added to the calling thread's times.
+class MapDiagScope {
+public:
+    explicit MapDiagScope(MapDiagPhase phase) : phase(static_cast<int>(phase)) {
+        if (phase != MapDiagPhase::Count && BatchDiagEnabled()) start = std::chrono::steady_clock::now();
+    }
+    ~MapDiagScope() { Finish(); }
+    void Finish() {
+        if (start == std::chrono::steady_clock::time_point{}) return;
+        g_mapDiagTimes.ns[phase] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+        ++g_mapDiagTimes.calls[phase];
+        start = {};
+    }
+    MapDiagScope(const MapDiagScope&) = delete;
+    MapDiagScope& operator=(const MapDiagScope&) = delete;
+private:
+    int phase;
+    std::chrono::steady_clock::time_point start{};
+};
+
 class DependencyScope {
 public:
-    explicit DependencyScope(unsigned zone, std::size_t bytes = 0) : zone(zone), bytes(bytes) {
+    // Zones 96 and 97 are the waits for the allocation registry and for the direct memory lock.
+    explicit DependencyScope(unsigned zone, std::size_t bytes = 0)
+        : zone(zone), bytes(bytes), wait(zone == 96 ? MapDiagPhase::RegistryWait : zone == 97 ? MapDiagPhase::DirectWait : MapDiagPhase::Count) {
         static const bool enabled = [] {
             const char* value = std::getenv("RYGT_DIAG_DEPENDENCIES");
             return value && value[0] == '1';
@@ -167,6 +192,7 @@ public:
     }
     ~DependencyScope() { Finish(); }
     void Finish() {
+        wait.Finish();
         if (start == std::chrono::steady_clock::time_point{}) return;
         const auto elapsed = std::chrono::steady_clock::now() - start;
         start = {};
@@ -179,6 +205,7 @@ public:
 private:
     unsigned zone;
     std::size_t bytes;
+    MapDiagScope wait;
     std::chrono::steady_clock::time_point start{};
 };
 
@@ -595,6 +622,18 @@ void ValidateOutput(void** addr) {
 
 }
 
+bool BatchDiagEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("RYGT_DIAG_BATCHMAP");
+        return value && value[0] == '1';
+    }();
+    return enabled;
+}
+
+MapDiagTimes TakeMapDiagTimes() {
+    return std::exchange(g_mapDiagTimes, MapDiagTimes{});
+}
+
 // A renderer that caches GPU copies of guest memory (the shadGT-based libSceVideoOut.prx) must
 // drop them when the game unmaps or replaces that memory; it exports these entry points for it.
 // Called outside the allocation lock, since the renderer may read guest memory while flushing.
@@ -605,6 +644,8 @@ void NotifyRenderer(const char* name, const void* addr, size_t len) {
     if (renderer == nullptr) renderer = GetModuleHandleA("libSceVideoOut.prx");
     if (renderer == nullptr || addr == nullptr || len == 0) return;
     if (const auto function = reinterpret_cast<RangeFunction>(reinterpret_cast<void*>(GetProcAddress(renderer, name)))) {
+        MapDiagScope diag(std::strcmp(name, "RytyGpuUnmapMemory") == 0 ? MapDiagPhase::UnmapNotice
+            : std::strcmp(name, "RytyGpuMapMemory") == 0 ? MapDiagPhase::MapNotice : MapDiagPhase::OtherNotice);
         function(reinterpret_cast<std::uint64_t>(addr), len);
     }
 #else
@@ -1225,7 +1266,9 @@ int DoMunmapDeferred(void* addr, size_t len) {
 #endif
     DependencyScope dependency(94, len);
     Trace("unmap (native views later) %p+0x%zx", addr, len);
+    MapDiagScope transitionWait(MapDiagPhase::TransitionWait);
     std::lock_guard transition(g_mappingTransitionMutex); // FIX-328
+    transitionWait.Finish();
     NotifyRenderer("RytyGpuUnmapMemory", addr, len);
     static std::once_flag started;
     std::call_once(started, [] { std::thread(UnmapWorker).detach(); });
