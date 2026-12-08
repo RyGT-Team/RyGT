@@ -901,9 +901,14 @@ inline u32 TessAttrPad() {
     return pad;
 }
 
+/// FIX-SGT-410: RDNA3 and RDNA4 GPUs (RX 7000/9000, RDNA3 integrated) on Mesa's RADV driver, as on
+/// Linux and under Proton. GetStoreGpuFamily() covers AMD's own driver only.
+bool IsRadvRdna3OrNewer();
+
 inline bool AmdLdsBarriersByDefault() {
     const StoreGpuFamily family = GetStoreGpuFamily();
-    return family == StoreGpuFamily::AmdRdna3 || family == StoreGpuFamily::AmdRdna4;
+    return family == StoreGpuFamily::AmdRdna3 || family == StoreGpuFamily::AmdRdna4 ||
+           IsRadvRdna3OrNewer(); // FIX-SGT-410
 }
 
 /// FIX-SGT-145: hand-made pixel shader interpolation (AMD-315) is on by default for Radeon RX 7000
