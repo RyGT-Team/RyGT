@@ -115,7 +115,7 @@ public:
                 return false;
             }
             bool tour_ok = true;
-            if (auto* entries = RunnableForeground(tour_ok); entries && HasCapacity(running_foreground, max_foreground + extra_running)) {
+            if (auto* entries = RunnableForeground(tour_ok); entries && HasCapacity(running_foreground, ForegroundLimit())) {
                 auto next = Runnable(*entries, tour_ok);
                 const bool heavy = next->heavy;
                 job = std::move(next->job);
@@ -147,14 +147,14 @@ public:
             }
             if (!background.empty() && paused) {
                 cv.wait_until(lk, stop, pause_until, [&] {
-                    return (RunnableForeground() && HasCapacity(running_foreground, max_foreground + extra_running)) ||
+                    return (RunnableForeground() && HasCapacity(running_foreground, ForegroundLimit())) ||
                            boost.load(std::memory_order_relaxed) || Clock::now() >= pause_until;
                 });
             } else {
                 cv.wait(lk, stop, [&] {
                     const u32 limit = boost.load(std::memory_order_relaxed) ? max_boost
                                                                             : max_background;
-                    return (RunnableForeground() && HasCapacity(running_foreground, max_foreground + extra_running)) ||
+                    return (RunnableForeground() && HasCapacity(running_foreground, ForegroundLimit())) ||
                            (Runnable(background) != background.end() && ReadAheadAvailable() && HasCapacity(running_background, limit));
                 });
             }
@@ -253,6 +253,14 @@ private:
     std::atomic<bool> boost{false};
     std::mutex mutex;
     std::condition_variable_any cv;
+    // FEAT-SGT-403: boosted (the splash, a part of the preparation tour), foreground jobs run on
+    // every boost worker too: the tour's builds are foreground ones (a draw skipped asks for
+    // them), and with the play's limit they ran on 6 of 16 workers while the rest slept.
+    u32 ForegroundLimit() const {
+        return (boost.load(std::memory_order_relaxed) ? std::max(max_foreground, max_boost)
+                                                       : max_foreground) +
+               extra_running;
+    }
     bool HasCapacity(u32 running_kind, u32 kind_limit) const {
         const u32 total_limit = (boost.load(std::memory_order_relaxed)
                                      ? std::max(max_foreground, max_boost)
