@@ -5136,10 +5136,12 @@ namespace RyGT
         {
             if (Interlocked.Decrement(ref runningGames) < 0) Interlocked.Exchange(ref runningGames, 0); // FIX-RT-075
             if (!Updater.ManagedElsewhere) return;
-            try { LogFiles.ShowLastSession(root, game.TitleId); }
+            string ended = game.Short + " ended with exit code " + exitCode + " (0x" + exitCode.ToString("X8") + ").";
+            AppendSetupLog(root, game.TitleId, ended + " The launcher closes with it for RecompLauncher; this session's logs are in logs\\" +
+                                               LogFiles.LastSessionName + ".");
+            // FIX-RT-166: last, so it is the newest .log under logs\, the one RecompLauncher's report quotes.
+            try { LogFiles.WriteLastSession(root, game.TitleId, LauncherVersion.Banner + " (" + game.Short + ", " + game.TitleId + ")", ended); }
             catch (Exception e) { AppendSetupLog(root, game.TitleId, "Could not write logs\\" + LogFiles.LastSessionName + ": " + e.Message); }
-            AppendSetupLog(root, game.TitleId, game.Short + " ended with exit code " + exitCode + " (0x" + exitCode.ToString("X8") +
-                                               "); the launcher closes with it for RecompLauncher.");
             sessionExitCode = exitCode;
             var main = mainForm;
             if (main == null || !main.IsHandleCreated) return;

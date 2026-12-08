@@ -711,10 +711,13 @@ namespace RyGT
                       "Without RecompLauncher a game's end changes nothing");
                 Environment.SetEnvironmentVariable("RECOMPLAUNCHER", "1");
                 LoaderForm.GameEnded(ended, GameInfo.GT7, unchecked((int)0xC0000005));
+                string endedLast = Path.Combine(ended, "logs", LogFiles.LastSessionName), endedSetup = Path.Combine(ended, "logs", GameInfo.GT7.TitleId, "setup.log");
                 Check(LoaderForm.sessionExitCode == unchecked((int)0xC0000005) &&
-                      File.ReadAllText(Path.Combine(ended, "logs", LogFiles.LastSessionName)) == "crashed session" &&
-                      File.ReadAllText(Path.Combine(ended, "logs", GameInfo.GT7.TitleId, "setup.log")).Contains("exit code -1073741819 (0xC0000005)"),
-                      "Under RecompLauncher the launcher ends with the game's code, its log on top and the code in setup.log");
+                      File.ReadAllText(endedLast).Contains("crashed session") &&
+                      File.ReadAllText(endedLast).TrimEnd().EndsWith("exit code -1073741819 (0xC0000005).") &&
+                      File.ReadAllText(endedSetup).Contains("exit code -1073741819 (0xC0000005)") &&
+                      File.GetLastWriteTimeUtc(endedLast) >= File.GetLastWriteTimeUtc(endedSetup),
+                      "Under RecompLauncher the launcher ends with the game's code, the session's logs newest on top and the code in setup.log");
             }
             finally { Environment.SetEnvironmentVariable("RECOMPLAUNCHER", before); LoaderForm.sessionExitCode = 0; }
             // FEAT-RT-079: this PC's Vulkan devices by name in recomplauncher.json's device settings.
