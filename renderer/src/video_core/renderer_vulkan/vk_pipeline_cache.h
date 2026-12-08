@@ -862,6 +862,8 @@ private:
         std::atomic<bool> done{};
         std::mutex mutex;
         std::condition_variable cv;
+        /// FIX-SGT-411: a shader the store lacked, queued or being translated.
+        NewShaderWork new_shader_work;
     };
     class TranslateWorkers;
     bool AsyncTranslation() const;

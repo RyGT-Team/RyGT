@@ -66,6 +66,8 @@ static bool KeysAtBuildEnd() {
 
 void PipelineCache::FinishBuild(PipelineBuild& build) {
     if (!build.started.exchange(true)) {
+      // FIX-SGT-411: built or failed, no longer new-shader work (a built one may wait for its draw).
+      SCOPE_EXIT { build.new_shader_work.Release(); };
       const bool diag = DiagPrecompile();
       const auto diag_start = std::chrono::steady_clock::now();
       if (diag) ++g_diag_in_flight;
@@ -470,6 +472,12 @@ bool PipelineCache::FinishBuildUnlocked(const std::shared_ptr<PipelineBuild>& bu
 
 std::shared_ptr<PipelineCache::PipelineBuild> PipelineCache::StartPipelineBuild(bool urgent, bool in_order) {
     auto build = MakePipelineBuild();
+    // FIX-SGT-411: a draw's build with a shader the store lacked shows the compile notice.
+    if (std::ranges::any_of(build->infos, [](const Shader::Info* info) {
+            return info && info->new_this_session;
+        })) {
+        build->new_shader_work.Take();
+    }
     build->urgent = urgent && !in_order;
     QueueBuild(build, !urgent ? BuildQueue::Kind::Normal
                             : in_order ? BuildQueue::Kind::Soon : BuildQueue::Kind::Urgent);

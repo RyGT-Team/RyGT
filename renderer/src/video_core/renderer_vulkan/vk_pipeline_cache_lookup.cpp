@@ -824,8 +824,12 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
             inputs->info.user_data = inputs->user_data;
             const auto key = compute_key;
             const auto module = S().modules[0];
+            // FIX-SGT-411: a compute shader the store lacked shows the compile notice while built.
+            auto new_shader = std::make_shared<NewShaderWork>();
+            if (inputs->info.new_this_session) new_shader->Take();
             auto job = std::make_shared<std::packaged_task<std::unique_ptr<ComputePipeline>()>>(
-                [this, inputs, key, module] {
+                [this, inputs, key, module, new_shader] {
+                    SCOPE_EXIT { new_shader->Release(); };
                     const bool foreground = ForegroundCompileOn(); // PERF-GT7-032 (port)
                     if (foreground) Common::BeginForegroundCompile();
                     SCOPE_EXIT { if (foreground) Common::EndForegroundCompile(); };

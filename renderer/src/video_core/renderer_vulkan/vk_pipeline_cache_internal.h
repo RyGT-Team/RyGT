@@ -641,7 +641,10 @@ private:
                     std::tie(job, expired) = TakeTranslation(queue, std::chrono::steady_clock::now(), MaxAge());
                 }
             }
-            if (expired) continue;
+            if (expired) {
+                job->new_shader_work.Release(); // FIX-SGT-411
+                continue;
+            }
             const bool want_low = Common::CompileThreadsLow();
             if (want_low != low_priority) {
                 low_priority = want_low;
@@ -669,6 +672,7 @@ private:
                 }
                 job->done = true;
             }
+            job->new_shader_work.Release(); // FIX-SGT-411
             job->cv.notify_all();
         }
     }
@@ -1255,6 +1259,9 @@ struct PipelineCache::PipelineBuild {
     std::atomic<s64> last_skip_ms{};
     // The cached infos the copies were made from; the pipeline points at them once built.
     std::array<const Shader::Info*, MaxShaderStages> canonical{};
+    // FIX-SGT-411: a build of a draw with a shader new to this session, counted for the compile
+    // notice until it is built or cancelled (not while a built one waits for its draw).
+    NewShaderWork new_shader_work;
 };
 
 using Shader::HwStage;
