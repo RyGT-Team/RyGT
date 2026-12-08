@@ -289,9 +289,16 @@ void DataBase::Open() {
         }
         cache_path = *selected;
         compatible_sibling = cache_path != original;
-        if (cache_path != original)
-            LOG_INFO(Render, "Preserved incompatible shader store {}; using compatible sibling {}",
-                     original.string(), cache_path.string());
+        if (cache_path != original) {
+            std::error_code exists_error;
+            // FIX-SGT-394: the first name may be missing (a store deleted by hand).
+            if (std::filesystem::exists(original, exists_error))
+                LOG_INFO(Render, "Preserved incompatible shader store {}; using compatible sibling {}",
+                         original.string(), cache_path.string());
+            else
+                LOG_INFO(Render, "FIX-SGT-394: no shader store at {}; using compatible sibling {}",
+                         original.string(), cache_path.string());
+        }
     }
 
     if (!archived) {
