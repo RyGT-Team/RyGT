@@ -350,51 +350,6 @@ void DrawPrecompileProgress() {
     DrawProgressBar(shown, state, doing, "Shaders ready", 0.90f);
 }
 
-// PERF-100: while a new shader compiles and the game is held, a translucent notice with a
-// moving bar over the last frame. Not for compiles shorter than 0.15 s.
-void DrawCompileNotice() {
-    using Clock = std::chrono::steady_clock;
-    static Clock::time_point paused_since{};
-    static Clock::time_point last_paused{};
-    const auto now = Clock::now();
-    if (Common::GuestClock::IsPaused() || Vulkan::CompileSlowMotion() ||
-        Vulkan::CompilationInProgress()) {
-        if (paused_since == Clock::time_point{} || now - last_paused > std::chrono::milliseconds{300}) {
-            paused_since = now;
-        }
-        last_paused = now;
-    }
-    if (paused_since == Clock::time_point{} || now - paused_since < std::chrono::milliseconds{150} ||
-        now - last_paused > std::chrono::milliseconds{300}) {
-        return;
-    }
-    const char* text = "Compiling new shaders...";
-    auto* draw = ImGui::GetForegroundDrawList();
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const ImVec2 size = ImGui::CalcTextSize(text);
-    // Bottom left: the text, with a small bar under it.
-    const float margin = 18.0f;
-    const float width = std::max(size.x, 160.0f);
-    const float bar_height = 4.0f;
-    const ImVec2 bar_min{viewport->Pos.x + margin,
-                         viewport->Pos.y + viewport->Size.y - margin - bar_height};
-    const ImVec2 bar_max{bar_min.x + width, bar_min.y + bar_height};
-    draw->AddRectFilled(bar_min, bar_max, IM_COL32(25, 80, 190, 70), bar_height * 0.5f);
-    // A segment sweeping across: the time a compile takes is not known.
-    const float t = std::fmod(std::chrono::duration<float>(now.time_since_epoch()).count(), 1.2f) / 1.2f;
-    const float segment = width * 0.3f;
-    const float x0 = bar_min.x + (width + segment) * t - segment;
-    draw->AddRectFilled({std::max(x0, bar_min.x), bar_min.y},
-                        {std::min(x0 + segment, bar_max.x), bar_max.y},
-                        IM_COL32(70, 150, 255, 175), bar_height * 0.5f);
-    const ImVec2 at{bar_min.x, bar_min.y - size.y - 5.0f};
-    for (const ImVec2 offset : {ImVec2{-1, 0}, ImVec2{1, 0}, ImVec2{0, -1}, ImVec2{0, 1},
-                                ImVec2{1, 1}, ImVec2{2, 2}}) {
-        draw->AddText({at.x + offset.x, at.y + offset.y}, IM_COL32(0, 0, 0, 150), text);
-    }
-    draw->AddText(at, IM_COL32(255, 255, 255, 235), text);
-}
-
 // FEAT-SGT-045: the renderer's build type, so a screenshot says whether it shows a Release build
 // or one with diagnostics (RelWithDebInfo, slower) or a Debug one.
 constexpr const char* BuildType() {
@@ -464,10 +419,7 @@ void DrawFpsCounter() {
     DrawWatermark();
     Ryty::DrawControllerOverlay();
     Ryty::Camera::DrawOverlay();
-    DrawPrecompileProgress();
-    if (!Vulkan::GetPrecompileProgress().active) {
-        DrawCompileNotice();
-    }
+    DrawPrecompileProgress(); // FIX-SGT-411: PERF-100's "Compiling new shaders..." notice is gone
     if (!EmulatorSettings.IsShowFpsCounter()) {
         return;
     }
