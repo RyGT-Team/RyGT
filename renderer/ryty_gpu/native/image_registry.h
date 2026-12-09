@@ -489,7 +489,9 @@ public:
     /// PERF-GT7-045: scratch memory for downloads of up to `bytes` recorded into `batch`.
     bool BeginDownloads(DownloadBatch& batch, u64 bytes, u64 alignment);
     /// PERF-GT7-045: tiles the downloads recorded into `batch` and copies them to their buffers.
-    void FinishDownloads(Rhi::CommandList& list, DownloadBatch& batch);
+    /// PERF-SGT-449: closing_barrier false leaves out the barrier after the copies into guest
+    /// memory, for a caller that records a wider one (all writes, to transfer and host) next.
+    void FinishDownloads(Rhi::CommandList& list, DownloadBatch& batch, bool closing_barrier = true);
 
     struct Stats {
         std::atomic<u64> lookups, hits, created_textures, created_targets, uploads, upload_bytes;
