@@ -265,10 +265,12 @@ void ApplyWheel(PadInputState& state) {
     fromWheel.buttons = 0;
     input->Apply(fromWheel);
     if (wheelOpened.load() && !Wheel().padIsWheel) {
-        // The window's controller code may have the wheel open as a gamepad too. (With the pad
-        // reporting itself as the wheel, the title is in wheel mode and shifts with L1/R1.)
+        // The window's controller code may have the wheel open as a gamepad too (Xbox-mode
+        // wheels). Clear the pad's own L1/R1 only when an open wheel is also reported by SDL as
+        // a game controller, so a separate controller's or keyboard's L1/R1 still works otherwise.
+        // (With the pad reporting itself as the wheel, the title is in wheel mode and shifts with L1/R1.)
         fromWheel.buttons &= ~static_cast<std::uint32_t>(0x0C00);
-        state.buttons &= ~static_cast<std::uint32_t>(0x0C00);
+        if (input->HasGameControllerWheel()) state.buttons &= ~static_cast<std::uint32_t>(0x0C00);
         // FIX-RT-040 (RyGT #130, test switch): RYGT_WHEEL_PAD_BUTTONS=0 keeps all of the wheel's
         // buttons off the ordinary pad while the title has the wheel open; the title still reads
         // them through the wheel's own handle. GT7 maps that pad as a DualShock, so a wheel button

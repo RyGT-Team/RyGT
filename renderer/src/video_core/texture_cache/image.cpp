@@ -441,14 +441,6 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
         size_bytes = recycled->size_bytes;
         return;
     }
-    VmaAllocationCreateInfo alloc_ci = {
-        .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
-        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-        .requiredFlags = 0,
-        .preferredFlags = 0,
-        .pool = VK_NULL_HANDLE,
-        .pUserData = nullptr,
-    };
     // AMD-VRAM-003: render targets and depth buffers are drawn to every frame, so they stay in
     // VRAM first; textures only sampled get the default and are paged out before them. (VMA
     // passes it to the driver only when the allocator was made with memory priority: on AMD.)
@@ -457,7 +449,24 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     const bool depth_target = bool(image_ci.usage & vk::ImageUsageFlagBits::eDepthStencilAttachment);
     const bool pure_target = (image_ci.usage & vk::ImageUsageFlagBits::eColorAttachment) &&
                              !(image_ci.usage & vk::ImageUsageFlagBits::eSampled);
-    alloc_ci.priority = depth_target || pure_target ? 1.0f : 0.5f;
+    // FIX-SGT-291 (VRAM-SHARED-001): on a unified-memory GPU the device-local heaps are a small
+    // carve-out, and textures are the memory that filled it until the driver refused allocations,
+    // while the shared heap stayed unused. Textures come from the shared heap now; depth buffers
+    // and pure colour targets stay in the carve-out, which is the GPU's fast path on an APU and
+    // is easy to fill without them (presenter frames and the compiler's own shader memory are
+    // there too).
+    const bool keep_in_carve_out = depth_target || pure_target;
+    VmaAllocationCreateInfo alloc_ci = {
+        .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
+        .usage = Vulkan::GpuMemoryIsShared() && !keep_in_carve_out
+                     ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
+                     : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+        .requiredFlags = 0,
+        .preferredFlags = 0,
+        .pool = VK_NULL_HANDLE,
+        .pUserData = nullptr,
+    };
+    alloc_ci.priority = keep_in_carve_out ? 1.0f : 0.5f;
 
     const VkImageCreateInfo image_ci_unsafe = static_cast<VkImageCreateInfo>(image_ci);
     alloc_ci.pool = Vulkan::SmallImageAllocationPool(allocator, image_ci_unsafe, alloc_ci);

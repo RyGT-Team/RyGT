@@ -513,6 +513,12 @@ public:
         pending_ops.emplace(std::move(func), CurrentTick());
     }
 
+    /// FIX-SGT-275: operations still waiting for the GPU (logged with pipeline retirement).
+    size_t PendingOperationCount() {
+        std::unique_lock lk(pending_ops_mutex);
+        return pending_ops.size();
+    }
+
     /// Defers an operation until the gpu has reached the current cpu tick.
     /// PERF-DIAG-007: logs GPU busy % and per-thread CPU use every 2 s (one scheduler only).
     void StartPerfMonitor();

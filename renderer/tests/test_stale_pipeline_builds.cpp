@@ -16,7 +16,39 @@ struct Build {
     bool preloading{}, async{};
     std::chrono::steady_clock::time_point queued;
     std::promise<void> promise;
+    std::atomic<long long> last_skip_ms{};
+    unsigned required_waiters{};
 };
+long long Ms(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(t.time_since_epoch()).count();
+}
+}
+
+// FIX-SGT-277
+TEST(StalePipelineBuilds, ExpiresAsyncBuildsNoDrawAskedForLately) {
+    const auto now = std::chrono::steady_clock::now();
+    std::unordered_map<int, std::shared_ptr<Build>> jobs;
+    for (int i = 0; i < 8; ++i) {
+        auto job = std::make_shared<Build>();
+        job->async = true;
+        job->queued = now - 60s;
+        job->last_skip_ms = Ms(now - 11s);
+        jobs.emplace(i, std::move(job));
+    }
+    jobs[1]->last_skip_ms = Ms(now - 2s); // a draw asked for it lately
+    jobs[2]->async = false;               // not an async build
+    jobs[3]->started = true;              // a worker has it
+    jobs[4]->required_waiters = 1;        // a draw waits for it
+    jobs[5]->urgent = true;
+    jobs[6]->last_skip_ms = 0;            // never skipped: its queue time counts
+    jobs[6]->queued = now - 3s;
+    auto future = jobs[7]->promise.get_future();
+    EXPECT_EQ(Vulkan::ExpireIdleAsyncBuilds(jobs, 0, now, std::chrono::milliseconds{10000}), 1u);
+    EXPECT_EQ(jobs.count(7), 0u);
+    EXPECT_EQ(future.wait_for(0s), std::future_status::ready);
+    EXPECT_EQ(Vulkan::ExpireIdleAsyncBuilds(jobs, 0, now + 60s, std::chrono::milliseconds{0}), 0u)
+        << "0 keeps them all";
+    EXPECT_EQ(jobs.count(0), 1u) << "the current key stays";
 }
 
 TEST(StalePipelineBuilds, ExpiresOnlyUnclaimedOptionalJobsAndCompletesFuture) {

@@ -4,7 +4,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
+
+#include "prx/libkernel/Pthread/include/AddressMutex.hpp"
 
 namespace TimedWait {
 
@@ -41,7 +44,12 @@ struct Waiter;
 
 class Condition {
 public:
-    Condition() = default;
+    // FIX-RT-081: the std::condition_variable_any is made only when it is used (coarse waits:
+    // APS5_COARSE_TIMED_WAITS, or not Windows). Made always, winpthreads gave each condition
+    // variable Windows Events, which one the game dropped without destroying kept for good.
+    Condition() {
+        if (Coarse()) coarse = std::make_unique<std::condition_variable_any>();
+    }
     ~Condition() = default;
     Condition(const Condition&) = delete;
     Condition& operator=(const Condition&) = delete;
@@ -61,7 +69,7 @@ public:
             return;
         }
 #endif
-        coarse.wait(lock);
+        coarse->wait(lock);
     }
 
     template <class TLock>
@@ -75,7 +83,7 @@ public:
             return signaled;
         }
 #endif
-        return coarse.wait_for(lock, std::chrono::microseconds(RemainingMicros(deadlineNanos))) == std::cv_status::no_timeout;
+        return coarse->wait_for(lock, std::chrono::microseconds(RemainingMicros(deadlineNanos))) == std::cv_status::no_timeout;
     }
 
     template <class TLock, class TPredicate>
@@ -98,11 +106,11 @@ private:
     void waitSignal(Waiter* waiter);
     bool waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos);
 
-    std::mutex queueLock;
+    RytyThreads::AddressMutex queueLock; // FIX-RT-081: no Windows handle
     Waiter* head = nullptr;
     Waiter* tail = nullptr;
 #endif
-    std::condition_variable_any coarse;
+    std::unique_ptr<std::condition_variable_any> coarse;
 };
 
 }  // namespace TimedWait

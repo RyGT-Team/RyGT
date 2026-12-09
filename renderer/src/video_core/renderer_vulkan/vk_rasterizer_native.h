@@ -15,6 +15,7 @@
 #include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/renderer_vulkan/pipeline_owner.h"
 #include "common/fast_hash.h"
+#include "common/mapping_writeback_gate.h"
 #include <tsl/robin_map.h>
 
 #include <array>
@@ -151,6 +152,9 @@ public:
     /// buffer (called before anything else is recorded there or it is submitted).
     /// DIAG-SGT-023: `where` names the most frequent callers.
     void Splice(std::source_location where = std::source_location::current());
+
+    /// FIX-SGT-266: queues the CPU write-backs recorded so far to run once `tick` is done.
+    void QueueCpuWritebacks(u64 tick);
 
     // FIX-SGT-063: owned scratch images can outlive the slot that was resized.
     struct TemporalScratchImage : Native::ImageEntry {
@@ -382,6 +386,7 @@ private:
         std::map<std::pair<u64, u64>, vk::Buffer> gathers;
         u64 gather_unmaps = 0;
         u64 gather_max = 0; ///< largest size in `gathers`, to bound the overlap scan
+        u64 gather_bytes = 0; ///< FIX-SGT-282: video memory this list's gathers hold
         /// PERF-GT7-043: the program of the last dispatch, if it is the last command so far.
         u64 run_program = 0;
         u32 run_commands = 0;
@@ -557,6 +562,7 @@ private:
     void ClearTemporalPictures();
     /// DLSS-GT7-001: the HUD split for this frame: a wide screen's, or a frame with the pass.
     bool HudSplitNow() const;
+    void Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh); // FEAT-GT7-204 (F01b)
     /// DLSS-GT7-001: how many times the display's size the prototype's HUD pictures are.
     u32 HudScale() const;
     std::shared_ptr<TemporalScratchImage> MakeHudPicture(const Native::ImageEntry& like, vk::Extent2D size);
@@ -789,6 +795,23 @@ private:
     bool RegionPlanValid(const WritebackPlan& plan) const;
     void ValidateRegionPlan(const WritebackPlan& plan);
     void ApplyRegionWritebackFallback(WritebackPlan& plan);
+    // FIX-SGT-266: GPU results written to guest memory by the CPU (host imports refused).
+    struct CpuWritebackItem {
+        VAddr address{};
+        u64 offset{}, size{};
+        bool shader{}; ///< the bytes before the work lie at offset, those after it follow
+        Common::MappingWritebackGate::Token token;
+    };
+    struct CpuWritebackBatch {
+        std::unique_ptr<Native::Rhi::Buffer> buffer;
+        std::vector<CpuWritebackItem> items;
+    };
+    bool CpuWriteback() const;
+    void RecordCpuWriteback(WritebackPlan& plan);
+    void CompleteCpuWriteback(CpuWritebackBatch& batch);
+    std::mutex cpu_writeback_mutex;
+    std::vector<CpuWritebackBatch> cpu_writebacks;
+    std::vector<std::unique_ptr<Native::Rhi::Buffer>> free_readbacks;
     std::unique_ptr<Native::Rhi::PipelineLayout> writeback_layout;
     std::unique_ptr<Native::Rhi::Pipeline> writeback_pipeline;
     std::atomic<u32> logged_partial{};
@@ -799,6 +822,10 @@ private:
     std::mutex polled_mutex;
     std::vector<std::pair<VAddr, u64>> polled_textures;
     Region* RegionOver(VAddr address, u64 size);
+    /// PERF-SGT-284: GT7's occlusion-pass binding redirected to its video-memory copy (buffer,
+    /// offset); a null stage writes the pending pass back to guest memory.
+    std::optional<std::pair<vk::Buffer, u64>> GridScratch(const Shader::Info* stage, VAddr base,
+                                                          u64 size);
     /// FIX-GT7-184: no committed page, no region and no picture of the GPU's in the texture's
     /// guest range.
     bool NothingToRead(const VideoCore::ImageInfo& info);
@@ -1051,6 +1078,7 @@ private:
     bool IsDynamic(VAddr begin, VAddr end, u64* blocked_granule = nullptr, u64* blocked_age = nullptr);
     std::optional<std::pair<vk::Buffer, u64>> MirrorBuffer(VAddr address, u64 size);
     bool RefreshMirror(Mirror& mirror);
+    bool CopiedMirrors() const; // PERF-SGT-265
     void MakePendingMirrors();
     void DropMirrors(VAddr address, u64 size, u32 diagnostic_reason = ~u32{0});
     void NoteMirrorDiagnostic(u32 reason,u64 requested_begin,u64 requested_end,
@@ -1119,6 +1147,7 @@ private:
     static u64 SnapshotBelow();
     /// A copy of the range as it is now (NAT-106 zeros where the CPU can't read).
     std::optional<std::pair<vk::Buffer, u64>> SnapshotRange(VAddr address, u64 size);
+    void DropGathers(VAddr address, u64 size); // PERF-GTS-365, FIX-SGT-282
     std::optional<std::pair<vk::Buffer, u64>> GuestBufferLookup(VAddr address, u64 size, bool write,
                                                                 bool mirror);
     /// OPT-002: what a T# resolved to the last time (picture and views), by the T# and how the

@@ -1,8 +1,15 @@
 param(
-    [string]$GameExe = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'GTSport.exe'),
+    [string]$GameExe = '',
     [string]$Title = 'Gran Turismo Sport (RyGT)'
 )
 $ErrorActionPreference = 'Stop'
+
+# FEAT-RT-082: the exe is "Gran Turismo Sport.exe"; folders set up before still have GTSport.exe.
+if (-not $GameExe) {
+    $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    $GameExe = Join-Path $root 'Gran Turismo Sport.exe'
+    if (-not (Test-Path $GameExe) -and (Test-Path (Join-Path $root 'GTSport.exe'))) { $GameExe = Join-Path $root 'GTSport.exe' }
+}
 
 $db = Join-Path $env:LOCALAPPDATA 'AMD\CN\gmdb.blb'
 if (-not (Test-Path $db)) {
@@ -11,7 +18,7 @@ if (-not (Test-Path $db)) {
 }
 $GameExe = [System.IO.Path]::GetFullPath($GameExe)
 if (-not (Test-Path $GameExe)) {
-    Write-Host "GTSport.exe was not found at $GameExe. Run Set up first, or pass -GameExe <path>."
+    Write-Host "The game's exe was not found at $GameExe. Run Set up first, or pass -GameExe <path>."
     exit 1
 }
 

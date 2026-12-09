@@ -935,6 +935,12 @@ void Prepare(vk::Device device, VmaAllocator allocator, vk::CommandBuffer cmdbuf
     if (!Active() || !Requested()) {
         return;
     }
+    // FIX-SGT-293: a minimized window has a 0x0 swapchain, and 0x0 motion and depth images
+    // cannot be made (the allocation assert ended GT7 when it was minimized). Nothing is shown
+    // then, so there is nothing to generate.
+    if (size.width == 0 || size.height == 0) {
+        return;
+    }
     std::scoped_lock lock{g_sl.mutex};
     if (!LoadFeatureFunctions()) {
         return;

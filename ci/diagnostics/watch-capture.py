@@ -10,7 +10,11 @@ if sys.version_info < (3, 12):
     raise SystemExit('Python 3.12 or newer is required for the optional capture tools.')
 
 root = Path(__file__).resolve().parents[2]
-expected = str((root / 'GTSport.exe').resolve()).casefold()
+# FEAT-RT-082: Gran Turismo Sport.exe, or GTSport.exe in a folder set up before.
+exe = root / 'Gran Turismo Sport.exe'
+if not exe.exists() and (root / 'GTSport.exe').exists():
+    exe = root / 'GTSport.exe'
+expected = str(exe.resolve()).casefold()
 user = ctypes.WinDLL('user32', use_last_error=True)
 kernel = ctypes.WinDLL('kernel32', use_last_error=True)
 kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]

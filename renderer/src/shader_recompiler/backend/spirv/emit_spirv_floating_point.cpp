@@ -7,7 +7,9 @@
 namespace Shader::Backend::SPIRV {
 
 Id Decorate(EmitContext& ctx, IR::Inst* inst, Id op) {
-    ctx.Decorate(op, spv::Decoration::NoContraction);
+    if (!RelaxedFloat()) { // PERF-SGT-263
+        ctx.Decorate(op, spv::Decoration::NoContraction);
+    }
     return op;
 }
 

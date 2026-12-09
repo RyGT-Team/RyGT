@@ -3,7 +3,7 @@ RyGT: Gran Turismo Sport and Gran Turismo 7 as native Windows programs
 
 RyGT ports Gran Turismo Sport (CUSA03220, update 1.69) and Gran Turismo 7 (CUSA24769, update 1.71) from
 PlayStation 4 to Windows. The games are not emulated: Set up converts each game's executable
-into GTSport.exe or GT7.exe, the game code runs on your CPU, and RyGT's libraries stand in for
+into Gran Turismo Sport.exe or Gran Turismo 7.exe, the game code runs on your CPU, and RyGT's libraries stand in for
 the PS4 system. Graphics go through the shadGT Vulkan renderer. One runtime, one renderer and
 one launcher serve both games, and both can share this folder.
 
@@ -42,7 +42,7 @@ Required game updates
 
 One folder for both games
   Everything a game writes is named after its serial, so GT Sport (CUSA03220) and GT7
-  (CUSA24769) never touch each other's files: the executable (GTSport.exe, GT7.exe), the
+  (CUSA24769) never touch each other's files: the executable (Gran Turismo Sport.exe, Gran Turismo 7.exe), the
   launcher settings (<serial>.RyGT.ini), the game settings (user\custom_configs\<serial>.json),
   the saves (user\savedata\<serial>), shaders\<serial>*, logs\<serial>, and Set up's work in
   convert\<serial>. Shared on purpose: libs, converter, dlss, the controller bindings and
@@ -74,7 +74,7 @@ Offline mode patch for GT7 (included)
   GT7's Used Cars and Legendary Cars dealerships need the community "Offline mode" patch
   (Proper Offline Patch v1.0, ps-patch-system XML for CUSA24769). This release includes
   patches\CUSA24769.xml: Set up automatically applies the file's Offline mode group, and no
-  other group, to the converted GT7.exe. The dealerships' catalog is then written to
+  other group, to the converted Gran Turismo 7.exe. The dealerships' catalog is then written to
   data\gt7offline. Set up only applies it to the verified dump's executable and stops
   otherwise. Source and credits are in patches\README.md. Car thumbnails in the dealerships
   stay grey.

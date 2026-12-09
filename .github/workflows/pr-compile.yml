@@ -8,11 +8,56 @@ concurrency:
   group: pr-compile-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 jobs:
+  # FIX-RT-068: which side a pull request changes, from its file list. The renderer (renderer/) and
+  # the runtime/launcher (everything else) build apart, so a change to one side skips the other's
+  # compile. A change to both, to .gitmodules (it lists both sides' submodules) or to this file runs
+  # everything; Markdown files count for neither side. If this job fails, every compile runs.
+  changes:
+    name: Changed sides
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      renderer: ${{ steps.sides.outputs.renderer }}
+      runtime: ${{ steps.sides.outputs.runtime }}
+    steps:
+      - id: sides
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
+        run: |
+          set -euo pipefail
+          # Renamed files count under both names.
+          files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" \
+                    --jq '.[] | .filename, (.previous_filename // empty)')
+          renderer=false
+          runtime=false
+          # The file list stops at 3000 files: past that, build everything.
+          if [ "$CHANGED" -ge 3000 ]; then renderer=true; runtime=true; fi
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            case "$f" in
+              .github/workflows/pr-compile.yml|.gitmodules) renderer=true; runtime=true ;;
+              *.md) ;;
+              renderer/*) renderer=true ;;
+              *) runtime=true ;;
+            esac
+          done <<< "$files"
+          echo "renderer=$renderer runtime=$runtime"
+          echo "renderer=$renderer" >> "$GITHUB_OUTPUT"
+          echo "runtime=$runtime" >> "$GITHUB_OUTPUT"
   # FEAT-RT-058: the renderer's source is under renderer/; this is shadGT's own compile check
   # (renderer/.github/scripts/compile-renderer.ps1), run from there: the renderer and the runtime
   # libraries it implements, Release, with the pinned LLVM.
   renderer:
     name: Compile Vulkan renderer
+    needs: changes
+    # FIX-RT-068: only when renderer/ changed (or the changes job failed).
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.renderer == 'true') }}
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
@@ -35,6 +80,9 @@ jobs:
         run: ./.github/scripts/compile-renderer.ps1
   converter:
     name: Compile Linux converter
+    needs: changes
+    # FIX-RT-068: only when something outside renderer/ changed (or the changes job failed).
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.runtime == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -52,6 +100,9 @@ jobs:
           ctest --test-dir build/linux-release-cli --output-on-failure --no-tests=error
   runtime:
     name: Compile Windows runtime and launcher
+    needs: changes
+    # FIX-RT-068: only when something outside renderer/ changed (or the changes job failed).
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.runtime == 'true') }}
     runs-on: windows-2022
     timeout-minutes: 90
     steps:

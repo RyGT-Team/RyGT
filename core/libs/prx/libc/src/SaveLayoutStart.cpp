@@ -42,7 +42,7 @@ bool RunningAGame() {
     if (length == 0 || length >= MAX_PATH * 2) return false;
     const wchar_t* name = path;
     for (const wchar_t* c = path; *c; ++c) if (*c == L'\\' || *c == L'/') name = c + 1;
-    return _wcsicmp(name, L"GTSport.exe") == 0 || _wcsicmp(name, L"GT7.exe") == 0;
+    return GameSerial::IsGtsExeName(name) || GameSerial::IsGt7ExeName(name); // FEAT-RT-082: either name
 #else
     return false;
 #endif
@@ -104,7 +104,7 @@ void Start() {
         const std::filesystem::path root = ExeFolder();
         if (root.empty()) return;
         const std::string serial = GameSerial::GameSerial();
-        const bool otherHere = std::filesystem::exists(root / (GameSerial::RunningGt7() ? "GTSport.exe" : "GT7.exe"));
+        const bool otherHere = GameSerial::HasExe(root, !GameSerial::RunningGt7()); // FEAT-RT-082
         const std::string date = Now("%Y%m%d"), stamp = Now("%Y%m%dT%H%M%S");
         for (const char* store : Libc::SaveLayout::kStores) {
             const auto folder = Libc::SaveLayout::StoreFolder(root, serial, store);

@@ -22,12 +22,16 @@ GT7_RUNTIME_FILES = (('libzstd.dll', 'server/libzstd.dll'), ('zstd-LICENSE.txt',
 # FEAT-RT-006: folders of GT7's files taken from this repository as they are tracked (shadNet's committed
 # shadnet.cfg has no keys).
 REPOSITORY_TREES = (('server/shadnet', 'server/shadnet'), ('server/data', 'server/server-data'))
+# FIX-RT-072: where defaults go in a package (loader PackagedDefaults.Folder).
+DEFAULTS = 'launcher/defaults/'
 # Files that come from this repository.
 REPOSITORY_FILES = (('loader/launcher/background.png', 'launcher/background.png'),
                     ('loader/launcher/README.txt', 'launcher/README.txt'),
                     ('docs/user/LINUX.md', 'LINUX.txt'),
                     ('docs/user/CAMERA_MANAGER.md', 'CAMERA_MANAGER.txt'),
-                    ('ci/packaging/CUSA03220.json', 'user/custom_configs/CUSA03220.json'),
+                    # FIX-RT-072: files the player changes go in as defaults, copied into place by the launcher
+                    # only where missing (PackagedDefaults), so an update that unpacks over the folder keeps theirs.
+                    ('ci/packaging/CUSA03220.json', DEFAULTS + 'user/custom_configs/CUSA03220.json'),
                     ('tools/amd/Add-To-AMD-Software.ps1', 'tools/amd/Add-To-AMD-Software.ps1'),
                     ('LICENSE', 'LICENSE'),
                     # FEAT-GTS-287: the DLSS plugin's own licence (MIT; dlss\ holds only the DLL).
@@ -36,7 +40,13 @@ REPOSITORY_FILES = (('loader/launcher/background.png', 'launcher/background.png'
                     ('patches/CUSA24769.xml', 'patches/CUSA24769.xml'),
                     ('patches/README.md', 'patches/README.md'),
                     ('patches/Proper-Offline-Patch-README.txt', 'patches/Proper-Offline-Patch-README.txt'),
-                    ('server/README.md', 'server/README.md'))
+                    ('server/README.md', 'server/README.md'),
+                    # FEAT-RT-070: RecompLauncher reads it beside the launcher, at the top of the package (#181).
+                    ('recomplauncher.json', 'recomplauncher.json'))
+
+
+# FIX-RT-072: tracked files of REPOSITORY_TREES that go in as defaults (shadnet.cfg gets this host's keys).
+TREE_DEFAULTS = {'server/shadnet/shadnet.cfg'}
 
 
 # What a shadNet or RyGTServer run leaves in those folders (a developer's checkout): never packaged.
@@ -53,8 +63,9 @@ def repository_tree_files(root):
                        not path.name.endswith(TREE_SKIP_SUFFIXES))
         if not found:
             raise RuntimeError(f'No files in {folder}')
-        files += [(path.relative_to(root).as_posix(), target + '/' + path.relative_to(root / folder).as_posix())
-                  for path in found]
+        for path in found:
+            relative = target + '/' + path.relative_to(root / folder).as_posix()
+            files.append((path.relative_to(root).as_posix(), DEFAULTS + relative if relative in TREE_DEFAULTS else relative))
     return files
 
 
@@ -73,7 +84,7 @@ def sha(path):
 
 
 def write_packaged_defaults(stage):
-    config_path = stage / 'user/custom_configs/CUSA03220.json'
+    config_path = stage / DEFAULTS / 'user/custom_configs/CUSA03220.json'
     config = json.loads(config_path.read_text(encoding='utf-8-sig'))
     config.setdefault('GPU', {})['precompile_shaders'] = True
     config.setdefault('Vulkan', {})['pipeline_cache_enabled'] = True
@@ -290,7 +301,8 @@ def assemble(commit, flavor, channel, suffix):
                           'tools/ryty-feel-test.exe', 'dlss/' + DLSS_PLUGIN, DLSS_LICENSE,
                           'libs/libc.prx', 'libs/libkernel.prx', 'libs/libSceBluetoothHid.prx',
                           'amd_fidelityfx_vk.dll', 'amd_fidelityfx_vk-LICENSE.txt', 'launcher/background.png',
-                          'user/custom_configs/CUSA03220.json', 'patches/CUSA24769.xml',
+                          DEFAULTS + 'user/custom_configs/CUSA03220.json', DEFAULTS + 'server/shadnet/shadnet.cfg',
+                          'patches/CUSA24769.xml', 'recomplauncher.json',
                           'server/shadnet/shadnet.exe') + tuple(relative for _, relative in GT7_TOOLS_FILES + GT7_RUNTIME_FILES):
         if not (stage / name_required).is_file():
             raise RuntimeError(f'Incomplete runtime package: {name_required}')

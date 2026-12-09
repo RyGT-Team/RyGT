@@ -8,6 +8,8 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Diagnostics;
 
 namespace RyGT
 {
@@ -30,8 +32,12 @@ namespace RyGT
         public string Name;         // "Gran Turismo Sport"
         public string Short;        // "GT Sport"
         public string TitleId;      // "CUSA03220"
-        public string ExeName;      // "GTSport.exe"
-        public string ProcessName;  // "GTSport"
+        public string ExeName;      // "Gran Turismo Sport.exe" (FEAT-RT-082; "GTSport.exe" before)
+        public string ProcessName;  // "Gran Turismo Sport"
+        /// FEAT-RT-082: the exe's name before, GTSport.exe or GT7.exe. ExeNames.Migrate renames it in a
+        /// folder; until then (and for a copy started by hand) both names count.
+        public string LegacyExeName;
+        public string LegacyProcessName;
         public string IniName;      // "CUSA03220.RyGT.ini" (FEAT-GTS-291: <TitleId>.RyGT.ini)
         public string Product;      // "RyGT" for both (FIX-RT-010: one launcher, one name in its UI)
         public string TitleAccent;  // "SPORT": the home view's title is GRAN TURISMO <accent>
@@ -42,7 +48,9 @@ namespace RyGT
         public static readonly GameInfo GTSport = new GameInfo
         {
             Kind = GameKind.GTSport, Key = "gts", Name = "Gran Turismo Sport", Short = "GT Sport", TitleId = "CUSA03220",
-            ExeName = "GTSport.exe", ProcessName = "GTSport", IniName = "CUSA03220.RyGT.ini", Product = "RyGT", TitleAccent = "SPORT",
+            ExeName = "Gran Turismo Sport.exe", ProcessName = "Gran Turismo Sport",
+            LegacyExeName = "GTSport.exe", LegacyProcessName = "GTSport",
+            IniName = "CUSA03220.RyGT.ini", Product = "RyGT", TitleAccent = "SPORT",
             WindowTitle = "RyGT Launcher - Gran Turismo Sport",
             Accent = Color.FromArgb(178, 24, 36), AccentHover = Color.FromArgb(206, 40, 52), AccentText = Color.FromArgb(240, 92, 76)
         };
@@ -50,12 +58,42 @@ namespace RyGT
         public static readonly GameInfo GT7 = new GameInfo
         {
             Kind = GameKind.GT7, Key = "gt7", Name = "Gran Turismo 7", Short = "GT7", TitleId = "CUSA24769",
-            ExeName = "GT7.exe", ProcessName = "GT7", IniName = "CUSA24769.RyGT.ini", Product = "RyGT", TitleAccent = "7",
+            ExeName = "Gran Turismo 7.exe", ProcessName = "Gran Turismo 7",
+            LegacyExeName = "GT7.exe", LegacyProcessName = "GT7",
+            IniName = "CUSA24769.RyGT.ini", Product = "RyGT", TitleAccent = "7",
             WindowTitle = "RyGT Launcher - Gran Turismo 7",
             Accent = Color.FromArgb(24, 96, 196), AccentHover = Color.FromArgb(44, 120, 224), AccentText = Color.FromArgb(92, 162, 255)
         };
 
         public static GameInfo Of(GameKind kind) { return kind == GameKind.GT7 ? GT7 : GTSport; }
+
+        /// FEAT-RT-082: the game's exe is in a folder, under its name or its name before.
+        public bool HasExe(string folder)
+        {
+            return File.Exists(Path.Combine(folder, ExeName)) || File.Exists(Path.Combine(folder, LegacyExeName));
+        }
+
+        /// FEAT-RT-082: the game's exe in a folder: its name, or its name before while only that is there
+        /// (ExeNames.Migrate has not renamed it yet: the game was running).
+        public string ExePath(string folder)
+        {
+            string exe = Path.Combine(folder, ExeName), legacy = Path.Combine(folder, LegacyExeName);
+            return !File.Exists(exe) && File.Exists(legacy) ? legacy : exe;
+        }
+
+        /// FEAT-RT-082: whether a file name (no folder) is the game's exe, either name.
+        public bool IsExeName(string file)
+        {
+            return string.Equals(file, ExeName, StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(file, LegacyExeName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// FEAT-RT-082: the game's running processes, under either name.
+        public System.Diagnostics.Process[] Running()
+        {
+            return System.Diagnostics.Process.GetProcessesByName(ProcessName)
+                .Concat(System.Diagnostics.Process.GetProcessesByName(LegacyProcessName)).ToArray();
+        }
 
         /// GAME-004: the game's settings in a folder, user\custom_configs\<TitleId>.json, as the runtime and
         /// the renderer read them (CUSA03220.json for GT Sport, CUSA24769.json for GT7).
@@ -78,6 +116,55 @@ namespace RyGT
             if (key == "gts" || key == "gtsport" || key == "sport" || key == "gt sport") return GameKind.GTSport;
             if (key == "gt7" || key == "7") return GameKind.GT7;
             return null;
+        }
+    }
+
+    /// FEAT-RT-082: the games' executables are "Gran Turismo Sport.exe" and "Gran Turismo 7.exe" (GTSport.exe
+    /// and GT7.exe before). In a game's folder the old exe is renamed, with the files named after it:
+    /// its build record (<exe>.sha256, FIX-GTS-286's GameBuildIntegrity) and the converter's registry
+    /// (<name>.registry.json). Only while the game isn't running and the new name is free: nothing is
+    /// overwritten, and a second run finds nothing to do. The runtime and the renderer know both names.
+    static class ExeNames
+    {
+        public static List<string> Migrate(string root, GameInfo game)
+        {
+            return Migrate(root, game, delegate { return game.Running().Length != 0; });
+        }
+
+
+        /// running: whether the game runs now (the checks pass their own, so a game open on the PC
+        /// doesn't change them).
+        public static List<string> Migrate(string root, GameInfo game, Func<bool> running)
+        {
+            var notes = new List<string>();
+            if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return notes;
+            string legacy = Path.Combine(root, game.LegacyExeName), exe = Path.Combine(root, game.ExeName);
+            bool hasLegacy = File.Exists(legacy), hasExe = File.Exists(exe);
+            if (hasLegacy == hasExe) return notes; // neither, or both: leave the folder as it is
+            if (running()) return notes; // in use: next time
+            try
+            {
+                if (hasLegacy)
+                {
+                    File.Move(legacy, exe);
+                    notes.Add("FEAT-RT-082: renamed " + game.LegacyExeName + " to " + game.ExeName + ".");
+                }
+                // The exe renamed by hand leaves its build record and registry behind: they follow it too.
+                foreach (var pair in new[] {
+                    new[] { legacy + ".sha256", exe + ".sha256" },
+                    new[] { Path.ChangeExtension(legacy, ".registry.json"), Path.ChangeExtension(exe, ".registry.json") },
+                    new[] { legacy + ".converted", exe + ".converted" } })
+                {
+                    if (!File.Exists(pair[0]) || File.Exists(pair[1])) continue;
+                    File.Move(pair[0], pair[1]);
+                    notes.Add("FEAT-RT-082: renamed " + Path.GetFileName(pair[0]) + " to " + Path.GetFileName(pair[1]) + ".");
+                }
+            }
+            catch (Exception e)
+            {
+                notes.Add("FEAT-RT-082: could not rename " + game.LegacyExeName + " to " + game.ExeName + ": " + e.Message);
+            }
+            return notes;
         }
     }
 
@@ -188,6 +275,153 @@ namespace RyGT
         }
     }
 
+    /// FEAT-RT-079: RecompLauncher's settings are a fixed list in recomplauncher.json, so its Vulkan device settings
+    /// ship with "Automatic" and "First GPU" only. Under RecompLauncher (RECOMPLAUNCHER=1, RyGT #181) the launcher
+    /// replaces those choices in the installed recomplauncher.json with this PC's devices by name, each written as the
+    /// Display page writes it (Vulkan.gpu_id, device_uuid, device_name). An update puts the shipped file back; the next
+    /// start lists the devices again.
+    static class RecompManifest
+    {
+        public const string FileName = "recomplauncher.json";
+
+        public static List<string> RefreshDevices(string folder)
+        {
+            var notes = new List<string>();
+            if (!Updater.ManagedElsewhere || !File.Exists(Path.Combine(folder, FileName))) return notes;
+            try
+            {
+                if (Refresh(folder, VulkanDevices.Enumerate()))
+                    notes.Add("Listed this PC's Vulkan devices in " + FileName + " for RecompLauncher's settings.");
+            }
+            catch (Exception e) { notes.Add("Could not list the Vulkan devices in " + FileName + ": " + e.Message); }
+            return notes;
+        }
+
+        /// Writes the devices into every *_vulkan_device setting; true when the file changed. With no device the
+        /// file is left as it is (a setting needs two choices).
+        internal static bool Refresh(string folder, IList<VulkanDevice> devices)
+        {
+            if (devices == null || devices.Count == 0) return false;
+            string path = Path.Combine(folder, FileName);
+            var json = new System.Web.Script.Serialization.JavaScriptSerializer();
+            var manifest = json.DeserializeObject(File.ReadAllText(path)) as Dictionary<string, object>;
+            object found;
+            var settings = manifest != null && manifest.TryGetValue("settings", out found) ? found as object[] : null;
+            if (settings == null) return false;
+            var choices = new List<object> { Choice("Automatic", -1, "", "") };
+            var seen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var device in devices.OrderBy(d => d.Index))
+            {
+                string name = (device.Name ?? "").Trim();
+                if (name.Length == 0) name = "GPU " + (device.Index + 1);
+                int count;
+                seen[name] = seen.TryGetValue(name, out count) ? count + 1 : 1;
+                string label = seen[name] > 1 ? name + " (" + seen[name] + ")" : name;
+                if (device.ApiVersion < ((1u << 22) | (3u << 12))) label += " (below Vulkan 1.3)";
+                choices.Add(Choice(label, device.Index, device.Uuid ?? "", name));
+            }
+            bool changed = false;
+            string wanted = json.Serialize(choices);
+            foreach (var setting in settings.OfType<Dictionary<string, object>>())
+            {
+                object id, now;
+                if (!setting.TryGetValue("id", out id) || !(id as string ?? "").EndsWith("_vulkan_device", StringComparison.Ordinal)) continue;
+                if (setting.TryGetValue("choices", out now) && json.Serialize(now) == wanted) continue;
+                setting["choices"] = choices;
+                changed = true;
+            }
+            if (changed) File.WriteAllText(path, json.Serialize(manifest), new System.Text.UTF8Encoding(false));
+            return changed;
+        }
+
+        // A choice writing the three keys the Display page saves; values as RecompLauncher takes them (JSON text).
+        static Dictionary<string, object> Choice(string label, int index, string uuid, string name)
+        {
+            var json = new System.Web.Script.Serialization.JavaScriptSerializer();
+            return new Dictionary<string, object>
+            {
+                { "label", label },
+                { "set", new Dictionary<string, object>
+                    {
+                        { "Vulkan/gpu_id", index.ToString(System.Globalization.CultureInfo.InvariantCulture) },
+                        { "Vulkan/device_uuid", json.Serialize(index < 0 ? "" : uuid) },
+                        { "Vulkan/device_name", json.Serialize(index < 0 ? "" : name) },
+                    } },
+            };
+        }
+    }
+
+    /// FIX-RT-072: files the player changes, shipped as defaults. A package carries them in launcher\defaults\
+    /// under the path they go to (launcher\defaults\user\custom_configs\CUSA03220.json for
+    /// user\custom_configs\CUSA03220.json), and at start the launcher copies each one that is missing into
+    /// place. An update that unpacks over the folder (RecompLauncher's, RyGT #181) then replaces only the
+    /// defaults, never the player's settings or the shadNet keys the Online page made.
+    static class PackagedDefaults
+    {
+        public const string Folder = "launcher\\defaults";
+
+        /// Copies each default in folder\launcher\defaults whose place in folder has no file yet. Best effort:
+        /// returns a line for the log for each one copied or that could not be.
+        public static List<string> Restore(string folder)
+        {
+            var notes = new List<string>();
+            string defaults = Path.Combine(folder, Folder);
+            string[] files;
+            try { files = Directory.Exists(defaults) ? Directory.GetFiles(defaults, "*", SearchOption.AllDirectories) : new string[0]; }
+            catch (Exception e) { notes.Add("Could not list " + Folder + ": " + e.Message); return notes; }
+            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+            foreach (string source in files)
+            {
+                string relative = source.Substring(defaults.Length).TrimStart('\\');
+                try
+                {
+                    string target = Path.Combine(folder, relative);
+                    if (File.Exists(target) && Updater.ManagedElsewhere && relative.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // FEAT-RT-078: RecompLauncher may have made the file first, with only the setting the player
+                        // changed on its game page: the default's other keys go in, none of the file's is changed.
+                        int added = MergeMissing(target, source);
+                        if (added > 0) notes.Add("Added " + added + " default setting(s) missing from " + relative + " (from " + Folder + ").");
+                        continue;
+                    }
+                    if (File.Exists(target) || Directory.Exists(target)) continue;
+                    Directory.CreateDirectory(Path.GetDirectoryName(target));
+                    File.Copy(source, target);
+                    notes.Add("Wrote the default " + relative + " (from " + Folder + ").");
+                }
+                catch (Exception e) { notes.Add("Could not write the default " + relative + ": " + e.Message); }
+            }
+            return notes;
+        }
+
+        /// FEAT-RT-078: adds the keys of the JSON file defaults that target lacks (inside sections too), keeping
+        /// every value target has. Returns how many were added; a file that isn't a JSON object is left alone.
+        internal static int MergeMissing(string target, string defaults)
+        {
+            var json = new System.Web.Script.Serialization.JavaScriptSerializer();
+            var have = json.DeserializeObject(File.ReadAllText(target)) as Dictionary<string, object>;
+            var want = json.DeserializeObject(File.ReadAllText(defaults)) as Dictionary<string, object>;
+            if (have == null || want == null) return 0;
+            int added = AddMissing(have, want);
+            if (added > 0) File.WriteAllText(target, json.Serialize(have));
+            return added;
+        }
+
+        static int AddMissing(Dictionary<string, object> have, Dictionary<string, object> want)
+        {
+            int added = 0;
+            foreach (var pair in want)
+            {
+                object mine;
+                if (!have.TryGetValue(pair.Key, out mine)) { have[pair.Key] = pair.Value; added++; continue; }
+                var mySection = mine as Dictionary<string, object>;
+                var theirSection = pair.Value as Dictionary<string, object>;
+                if (mySection != null && theirSection != null) added += AddMissing(mySection, theirSection);
+            }
+            return added;
+        }
+    }
+
     /// RyGT-Launcher.ini beside the launcher: "game=gts|gt7" (the game picked last) and "gts_root=" /
     /// "gt7_root=" (each game's folder; empty: found as below). Other lines are kept as they are. Each
     /// game's own settings stay in its folder's <TitleId>.RyGT.ini (FEAT-GTS-291; RyGT.ini and RyGT7.ini before).
@@ -295,7 +529,7 @@ namespace RyGT
             {
                 return File.Exists(Path.Combine(folder, "RyGT7.exe")) || File.Exists(Path.Combine(folder, "RyGT7.exe.old")) ||
                        File.Exists(Path.Combine(folder, "RyGT7.ini")) || File.Exists(GameInfo.GT7.IniPath(folder)) ||
-                       File.Exists(Path.Combine(folder, "GT7.exe")) || File.Exists(Path.Combine(folder, "patches", "CUSA24769.xml")) ||
+                       GameInfo.GT7.HasExe(folder) || File.Exists(Path.Combine(folder, "patches", "CUSA24769.xml")) ||
                        File.Exists(Path.Combine(folder, "libs", "libSceTextToSpeech.prx"));
             }
             catch { return false; }
@@ -397,7 +631,7 @@ namespace RyGT
             var notes = new List<string>();
             if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return notes;
             string serial = game.TitleId, app0 = Path.Combine(root, "app0"), own = Folder(root, serial);
-            bool gts = File.Exists(Path.Combine(root, GameInfo.GTSport.ExeName)), gt7 = File.Exists(Path.Combine(root, GameInfo.GT7.ExeName));
+            bool gts = GameInfo.GTSport.HasExe(root), gt7 = GameInfo.GT7.HasExe(root); // FEAT-RT-082: either name
             string[] moving;
             try { moving = Directory.GetDirectories(root, MovingPrefix + "*"); }
             catch (Exception e) { notes.Add("app0: could not list " + root + ": " + e.Message); return notes; }
@@ -437,7 +671,7 @@ namespace RyGT
 
             loose = LooseEntries(app0);
             if (loose.Count == 0) return notes;
-            string exe = Path.Combine(root, game.ExeName);
+            string exe = game.ExePath(root); // FEAT-RT-082: either name
             if (!exeReplaced && File.Exists(exe) && LoadsFlatApp0(exe)) return notes; // until Set up runs again
             if (Directory.Exists(own) || File.Exists(own))
             {
@@ -515,7 +749,7 @@ namespace RyGT
         /// Whether the files from before the serial names in `root` are `game`'s.
         public static bool OwnsOldFiles(string root, GameKind game)
         {
-            bool gts = File.Exists(Path.Combine(root, GameInfo.GTSport.ExeName)), gt7 = File.Exists(Path.Combine(root, GameInfo.GT7.ExeName));
+            bool gts = GameInfo.GTSport.HasExe(root), gt7 = GameInfo.GT7.HasExe(root); // FEAT-RT-082: either name
             bool gt7Release = File.Exists(Path.Combine(root, OldGt7Ini)) || File.Exists(Path.Combine(root, "RyGT7.exe")) ||
                               File.Exists(Path.Combine(root, "RyGT7.exe.old"));
             if (game == GameKind.GT7) return !gts && (gt7 || gt7Release);
@@ -524,6 +758,14 @@ namespace RyGT
 
         /// Moves `game`'s old names in `root` (above); a line for the setup log for each step.
         public static List<string> Migrate(string root, GameInfo game)
+        {
+            return Migrate(root, game, delegate { return game.Running().Length != 0; });
+        }
+
+
+        /// running: whether the game runs now (the checks pass their own, so a game open on the PC
+        /// doesn't change them).
+        public static List<string> Migrate(string root, GameInfo game, Func<bool> running)
         {
             var notes = new List<string>();
             if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return notes;
@@ -691,6 +933,110 @@ namespace RyGT
             }
             names.Sort(StringComparer.OrdinalIgnoreCase);
             return names;
+        }
+    }
+
+    /// FIX-RT-084: the game starts without the launcher as its parent. Discord ties a game to the
+    /// program that started it, and it remembers that program's name even after it has closed: started
+    /// by RyGTLauncher.exe (directly, or by a short-lived copy of it), GT Sport was shown as
+    /// rygtlauncher.exe "Gran Turismo Sport" (from Rich Presence), and the registered game was never
+    /// found or hooked (no overlay, clips or stream). Started from Explorer, or by cmd.exe, it was. So
+    /// cmd.exe starts the game ("start"), with the environment prepared for it, and closes; the launcher
+    /// finds the game as cmd's child and still waits for it and reads its exit code.
+    static class DetachedStart
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct ProcessEntry
+        {
+            public uint Size, Usage, ProcessId;
+            public IntPtr DefaultHeapId;
+            public uint ModuleId, Threads, ParentProcessId;
+            public int BasePriority;
+            public uint Flags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string ExeFile;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint processId);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool Process32FirstW(IntPtr snapshot, ref ProcessEntry entry);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool Process32NextW(IntPtr snapshot, ref ProcessEntry entry);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr handle);
+
+        /// The running child of parent whose exe is named name, or 0.
+        static int ChildOf(int parent, string name)
+        {
+            IntPtr snapshot = CreateToolhelp32Snapshot(0x2 /* TH32CS_SNAPPROCESS */, 0);
+            if (snapshot == IntPtr.Zero || snapshot == new IntPtr(-1)) return 0;
+            try
+            {
+                var entry = new ProcessEntry { Size = (uint)Marshal.SizeOf(typeof(ProcessEntry)) };
+                for (bool more = Process32FirstW(snapshot, ref entry); more; more = Process32NextW(snapshot, ref entry))
+                    if (entry.ParentProcessId == (uint)parent && string.Equals(entry.ExeFile, name, StringComparison.OrdinalIgnoreCase))
+                        return (int)entry.ProcessId;
+                return 0;
+            }
+            finally { CloseHandle(snapshot); }
+        }
+
+        /// cmd.exe expands %...% even inside quotes, and a quote can't be inside one: those paths start directly.
+        internal static bool CmdCanStart(string exe)
+        {
+            return exe.IndexOf('%') < 0 && exe.IndexOf('"') < 0;
+        }
+
+        /// Starts the game as start describes (exe, folder, environment) through cmd.exe and returns it for
+        /// waiting, or null when it started but closed before the launcher found it. Under Wine, with
+        /// arguments, or with a path cmd would change, it starts as before, as the launcher's child.
+        public static Process Start(ProcessStartInfo start, Action<string> log)
+        {
+            string exe = start.FileName;
+            if (Wine.Detected || !string.IsNullOrEmpty(start.Arguments) || !CmdCanStart(exe)) return Process.Start(start);
+            var shell = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                                             "/d /c start \"\" /b \"" + exe + "\"")
+            { WorkingDirectory = start.WorkingDirectory, UseShellExecute = false, CreateNoWindow = true };
+            // The game gets exactly the environment prepared for it, removals included.
+            shell.EnvironmentVariables.Clear();
+            foreach (System.Collections.DictionaryEntry entry in start.EnvironmentVariables)
+                shell.EnvironmentVariables[(string)entry.Key] = (string)entry.Value;
+            Process cmd;
+            try { cmd = Process.Start(shell); }
+            catch (Exception e)
+            {
+                log("Could not start the game through cmd.exe (" + e.Message + "); starting it directly.");
+                return Process.Start(start);
+            }
+            // cmd's Process stays open until the game is found, so its id can't pass to another program.
+            using (cmd)
+            {
+                cmd.WaitForExit();
+                if (cmd.ExitCode != 0)
+                {
+                    log("cmd.exe could not start the game (exit code " + cmd.ExitCode + "); starting it directly.");
+                    return Process.Start(start);
+                }
+                int game = ChildOf(cmd.Id, Path.GetFileName(exe));
+                if (game == 0)
+                {
+                    log("The game started through cmd.exe closed before the launcher found it.");
+                    return null;
+                }
+                try
+                {
+                    var found = Process.GetProcessById(game);
+                    // Its handle now, while it runs: a Process found by id only gives the exit code through a
+                    // handle opened before the end ("Process was not started by this object", GT7's first try).
+                    try { var keep = found.Handle; } catch (Exception e) { log("Could not hold the game open for its exit code: " + e.Message); }
+                    return found;
+                }
+                catch (ArgumentException)
+                {
+                    log("The game started through cmd.exe closed before the launcher found it.");
+                    return null;
+                }
+            }
         }
     }
 }

@@ -9,7 +9,7 @@ calls nothing in it. See README.md.
 
 FEAT-GTS-291: one build serves both games, so a line may end in "gt7=<value>": under GT7 that function
 returns <value> (a 32-bit hex or decimal number) instead of 0. The game is told apart as the runtime
-does (core/libs/GameSerial.hpp): SHADGT_GAME=gt7 or gts/gtsport, else GT7.exe is GT7.
+does (core/libs/GameSerial.hpp): SHADGT_GAME=gt7 or gts/gtsport, else Gran Turismo 7.exe (or GT7.exe) is GT7.
 
 FIX-RT-003: a line may end in "wait=timeval" instead: the function's first argument points to a PS4
 timeval (64-bit seconds, 64-bit microseconds) and it sleeps that long, at most 100 ms, before
@@ -41,7 +41,8 @@ static int running_gt7(void) {
             if (size > 0 && size < MAX_PATH * 2) {
                 const wchar_t* name = path;
                 for (const wchar_t* c = path; *c; ++c) if (*c == L'\\' || *c == L'/') name = c + 1;
-                gt7 = lstrcmpiW(name, L"GT7.exe") == 0;
+                /* FEAT-RT-082: either name of GT7's exe */
+                gt7 = lstrcmpiW(name, L"Gran Turismo 7.exe") == 0 || lstrcmpiW(name, L"GT7.exe") == 0;
             }
         }
         known = gt7 ? 2 : 1;

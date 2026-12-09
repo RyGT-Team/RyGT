@@ -15,6 +15,7 @@
 #include "SDL_joystick.h"
 #include "SDL_keyboard.h"
 #include "SDL_filesystem.h"
+#include "prx/libc/include/general/LogMacros.hpp"
 
 namespace {
 const char* compatEnv(const char* newName, const char* legacyName) {
@@ -62,12 +63,23 @@ constexpr auto actions = std::array{
     InputAction{"Steering", Pad::InputControl::Steering, Pad::PadButton::None},
     InputAction{"Throttle", Pad::InputControl::Throttle, Pad::PadButton::None},
     InputAction{"Brake", Pad::InputControl::Brake, Pad::PadButton::None},
-    InputAction{"Clutch", Pad::InputControl::Clutch, Pad::PadButton::None}
+    InputAction{"Clutch", Pad::InputControl::Clutch, Pad::PadButton::None},
+    // FEAT-RT-057: H-shifter actions for the pad data's gear byte; joystick-only below.
+    InputAction{"Gear1", Pad::InputControl::Gear1, Pad::PadButton::None},
+    InputAction{"Gear2", Pad::InputControl::Gear2, Pad::PadButton::None},
+    InputAction{"Gear3", Pad::InputControl::Gear3, Pad::PadButton::None},
+    InputAction{"Gear4", Pad::InputControl::Gear4, Pad::PadButton::None},
+    InputAction{"Gear5", Pad::InputControl::Gear5, Pad::PadButton::None},
+    InputAction{"Gear6", Pad::InputControl::Gear6, Pad::PadButton::None},
+    InputAction{"Gear7", Pad::InputControl::Gear7, Pad::PadButton::None},
+    InputAction{"GearR", Pad::InputControl::GearR, Pad::PadButton::None},
+    // FEAT-RT-057: the handbrake is a wheel input, not an ordinary pad button.
+    InputAction{"Handbrake", Pad::InputControl::Handbrake, Pad::PadButton::None}
 };
 
 bool isAnalog(Pad::InputControl control) {
     return control == Pad::InputControl::Steering || control == Pad::InputControl::Throttle || control == Pad::InputControl::Brake ||
-        control == Pad::InputControl::Clutch;
+        control == Pad::InputControl::Clutch || Pad::isHandbrake(control); // FEAT-RT-057
 }
 
 std::string upper(std::string_view value) {
@@ -125,7 +137,10 @@ Pad::JoystickBinding parseJoystickBinding(const InputAction& action, const std::
         value = trim(value.substr(0, at));
     }
     if (type == "JOYAXIS") {
-        if (!isAnalog(action.control)) throw std::runtime_error("JOYAXIS can only map to Steering, Throttle, Brake or Clutch");
+        // FEAT-RT-057: Handbrake joins the analog JOYAXIS actions; directional actions keep theirs.
+        if (!isAnalog(action.control) && !Pad::IsDirectional(action.control, action.button)) {
+            throw std::runtime_error("JOYAXIS can only map to Steering, Throttle, Brake, Clutch, Handbrake, a dpad direction or a stick direction");
+        }
         if (const auto colon = value.find(':'); colon != std::string_view::npos) {
             if (upper(trim(value.substr(colon + 1))) != "INVERT") throw std::runtime_error("axis option must be INVERT");
             binding.invert = true;
@@ -134,7 +149,13 @@ Pad::JoystickBinding parseJoystickBinding(const InputAction& action, const std::
         binding.axis = parseIndex(value, "joystick axis");
         return binding;
     }
-    if (isAnalog(action.control)) throw std::runtime_error(std::string(action.name) + " can only use JOYAXIS");
+    // FEAT-RT-057: Handbrake can also use JOYBUTTON/JOYHAT as a digital input; other analog
+    // actions keep requiring JOYAXIS.
+    if (isAnalog(action.control) && !Pad::isHandbrake(action.control)) throw std::runtime_error(std::string(action.name) + " can only use JOYAXIS");
+    // FEAT-RT-057: gears are discrete H-shifter inputs, not keyboard or mouse actions.
+    if (Pad::isGear(action.control) && type != "JOYBUTTON" && type != "JOYHAT") {
+        throw std::runtime_error(std::string(action.name) + " can only use JOYBUTTON or JOYHAT");
+    }
     if (action.control == Pad::InputControl::ToggleFullscreen || action.control == Pad::InputControl::ToggleMouse) {
         throw std::runtime_error(std::string(action.name) + " cannot use a joystick");
     }
@@ -152,7 +173,11 @@ Pad::JoystickBinding parseJoystickBinding(const InputAction& action, const std::
 }
 
 Pad::InputBinding parseBinding(const InputAction& action, std::string_view source) {
-    if (isAnalog(action.control)) throw std::runtime_error(std::string(action.name) + " can only use JOYAXIS");
+    // FEAT-RT-057: Handbrake also accepts KEY/MOUSE/WHEEL as a digital input; other analog actions
+    // keep requiring JOYAXIS.
+    if (isAnalog(action.control) && !Pad::isHandbrake(action.control)) throw std::runtime_error(std::string(action.name) + " can only use JOYAXIS");
+    // FEAT-RT-057: gear actions only exist as joystick (JOYBUTTON/JOYHAT) bindings.
+    if (Pad::isGear(action.control)) throw std::runtime_error(std::string(action.name) + " can only use a joystick");
     const auto separator = source.find(':');
     if (separator == std::string_view::npos) throw std::runtime_error("source must use TYPE:VALUE format");
     const auto type = upper(trim(source.substr(0, separator)));
@@ -172,7 +197,10 @@ Pad::InputBinding parseBinding(const InputAction& action, std::string_view sourc
         return {SDL_SCANCODE_UNKNOWN, parseMouseButton(value), action.control, action.button, 0};
     }
     if (type == "WHEEL") {
-        if (action.control != Pad::InputControl::Button) throw std::runtime_error("mouse wheel can only map to a pad button");
+        // FEAT-RT-057: Handbrake is the one non-button action that treats the wheel as digital.
+        if (action.control != Pad::InputControl::Button && !Pad::isHandbrake(action.control)) {
+            throw std::runtime_error("mouse wheel can only map to a pad button");
+        }
         const auto direction = upper(value);
         if (direction == "UP") return {SDL_SCANCODE_UNKNOWN, Pad::MouseButton::None, action.control, action.button, 1};
         if (direction == "DOWN") return {SDL_SCANCODE_UNKNOWN, Pad::MouseButton::None, action.control, action.button, -1};
@@ -241,6 +269,11 @@ Pad::InputConfig Pad::LoadInputConfig() {
                 continue;
             }
             auto binding = parseBinding(*action, source);
+            // FEAT-RT-057: these sources are still read, but RyGT does not apply them to the handbrake.
+            if (Pad::isHandbrake(action->control) && (sourceType == "KEY" || sourceType == "MOUSE" || sourceType == "WHEEL")) {
+                APS5_LOG_ERR("Pad: ignoring %s handbrake binding at %s:%zu; use JOYAXIS, JOYBUTTON or JOYHAT",
+                    sourceType.c_str(), path.string().c_str(), lineNumber);
+            }
             const auto normalizedAction = upper(action->name);
             if (overriddenActions.insert(normalizedAction).second) {
                 std::erase_if(bindings, [action](const InputBinding& existing) { return matchesAction(existing, *action); });

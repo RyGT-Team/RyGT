@@ -635,6 +635,242 @@ namespace RyGT
             string nightlyNotes = Updater.CommitNotes(run, "fallback");
             Check(nightlyNotes == "## Changes:\n- FEAT-SGT-189: GT7 DLSS below *(Will)*", "Nightly notes are the commit title and author: " + nightlyNotes);
             Check(Updater.CommitNotes(new Dictionary<string, object>(), "fallback") == "fallback", "Nightly notes fall back without a message");
+            // FIX-RT-071: under RecompLauncher the updater installs and rolls back nothing.
+            string before = Environment.GetEnvironmentVariable("RECOMPLAUNCHER");
+            try
+            {
+                Environment.SetEnvironmentVariable("RECOMPLAUNCHER", null);
+                Check(!Updater.ManagedElsewhere, "The updater is on without RecompLauncher");
+                Environment.SetEnvironmentVariable("RECOMPLAUNCHER", "1");
+                Check(Updater.ManagedElsewhere, "The updater is off under RecompLauncher");
+                bool installRefused = false, rollBackRefused = false;
+                try { Updater.Install(oneRepo, GameInfo.GTSport.TitleId, nextOneRepo, delegate { }); }
+                catch (InvalidOperationException) { installRefused = true; }
+                try { Updater.RollBack(oneRepo); }
+                catch (InvalidOperationException e) { rollBackRefused = e.Message == Updater.ManagedElsewhereText; }
+                Check(installRefused && rollBackRefused && !Directory.Exists(Updater.UpdateFolder(oneRepo)),
+                      "Under RecompLauncher an update or roll back is refused before touching the folder");
+            }
+            finally { Environment.SetEnvironmentVariable("RECOMPLAUNCHER", before); }
+            // FIX-RT-074: a game's exit code becomes the launcher's only under RecompLauncher.
+            string ended = Path.Combine(folder, "ended-check");
+            Put(Path.Combine(ended, "logs", GameInfo.GT7.TitleId, "stdout.log"), "crashed session");
+            try
+            {
+                Environment.SetEnvironmentVariable("RECOMPLAUNCHER", null);
+                LoaderForm.GameEnded(ended, GameInfo.GT7, unchecked((int)0xC0000005));
+                Check(LoaderForm.sessionExitCode == 0 && !File.Exists(Path.Combine(ended, "logs", LogFiles.LastSessionName)),
+                      "Without RecompLauncher a game's end changes nothing");
+                Environment.SetEnvironmentVariable("RECOMPLAUNCHER", "1");
+                LoaderForm.GameEnded(ended, GameInfo.GT7, unchecked((int)0xC0000005));
+                Check(LoaderForm.sessionExitCode == unchecked((int)0xC0000005) &&
+                      File.ReadAllText(Path.Combine(ended, "logs", LogFiles.LastSessionName)) == "crashed session" &&
+                      File.ReadAllText(Path.Combine(ended, "logs", GameInfo.GT7.TitleId, "setup.log")).Contains("exit code -1073741819 (0xC0000005)"),
+                      "Under RecompLauncher the launcher ends with the game's code, its log on top and the code in setup.log");
+            }
+            finally { Environment.SetEnvironmentVariable("RECOMPLAUNCHER", before); LoaderForm.sessionExitCode = 0; }
+            // FEAT-RT-079: this PC's Vulkan devices by name in recomplauncher.json's device settings.
+            string manifestFolder = Path.Combine(folder, "manifest-check");
+            Put(Path.Combine(manifestFolder, RecompManifest.FileName),
+                "{\"format\":1,\"settings\":[{\"id\":\"gt7_vulkan_device\",\"label\":\"GT7 Vulkan device\",\"in\":\"gt7\",\"choices\":[" +
+                "{\"label\":\"Automatic\",\"set\":{\"Vulkan/gpu_id\":\"-1\"}},{\"label\":\"First GPU\",\"set\":{\"Vulkan/gpu_id\":\"0\"}}]}," +
+                "{\"id\":\"gt7_fps_counter\",\"label\":\"GT7 FPS counter\",\"in\":\"gt7\",\"choices\":[]}]}");
+            var cards = new List<VulkanDevice> {
+                new VulkanDevice { Index = 0, Name = "NVIDIA GeForce RTX 4070", Uuid = "abc", ApiVersion = (1u << 22) | (3u << 12) },
+                new VulkanDevice { Index = 1, Name = "AMD Radeon(TM) 610M", Uuid = "def", ApiVersion = (1u << 22) | (2u << 12) } };
+            Check(RecompManifest.Refresh(manifestFolder, cards) && !RecompManifest.Refresh(manifestFolder, cards),
+                  "The devices are written once, and not again while they stay the same");
+            var rewritten = (Dictionary<string, object>)new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(
+                File.ReadAllText(Path.Combine(manifestFolder, RecompManifest.FileName)));
+            var deviceChoices = ((Dictionary<string, object>)((object[])rewritten["settings"])[0])["choices"] as object[];
+            var second = (Dictionary<string, object>)((Dictionary<string, object>)deviceChoices[1])["set"];
+            Check(deviceChoices.Length == 3 && (string)((Dictionary<string, object>)deviceChoices[1])["label"] == "NVIDIA GeForce RTX 4070" &&
+                  (string)((Dictionary<string, object>)deviceChoices[2])["label"] == "AMD Radeon(TM) 610M (below Vulkan 1.3)" &&
+                  (string)second["Vulkan/gpu_id"] == "0" && (string)second["Vulkan/device_uuid"] == "\"abc\"" &&
+                  (string)second["Vulkan/device_name"] == "\"NVIDIA GeForce RTX 4070\"",
+                  "Each device is a choice by name, written as the Display page saves it");
+            Check(!RecompManifest.Refresh(manifestFolder, new List<VulkanDevice>()), "Without a device the file stays as it is");
+            Check(LoaderForm.RecompSetup(manifestFolder, new[] { "--recomp-setup", "--modules=X:\\m" }) == 3,
+                  "RecompLauncher's setup step without a game folder stops before changing anything");
+            // FIX-RT-076: the launcher's own window opened with --game shows that game, and is not transient.
+            foreach (var opened in new[] { GameInfo.GTSport, GameInfo.GT7 })
+                using (var window = new LoaderForm(opened.Kind, null, false))
+                {
+                    var openedState = (LauncherState)typeof(LoaderForm).GetField("state", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).GetValue(window);
+                    Check(window.Text == opened.WindowTitle && openedState.Last == opened.Kind && !openedState.Transient,
+                          "--game " + opened.Key + " opens the launcher on " + opened.Short + ": " + window.Text);
+                }
+            // FIX-RT-084: a program started through cmd.exe is followed to its end, exit code
+            // included, and isn't this process's child (Discord ties a game to its parent).
+            {
+                var logged = new List<string>();
+                // This exe again, with RYGT_DETACHED_TEST=1: Main waits 1.5 s and exits with 7, so 7 also
+                // shows the prepared environment reached it.
+                string testExe = System.Reflection.Assembly.GetEntryAssembly().Location;
+                var start = new System.Diagnostics.ProcessStartInfo(testExe)
+                { WorkingDirectory = Path.GetDirectoryName(testExe), UseShellExecute = false, CreateNoWindow = true };
+                start.EnvironmentVariables["RYGT_DETACHED_TEST"] = "1";
+                var detached = DetachedStart.Start(start, logged.Add);
+                int exitCode = -100, parent = -1;
+                string waitError = null;
+                if (detached != null)
+                    using (detached)
+                    {
+                        // The exit code first, as the launcher reads it: nothing else opens the handle before.
+                        try { detached.WaitForExit(); exitCode = detached.ExitCode; }
+                        catch (Exception e) { waitError = e.Message; }
+                        try
+                        {
+                            var info = new ProcessBasicInformation();
+                            int length;
+                            if (NtQueryInformationProcess(detached.Handle, 0, ref info,
+                                    System.Runtime.InteropServices.Marshal.SizeOf(typeof(ProcessBasicInformation)), out length) == 0)
+                                parent = (int)info.InheritedFromUniqueProcessId.ToInt64();
+                        }
+                        catch { }
+                    }
+                Check(detached != null && exitCode == 7 && waitError == null && logged.Count == 0,
+                      "A detached start gets its environment and is followed to its end with its exit code (7): " + exitCode + " " +
+                      waitError + " " + string.Join(" | ", logged));
+                Check(parent > 0 && parent != System.Diagnostics.Process.GetCurrentProcess().Id,
+                      "The detached program's parent is cmd.exe, not the launcher (parent " + parent + ")");
+                Check(DetachedStart.CmdCanStart(@"C:\Games\Gran Turismo Sport.exe") &&
+                      DetachedStart.CmdCanStart(@"C:\R&D (copy)\GT7.exe") &&
+                      !DetachedStart.CmdCanStart(@"C:\100%\GT7.exe"), "A path with % starts directly; spaces, & and ( ) go through cmd");
+            }
+            // FEAT-RT-082: GTSport.exe and GT7.exe take their new names, with their build record and registry.
+            string names = Path.Combine(Path.GetTempPath(), "rygt-exe-names-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(names);
+            try
+            {
+                File.WriteAllText(Path.Combine(names, "GTSport.exe"), "MZ");
+                File.WriteAllText(Path.Combine(names, "GTSport.exe.sha256"), "hash");
+                File.WriteAllText(Path.Combine(names, "GTSport.registry.json"), "{}");
+                Check(GameInfo.GTSport.HasExe(names) && GameInfo.GTSport.ExePath(names).EndsWith("GTSport.exe"),
+                      "Before the rename the old exe is found");
+                Func<bool> notRunning = delegate { return false; }; // the PC's own games don't count
+                var renamed = ExeNames.Migrate(names, GameInfo.GTSport, notRunning);
+                Check(File.Exists(Path.Combine(names, "Gran Turismo Sport.exe")) && !File.Exists(Path.Combine(names, "GTSport.exe")) &&
+                      File.Exists(Path.Combine(names, "Gran Turismo Sport.exe.sha256")) &&
+                      File.Exists(Path.Combine(names, "Gran Turismo Sport.registry.json")) && renamed.Count == 3,
+                      "GTSport.exe, its .sha256 and registry take the new name: " + string.Join(" | ", renamed));
+                Check(ExeNames.Migrate(names, GameInfo.GTSport, notRunning).Count == 0, "A second run finds nothing to do");
+                File.WriteAllText(Path.Combine(names, "GT7.exe"), "old");
+                File.WriteAllText(Path.Combine(names, "Gran Turismo 7.exe"), "new");
+                Check(ExeNames.Migrate(names, GameInfo.GT7, notRunning).Count == 0 &&
+                      File.ReadAllText(Path.Combine(names, "Gran Turismo 7.exe")) == "new",
+                      "The new name is never overwritten");
+                // An exe renamed by hand: its build record and registry follow it.
+                File.Delete(Path.Combine(names, "GT7.exe"));
+                File.WriteAllText(Path.Combine(names, "GT7.exe.sha256"), "hash7");
+                File.WriteAllText(Path.Combine(names, "GT7.registry.json"), "{}");
+                var followed = ExeNames.Migrate(names, GameInfo.GT7, notRunning);
+                Check(followed.Count == 2 && File.ReadAllText(Path.Combine(names, "Gran Turismo 7.exe.sha256")) == "hash7" &&
+                      File.Exists(Path.Combine(names, "Gran Turismo 7.registry.json")) &&
+                      !File.Exists(Path.Combine(names, "GT7.registry.json")) &&
+                      File.ReadAllText(Path.Combine(names, "Gran Turismo 7.exe")) == "new",
+                      "After a rename by hand the .sha256 and registry follow the exe: " + string.Join(" | ", followed));
+                Check(GameInfo.GT7.IsExeName("gt7.EXE") && GameInfo.GT7.IsExeName("Gran Turismo 7.exe") &&
+                      !GameInfo.GT7.IsExeName("Gran Turismo Sport.exe"), "Either name is GT7's exe");
+            }
+            finally { try { Directory.Delete(names, true); } catch { } }
+            // FEAT-RT-080: the most commit is RAM plus fixed page files; a page file Windows sizes grows.
+            Check(LoaderForm.MostCommitMb(16000, new[] { "C:\\pagefile.sys 4096 4096" }) == 20096, "A fixed 4 GB page file adds 4 GB");
+            Check(LoaderForm.MostCommitMb(16000, new[] { "C:\\pagefile.sys 2048 8192", "D:\\pagefile.sys 1024 1024" }) == 25216,
+                  "Each page file counts at its largest size");
+            Check(LoaderForm.MostCommitMb(16000, new[] { "?:\\pagefile.sys" }) == -1, "Automatic page files grow: nothing to warn about");
+            Check(LoaderForm.MostCommitMb(16000, new[] { "C:\\pagefile.sys 0 0" }) == -1 &&
+                  LoaderForm.MostCommitMb(16000, new[] { "C:\\pagefile.sys" }) == -1, "A system-managed page file grows: nothing to warn about");
+            Check(LoaderForm.MostCommitMb(32000, new string[0]) == 32000 && LoaderForm.MostCommitMb(32000, new[] { "" }) == 32000 &&
+                  LoaderForm.MostCommitMb(32000, null) == 32000, "No page file: RAM alone");
+            // FIX-RT-083: PagingFiles as a plain string (REG_SZ) reads like the multi-string Windows writes.
+            {
+                long most83; bool managed83;
+                var plain = LoaderForm.PagingFilesOf("?:\\pagefile.sys");
+                Check(plain != null && plain.Length == 1 &&
+                      !LoaderForm.PageFileTooSmall(31937, plain, 58561, out most83, out managed83) && managed83,
+                      "A system-managed page file stored as REG_SZ is not warned about (32 GB RAM, 57 GB commit)");
+                Check(LoaderForm.PagingFilesOf("C:\\pagefile.sys 4096 4096")[0] == "C:\\pagefile.sys 4096 4096" &&
+                      LoaderForm.PagingFilesOf(new[] { "C:\\pagefile.sys 4096 4096" }).Length == 1,
+                      "A fixed page file reads the same from REG_SZ and REG_MULTI_SZ");
+                Check(LoaderForm.PagingFilesOf(null) == null && LoaderForm.PagingFilesOf(5) == null,
+                      "A missing or odd PagingFiles value gives nothing to judge by");
+                Check(LoaderForm.PagingFilesOf("").Length == 0 && LoaderForm.PagingFilesOf(new string[0]).Length == 0,
+                      "An empty value is still no page file");
+            }
+            Check(LoaderForm.MostCommitMb(16000, new[] { "C:\\pagefile.sys 4096 4096" }) < LoaderForm.PageFileWantedMb &&
+                  LoaderForm.MostCommitMb(16000, new[] { "C:\\pagefile.sys 17408 17408" }) >= LoaderForm.PageFileWantedMb,
+                  "16 GB with a 4 GB page file is asked about; with the 17 GB the message asks for it isn't");
+            long most; bool managed;
+            Check(LoaderForm.PageFileTooSmall(16000, new[] { "?:\\pagefile.sys" }, 20000, out most, out managed) && managed && most == 20000,
+                  "A system-managed page file small now is asked about, by its size now");
+            Check(!LoaderForm.PageFileTooSmall(16000, new[] { "C:\\pagefile.sys 0 0" }, 40000, out most, out managed) && managed,
+                  "A system-managed page file already past 32 GB isn't");
+            Check(LoaderForm.PageFileTooSmall(16000, new[] { "C:\\pagefile.sys 4096 4096" }, 60000, out most, out managed) && !managed && most == 20096,
+                  "A fixed page file is judged by its size, not by the limit now");
+            Check(!LoaderForm.PageFileTooSmall(16000, new[] { "C:\\pagefile.sys 17408 17408" }, 33408, out most, out managed),
+                  "A fixed page file that reaches 32 GB isn't asked about");
+            // FIX-RT-075: closing the launcher while its game runs only hides it under RecompLauncher.
+            var user = System.Windows.Forms.CloseReason.UserClosing;
+            try
+            {
+                Environment.SetEnvironmentVariable("RECOMPLAUNCHER", "1");
+                Check(!LoaderForm.KeepRunningForGame(user), "No game running: the launcher closes");
+                LoaderForm.GameStarted();
+                Environment.SetEnvironmentVariable("RECOMPLAUNCHER", null);
+                Check(!LoaderForm.KeepRunningForGame(user), "Without RecompLauncher the launcher closes while a game runs");
+                Environment.SetEnvironmentVariable("RECOMPLAUNCHER", "1");
+                Check(LoaderForm.KeepRunningForGame(user), "Under RecompLauncher the launcher stays while its game runs");
+                Check(!LoaderForm.KeepRunningForGame(System.Windows.Forms.CloseReason.WindowsShutDown) &&
+                      !LoaderForm.KeepRunningForGame(System.Windows.Forms.CloseReason.TaskManagerClosing), "Shutdown and Task Manager still close it");
+                LoaderForm.GameEnded(ended, GameInfo.GT7, 0);
+                Check(!LoaderForm.KeepRunningForGame(user), "Once the game ended the launcher closes");
+            }
+            finally { Environment.SetEnvironmentVariable("RECOMPLAUNCHER", before); LoaderForm.sessionExitCode = 0; }
+            // FIX-RT-072: shipped defaults are copied only where the player has no file.
+            string unpacked = Path.Combine(folder, "defaults-check"), shipped = Path.Combine(unpacked, "launcher", "defaults");
+            Put(Path.Combine(shipped, "user", "custom_configs", "CUSA03220.json"), "default settings");
+            Put(Path.Combine(shipped, "server", "shadnet", "shadnet.cfg"), "MemberApiKey=");
+            Put(Path.Combine(unpacked, "server", "shadnet", "shadnet.cfg"), "MemberApiKey=mine");
+            var written = PackagedDefaults.Restore(unpacked);
+            Check(written.Count == 1 && File.ReadAllText(Path.Combine(unpacked, "user", "custom_configs", "CUSA03220.json")) == "default settings",
+                  "A missing settings file is written from its default: " + string.Join(" | ", written));
+            Check(File.ReadAllText(Path.Combine(unpacked, "server", "shadnet", "shadnet.cfg")) == "MemberApiKey=mine", "A player's own file is kept");
+            Put(Path.Combine(unpacked, "user", "custom_configs", "CUSA03220.json"), "changed");
+            Put(Path.Combine(shipped, "user", "custom_configs", "CUSA03220.json"), "newer default");
+            Check(PackagedDefaults.Restore(unpacked).Count == 0 && File.ReadAllText(Path.Combine(unpacked, "user", "custom_configs", "CUSA03220.json")) == "changed",
+                  "A newer default never replaces the player's settings");
+            // FEAT-RT-078: under RecompLauncher, a settings file it made first gets the default's missing keys.
+            string merged = Path.Combine(folder, "merge-check"), mergedConfig = Path.Combine(merged, "user", "custom_configs", "CUSA03220.json");
+            Put(Path.Combine(merged, "launcher", "defaults", "user", "custom_configs", "CUSA03220.json"),
+                "{\"GPU\":{\"full_screen\":false,\"native_renderer\":true},\"General\":{\"show_splash\":true}}");
+            Put(mergedConfig, "{\"GPU\":{\"full_screen\":true}}");
+            string mergeBefore = Environment.GetEnvironmentVariable("RECOMPLAUNCHER");
+            try
+            {
+                Environment.SetEnvironmentVariable("RECOMPLAUNCHER", null);
+                Check(PackagedDefaults.Restore(merged).Count == 0 && File.ReadAllText(mergedConfig) == "{\"GPU\":{\"full_screen\":true}}",
+                      "Without RecompLauncher an existing settings file is left alone");
+                Environment.SetEnvironmentVariable("RECOMPLAUNCHER", "1");
+                var mergeNotes = PackagedDefaults.Restore(merged);
+                var result = (Dictionary<string, object>)new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(File.ReadAllText(mergedConfig));
+                var gpu = (Dictionary<string, object>)result["GPU"];
+                Check(mergeNotes.Count == 1 && Equals(gpu["full_screen"], true) && Equals(gpu["native_renderer"], true) &&
+                      Equals(((Dictionary<string, object>)result["General"])["show_splash"], true),
+                      "Under RecompLauncher the missing defaults go in and the player's value stays: " + File.ReadAllText(mergedConfig));
+                Check(PackagedDefaults.Restore(merged).Count == 0, "A second start adds nothing");
+            }
+            finally { Environment.SetEnvironmentVariable("RECOMPLAUNCHER", mergeBefore); }
+            // FIX-RT-077: GT Sport's shipped picture is told from another by its bytes.
+            string picture = Path.Combine(folder, "picture-check.png");
+            var big = new byte[200000];
+            for (int i = 0; i < big.Length; ++i) big[i] = (byte)(i * 7);
+            File.WriteAllBytes(picture, big);
+            var changed = (byte[])big.Clone(); changed[150000] ^= 1;
+            var longer = new byte[big.Length + 1]; Array.Copy(big, longer, big.Length);
+            Check(LoaderForm.SameBytes(picture, new MemoryStream(big)), "The same picture is found the same");
+            Check(!LoaderForm.SameBytes(picture, new MemoryStream(changed)) && !LoaderForm.SameBytes(picture, new MemoryStream(longer)),
+                  "Another picture, or a longer one, is not the same");
         }
 
         static void Put(string path, string text)
@@ -1135,8 +1371,95 @@ namespace RyGT
             }
         }
 
-        static int Main()
+        // FEAT-RT-056: the wheel UI writes H-shifter gears as joystick lines with an optional
+        // device suffix; the runtime reads those exact lines.
+        // FIX-RT-067: a config-only Handbrake line and an external edit survive both save paths.
+        static void WheelBindingChecks(string root)
         {
+            var folder = Path.Combine(root, "wheel-bindings");
+            Directory.CreateDirectory(folder);
+            var input = Path.Combine(folder, "ryty-input.ini");
+            File.WriteAllText(input, "# keep me\nCross = KEY:R1\nGear1 = JOYBUTTON:3 @ Old shifter\nHandbrake = JOYAXIS:4 @ Side device\n");
+
+            for (int gameIndex = 0; gameIndex < 2; ++gameIndex)
+            {
+                GameInfo game = gameIndex == 0 ? GameInfo.GTSport : GameInfo.GT7;
+                var wheel = new Wheel(folder, game);
+                Check(wheel.RowOf("Handbrake") == null, "Handbrake stays config-only: no launcher row");
+                var gear1 = wheel.RowOf("Gear1");
+                Check(gear1 != null && !gear1.Analog, "Wheel has a discrete Gear1 row");
+                var gearR = wheel.RowOf("GearR");
+                Check(gearR != null && !gearR.Analog, "Wheel has a discrete GearR row");
+                gear1.Source = "JOYBUTTON:16";
+                gear1.DeviceName = "Shifter";
+                gearR.Source = "JOYHAT:UP";
+                wheel.Save();
+
+                var text = File.ReadAllText(input);
+                Check(text.Contains("Gear1 = JOYBUTTON:16 @ Shifter"), "Gear1 keeps its device suffix");
+                Check(text.Contains("GearR = JOYHAT:UP"), "GearR accepts a hat binding");
+                Check(text.Contains("Cross = KEY:R1"), "Non-joystick lines stay in ryty-input.ini");
+                Check(text.Contains("Handbrake = JOYAXIS:4 @ Side device"), "A config-only Handbrake line survives a wheel save");
+                string[] headers = {
+                    "# Racing wheel (written by the RyGT launcher)",
+                    "# Racing wheel (written by the RyGTS launcher)",
+                    "# Racing wheel (written by RyGT Launcher)"
+                };
+                int headerCount = 0;
+                foreach (var header in headers)
+                    headerCount += text.Split(new[] { header }, StringSplitOptions.None).Length - 1;
+                Check(headerCount == 1, "Only one wheel header is written");
+
+                // FIX-RT-067: a second normal save, after an unrelated setting changes, starts
+                // from the lines the first save wrote. The remapped row must not come back twice.
+                wheel.InvertForces = true;
+                wheel.Save();
+                text = File.ReadAllText(input);
+                Check(text.Split(new[] { "Gear1 = JOYBUTTON:16 @ Shifter" }, StringSplitOptions.None).Length - 1 == 1,
+                    "A second normal save keeps the remapped Gear1 line once");
+                Check(text.Split(new[] { "GearR = JOYHAT:UP" }, StringSplitOptions.None).Length - 1 == 1,
+                    "A second normal save keeps the hat gear line once");
+                Check(!text.Contains("Gear1 = JOYBUTTON:3 @ Old shifter"), "A second normal save drops the old Gear1 line");
+
+                var reloaded = new Wheel(folder, game);
+                Check(reloaded.RowOf("Gear1").Source == "JOYBUTTON:16" && reloaded.RowOf("Gear1").DeviceName == "Shifter",
+                    "Gear bindings round-trip");
+                Check(reloaded.RowOf("GearR").Source == "JOYHAT:UP" && reloaded.RowOf("GearR").DeviceName == null,
+                    "Hat gear bindings round-trip without a device");
+
+                // The file changing under the launcher takes the conservative save path, where the
+                // rewritten header and tail block are easiest to get wrong.
+                File.AppendAllText(input, "# edited outside the launcher\n");
+                gear1.Source = "JOYBUTTON:20";
+                gearR.Source = "JOYHAT:DOWN";
+                wheel.Save();
+                text = File.ReadAllText(input);
+                Check(text.Contains("Gear1 = JOYBUTTON:20 @ Shifter"), "Fallback save rewrites an owned gear line");
+                Check(text.Contains("GearR = JOYHAT:DOWN"), "Fallback save rewrites a hat gear line");
+                Check(text.Split(new[] { "Handbrake = JOYAXIS:4 @ Side device" }, StringSplitOptions.None).Length - 1 == 1,
+                    "Fallback save keeps the config-only Handbrake line once");
+                Check(text.Contains("# edited outside the launcher"), "Fallback save keeps an external edit");
+                headerCount = 0;
+                foreach (var header in headers)
+                    headerCount += text.Split(new[] { header }, StringSplitOptions.None).Length - 1;
+                Check(headerCount == 1, "Fallback save still writes only one wheel header");
+            }
+            Check(Wheel.GearActions.Length == 8 && Wheel.GearActions[7] == "GearR", "All eight H-shifter gears are exposed");
+        }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct ProcessBasicInformation
+        {
+            public IntPtr ExitStatus, PebBaseAddress, AffinityMask, BasePriority, UniqueProcessId, InheritedFromUniqueProcessId;
+        }
+
+        [System.Runtime.InteropServices.DllImport("ntdll.dll")]
+        static extern int NtQueryInformationProcess(IntPtr process, int infoClass, ref ProcessBasicInformation info, int size, out int length);
+
+        static int Main(string[] args)
+        {
+            // FIX-RT-084: the detached-start check starts this exe again with this variable.
+            if (Environment.GetEnvironmentVariable("RYGT_DETACHED_TEST") == "1") { System.Threading.Thread.Sleep(1500); return 7; }
             string root = Path.Combine(Path.GetTempPath(), "RyGT-unified-test-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(root);
             try
@@ -1144,6 +1467,7 @@ namespace RyGT
                 StateChecks(root);
                 SettingsChecks(root);
                 WheelSettingsChecks(root);
+                WheelBindingChecks(root);
                 AccentChecks();
                 FormChecks(root);
                 OldLauncherChecks(root);

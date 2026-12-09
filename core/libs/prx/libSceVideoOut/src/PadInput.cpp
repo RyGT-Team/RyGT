@@ -307,6 +307,7 @@ void PadInput::publish() {
 
     std::array<bool, 4> negative{};
     std::array<bool, 4> positive{};
+    std::uint16_t handbrake = 0; // FEAT-RT-057
     for (std::size_t index = 0; index < bindings.size(); ++index) {
         if (!pressed[index]) continue;
         const auto& binding = bindings[index];
@@ -328,6 +329,23 @@ void PadInput::publish() {
             case Pad::InputControl::TouchRight: state.touchRight = true; break;
             case Pad::InputControl::ToggleMouse: break;
             case Pad::InputControl::ToggleFullscreen: break;
+            case Pad::InputControl::Steering: break;
+            case Pad::InputControl::Throttle: break;
+            case Pad::InputControl::Brake: break;
+            case Pad::InputControl::Clutch: break;
+            // FEAT-RT-057: gears arrive through joystick bindings and are reported in the wheel's
+            // device-unique block, never through this ordinary pad binding path.
+            case Pad::InputControl::Gear1: break;
+            case Pad::InputControl::Gear2: break;
+            case Pad::InputControl::Gear3: break;
+            case Pad::InputControl::Gear4: break;
+            case Pad::InputControl::Gear5: break;
+            case Pad::InputControl::Gear6: break;
+            case Pad::InputControl::Gear7: break;
+            case Pad::InputControl::GearR: break;
+            // FEAT-RT-057: handbrake pull for the wheel's device-unique block; joystick bindings
+            // arrive through WheelInput.
+            case Pad::InputControl::Handbrake: handbrake = 65535; break;
         }
     }
     for (std::size_t axis = 0; axis < state.sticks.size(); ++axis) {
@@ -340,4 +358,6 @@ void PadInput::publish() {
     if (state.analogButtonsL2 != 0) state.buttons |= static_cast<std::uint32_t>(Pad::PadButton::L2);
     if (state.analogButtonsR2 != 0) state.buttons |= static_cast<std::uint32_t>(Pad::PadButton::R2);
     PadPublishInput_nid_postfix(state);
+    PadPublishHandbrake_nid_postfix(handbrake); // FEAT-RT-057: 0 when no binding is held
+
 }

@@ -98,8 +98,10 @@ void MigrateGt7ShaderNames() {
         const auto& dir = FS::GetUserPath(FS::PathType::CacheDir);
         std::error_code error;
         // A folder shared with GT Sport: its CUSA03220 caches are GT Sport's, not GT7's.
-        if (std::filesystem::exists(dir.parent_path() / "GTSport.exe", error)) {
-            LOG_WARNING(Config, "GAME-005: GTSport.exe is in {}: old shader names left as they are",
+        // FEAT-RT-082: either name of GT Sport's exe.
+        if (std::filesystem::exists(dir.parent_path() / "Gran Turismo Sport.exe", error) ||
+            std::filesystem::exists(dir.parent_path() / "GTSport.exe", error)) {
+            LOG_WARNING(Config, "GAME-005: GT Sport's exe is in {}: old shader names left as they are",
                         FS::PathToUTF8String(dir.parent_path()));
             return;
         }

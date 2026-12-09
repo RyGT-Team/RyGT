@@ -798,6 +798,16 @@ void SetupInfNanPreserveMode(EmitContext& ctx, const Profile& profile,
 void SetupFloatMode(EmitContext& ctx, const Profile& profile, const RuntimeInfo& runtime_info,
                     Id main_func) {
     ctx.AddExtension("SPV_KHR_float_controls");
+    // PERF-SGT-263: relaxed, only the modes that change results the game relies on (flushing
+    // denorms, rounding), not the preserve modes.
+    if (RelaxedFloat()) {
+        Profile relaxed = profile;
+        relaxed.support_fp16_denorm_preserve = false;
+        relaxed.support_fp64_denorm_preserve = false;
+        SetupDenormFlushMode(ctx, relaxed, runtime_info, main_func);
+        SetupRoundingMode(ctx, profile, runtime_info, main_func);
+        return;
+    }
     SetupDenormFlushMode(ctx, profile, runtime_info, main_func);
     SetupRoundingMode(ctx, profile, runtime_info, main_func);
     SetupInfNanPreserveMode(ctx, profile, runtime_info, main_func);

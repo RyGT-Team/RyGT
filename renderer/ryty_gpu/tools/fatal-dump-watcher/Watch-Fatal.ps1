@@ -4,7 +4,7 @@ $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $out=[IO.Path]::GetFullPath($OutputDir)
 if (-not $out.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Output must be inside investigation-build' }
 $exe=[IO.Path]::GetFullPath($ExePath)
-if ([IO.Path]::GetFileName($exe) -ine 'GTSport.exe') { throw 'Only exact GTSport.exe allowed' }
+if ([IO.Path]::GetFileName($exe) -ine 'GTSport.exe' -and [IO.Path]::GetFileName($exe) -ine 'Gran Turismo Sport.exe') { throw 'Only GT Sport''s exe allowed (Gran Turismo Sport.exe, or GTSport.exe before FEAT-RT-082)' }
 if ($Worker) { Add-Type -Path (Join-Path $PSScriptRoot 'SnapshotDump.cs'); [SnapshotDump]::Capture($TargetPid,$exe,$StartFileTime,(Join-Path $out 'fatal.dmp'),$DumpSeconds,([long]$MaxMiB*1MB)); exit }
 $proc=Get-Process -Id $TargetPid
 if ($proc.Path -ine $exe -or $proc.StartTime.ToUniversalTime().ToFileTimeUtc() -ne $StartFileTime) { throw 'Process identity mismatch' }

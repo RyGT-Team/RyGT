@@ -56,7 +56,8 @@ own decrypted dump of CUSA03220 with update 1.69 and your own firmware files.
 3. Convert:
    `ryty.exe --windows --ps4 --skip-syscall-check --registry --report port-report.json eboot.elf GTSport.exe`
 4. Next to `GTSport.exe`, put the release's `libs` folder, MinGW DLLs and
-   `user\custom_configs\CUSA03220.json`, and the converted `sce_module\*.guest.prx` in
+   `user\custom_configs\CUSA03220.json` (in a package, `launcher\defaults\user\custom_configs\CUSA03220.json`;
+   `RyGTLauncher.exe` copies it into place when there is none), and the converted `sce_module\*.guest.prx` in
    `app0\sce_module`. The game's own files stay in the dump: write `game=<base game folder>` and
    `update=<1.69 update folder>` into `CUSA03220.RyGT.ini` next to `GTSport.exe` (`RyGT.ini` before FEAT-GTS-291) (or set
    `RYGT_APP0_LAYERS=<update>;<base game>`), and `/app0` is read from `app0`, then the update, then

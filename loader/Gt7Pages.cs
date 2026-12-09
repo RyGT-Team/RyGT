@@ -176,7 +176,7 @@ namespace RyGT
                 if (!Equals(quality.Items[1], nativeLabel)) quality.Items[1] = nativeLabel;
                 methodNote.Text = m == 0 ? Native4kGuide
                                 : m == 1 ? "Any GPU. Light and simple."
-                                : m == 2 ? (fsr3Installed ? "Any GPU. Sharper than FSR 1." : "Needs amd_fidelityfx_vk.dll next to GT7.exe.")
+                                : m == 2 ? (fsr3Installed ? "Any GPU. Sharper than FSR 1." : "Needs amd_fidelityfx_vk.dll next to Gran Turismo 7.exe.")
                                 : dlssOk && quality.SelectedIndex == 1 ? DlaaGuide
                                 : dlssOk ? UseDlssGuide
                                          : "RTX cards only. Download the NVIDIA files below first.";
@@ -231,7 +231,7 @@ namespace RyGT
                                               : levels(enlarged) + " at this quality. ") +
                                       "A little softer, less shimmer. It comes on top of Texture sharpness.";
                 fgNote.Text = fg.SelectedIndex == 0 ? "Off: the game's own frame rate."
-                            : fg.SelectedIndex == 1 ? (fsr3Installed ? "About 2x the frames on any GPU." : "Needs amd_fidelityfx_vk.dll next to GT7.exe.")
+                            : fg.SelectedIndex == 1 ? (fsr3Installed ? "About 2x the frames on any GPU." : "Needs amd_fidelityfx_vk.dll next to Gran Turismo 7.exe.")
                             : dlssgOk ? "Generated frames between game frames. RTX 40 or newer."
                                       : "RTX 40 or newer. Download the NVIDIA files above first.";
                 // The launcher turns the label + list rows into SettingRows (Rowify), so the row on
@@ -271,7 +271,7 @@ namespace RyGT
                 {
                     MessageBox.Show(this, method.SelectedIndex == 3
                         ? "DLSS needs NVIDIA's files. Use \"Download NVIDIA DLSS\" first (RTX cards only)."
-                        : "FSR 3.1 needs amd_fidelityfx_vk.dll next to GT7.exe.");
+                        : "FSR 3.1 needs amd_fidelityfx_vk.dll next to Gran Turismo 7.exe.");
                     method.SelectedIndex = Math.Max(0, lastMethod);
                     return;
                 }
@@ -301,7 +301,7 @@ namespace RyGT
                 {
                     MessageBox.Show(this, fg.SelectedIndex == 2
                         ? "DLSS frame generation needs NVIDIA's files. Use \"Download NVIDIA DLSS\" first (RTX 40 or newer)."
-                        : "FSR frame generation needs amd_fidelityfx_vk.dll next to GT7.exe.");
+                        : "FSR frame generation needs amd_fidelityfx_vk.dll next to Gran Turismo 7.exe.");
                     fg.SelectedIndex = Math.Max(0, lastFg);
                     return;
                 }
@@ -316,7 +316,7 @@ namespace RyGT
             addDlss.Click += delegate
             {
                 // The game keeps the DLSS files open while it runs (#61).
-                var games = Process.GetProcessesByName("GT7");
+                var games = GameInfo.GT7.Running(); // FEAT-RT-082: either name
                 bool gameRunning = games.Length != 0;
                 foreach (var process in games) process.Dispose();
                 if (gameRunning)
@@ -343,7 +343,7 @@ namespace RyGT
             // versions checked by SHA-256 and NVIDIA's signature (DlssDownload.cs); no admin rights.
             downloadDlss.Click += delegate
             {
-                var games = Process.GetProcessesByName("GT7");
+                var games = GameInfo.GT7.Running(); // FEAT-RT-082: either name
                 bool gameRunning = games.Length != 0;
                 foreach (var process in games) process.Dispose();
                 if (gameRunning)
@@ -738,7 +738,7 @@ namespace RyGT
 
         static bool IsGameRunning()
         {
-            var games = Process.GetProcessesByName("GT7");
+            var games = GameInfo.GT7.Running(); // FEAT-RT-082: either name
             bool running = games.Length > 0;
             foreach (var game in games) game.Dispose();
             return running;
@@ -848,10 +848,10 @@ namespace RyGT
                 int removed = offline.Apply(convertedExe, File.ReadAllBytes(Path.Combine(work, "eboot.elf")));
                 // The patch writes its dealership catalog to /data/gt7offline (data\CUSA24769\gt7offline, FEAT-GTS-291).
                 Directory.CreateDirectory(Path.Combine(info.OwnFolder(root, "data"), "gt7offline"));
-                Log("Applied the " + OfflinePatch.GroupName + " patch to GT7.exe" + (removed > 0 ? " (" + removed + " overlapping relocations disabled)." : "."));
+                Log("Applied the " + OfflinePatch.GroupName + " patch to " + info.ExeName + (removed > 0 ? " (" + removed + " overlapping relocations disabled)." : "."));
             }
             GameExe.PrepareGt7(convertedExe, layout.Get("sce_sys\\icon0.png"));
-            Log("Prepared GT7.exe with the game's icon.");
+            Log("Prepared " + info.ExeName + " with the game's icon.");
 
             // 3. app0: only the converted modules. The game reads its own files from the update, then the
             //    base game folder (FEAT-GTS-251; see core/libs/prx/libc/include/AppOverlay.hpp).
@@ -1175,6 +1175,7 @@ namespace RyGT
                                 "Check that the game and update folders in the settings still exist, then press Set up again.");
                 return;
             }
+            if (!ConfirmPageFile()) return; // FEAT-RT-080
             // The one-time steps below can take minutes (copying shaders, preparing them), so they run
             // beside the window, which keeps showing their progress.
             busy = true;
@@ -1224,7 +1225,7 @@ namespace RyGT
         /// again (FIX-GTS-491), the setup log says so.
         static void StartGameGt7(string root, Action<string> failed)
         {
-            string exe = Path.Combine(root, "GT7.exe");
+            string exe = GameInfo.GT7.ExePath(root); // FEAT-RT-082
             // Folders set up by an earlier launcher (RyGT7.exe) get the icon and the Windows subsystem now.
             try { if (!GameExe.IsPrepared(exe)) GameExe.PrepareGt7(exe); } catch { }
             ThreadPool.QueueUserWorkItem(delegate
@@ -1302,7 +1303,8 @@ namespace RyGT
                     // FIX-RT-063: each one by name and value, so a bug report's setup.log shows them.
                     string customLine = CustomEnvironment.Describe(customEnv);
                     if (customLine != null) AppendSetupLog(root, GameInfo.GT7.TitleId, customLine);
-                    started = Process.Start(start);
+                    // FIX-RT-084: not as the launcher's child, so Discord finds the game.
+                    started = DetachedStart.Start(start, line => AppendSetupLog(root, GameInfo.GT7.TitleId, line));
                 }
                 catch (Exception e)
                 {
@@ -1311,13 +1313,17 @@ namespace RyGT
                     return;
                 }
                 if (started == null) return;
-                using (Process game = started) game.WaitForExit();
+                GameStarted(); // FIX-RT-075: GameEnded below ends the count
+                int exitCode = -1; // FIX-RT-075: GameEnded always runs, so the count never stays up
+                try { using (Process game = started) { game.WaitForExit(); exitCode = game.ExitCode; } }
+                catch (Exception e) { AppendSetupLog(root, GameInfo.GT7.TitleId, "Could not wait for GT7: " + e.Message); }
 
                 // FIX-GTS-491: after a GPU device loss the game is not started again. The interrupted
                 // session could not be resumed anyway, and the restart hid the crash from the player
                 // and ran a second session under the first one's launch (tests mixed the two).
                 if (RendererReportedDeviceLoss(logDirectory))
                     AppendSetupLog(root, GameInfo.GT7.TitleId, "Vulkan lost the GPU device (" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "); GT7 was closed and is not started again. Its log: " + Path.Combine(logDirectory, "stdout.log") + ", renamed stdout-<UTC time>.log at the next start (the first one after this time).");
+                GameEnded(root, GameInfo.GT7, exitCode); // FIX-RT-073, FIX-RT-074
             });
         }
     }

@@ -18,7 +18,7 @@ namespace RyGT
     static class CustomEnvironment
     {
         /// FEAT-GTS-290: the selected game's exe (GTSport.exe or GT7.exe), for the page's text.
-        public static string ExeName = "GTSport.exe";
+        public static string ExeName = GameInfo.GTSport.ExeName;
 
         /// Letters, digits and underscores only (so never "=" or a space).
         public static bool IsValidName(string name)

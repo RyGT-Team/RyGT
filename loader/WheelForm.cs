@@ -44,29 +44,39 @@ namespace RyGT
             public Button Detect;
         }
 
-        static readonly Row[] Rows =
+        static readonly Row[] Rows = BuildRows();
+
+        static Row[] BuildRows()
         {
-            new Row { Action = "Steering", Label = "Steering", Analog = true },
-            new Row { Action = "Throttle", Label = "Throttle pedal", Analog = true },
-            new Row { Action = "Brake", Label = "Brake pedal", Analog = true },
-            new Row { Action = "Clutch", Label = "Clutch pedal", Analog = true },
-            new Row { Action = "R1", Label = "Shift up (right paddle, R1)" },
-            new Row { Action = "L1", Label = "Shift down (left paddle, L1)" },
-            new Row { Action = "Cross", Label = "Cross (confirm)" },
-            new Row { Action = "Circle", Label = "Circle (back)" },
-            new Row { Action = "Square", Label = "Square" },
-            new Row { Action = "Triangle", Label = "Triangle" },
-            new Row { Action = "Options", Label = "Options (pause)" },
-            new Row { Action = "Up", Label = "D-pad up" },
-            new Row { Action = "Down", Label = "D-pad down" },
-            new Row { Action = "Left", Label = "D-pad left" },
-            new Row { Action = "Right", Label = "D-pad right" },
-            new Row { Action = "L2", Label = "L2" },
-            new Row { Action = "R2", Label = "R2" },
-            new Row { Action = "L3", Label = "L3" },
-            new Row { Action = "R3", Label = "R3" },
-            new Row { Action = "TouchLeft", Label = "Touchpad (left)" },
-        };
+            var rows = new List<Row>
+            {
+                new Row { Action = "Steering", Label = "Steering", Analog = true },
+                new Row { Action = "Throttle", Label = "Throttle pedal", Analog = true },
+                new Row { Action = "Brake", Label = "Brake pedal", Analog = true },
+                new Row { Action = "Clutch", Label = "Clutch pedal", Analog = true },
+                new Row { Action = "R1", Label = "Shift up (right paddle, R1)" },
+                new Row { Action = "L1", Label = "Shift down (left paddle, L1)" },
+                new Row { Action = "Cross", Label = "Cross (confirm)" },
+                new Row { Action = "Circle", Label = "Circle (back)" },
+                new Row { Action = "Square", Label = "Square" },
+                new Row { Action = "Triangle", Label = "Triangle" },
+                new Row { Action = "Options", Label = "Options (pause)" },
+                new Row { Action = "Up", Label = "D-pad up" },
+                new Row { Action = "Down", Label = "D-pad down" },
+                new Row { Action = "Left", Label = "D-pad left" },
+                new Row { Action = "Right", Label = "D-pad right" },
+                new Row { Action = "L2", Label = "L2" },
+                new Row { Action = "R2", Label = "R2" },
+                new Row { Action = "L3", Label = "L3" },
+                new Row { Action = "R3", Label = "R3" },
+                new Row { Action = "TouchLeft", Label = "Touchpad (left)" },
+            };
+            // FEAT-RT-056: GT Sport uses this window; the gear rows share the actions and labels
+            // with GT7's Wheel model. Appending keeps Rows[0] as the steering row.
+            for (int i = 0; i < Wheel.GearActions.Length; ++i)
+                rows.Add(new Row { Action = Wheel.GearActions[i], Label = Wheel.GearLabels[i] });
+            return rows.ToArray();
+        }
 
         readonly string inputPath, wheelPath, probePath;
         readonly Dictionary<int, Device> devices = new Dictionary<int, Device>();
@@ -111,7 +121,7 @@ namespace RyGT
             {
                 AutoSize = true, MaximumSize = new Size(720, 0), Margin = new Padding(0, 0, 0, 6),
                 ForeColor = Dark.DimText, Tag = "heading",
-                Text = "Map your racing wheel and pedals. Press Detect, then turn the wheel, press the pedal or press the " +
+                Text = "Map your racing wheel, pedals and H-shifter. Press Detect, then turn the wheel, press the pedal or press the " +
                        "button you want for that control. The game sees the wheel as the model picked below."
             });
             deviceList = new Label { AutoSize = true, MaximumSize = new Size(720, 0), ForeColor = Dark.DimText, Margin = new Padding(0, 0, 0, 6) };
@@ -503,6 +513,18 @@ namespace RyGT
             return upper.StartsWith("JOYAXIS:") || upper.StartsWith("JOYBUTTON:") || upper.StartsWith("JOYHAT:");
         }
 
+        // FIX-RT-067: only joystick lines that map to a launcher row are launcher-owned. Keep
+        // config-only joystick lines that no launcher row binds when the wheel settings are saved.
+        bool IsManagedWheelBinding(string action, string source)
+        {
+            if (action == null || !IsJoystickSource(source)) return false;
+            foreach (var row in Rows)
+            {
+                if (string.Equals(row.Action, action, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
         void LoadSettings()
         {
             if (File.Exists(inputPath))
@@ -556,15 +578,15 @@ namespace RyGT
 
         void Save()
         {
-            // ryty-input.ini: every non-joystick line stays; the wheel lines are written again.
+            // FIX-RT-067: --snapshot-wheel rewrites only its own wheel rows; config-only joystick lines stay.
             var kept = new List<string>();
             if (File.Exists(inputPath))
             {
                 foreach (var line in File.ReadAllLines(inputPath))
                 {
                     string source;
-                    ActionOf(line, out source);
-                    if (IsJoystickSource(source)) continue;
+                    var action = ActionOf(line, out source);
+                    if (IsManagedWheelBinding(action, source)) continue;
                     if (line.Trim() == "# Racing wheel (written by the RyGT launcher)" ||
                         line.Trim() == "# Racing wheel (written by the RyGTS launcher)" ||
                         line.Trim() == "# Racing wheel (written by RyGT Launcher)") continue;

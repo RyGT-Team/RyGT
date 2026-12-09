@@ -468,6 +468,8 @@ namespace RyGT
             public GraphicsPath Shape;
             public bool Group;            // turns with the wheel
             public PointF Chip, Anchor;   // the label's centre and where its line points; no label: Chip empty
+            public bool ChipPicking = true;   // whether the label is clickable; a group label is not
+            public List<string> ChipFor;   // the targets the label lights up for; empty: the part's own target
             public RectangleF ChipRect;   // as last drawn
             public string Label;          // as last drawn
         }
@@ -540,7 +542,7 @@ namespace RyGT
         {
             var p = ToDesign(point);
             foreach (var part in parts)
-                if (!part.ChipRect.IsEmpty && part.ChipRect.Contains(p)) return part.Target;
+                if (part.ChipPicking && !part.ChipRect.IsEmpty && part.ChipRect.Contains(p)) return part.Target;
             for (int i = parts.Count - 1; i >= 0; --i)
             {
                 var part = parts[i];
@@ -643,7 +645,8 @@ namespace RyGT
             var size = g.MeasureString(text, ChipFont);
             float w = Math.Max(26, size.Width + 14), h = 22;
             var r = new RectangleF(part.Chip.X - w / 2, part.Chip.Y - h / 2, w, h);
-            bool on = part.Target == Selected, over = part.Target == hover;
+            bool on = part.ChipFor == null ? part.Target == Selected : part.ChipFor.Contains(Selected);
+            bool over = part.ChipFor == null ? part.Target == hover : part.ChipFor.Contains(hover);
             // The line from the label to the part, starting at the label's nearest edge.
             var from = new PointF(Math.Max(r.Left, Math.Min(r.Right, part.Anchor.X)), Math.Max(r.Top, Math.Min(r.Bottom, part.Anchor.Y)));
             using (var line = new Pen(on ? SelectColor : Color.FromArgb(78, 84, 96), 1f)) g.DrawLine(line, from, part.Anchor);
@@ -825,6 +828,11 @@ namespace RyGT
         static readonly PointF C = new PointF(270, 228);
         static readonly float[] PedalX = { 545, 600, 655 };
         static readonly string[] Pedals = { "Clutch", "Brake", "Throttle" };
+        // FEAT-RT-056: the H-shifter gate above the pedals. Gear1..Gear7,GearR map to a 4x2 grid:
+        // top row 1 3 5 7, bottom row 2 4 6 R.
+        static readonly string[] GearSymbols = { "1", "2", "3", "4", "5", "6", "7", "R" };
+        static readonly float[] GearX = { 541, 541, 580, 580, 620, 620, 659, 659 };
+        static readonly float[] GearY = { 100, 140, 100, 140, 100, 140, 100, 140 };
 
         public WheelDiagram()
         {
@@ -852,21 +860,75 @@ namespace RyGT
             Add("L3", Circle(C.X - 15, C.Y + 66, 8), true);
             Add("R3", Circle(C.X + 15, C.Y + 66, 8), true);
             Add("TouchLeft", Rect(C.X - 17, C.Y + 86, 34, 16, 6), true);
+            // The right stick, bottom left of the wheel.
+            Add("RightStickUp", Rect(143, 386, 14, 22, 3));
+            Add("RightStickRight", Rect(164, 413, 22, 14, 3));
+            Add("RightStickDown", Rect(143, 414, 14, 22, 3));
+            var stick = Add("RightStickLeft", Rect(114, 413, 22, 14, 3));
+            stick.Chip = new PointF(48, 411); stick.Anchor = new PointF(106, 411);   // the group's label
+            stick.ChipPicking = false;   // clicking the label does not pick the arm it hangs from
+            stick.ChipFor = new List<string> { "RightStickUp", "RightStickRight", "RightStickDown", "RightStickLeft" };
+            // FEAT-RT-056: the shifter is part of the wheel drawing, so its dots are picked and
+            // detected exactly like the wheel buttons and pedals; no side-panel rows.
+            for (int i = 0; i < Wheel.GearActions.Length; ++i)
+                Add(Wheel.GearActions[i], Circle(GearX[i], GearY[i], 11));
             for (int i = 0; i < 3; ++i) Add(Pedals[i], Rect(PedalX[i] - 20, 232, 40, 120, 9));
         }
 
         public float WheelAngle { get { return Angle; } set { if (Math.Abs(value - Angle) > 0.05f) { Angle = value; Invalidate(); } } }
 
-        protected override string LabelOf(string target) { return Label(target); }
+        protected override string LabelOf(string target) { return target == "RightStickLeft" ? "Right stick" : Label(target); }
         protected override float LiveOf(string target) { return Pedals.Contains(target) || target == "Steering" ? 0 : Live(target); }
         protected override bool Dim(string target) { return !Mapped(target); }
 
         protected override void PaintBody(Graphics g)
         {
+            // FEAT-RT-056: the shifter's gate, drawn behind its clickable positions.
+            DrawShifterGate(g);
             // The pedals' base plate.
             using (var fill = new LinearGradientBrush(new RectangleF(510, 210, 180, 190), Color.FromArgb(44, 46, 53), Color.FromArgb(26, 28, 33), 90f))
             using (var path = Rect(512, 214, 176, 160, 14))
                 g.FillPath(fill, path);
+            // The right stick's frame, around its four directions.
+            using (var pen = new Pen(Color.FromArgb(84, 88, 100), 1.2f))
+                g.DrawPath(pen, Dark.RoundedRect(new RectangleF(106, 378, 88, 66), 10));
+            // The right stick's centre, between its four arms.
+            using (var dot = new SolidBrush(Color.FromArgb(44, 46, 54))) g.FillEllipse(dot, 143, 413, 14, 14);
+        }
+
+        // FEAT-RT-056: 7-speed H-gate (1-2 | 3-4 | 5-6 | 7-R) in the box at (512,52). The gear dots
+        // are the clickable parts added in the constructor, so the channels use their coordinates.
+        static void DrawShifterGate(Graphics g)
+        {
+            using (var fill = new LinearGradientBrush(new RectangleF(512, 52, 176, 140), Color.FromArgb(46, 48, 56), Color.FromArgb(28, 30, 36), 90f))
+            using (var path = Rect(512, 52, 176, 140, 14))
+                g.FillPath(fill, path);
+            using (var edge = new Pen(Color.FromArgb(66, 70, 80), 1f))
+            using (var path = Rect(512, 52, 176, 140, 14))
+                g.DrawPath(edge, path);
+
+            float[] cols = { GearX[0], GearX[2], GearX[4], GearX[6] };
+            float top = GearY[0], mid = (GearY[0] + GearY[1]) / 2, bottom = GearY[1];
+
+            using (var gate = new Pen(Color.FromArgb(22, 24, 29), 7f))
+            {
+                gate.StartCap = LineCap.Round;
+                gate.EndCap = LineCap.Round;
+                g.DrawLine(gate, cols[0], mid, cols[3], mid);          // neutral channel
+                foreach (var x in cols)
+                    g.DrawLine(gate, x, top, x, bottom);               // gear slots
+            }
+            using (var dot = new SolidBrush(Color.FromArgb(78, 82, 94)))
+            {
+                foreach (var x in cols)
+                {
+                    g.FillEllipse(dot, x - 3, top - 3, 6, 6);
+                    g.FillEllipse(dot, x - 3, bottom - 3, 6, 6);
+                }
+            }
+            using (var heading = new SolidBrush(Dark.Heading))
+            using (var format = new StringFormat { Alignment = StringAlignment.Center })
+                g.DrawString("SHIFTER", SmallFont, heading, new RectangleF(512, 56, 176, 16), format);
         }
 
         protected override void PaintGroupUnder(Graphics g)
@@ -932,8 +994,10 @@ namespace RyGT
         {
             var b = part.Shape.GetBounds();
             float cx = b.X + b.Width / 2, cy = b.Y + b.Height / 2;
+            int gear = Array.IndexOf(Wheel.GearActions, part.Target);
             Color symbol;
-            switch (part.Target)
+            if (gear >= 0) symbol = gear == 7 ? Color.FromArgb(236, 96, 116) : Color.FromArgb(150, 200, 255);
+            else switch (part.Target)
             {
                 case "Triangle": symbol = Color.FromArgb(64, 200, 170); break;
                 case "Circle": symbol = Color.FromArgb(236, 96, 116); break;
@@ -946,6 +1010,11 @@ namespace RyGT
             using (var brush = new SolidBrush(dim ? Color.FromArgb(110, 114, 124) : Color.FromArgb(220, 224, 230)))
             using (var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
             {
+                if (gear >= 0)
+                {
+                    g.DrawString(GearSymbols[gear], ChipFont, brush, new RectangleF(b.X, b.Y - 1, b.Width, b.Height + 2), format);
+                    return;
+                }
                 switch (part.Target)
                 {
                     case "Triangle": g.DrawPolygon(pen, new[] { new PointF(cx, cy - 4.5f), new PointF(cx + 4.5f, cy + 3.5f), new PointF(cx - 4.5f, cy + 3.5f) }); break;
@@ -1142,6 +1211,8 @@ namespace RyGT
             padIsWheel.CheckedChanged += delegate { wheel.PadIsWheel = padIsWheel.Checked; SaveWheel(); };
             wheelExtras.Controls.Add(padIsWheel);
             wheelExtras.Controls.Add(Note("Leave off: the game then ignores the wheel's forces and input."));
+            // FEAT-RT-056: the H-shifter is drawn above the pedals. Its positions are WheelDiagram
+            // parts, so picking and detecting a gear works exactly like the wheel buttons and pedals.
             wheelExtras.Controls.Add(new Heading("Live input"));
             rawInput = new Label { AutoSize = true, MaximumSize = new Size(260, 0), ForeColor = Dark.DimText, Tag = "heading", Font = new Font("Consolas", 8f), Margin = new Padding(0, 8, 0, 0) };
             wheelExtras.Controls.Add(rawInput);
@@ -1447,7 +1518,8 @@ namespace RyGT
                 slot.Value.Text = row != null ? Wheel.Describe(row) : "";
                 slot.Visible = true;
                 slot.PerformLayout();
-                invert.Visible = row != null && row.Analog;
+                // The invert is offered in any row that carries an axis (analog, d-pad or stick).
+                invert.Visible = row != null && row.Source != null && row.Source.StartsWith("JOYAXIS");
                 invert.Checked = row != null && row.Invert;
                 rebind.Text = "Detect";
                 reset.Text = "Clear";
@@ -1590,6 +1662,8 @@ namespace RyGT
             if (Tab == 2)
             {
                 var row = wheel.RowOf(wheelTarget);
+                // OwnedLine stays: the save removes the row's line (or rewrites it in place if the row
+                // is re-mapped before saving).
                 if (row != null) { row.Source = null; row.DeviceName = null; row.Invert = false; }
                 SaveWheel();
             }

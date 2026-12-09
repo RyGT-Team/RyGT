@@ -181,6 +181,14 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME host_thread_local COMMAND host_thread_local_tests)
     set_tests_properties(host_thread_local PROPERTIES TIMEOUT 15)
+    if(WIN32)
+        # FIX-RT-081: handle-free mutexes (exclusion, recursion, timeouts, no handles left behind).
+        add_test_executable(address_mutex_tests tests/AddressMutex.cpp
+                            prx/libkernel/Pthread/src/AddressMutex.cpp)
+        target_include_directories(address_mutex_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        add_test(NAME address_mutex COMMAND address_mutex_tests)
+        set_tests_properties(address_mutex PROPERTIES TIMEOUT 60)
+    endif()
 endif()
 
 if(MINGW)

@@ -157,7 +157,7 @@ bool Condition::waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
 
 void Condition::NotifyOne() {
     if (Coarse()) {
-        coarse.notify_one();
+        coarse->notify_one();
         return;
     }
     std::lock_guard lock(queueLock);
@@ -181,7 +181,7 @@ bool Condition::NotifyThread(std::uint32_t thread_id) {
 
 void Condition::NotifyAll() {
     if (Coarse()) {
-        coarse.notify_all();
+        coarse->notify_all();
         return;
     }
     std::lock_guard lock(queueLock);
@@ -194,11 +194,11 @@ void Condition::NotifyAll() {
 #else
 
 void Condition::NotifyOne() {
-    coarse.notify_one();
+    coarse->notify_one();
 }
 
 void Condition::NotifyAll() {
-    coarse.notify_all();
+    coarse->notify_all();
 }
 
 #endif

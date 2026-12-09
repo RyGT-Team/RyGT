@@ -1063,18 +1063,24 @@ std::unique_ptr<Buffer> VulkanDevice::CreateBuffer(const BufferDesc& desc) {
     VmaAllocationCreateInfo alloc_ci{};
     switch (desc.memory) {
     case MemoryKind::DeviceLocal:
-        alloc_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        // FIX-SGT-291 (VRAM-SHARED-001): on a unified-memory GPU the device-local heaps are a
+        // small carve-out, so GPU-only buffers come from the shared heap like everything else.
+        alloc_ci.usage = Vulkan::GpuMemoryIsShared() ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
+                                                     : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
         break;
     case MemoryKind::Upload: {
         // PERF-GTS-457 (SHADGT_NATIVE_UPLOAD_VRAM=1): upload memory in video memory the CPU can
         // write (Resizable BAR), falling back to system memory when there is none left. Shaders
         // read snapshots from upload memory: GT Sport's tessellated car bodies read their hull
-        // shader data there every draw, and over PCIe each read waited (~16 us a draw).
+        // shader data there every draw, and over PCIe each read waited (~16 us a draw). A shared
+        // memory heap is system memory the GPU reads directly (FIX-SGT-291), so there is no PCIe
+        // to save and uploads stay there.
         static const bool vram = [] {
             const char* env = std::getenv("SHADGT_NATIVE_UPLOAD_VRAM");
             return !env || !*env || env[0] == '1'; // PERF-GTS-407: on unless set to something else
         }();
-        alloc_ci.usage = vram ? VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE : VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        alloc_ci.usage = vram && !Vulkan::GpuMemoryIsShared() ? VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE
+                                                             : VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
         alloc_ci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
                          VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
         break;
@@ -1446,7 +1452,17 @@ std::unique_ptr<Image> VulkanDevice::CreateImageFrom(const VkImageCreateInfo& im
 #ifndef NDEBUG
     const auto allocation_start = std::chrono::steady_clock::now();
 #endif
-    VmaAllocationCreateInfo alloc_ci{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    // FIX-SGT-291 (VRAM-SHARED-001): on a unified-memory GPU the device-local heaps are a small
+    // carve-out; textures come from the shared heap instead of filling it. Depth buffers and pure
+    // colour targets stay in the carve-out, the GPU's fast path on an APU.
+    const bool depth_target =
+        (image_ci.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    const bool pure_target = (image_ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+                             (image_ci.usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0;
+    VmaAllocationCreateInfo alloc_ci{
+        .usage = Vulkan::GpuMemoryIsShared() && !depth_target && !pure_target
+                     ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
+                     : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     alloc_ci.pool = Vulkan::SmallImageAllocationPool(allocator, image_ci, alloc_ci);
     VkImage image{};
     VmaAllocation allocation{};

@@ -3,12 +3,14 @@ import argparse, os, struct, subprocess
 from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('game_root', type=Path, help='Portable installation containing GTSport.exe')
+parser.add_argument('game_root', type=Path, help='Portable installation containing Gran Turismo Sport.exe (or GTSport.exe)')
 parser.add_argument('--low-composition', action='store_true', help='Also shade final composition at 540p (quality/performance tradeoff)')
 parser.add_argument('--verify-only', action='store_true')
 args = parser.parse_args()
 root = args.game_root.resolve()
-exe = root/'GTSport.exe'
+exe = root/'Gran Turismo Sport.exe'  # FEAT-RT-082; GTSport.exe in a folder set up before
+if not exe.exists() and (root/'GTSport.exe').exists():
+ exe = root/'GTSport.exe'
 patches = [
  (0x1988AD3, '48b98007000038040000', '48b9c00300001c020000'),
  (0x1988AB0, '8b0d72ea2301', 'b9c003000090'),
@@ -35,8 +37,8 @@ if args.verify_only:
  print('PASS: all three startup allocation signatures match; no files changed')
  raise SystemExit(0)
 # Cache cleanup must never race another process, including the normal launcher.
-if os.name == 'nt' and 'gtsport.exe' in subprocess.check_output(
- ['tasklist.exe','/FI','IMAGENAME eq GTSport.exe','/FO','CSV','/NH'],text=True).lower():
+if os.name == 'nt' and exe.name.lower() in subprocess.check_output(
+ ['tasklist.exe','/FI','IMAGENAME eq '+exe.name,'/FO','CSV','/NH'],text=True).lower():
  raise SystemExit('Close the running game before starting this comparison')
 env = os.environ.copy()
 if env.get('SHADGT_PATCH'):

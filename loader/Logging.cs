@@ -42,6 +42,26 @@ namespace RyGT
             return Folder(root, serial);
         }
 
+        /// FIX-RT-073: RecompLauncher (RECOMPLAUNCHER=1, RyGT #181) shows and sends the newest .log in logs\, but
+        /// each game's logs are a folder down (logs\<serial>). Under it, the session that just ended is also
+        /// logs\last-session.log: a hard link to its stdout.log (no copy; it stays that session's log when the
+        /// next start renames stdout.log), or a copy on a drive without hard links. Nothing otherwise.
+        internal const string LastSessionName = "last-session.log";
+
+        internal static string ShowLastSession(string root, string serial)
+        {
+            if (Environment.GetEnvironmentVariable("RECOMPLAUNCHER") != "1") return null;
+            string log = Path.Combine(Folder(root, serial), "stdout.log");
+            if (!File.Exists(log)) return null;
+            string target = Path.Combine(root, "logs", LastSessionName);
+            if (File.Exists(target)) File.Delete(target);
+            if (!CreateHardLink(target, log, IntPtr.Zero)) File.Copy(log, target);
+            return target;
+        }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern bool CreateHardLink(string fileName, string existingFileName, IntPtr securityAttributes);
+
         internal static string Prepare(string root, string name, string serial)
         {
             string directory = Folder(root, serial);

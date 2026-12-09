@@ -3,6 +3,7 @@
 
 #include <sched.h>
 #include "SceTypes.hpp"
+#include "prx/libkernel/Pthread/include/AddressMutex.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <atomic>
 #include <condition_variable>
@@ -25,8 +26,10 @@ struct PthreadMutexattrPrivate {
 };
 
 struct PthreadMutexPrivate {
-    std::recursive_timed_mutex _rmtx;
-    std::timed_mutex _mtx;
+    // FIX-RT-081: no Windows handle (AddressMutex.hpp); winpthreads' ones made an Event that a
+    // mutex the game dropped without destroying kept for good.
+    RytyThreads::AddressRecursiveMutex _rmtx;
+    RytyThreads::AddressMutex _mtx;
     MutexType _type;
     bool _adaptive = false; // PERF-GTS-269
     std::atomic<std::thread::id> _owner;

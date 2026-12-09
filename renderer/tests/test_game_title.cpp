@@ -9,10 +9,19 @@
 
 using Common::GameTitle;
 using Common::GameTitleOf;
+using Common::IsGt7ExeFile;
+using Common::IsGtsExeFile;
 
 // GAME-001: the Ryty build reports GT Sport's title id for both games, so there the executable's
 // name decides.
 static_assert(GameTitleOf(L"GT7.exe", "CUSA03220", "Gran Turismo Sport") == GameTitle::Gt7);
+// FEAT-RT-082: the new names, any case.
+static_assert(GameTitleOf(L"Gran Turismo 7.exe", "CUSA03220", "Gran Turismo Sport") == GameTitle::Gt7);
+static_assert(GameTitleOf(L"gran turismo 7.EXE", {}, {}) == GameTitle::Gt7);
+static_assert(GameTitleOf(L"Gran Turismo Sport.exe", {}, {}) == GameTitle::GtSport);
+static_assert(IsGtsExeFile(L"Gran Turismo Sport.exe") && IsGtsExeFile(L"GTSport.exe") &&
+              !IsGtsExeFile(L"Gran Turismo 7.exe"));
+static_assert(!IsGt7ExeFile(L"Gran Turismo 7.exe.bak") && !IsGt7ExeFile(L"Gran Turismo 77.exe"));
 static_assert(GameTitleOf(L"gt7.EXE", "CUSA03220", "Gran Turismo Sport") == GameTitle::Gt7);
 static_assert(GameTitleOf(L"GTSport.exe", "CUSA03220", "Gran Turismo Sport") ==
               GameTitle::GtSport);

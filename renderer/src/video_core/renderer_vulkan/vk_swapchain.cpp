@@ -2,11 +2,27 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <limits>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <fmt/format.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#endif
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "common/thread.h"
 #include "core/emulator_settings.h"
 #ifdef RYTY_GPU
 #include "core/libraries/system/systemservice.h"
@@ -36,8 +52,248 @@ static constexpr vk::SurfaceFormatKHR SURFACE_FORMAT_HDR = {
     .colorSpace = vk::ColorSpaceKHR::eHdr10St2084EXT,
 };
 
+// FIX-SGT-292: after a GPU reset (TDR) NVIDIA's driver may never return from the present call. Seen
+// with DLSS frame generation on and RivaTuner hooked: the present thread waited forever inside it
+// (sl.dlss_g, rtsshooks64, nvoglv64), never saw the lost device, and the game hung on its last
+// picture until killed; the renderer's other threads then waited on its locks, so no device-lost
+// path ran. In later runs the same thread hung in the presenter's own wait for a frame fence
+// (PrepareLastFrame, no DLSS-G or overlay on the stack). There the driver reported nothing lost:
+// Windows kept the adapter (a D3D11 device on it was not removed), the timelines read fine, and the
+// waited fence stayed unsignaled for good, the work it stood for dropped by the reset.
+// A watcher looks once a second at the calls marked with DeviceWaitWatch (acquire, present, the
+// presenter's fence waits, the scheduler's GPU waits). When one has not returned for 5 s it checks
+// the device (Windows' removed reason, the GPU timelines, the per-frame fences), and ends the game
+// the way the other device-lost paths do (the log line and exit the launcher looks for) when:
+// - a check says the device is lost, whatever the call; or
+// - a wait for GPU work has not returned for 10 s of the watcher's own ticks
+//   (SHADGT_GPU_WAIT_LIMIT): Windows stops any GPU job after about 2 s (TDR), so such a fence never
+//   signals. Acquire and present wait for the window as well (minimized, Alt+Tab, a locked
+//   screen), so a time alone never ends them; a debugger pause counts as one tick.
+namespace {
+// The watched calls in progress, one slot each: when it began (steady-clock ns; 0: free), what,
+// and whether it waits for GPU work only.
+struct WatchSlot {
+    std::atomic<s64> since{0};
+    std::atomic<const char*> name{""};
+    std::atomic<bool> gpu_work{false};
+};
+std::array<WatchSlot, 8> g_watch_slots;
+std::mutex g_probe_mutex;
+std::vector<vk::Semaphore> g_probe_timelines; // the schedulers' GPU timelines
+std::vector<vk::Fence> g_probe_fences;        // fences the presenter submits every frame
+
+#ifdef _WIN32
+// Windows' view of the adapter: a D3D11 device made at start on the Vulkan device's adapter
+// (matched by LUID). After a GPU reset it reports DXGI_ERROR_DEVICE_RESET or _HUNG/_REMOVED.
+struct OsDeviceProbe {
+    ID3D11Device* device = nullptr;
+
+    void Create(const Instance& instance) {
+        const auto chain = instance.GetPhysicalDevice()
+                               .getProperties2<vk::PhysicalDeviceProperties2,
+                                               vk::PhysicalDeviceIDProperties>();
+        const auto& ids = chain.get<vk::PhysicalDeviceIDProperties>();
+        if (!ids.deviceLUIDValid) {
+            return;
+        }
+        using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
+        HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
+        HMODULE d3d11 = LoadLibraryW(L"d3d11.dll");
+        const auto create_factory =
+            dxgi ? reinterpret_cast<CreateFactory>(GetProcAddress(dxgi, "CreateDXGIFactory1"))
+                 : nullptr;
+        const auto create_device =
+            d3d11 ? reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(
+                        GetProcAddress(d3d11, "D3D11CreateDevice"))
+                  : nullptr;
+        IDXGIFactory1* factory = nullptr;
+        if (!create_factory || !create_device ||
+            FAILED(create_factory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) {
+            return;
+        }
+        IDXGIAdapter1* adapter = nullptr;
+        for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
+                std::memcmp(&desc.AdapterLuid, ids.deviceLUID.data(), sizeof(LUID)) == 0) {
+                create_device(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
+                              D3D11_SDK_VERSION, &device, nullptr, nullptr);
+                adapter->Release();
+                break;
+            }
+            adapter->Release();
+            adapter = nullptr;
+        }
+        factory->Release();
+    }
+
+    /// S_OK while the GPU is fine; E_FAIL when there is no probe.
+    HRESULT RemovedReason() const {
+        return device ? device->GetDeviceRemovedReason() : E_FAIL;
+    }
+};
+#endif
+
+s64 SteadyNanoseconds() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+struct WatchedCall {
+    s64 since = 0; // 0: none
+    const char* name = "";
+};
+
+/// The oldest watched call in progress, of any kind or only waits for GPU work.
+WatchedCall OldestWatchedCall(bool gpu_work_only) {
+    WatchedCall oldest;
+    for (const WatchSlot& slot : g_watch_slots) {
+        const s64 since = slot.since.load(std::memory_order_acquire);
+        if (since != 0 && (oldest.since == 0 || since < oldest.since) &&
+            (!gpu_work_only || slot.gpu_work.load(std::memory_order_relaxed))) {
+            oldest = {since, slot.name.load(std::memory_order_relaxed)};
+        }
+    }
+    return oldest;
+}
+
+/// Seconds a wait for GPU work may take before its work counts as lost (0: never).
+s64 GpuWaitLimit() {
+    const char* env = std::getenv("SHADGT_GPU_WAIT_LIMIT");
+    if (!env || !*env) {
+        return 10;
+    }
+    return std::max<s64>(0, std::strtoll(env, nullptr, 10));
+}
+
+void StartPresentWatchdog(const Instance& instance) {
+    static std::once_flag started;
+    std::call_once(started, [&instance] {
+        std::thread([&instance] {
+            Common::SetCurrentThreadName("shadGT:PresentWatchdog");
+            const vk::Device device = instance.GetDevice();
+bool os_check = false;
+#ifdef _WIN32
+            OsDeviceProbe os_probe;
+            os_probe.Create(instance);
+            os_check = os_probe.device != nullptr;
+#endif
+            const s64 limit = GpuWaitLimit();
+            LOG_INFO(Render_Vulkan,
+                     "FIX-SGT-292: present watchdog on (Windows device check {}, GPU waits end "
+                     "the game after {})",
+                     os_check ? "on" : "off",
+                     limit > 0 ? fmt::format("{} s", limit) : std::string{"never"});
+            s64 stalled = 0;     // the stalled call's start time, while one is stalled
+            u32 ticks = 0;       // the watchdog's own ticks during this stall (a debugger pause is one)
+            s64 gpu_stalled = 0; // the same for the oldest wait for GPU work
+            u32 gpu_ticks = 0;
+            while (true) {
+                std::this_thread::sleep_for(std::chrono::seconds{1});
+                const s64 now = SteadyNanoseconds();
+                const WatchedCall gpu_wait = OldestWatchedCall(true);
+                if (gpu_wait.since != gpu_stalled) {
+                    gpu_stalled = gpu_wait.since;
+                    gpu_ticks = 0;
+                }
+                ++gpu_ticks;
+                const auto [since, call] = OldestWatchedCall(false);
+                if (since == 0 || (now - since) < 5'000'000'000) {
+                    continue;
+                }
+                if (since != stalled) {
+                    stalled = since;
+                    ticks = 0;
+                }
+                ++ticks;
+                const s64 seconds = (now - since) / 1'000'000'000;
+                bool lost = false;
+                long os_reason = 0;
+#ifdef _WIN32
+                os_reason = static_cast<long>(os_probe.RemovedReason());
+                lost = os_reason != S_OK && os_reason != E_FAIL;
+#endif
+                std::string vulkan;
+                {
+                    std::scoped_lock lk{g_probe_mutex};
+                    for (const vk::Semaphore timeline : g_probe_timelines) {
+                        auto [result, value] = device.getSemaphoreCounterValue(timeline);
+                        lost |= result == vk::Result::eErrorDeviceLost;
+                        vulkan += fmt::format(" timeline {} {}", vk::to_string(result), value);
+                    }
+                    for (const vk::Fence fence : g_probe_fences) {
+                        const vk::Result result = device.getFenceStatus(fence);
+                        lost |= result == vk::Result::eErrorDeviceLost;
+                        vulkan += fmt::format(" fence {}", vk::to_string(result));
+                    }
+                }
+                // The GPU wait's own time, counted in ticks so a debugger pause is not 10 s.
+                const s64 gpu_seconds =
+                    gpu_wait.since != 0 ? (now - gpu_wait.since) / 1'000'000'000 : 0;
+                const bool work_lost = limit > 0 && gpu_wait.since != 0 && gpu_seconds >= limit &&
+                                       gpu_ticks >= static_cast<u32>(limit) - 1;
+                if (ticks <= 3 || ticks % 30 == 0 || lost || work_lost) {
+                    LOG_WARNING(Render_Vulkan,
+                                "FIX-SGT-292: the {} has not returned for {} s; Windows "
+                                "reports 0x{:08x};{}",
+                                call, seconds, static_cast<u32>(os_reason), vulkan);
+                }
+                if (lost || work_lost) {
+                    const char* what = lost ? call : gpu_wait.name;
+                    if (lost) {
+                        LOG_CRITICAL(Render_Vulkan,
+                                     "FIX-SGT-292: the GPU device was lost and the {} has not "
+                                     "returned; closing the game",
+                                     what);
+                    } else {
+                        LOG_CRITICAL(Render_Vulkan,
+                                     "FIX-SGT-292: the {} has not returned for {} s: the GPU "
+                                     "work it waits for was lost (a GPU reset drops it); closing "
+                                     "the game",
+                                     what, gpu_seconds);
+                    }
+                    Common::Log::Flush();
+                    // The fault report asks the driver too, which may not answer either.
+                    std::thread([&instance] { instance.LogDeviceFault(); }).detach();
+                    std::this_thread::sleep_for(std::chrono::seconds{2});
+                    ASSERT_MSG(false, "Device lost during the {} (the driver did not return)",
+                               what);
+                }
+            }
+        }).detach();
+    });
+}
+} // namespace
+
+DeviceWaitWatch::DeviceWaitWatch(const char* name, bool gpu_work) {
+    const s64 now = SteadyNanoseconds();
+    for (std::size_t i = 0; i < g_watch_slots.size(); ++i) {
+        s64 free = 0;
+        if (g_watch_slots[i].since.compare_exchange_strong(free, now, std::memory_order_acq_rel)) {
+            g_watch_slots[i].name.store(name, std::memory_order_relaxed);
+            g_watch_slots[i].gpu_work.store(gpu_work, std::memory_order_relaxed);
+            slot = static_cast<int>(i);
+            return;
+        }
+    }
+}
+
+DeviceWaitWatch::~DeviceWaitWatch() {
+    if (slot >= 0) {
+        g_watch_slots[slot].since.store(0, std::memory_order_release);
+    }
+}
+
+void Swapchain::WatchDevice(std::vector<vk::Semaphore> timelines, std::vector<vk::Fence> fences) {
+    std::scoped_lock lk{g_probe_mutex};
+    g_probe_timelines = std::move(timelines);
+    g_probe_fences = std::move(fences);
+}
+
 Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& window_)
     : instance{instance_}, window{window_}, surface{CreateSurface(instance.GetInstance(), window)} {
+    StartPresentWatchdog(instance); // FIX-SGT-292
     FindPresentFormat();
     FindPresentMode();
 #ifdef RYTY_GPU
@@ -195,6 +451,7 @@ bool Swapchain::AcquireNextImage() {
         return false;
     }
     vk::Device device = instance.GetDevice();
+    const DeviceWaitWatch watched{"swapchain acquire", false}; // FIX-SGT-292
 #ifdef RYTY_GPU
     vk::Result result =
         framegen.Active()
@@ -246,14 +503,18 @@ bool Swapchain::Present(u64 anti_lag_frame) {
 
     instance.AntiLagPresent(anti_lag_frame); // PERF-210
     // The raw-result overload also returns provider-specific statuses in debug builds.
+    vk::Result result;
+    {
+        const DeviceWaitWatch watched{"swapchain present", false}; // FIX-SGT-292
 #ifdef RYTY_GPU
-    RytyDlssG::PresentStart();
-    auto result = framegen.Active() ? framegen.Present(instance.GetPresentQueue(), present_info)
-                                    : instance.GetPresentQueue().presentKHR(&present_info);
-    RytyDlssG::PresentEnd();
+        RytyDlssG::PresentStart();
+        result = framegen.Active() ? framegen.Present(instance.GetPresentQueue(), present_info)
+                                   : instance.GetPresentQueue().presentKHR(&present_info);
+        RytyDlssG::PresentEnd();
 #else
-    auto result = instance.GetPresentQueue().presentKHR(&present_info);
+        result = instance.GetPresentQueue().presentKHR(&present_info);
 #endif
+    }
     // FIX-218: a lost surface or exclusive fullscreen (Alt+Tab) recreates the swapchain too,
     // instead of stopping the game; a lost surface is replaced as well.
     if (RecoverSwapchainTimeout(result, "presentation")) {

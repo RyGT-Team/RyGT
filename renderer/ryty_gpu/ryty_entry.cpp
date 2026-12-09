@@ -765,6 +765,11 @@ void Ryty::RytyLibraryInitialize() {
 #endif
     g_watermark = BuildWatermark();
     LOG_WARNING(Render_Vulkan, "GAME-001: renderer for {}", Common::IsGt7() ? "GT7" : "GT Sport");
+    // DIAG-SGT-256: the RyGT commit this renderer was built from, so a player's log tells it apart
+    // from the folder's name (the updater installs over the folder a package was first unpacked to).
+    // Once at start, in every build.
+    LOG_WARNING(Render_Vulkan, "DIAG-SGT-256: renderer built from RyGT commit {} ({}, branch {}, {})",
+                Common::g_scm_rev, Common::g_scm_desc, Common::g_scm_branch, Common::g_scm_date);
     if (const auto& old_names = Common::OldSwitchNamesTaken(); !old_names.empty()) {
         LOG_WARNING(Render_Vulkan,
                     "SWITCH-001: old switch names read as SHADGT_/SHARED_ (rename them): {}",

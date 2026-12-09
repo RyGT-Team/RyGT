@@ -64,6 +64,26 @@ namespace RyGT
                 Check(Path.GetFileName(LogFiles.ArchiveName(directory, "stdout.log", "same")) == "stdout-same-1.log", "timestamp collision suffix");
                 Check(Path.GetFileName(LogFiles.ArchiveName(directory, "stdout.log", "other")) == "stdout-other.log", "archive keeps the .log extension");
                 Check(File.ReadAllText(Path.Combine(directory, "stdout-same.log")) == "keep", "archive never overwritten");
+                // FIX-RT-073: under RecompLauncher the last session's log is logs\last-session.log; never otherwise.
+                string session = Path.Combine(root, "session"), lastSession = Path.Combine(session, "logs", LogFiles.LastSessionName);
+                string before = Environment.GetEnvironmentVariable("RECOMPLAUNCHER");
+                try
+                {
+                    LogFiles.PrepareRuntimeLogs(session, "CUSA24769");
+                    File.WriteAllText(Path.Combine(session, "logs", "CUSA24769", "stdout.log"), "first session");
+                    Environment.SetEnvironmentVariable("RECOMPLAUNCHER", null);
+                    Check(LogFiles.ShowLastSession(session, "CUSA24769") == null && !File.Exists(lastSession), "no last-session.log without RecompLauncher");
+                    Environment.SetEnvironmentVariable("RECOMPLAUNCHER", "1");
+                    Check(LogFiles.ShowLastSession(session, "CUSA24769") == lastSession && File.ReadAllText(lastSession) == "first session", "last-session.log is the session's log");
+                    LogFiles.PrepareRuntimeLogs(session, "CUSA24769"); // the next start archives stdout.log
+                    Check(File.ReadAllText(lastSession) == "first session", "last-session.log keeps its session when the next one starts");
+                    File.WriteAllText(Path.Combine(session, "logs", "CUSA24769", "stdout.log"), "second session");
+                    LogFiles.ShowLastSession(session, "CUSA24769");
+                    Check(File.ReadAllText(lastSession) == "second session", "last-session.log follows the newest session");
+                    Check(Array.Exists(Directory.GetFiles(Path.Combine(session, "logs", "CUSA24769")), path => File.ReadAllText(path) == "first session"),
+                          "the archived log is untouched");
+                }
+                finally { Environment.SetEnvironmentVariable("RECOMPLAUNCHER", before); }
             }
             finally { Directory.Delete(root, true); }
             Console.WriteLine("PASS: Warning default, settings persistence, migration and lossless rotation");

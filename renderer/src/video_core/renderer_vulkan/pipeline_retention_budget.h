@@ -27,4 +27,21 @@ constexpr bool SystemRamUnderPressure(std::uint64_t available, std::uint64_t tot
     const std::uint64_t reserve = std::clamp<std::uint64_t>(total / 8, GiB, 2 * GiB);
     return available < reserve;
 }
+
+// FIX-SGT-275: commit (RAM plus page file) counts too. Windows pages a big working set out, so
+// free physical memory comes back while commit keeps growing, and with a small page file the
+// commit limit is what ends the game. Pressure when the commit left falls below an eighth of the
+// limit, between 2 and 4 GB. Unknown limits (0) never count as pressure.
+constexpr bool SystemCommitUnderPressure(std::uint64_t available, std::uint64_t limit) {
+    constexpr std::uint64_t GiB = 1ull << 30;
+    if (limit == 0) return false;
+    const std::uint64_t reserve = std::clamp<std::uint64_t>(limit / 8, 2 * GiB, 4 * GiB);
+    return available < reserve;
+}
+// 16 GB with a 4 GB page file (20 GB limit): 2.5 GB reserve. 32 GB with 27 GB (62.5 GB): 4 GB.
+static_assert(SystemCommitUnderPressure(2ull << 30, 20ull << 30));
+static_assert(!SystemCommitUnderPressure(3ull << 30, 20ull << 30));
+static_assert(SystemCommitUnderPressure(3ull << 30, 62ull << 30));
+static_assert(!SystemCommitUnderPressure(5ull << 30, 62ull << 30));
+static_assert(!SystemCommitUnderPressure(0, 0));
 } // namespace Vulkan

@@ -27,6 +27,35 @@ namespace GameSerial {
 inline constexpr const char* kGtSport = "CUSA03220";
 inline constexpr const char* kGt7 = "CUSA24769";
 
+// FEAT-RT-082: the games' executables are "Gran Turismo 7.exe" and "Gran Turismo Sport.exe". Set ups
+// before named them GT7.exe and GTSport.exe; the launcher renames those, but a folder it has not
+// opened yet, a shortcut or a copy may still have them, so both names count everywhere.
+inline constexpr const char* kGt7Exes[] = {"Gran Turismo 7.exe", "GT7.exe"};
+inline constexpr const char* kGtsExes[] = {"Gran Turismo Sport.exe", "GTSport.exe"};
+#ifdef _WIN32
+inline constexpr const wchar_t* kGt7ExesW[] = {L"Gran Turismo 7.exe", L"GT7.exe"};
+inline constexpr const wchar_t* kGtsExesW[] = {L"Gran Turismo Sport.exe", L"GTSport.exe"};
+
+/// Whether a file name (no folder) is one of the game's executables, either name, any case.
+inline bool IsGt7ExeName(const wchar_t* name) {
+    for (const wchar_t* exe : kGt7ExesW) if (_wcsicmp(name, exe) == 0) return true;
+    return false;
+}
+inline bool IsGtsExeName(const wchar_t* name) {
+    for (const wchar_t* exe : kGtsExesW) if (_wcsicmp(name, exe) == 0) return true;
+    return false;
+}
+#endif
+
+/// Whether either name of a game's executable is in a folder.
+inline bool HasExe(const std::filesystem::path& dir, bool gt7) {
+    std::error_code error;
+    for (const char* exe : gt7 ? kGt7Exes : kGtsExes) {
+        if (std::filesystem::exists(dir / exe, error)) return true;
+    }
+    return false;
+}
+
 namespace detail {
 
 inline bool SameText(const char* a, const char* b) {
@@ -49,7 +78,7 @@ inline bool Detect() {
     if (length == 0 || length >= MAX_PATH * 2) return false;
     const wchar_t* name = path;
     for (const wchar_t* c = path; *c; ++c) if (*c == L'\\' || *c == L'/') name = c + 1;
-    return _wcsicmp(name, L"GT7.exe") == 0;
+    return IsGt7ExeName(name); // FEAT-RT-082: either name
 #else
     return false;
 #endif
@@ -101,7 +130,8 @@ inline std::string GameConfigPath(std::string dir, bool utf8 = false) {
     if (!dir.empty() && dir.back() != '\\' && dir.back() != '/') dir += detail::kSeparator;
     const std::string folder = dir + "user" + detail::kSeparator + "custom_configs" + detail::kSeparator;
     std::string path = folder + GameSerial() + ".json";
-    if (RunningGt7() && !detail::Exists(path, utf8) && !detail::Exists(dir + "GTSport.exe", utf8)) {
+    if (RunningGt7() && !detail::Exists(path, utf8) && !detail::Exists(dir + kGtsExes[0], utf8) &&
+        !detail::Exists(dir + kGtsExes[1], utf8)) {
         std::string old = folder + kGtSport + ".json";
         if (detail::Exists(old, utf8)) return old;
     }
@@ -122,7 +152,7 @@ inline std::filesystem::path SettingsIniPath(const std::filesystem::path& dir, c
     const bool gt7 = detail::SameText(serial, kGt7);
     const auto old = dir / "RyGT.ini";
     if (!std::filesystem::exists(old, error)) return path;
-    if (std::filesystem::exists(dir / (gt7 ? "GTSport.exe" : "GT7.exe"), error)) return path;
+    if (HasExe(dir, !gt7)) return path; // the other game's exe, either name (FEAT-RT-082)
     if (!gt7 && std::filesystem::exists(dir / "RyGT7.ini", error)) return path;
     return old;
 }
@@ -134,7 +164,8 @@ inline std::wstring GameConfigPath(std::wstring dir) {
     const std::wstring folder = dir + L"user\\custom_configs\\";
     std::wstring path = folder + (RunningGt7() ? L"CUSA24769" : L"CUSA03220") + L".json";
     if (RunningGt7() && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES &&
-        GetFileAttributesW((dir + L"GTSport.exe").c_str()) == INVALID_FILE_ATTRIBUTES) {
+        GetFileAttributesW((dir + kGtsExesW[0]).c_str()) == INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesW((dir + kGtsExesW[1]).c_str()) == INVALID_FILE_ATTRIBUTES) {
         std::wstring old = folder + L"CUSA03220.json";
         if (GetFileAttributesW(old.c_str()) != INVALID_FILE_ATTRIBUTES) return old;
     }

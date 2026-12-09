@@ -822,6 +822,16 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
         frame.present_done = fence;
         free_queue.push(&frame);
     }
+    {
+        // FIX-SGT-292: what the present watchdog asks about the device.
+        std::vector<vk::Fence> fences;
+        for (const Frame& frame : present_frames) {
+            fences.push_back(frame.present_done);
+        }
+        Swapchain::WatchDevice({draw_scheduler.GetWorkSemaphore()->Handle(),
+                                flip_scheduler.GetWorkSemaphore()->Handle()},
+                               std::move(fences));
+    }
 
     fsr_settings.enable = EmulatorSettings.IsFsrEnabled();
     fsr_settings.use_rcas = EmulatorSettings.IsRcasEnabled();
@@ -984,8 +994,12 @@ Frame* Presenter::PrepareLastFrame() {
     }
 
     while (true) {
-        vk::Result result = instance.GetDevice().waitForFences(frame->present_done, false,
-                                                               std::numeric_limits<u64>::max());
+        vk::Result result;
+        {
+            const DeviceWaitWatch watched{"wait for the last frame", true}; // FIX-SGT-292
+            result = instance.GetDevice().waitForFences(frame->present_done, false,
+                                                        std::numeric_limits<u64>::max());
+        }
         if (result == vk::Result::eSuccess) {
             break;
         }
@@ -2455,6 +2469,7 @@ Frame* Presenter::GetRenderFrame() {
     vk::Result result{};
 
     const auto wait = [&]() {
+        const DeviceWaitWatch watched{"wait for a free frame", true}; // FIX-SGT-292
         result = device.waitForFences(frame->present_done, false, std::numeric_limits<u64>::max());
         return result;
     };

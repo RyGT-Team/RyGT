@@ -9,6 +9,77 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+## 0.4.1 - 2026-12-03
+
+* No launcher changes: released with the rygt-2026-12-03 hotfix (AMD GPU losses, GT7 tyres on NVIDIA 600+ drivers, first Scapes photo).
+
+## 0.4.0 - 2026-12-01
+
+* FIX-RT-084: Discord finds the game when Play starts it. As the launcher's child, Discord showed RyGTLauncher.exe as
+  "Gran Turismo Sport" and never hooked the game: no overlay, no clips, no stream. Discord remembers the name of the
+  program that started a game even after it closes, so `cmd.exe` now starts the game (with the same settings) and
+  closes, as when it is opened from Explorer. The launcher finds the game and still follows it to its end. Both games;
+  unchanged under Wine and for a game folder whose path has a `%`.
+* FEAT-RT-082: the games are now `Gran Turismo Sport.exe` and `Gran Turismo 7.exe`, so Task Manager, Steam, overlays
+  and driver profiles show their real names. Setup builds the new names, and Play renames an existing `GTSport.exe` /
+  `GT7.exe` with its `.sha256`, `.registry.json` and `.converted` files, only when the new name is free and the game
+  isn't running, so nothing rebuilds. An exe already renamed by hand gets its `.sha256` and `.registry.json` moved
+  after it too. The runtime, renderer, launcher (game checks, updater, Running checks) and
+  tools accept both names, so a folder that still has the old name keeps working.
+* FIX-RT-083: the page file check at Play reads Windows' page file setting (`PagingFiles`) whether it is stored as a
+  multi-string or a plain string. With a plain `?:\pagefile.sys` (a page file set back to automatic), it read no page
+  file at all and warned a 32 GB PC with 57 GB available that it had only 31 GB. When the setting is missing or
+  unreadable, Play no longer warns.
+* FEAT-RT-080: Play checks the page file. When RAM plus the page file comes to less than 32 GB (a fixed page file by
+  its largest size, one Windows sizes itself by its size now, since Windows refuses memory while it grows it), an
+  error (for both games, naming RyGT) says how much memory Windows can give, that shaders will compile very slowly
+  and the game will crash ("The paging file is too small"), and that other programs can crash or freeze too, then asks
+  for a custom page file with Initial and Maximum size high enough to reach 32 GB. Yes opens Windows' Virtual Memory settings (Performance Options, Advanced tab, Change, pressed by the
+  launcher), No plays anyway (asked again only when the page file changes), Cancel doesn't start. Found with 16 GB of RAM and a fixed 4 GB page file: GT7 closed at a race start.
+* FIX-RT-071: started by RecompLauncher (`RECOMPLAUNCHER=1`, RyGT #181), the launcher's own updater is off: no check
+  at start or by hand, no Update or Roll back. About > Updates says "RecompLauncher keeps RyGT up to date." instead,
+  since RecompLauncher installs and updates the folder itself. Started any other way, nothing changes.
+* FIX-RT-072: packages carry GT Sport's settings (`user\custom_configs\CUSA03220.json`) and shadNet's settings
+  (`server\shadnet\shadnet.cfg`) as defaults in `launcher\defaults\`, and the launcher copies each one into place at
+  start only when the player has none. An update that unpacks over the folder (RecompLauncher's, RyGT #181) no longer
+  resets GT Sport's settings or the shadNet keys the Online page made.
+* FIX-RT-073: started by RecompLauncher, the launcher also makes each game session's log `logs\last-session.log`
+  when the game closes (a hard link to `logs\<serial>\stdout.log`, or a copy where links aren't possible). RecompLauncher
+  shows and sends the newest log at the top of `logs`, and each game's logs are a folder down. Started any other way,
+  nothing changes.
+* FIX-RT-074: started by RecompLauncher, the launcher closes when the game does and returns the game's exit code
+  (written to `setup.log` too). RecompLauncher watches the launcher, not the game, so a crash now shows its crash
+  report with the session's log, and quitting the game returns to it (and backs up the saves). Started any other way,
+  the launcher stays open as before.
+* FIX-RT-075: started by RecompLauncher, closing the launcher while the game runs only hides it; it ends with the
+  game and its exit code (FIX-RT-074), so RecompLauncher no longer sees the session end while the game is still
+  running. Windows shutting down or the Task Manager still close it. Started any other way, nothing changes.
+* FIX-RT-076: `RyGTLauncher.exe --game gts|gt7` opens the launcher on that game (it only picked the game for Set up
+  and snapshots before). RecompLauncher's GT Sport and GT7 tiles pass it, so each opens its own game.
+* FEAT-RT-078: `RyGTLauncher.exe --play` presses Play by itself once the launcher is up (the same checks, progress and
+  messages as a click, online play included), and the window minimizes once the game runs. Without a game set up it
+  stays open as usual; holding Shift while it starts skips it. RecompLauncher's tiles pass it, so Play there starts the
+  game. RecompLauncher's game page also shows each game's Display mode and FPS counter, and GT7's Race frame rate
+  (written to `user\custom_configs\<serial>.json`, as the launcher's own pages do). Under RecompLauncher, a settings
+  file it made first gets the package's missing default settings at the next start.
+* FEAT-RT-079: RecompLauncher's game page has every launcher setting but the Advanced page's (each game's Display,
+  Graphics, Shaders, wheel, About and GT7's Online and Trophies settings, and the controller's adaptive trigger and HD
+  rumble strengths), written to the same files as the launcher's own pages; the rarely used ones are under its Show
+  Advanced Options. Under RecompLauncher, the launcher lists this PC's Vulkan devices by name there. RecompLauncher's
+  Set Up asks for each game's folders (game, update, system modules, fonts) and runs Set up without a window
+  (`RyGTLauncher.exe --recomp-setup`), with its progress on RecompLauncher's setup screen.
+* FIX-RT-077: in a RyGT folder where only GT7 is set up, GT7's home view shows its own blue picture again, not GT Sport's
+  red one. A RyGT package's `launcher\background.png` is GT Sport's; it was taken for GT7's whenever `GTSport.exe` was
+  missing (a rule from ryGT7's folders). Your own pictures, and a ryGT7 folder's, still show as before.
+
+* FIX-GTS-530: GT Sport's home-screen and Scapes pictures at a Render resolution below 1080p fill the screen
+  again, PS4 Pro mode included. They were cut off at the top left (853 x 480 at 720p). Its two readers that
+  turn the scene size into floats now read its 1920 x 1080 constant there.
+* FIX-GT7-203: GT7's title page at a Render resolution below 1080p (720p, 900p, or temporal DLSS / FSR's smaller
+  scene) fills the screen again. It was cut off at the top left (853 x 480 at 720p) and its bottom links were
+  missing; the world map's top bar was cut the same way, its text left floating. Six of GT7's readers of the
+  scene size now read its 1920 x 1080 constant there, in PS4 Pro mode too.
+
 * FIX-RT-064: a controller driver that faults while Windows reads it no longer closes the launcher (RyGT #153: an
   access violation in Windows' joystick read, joyGetPosEx, from the Controls page's live preview). The launcher stops
   reading controllers through Windows' joystick API for the rest of that session; everything else keeps working.
@@ -20,6 +91,11 @@ release here and `Version.cs` disagree.
 * FIX-RT-065: the launcher's version is raised at a release (`ci/launcher_release.py`), not in each pull
   request. Pull requests add their lines here, so two launcher pull requests no longer conflict on
   `loader/Version.cs`.
+
+* FIX-RT-067: the `--snapshot-wheel` window rewrites only the wheel rows it owns, so a config-only joystick line stays
+  in place, and both save paths write a single current wheel header when both games share a folder.
+* FEAT-RT-056: the drawn wheel page has a 7-speed H-gate above the pedals, and both games list the
+  `Gear1`..`Gear7`/`GearR` rows, so an H-shifter is bound and detected like any other wheel input.
 
 ## 0.3.31 - 2026-11-29
 

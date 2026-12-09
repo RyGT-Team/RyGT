@@ -8,6 +8,15 @@ namespace RyGT
 {
     internal static class RenderResolution
     {
+        // FEAT-RT-082: the game's exe, "Gran Turismo 7.exe" / "Gran Turismo Sport.exe", or its name before (GT7.exe,
+        // GTSport.exe) while only that is in the folder. (GameInfo.ExePath; this file builds on its own in the tests.)
+        static string GameExePath(string root, bool gt7)
+        {
+            string exe = Path.Combine(root, gt7 ? "Gran Turismo 7.exe" : "Gran Turismo Sport.exe");
+            string legacy = Path.Combine(root, gt7 ? "GT7.exe" : "GTSport.exe");
+            return !File.Exists(exe) && File.Exists(legacy) ? legacy : exe;
+        }
+
         internal static readonly string[] DlssModes = { "auto", "native", "quality", "balanced", "performance", "ultra_performance" };
         internal static readonly string[] DlssLabels = { "Auto", "DLAA (native resolution)", "Quality", "Balanced", "Performance", "Ultra Performance" };
 
@@ -505,6 +514,39 @@ namespace RyGT
                 patches.Add((gt7 ? "17a7aa5:448b05647b1b04" : "1c6e23e:448b05e392f500") + ":41b8" + Word(size.Width) + "90");
                 patches.Add((gt7 ? "17a7aac:448b0d617b1b04" : "1c6e245:448b0de092f500") + ":41b9" + Word(size.Height) + "90");
             }
+            if (gt7 && (scene.Width < width || scene.Height < height)) {
+                // FIX-GT7-203: with a scene below 1920 x 1080 (720p, 900p, or the smaller scene of
+                // temporal DLSS / FSR) the title page was cut to the scene's size scaled once more
+                // (853 x 480 at 720p, 1333 x 750 at 900p) and its bottom links were missing; the
+                // world map's top bar was cut the same way (at 213 of 640 at 360p), its text left
+                // floating. Six readers of the scene's width and height (0x14595f610/614) convert
+                // them to floats for the interface's 1920 x 1080 canvas; they read GT7's own
+                // 1920 x 1080 constant at 0x143f65c40/44 instead (their RIP-relative displacements
+                // point there).
+                patches.Add("17dac3b:d1491804:01b07802");
+                patches.Add("17dac41:cf491804:ffaf7802");
+                patches.Add("185f080:8c051004:bc6b7002");
+                patches.Add("185f086:8a051004:ba6b7002");
+                patches.Add("18641e8:24b40f04:541a7002");
+                patches.Add("18641ee:22b40f04:521a7002");
+                patches.Add("1a233cc:40c2f303:70285402");
+                patches.Add("1a233d2:3ec2f303:6e285402");
+                patches.Add("1a23654:b8bff303:e8255402");
+                patches.Add("1a2365a:b6bff303:e6255402");
+                patches.Add("30618e4:28dd8f02:5843f000");
+                patches.Add("30618ea:26dd8f02:5643f000");
+            }
+            if (!gt7 && (scene.Width < width || scene.Height < height)) {
+                // FIX-GTS-530: GT Sport's home-screen and Scapes pictures were cut the same way
+                // (853 x 480 at 720p), Pro mode included. Its two readers that convert the scene's
+                // width and height (0x142bc7528/52c) to floats read its own 1920 x 1080 constant
+                // at 0x1407310bc/c0 instead. Its integer readers keep the scene: they size the
+                // interface, which came out 1.5 times too big at 720p with them redirected.
+                patches.Add("107aa55:cfcab401:63666bff");
+                patches.Add("107aa5b:cdcab401:61666bff");
+                patches.Add("1c83bc2:6239f400:f6d4aafe");
+                patches.Add("1c83bc8:6039f400:f4d4aafe");
+            }
             if (pro1080) {
                 // TV height chooses the scene path; the console flag independently selects
                 // the flip dimensions and pool. Keep the Pro flag and its 1080p effects.
@@ -528,7 +570,7 @@ namespace RyGT
                 throw new InvalidOperationException("Native resolution conflicts with another game patch or scene scale.");
             if (pro1080 || size != new Size(1920, 1080) || (scene.HasValue && scene.Value != size)) {
                 var patches = NativePatches(gt7, size, pro1080, scene ?? size);
-                using (var exe = new BinaryReader(File.OpenRead(Path.Combine(root, gt7 ? "GT7.exe" : "GTSport.exe")))) {
+                using (var exe = new BinaryReader(File.OpenRead(GameExePath(root, gt7)))) {
                     foreach (var patch in patches) {
                         var parts = patch.Split(':');
                         RequireSignature(exe, Convert.ToInt32(parts[0], 16), parts[1]);
@@ -556,7 +598,7 @@ namespace RyGT
             if (!String.IsNullOrEmpty(start.EnvironmentVariables["SHADGT_PATCH"]))
                 throw new InvalidOperationException("Unset SHADGT_PATCH before using launcher render scaling.");
             Size size = scene.Value;
-            using (var pe = new BinaryReader(File.OpenRead(Path.Combine(root, "GTSport.exe")))) {
+            using (var pe = new BinaryReader(File.OpenRead(GameExePath(root, false)))) {
                 RequireSignature(pe, 0x1988ad3, "48b98007000038040000");
                 RequireSignature(pe, 0x1988ab0, "8b0d72ea2301");
                 RequireSignature(pe, 0x1988ab9, "8b0d6dea2301");

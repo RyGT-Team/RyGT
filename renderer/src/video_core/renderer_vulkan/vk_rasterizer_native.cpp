@@ -205,6 +205,39 @@ bool RaceCarStopped();  // the car stands still (WIDE-005)
 
 namespace Vulkan {
 
+#ifdef SHADGT_DIAGNOSTICS
+// PERF-SGT-257 (diagnostics builds only): binds of slots translated without the direct path that
+// the page table would have read in place, by how they were bound: 0 one imported view, 1 a span
+// alias, 2 neither (left to GuestBuffer, which may copy). A line every 10 s while any happen.
+static void NoteNoDirectBind(Shader::SwStage stage, u32 how, u64 size) {
+    static std::atomic<u64> counts[3]{}, bytes[3]{}, fragment{}, vertex_copied{};
+    static std::atomic<s64> last_ms{};
+    counts[how].fetch_add(1, std::memory_order_relaxed);
+    bytes[how].fetch_add(size, std::memory_order_relaxed);
+    fragment.fetch_add(stage == Shader::SwStage::Fragment, std::memory_order_relaxed);
+    vertex_copied.fetch_add(stage == Shader::SwStage::Vertex && how == 2, std::memory_order_relaxed);
+    const s64 now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    s64 last = last_ms.load(std::memory_order_relaxed);
+    if (now - last < 10000 || !last_ms.compare_exchange_strong(last, now)) {
+        return;
+    }
+    u64 c[3], b[3];
+    for (u32 i = 0; i < 3; ++i) {
+        c[i] = counts[i].exchange(0, std::memory_order_relaxed);
+        b[i] = bytes[i].exchange(0, std::memory_order_relaxed);
+    }
+    LOG_WARNING(Render_Vulkan,
+                "PERF-SGT-257 (10 s): no-direct slots read in place by descriptor: {} in one view "
+                "({} MB), {} through a span alias ({} MB), {} left to GuestBuffer ({} MB); {} of "
+                "them fragment; vertex left to GuestBuffer {}",
+                c[0], b[0] >> 20, c[1], b[1] >> 20, c[2], b[2] >> 20,
+                fragment.exchange(0, std::memory_order_relaxed),
+                vertex_copied.exchange(0, std::memory_order_relaxed));
+}
+#endif
+
 struct NativeRenderer::PendingLinearDownload {
     std::vector<VideoCore::DirectMemory::LeasedPart> imports;
     std::vector<Native::LinearDownloadCopy> copies;
@@ -595,6 +628,7 @@ bool RytyGt7RaceHookInstalled();
 u32 RytyGt7MenuWidth(u32 registered_width, u32 registered_height);
 u32 RytyGt7MenuHeight(u32 registered_width, u32 registered_height); // FEAT-SGT-243
 bool RytyGt7MenuActive();
+u64 RytyGt7ScreenExtent(); // FEAT-GT7-204 (F02), ryty_game_patch.cpp
 bool RytyGt7NativeDlssMenu();
 bool RytyRaceRunning(); // GAME-006, ryty_game_patch.cpp
 bool RytyRaceStartSignal(); // GAME-006: a hook reads the race's state
@@ -1782,7 +1816,7 @@ bool NativeModeRequested() {
                         "with RyGT7.exe from its own folder); the game's defaults apply",
                         narrow);
         }
-        if (_wcsicmp(file.c_str(), L"GT7.exe") == 0) {
+        if (Common::IsGt7ExeFile(file)) { // FEAT-RT-082: either name
             LOG_WARNING(Render_Vulkan, "FIX-231: native renderer on (GT7 always uses it; the "
                                        "settings say {})",
                         value ? *value : std::string{"nothing"});
@@ -2315,6 +2349,9 @@ static bool InPlaceStorageWritesRequested() {
     return !(value && std::strcmp(value, "0") == 0);
 }
 
+static const Native::Rhi::Buffer* GridUploadSource(VAddr address, u64 size,
+                                                   u64 frame); // PERF-SGT-284, below
+
 NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     : r{rasterizer}, in_place_storage_writes{InPlaceStorageWritesRequested()} {
     const char* dedup = std::getenv("SHADGT_DEDUP_DOWNLOAD_PAGES"); // PERF-SGT-231
@@ -2436,6 +2473,18 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
         };
         trace.Next(0, address, size);
         if (!direct || size == 0) {
+            return source;
+        }
+        // PERF-SGT-284: GT7's occlusion grid from its video-memory copy.
+        if (const auto* grid = GridUploadSource(address, size, frame)) {
+            list.Barrier(Native::Rhi::ScopeAll,
+                         Native::Rhi::ScopeTransfer | Native::Rhi::ScopeCompute);
+            auto wrapped = device->WrapBuffer(grid->NativeHandle(), grid->Size());
+            source.buffer = wrapped.get();
+            source.offset = 0;
+            source.kind = 1;
+            source.guest_writes_tracked = true;
+            source.keep.push_back(std::move(wrapped));
             return source;
         }
         // NAT-146: the GPU's bytes there are in a region (shader-written memory lives in video
@@ -3047,6 +3096,7 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
     s.keep.clear();
     s.gathers.clear(); // PERF-GTS-365: they went with the list
     s.gather_max = 0;
+    s.gather_bytes = 0; // FIX-SGT-282
     s.list = nullptr;
     s.cmd = CmdBuf{};
     ++s.serial;        // OPT-015: the list's upload memory retires with it
@@ -3056,6 +3106,273 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
 // DLSS-GT7-001: with the temporal prototype the HUD is only split in a frame that had the game's
 // temporal pass (a race). Menus keep their pictures as they are drawn: split, their 2D pages
 // came out wrong (seen by the user on 2026-11-11).
+// FEAT-GT7-204 (F01b) (RYGT_GT7_WIDE_MENUS=1, outside a race): with the track's layout in the menus the
+// screen is the whole wide scene, and GT7's interface is laid out for a 16:9 screen. Everything
+// the interface makes from the screen (the frosted fill of a button, the picture behind a text
+// box, a dialog or a menu book, World Circuits' globe) is the whole wide picture laid over that
+// 16:9 space: squeezed, and not where the scene has it. A draw that shows such a picture gets
+// the middle 16:9 part of it instead, from an image of its own, so what is behind the interface
+// is what the scene has there.
+static bool Gt7WideMenusOn() {
+    static const bool on = [] {
+        // On by itself on a 32:9 screen, the only shape it is made and tested for; 0 = off.
+        const char* env = std::getenv("RYGT_GT7_WIDE_MENUS");
+        return Common::IsGt7() && !(env && env[0] == '0') && RytyDisplayAspect() > 3.4f;
+    }();
+    return on;
+}
+// FEAT-GT7-204 (F04): the title is a 16:9 screen, shown as one (the 16:9-base build's M02 and M05). Its
+// artwork is a copy of the screen that the game keeps in the title's first frame; with the
+// interface split off the screen that copy held the bare map, and the title stood over the map
+// without its artwork. On a title frame the HUD is not split off: the display holds the game's
+// own picture (its 16:9 screen drawn over the whole wide target), so what the game keeps of it is
+// whole, and the presenter shows that picture at its own shape in the middle (black sides; M02's
+// ambient sides are not part of this build). The game's layout does not change.
+// A title frame: from the start until the title's logo (a file texture, 1520x559 on 1440 rows) is first drawn
+// (the opening screens and the artwork before the title's page: the screen the game keeps is
+// made there), and afterwards every frame that follows one with the logo, held for two frames.
+// Without a logo in the first 5400 frames the start counts as over.
+static u64 g_gt7_title_frame = ~0ull; // the last frame that drew the logo
+static bool g_gt7_title_page = false; // the frame being drawn is a title frame
+static bool Gt7WideMenusNow();
+static bool Gt7TitlePageAfter(u64 finished) {
+    if (!Gt7WideMenusNow()) {
+        return false;
+    }
+    if (g_gt7_title_frame == ~0ull) {
+        return finished < 5400;
+    }
+    return g_gt7_title_frame + 2 >= finished;
+}
+// The wide menus' own handling: outside a race project, and not while the game has the menus'
+// 16:9 layout (Rewards), where the screen is one 16:9 picture.
+static bool Gt7WideMenusNow() {
+    return Gt7WideMenusOn() && !RytyGtsInRace() && !RytyGt7MenuActive();
+}
+// FEAT-GT7-204 (F05): the pictures a page makes of the screen (Gt7ShowMiddle) also on a race project's
+// own pages while the race does not run: the licence test's page with its dialogue, the pre-race
+// page, the pause menu. They are made the same way as the menus' and showed the same fault (the
+// picture behind the page did not fit the scene around it). Not while the race runs, and only
+// where the game's race state is read (GAME-006).
+static bool Gt7WideNow() {
+    if (!Gt7WideMenusOn() || RytyGt7MenuActive()) {
+        return false;
+    }
+    return !RytyGtsInRace() || (RytyRaceStartSignal() && !RytyRaceRunning());
+}
+// FEAT-GT7-204 (F03): the pixel shaders that put the scene on the display (tone mapping with the bloom), as
+// seen in a frame's first display draw. A page that draws something else first (the garage's
+// Scapes movies) puts its scene on the display with the same shader in a later draw, which the
+// HUD split takes for the interface: the whole wide scene went into the 16:9 HUD, its bloom did
+// not fit it, and the page came out as a 16:9 picture. Such a draw goes to the display as the
+// scene it is, as on the pages that draw it first (Brand Central's movies).
+// FEAT-GT7-204 (F07): the three seen so far are known from the start, and a later draw teaches its shader
+// too. Learned from first draws alone, a page was wide or not by what had been visited before it:
+// GT Auto's workshop draws its interface first, so it stayed a 16:9 picture until a camera shot
+// of its Learn More talk, or the livery editor, had drawn the scene first.
+static std::unordered_set<u64> g_gt7_scene_shaders{0xdf75f23bull, 0xabe484107e4ac039ull,
+                                                   0x48b1d92full};
+// FEAT-GT7-204 (F06): the frame in which a display got such a later scene draw. What the interface drew
+// before it lies under the scene; the HUD pictures are cleared by the next HUD draw (clear_pending).
+// Where no HUD draw follows in that frame (the livery editor's Preview: a black fill, then the
+// scene, nothing else), the HUD pictures still hold what lies under the scene and are not shown
+// with that frame: F03 showed the black fill over the car, to the screen's edges.
+static std::unordered_map<u64, u64> g_gt7_scene_over;
+
+static bool Gt7WidePicture(const Native::ImageEntry* e) {
+    if (!e || !e->image || e->from_cpu) {
+        return false;
+    }
+    const float aspect = RytyDisplayAspect();
+    if (aspect < 1.9f) {
+        return false;
+    }
+    const auto& si = e->info;
+    const float w = static_cast<float>(si.size.width);
+    const float h = static_cast<float>(si.size.height);
+    if (w < 240.0f || h < 64.0f || w > 8191.0f || h > 8191.0f || si.props.is_depth ||
+        si.props.is_block || si.props.is_volume) {
+        return false;
+    }
+    return w >= h * aspect * 0.95f && w <= h * aspect * 1.05f;
+}
+
+void NativeRenderer::Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh) {
+    const float aspect = RytyDisplayAspect();
+    if (!hud) {
+        // A picture of the interface's own (not a display, not a wide one): it takes the screen
+        // for a panel's fill. The bloom's passes take seven pictures; the globe's is 1938 wide.
+        if (dw < 16 || dh < 16) {
+            return;
+        }
+    }
+    // FEAT-GT7-204 (F03): a draw outside the HUD into a wide picture copies the whole screen (the picture
+    // behind a menu book or a dialogue, which a HUD draw then shows by its middle). It gets the
+    // whole screen, scaled into the corner the interface reads; without that it read the top
+    // left two thirds of the screen.
+    // (A picture of the screen's shape and at least 800 wide: a button's 360x70 fill is wider
+    // than the screen is, and takes the middle like any panel. The first F03 took the whole
+    // screen for those.)
+    // FEAT-GT7-204 (F04): on a title frame the display holds the game's own 16:9 screen over its whole
+    // width, so every picture made from it takes the whole of it.
+    const bool whole = !hud && (g_gt7_title_page ||
+                                (dh != 0 && dw >= 800 &&
+                                 static_cast<float>(dw) >= static_cast<float>(dh) * aspect * 0.95f &&
+                                 static_cast<float>(dw) <= static_cast<float>(dh) * aspect * 1.05f));
+    // (16:9 within 6%: a picture of the interface's own screen)
+    const bool sixteen_nine = dw * 9 * 100 >= dh * 16 * 94 && dw * 9 * 100 <= dh * 16 * 106;
+    struct Middle {
+        std::array<std::shared_ptr<TemporalScratchImage>, 8> crops{};
+        u32 used = 0;
+        u64 version = ~0ull;
+        u64 at = ~0ull;
+    };
+    static std::unordered_map<u64, Middle> middles;
+    for (const auto* sampled : b.sampled) {
+        if (!Gt7WidePicture(sampled)) {
+            continue;
+        }
+        const auto& si = sampled->info;
+        const u64 w = si.size.width;
+        const u64 h = si.size.height;
+        const bool display = IsDisplayAddress(si.guest_address);
+        if (hud) {
+            if (display) {
+                continue; // the screen's own picture stays whole in a HUD draw
+            }
+        } else {
+            if (b.sampled.size() > 3) {
+                continue;
+            }
+            // FEAT-GT7-204 (F02): as in the 16:9-base build, a draw outside the HUD takes the screen's own
+            // picture only (F01c's wider rule changed nothing on screen and is gone). The
+            // globe's 1938-wide picture is taken too: it is the screen like any other.
+            if (!display) {
+                continue;
+            }
+            if (!whole && dw > ((h * 16 / 9 + 1) & ~1ull) && !sixteen_nine) {
+                continue; // it takes the screen point by point
+            }
+        }
+        const auto& desc = sampled->image->Desc();
+        if (desc.mips > 1 || desc.layers > 1 || desc.samples > 1) {
+            continue;
+        }
+        std::vector<std::pair<size_t, VideoCore::ImageViewInfo>> uses;
+        {
+            std::scoped_lock lock{views_mutex};
+            const auto it = views.find(sampled);
+            if (it != views.end()) {
+                for (size_t i = 0; i < b.images.size(); ++i) {
+                    if (!b.images[i].imageView) {
+                        continue;
+                    }
+                    for (const auto& record : it->second) {
+                        if (record.use == ViewUse::Sampled && *record.view == b.images[i].imageView) {
+                            uses.emplace_back(i, record.info);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (uses.empty()) {
+            continue;
+        }
+        const u32 crop_w =
+            whole ? static_cast<u32>(w)
+                  : std::min<u32>(static_cast<u32>(w), static_cast<u32>((h * 16 / 9 + 1) & ~1ull));
+        const u32 crop_x = (static_cast<u32>(w) - crop_w) / 2;
+        // FEAT-GT7-204 (F02): the game's screen is smaller than the display it is shown on (3413x960 on
+        // 5120x1440 with DLSS): the display's picture holds the whole screen, and the interface
+        // reads the screen's own size from its corner (two thirds each way). So the middle goes,
+        // scaled by the same factor, into that corner of the draw's image. (F01b copied it one
+        // to one: the interface showed two thirds of the middle, enlarged.)
+        u32 part_w = crop_w;
+        u32 part_h = static_cast<u32>(h);
+        if (display) {
+            const u64 game_screen = RytyGt7ScreenExtent();
+            const u64 gw = game_screen >> 32;
+            const u64 gh = game_screen & 0xffffffffull;
+            if (gw >= 240 && gh >= 64 && gw < w && gh < h) {
+                part_w = static_cast<u32>((u64{crop_w} * gw + w / 2) / w);
+                part_h = static_cast<u32>(gh);
+            }
+        }
+        const bool scaled = part_w != crop_w || part_h != static_cast<u32>(h);
+        if (whole && !scaled) {
+            continue; // the screen as it is
+        }
+        Middle& m = middles[si.guest_address ^ (w << 40) ^ (h << 52) ^ (whole ? 2ull : 0ull)];
+        if (m.at != frame) {
+            m.at = frame;
+            m.used = 0;
+        }
+        const u64 version = sampled->write_version.load(std::memory_order_relaxed);
+        if (m.used == 0 || m.version != version) {
+            if (m.used < m.crops.size()) {
+                ++m.used;
+            }
+            auto& crop = m.crops[m.used - 1];
+            if (crop && (crop->info.pixel_format != si.pixel_format || crop->info.size.width != crop_w ||
+                         crop->info.size.height != h)) {
+                crop.reset();
+            }
+            if (!crop) {
+                Native::ImageEntry like{};
+                like.info = si;
+                like.info.pitch = crop_w;
+                like.info.resources.levels = 1;
+                like.info.resources.layers = 1;
+                crop = MakeHudPicture(like, vk::Extent2D{crop_w, static_cast<u32>(h)});
+            }
+            if (crop && crop->image) {
+                EndRendering();
+                GlobalBarrier();
+                auto& s = Begin();
+                const vk::Image from{Handle<VkImage_T>(sampled->image->NativeHandle())};
+                const vk::Image to{Handle<VkImage_T>(crop->image->NativeHandle())};
+                const vk::ImageCopy copy{
+                    .srcSubresource{vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                    .srcOffset{static_cast<s32>(crop_x), 0, 0},
+                    .dstSubresource{vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                    .extent{crop_w, static_cast<u32>(h), 1}};
+                // (whole first also when scaled: what lies past the corner is then the picture
+                // too, so the corner's last row and column do not blend with nothing)
+                s.cmd.copyImage(from, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral, copy);
+                if (scaled) {
+                    GlobalBarrier();
+                    auto& s2 = Begin();
+                    vk::ImageBlit blit{};
+                    blit.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+                    blit.dstSubresource = blit.srcSubresource;
+                    blit.srcOffsets[0] = vk::Offset3D{static_cast<s32>(crop_x), 0, 0};
+                    blit.srcOffsets[1] =
+                        vk::Offset3D{static_cast<s32>(crop_x + crop_w), static_cast<s32>(h), 1};
+                    blit.dstOffsets[1] =
+                        vk::Offset3D{static_cast<s32>(part_w), static_cast<s32>(part_h), 1};
+                    s2.cmd.blitImage(from, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral, blit,
+                                     vk::Filter::eLinear);
+                }
+                GlobalBarrier();
+                m.version = version;
+            } else {
+                m.version = ~0ull;
+            }
+        }
+        const auto& shown = m.used ? m.crops[m.used - 1] : m.crops[0];
+        if (!shown || !shown->image) {
+            continue;
+        }
+        for (const auto& [index, view_info] : uses) {
+            if (const vk::ImageView view = View(*shown, view_info, ViewUse::Sampled)) {
+                b.images[index].imageView = view;
+                b.key_layout = nullptr; // the descriptor set is this draw's own
+            }
+        }
+    }
+}
+
 bool NativeRenderer::HudSplitNow() const {
     // DLSS-GT7-001: not in a menu frame whose interface goes through DLSS (NoteTemporalDraw).
     return !center_wide_menu && HudSplitOn() && (RytyDisplayAspect() > 0.0f ||
@@ -4099,6 +4416,245 @@ NativeRenderer::Stream& NativeRenderer::Begin() {
     return s;
 }
 
+// PERF-SGT-284 (GT7; SHADGT_GT7_GRID_VRAM=0 turns it off): GT7's occlusion pass works on one
+// 855 KB block of its per-frame memory (two places, used every other frame). Eight compute
+// programs use it in a row: 0x5ddb85fd clears the depth grid at its start, 0x1efca59c rasterizes
+// triangles into it with atomicMin/Max, 0x02fd4648 reduces it into the upper part, three write a
+// few hundred bytes at its end and 0xebdbf166 copies the block out. In host memory every atomic
+// crossed PCIe: 0x1efca59c alone took 7% of the GPU's PCIe reads at 4 GB/s. Nothing else writes
+// the block between its uses, so the programs bind a video-memory copy, filled from guest memory
+// when a place is first used, and the block goes back to guest memory once after 0xebdbf166 (or
+// when the list ends, or another place starts).
+// PERF-SGT-288: the write-back sends only the 16-byte words that changed since the last one
+// (FIX-203's write-back shader against a copy of what guest memory holds), not all 855 KB.
+static void NoteGpuWrite(u64 frame, VAddr address, u64 size); // PERF-SGT-247
+namespace {
+constexpr u64 GridBlockSize = 0xd5c00;
+constexpr u64 GridPrograms[] = {0x5ddb85fd, 0x1efca59c, 0x02fd4648, 0x1efe03c4,
+                                0x929a4548, 0x580bb020, 0x496e23e1, 0xebdbf166};
+constexpr u64 GridLastProgram = 0xebdbf166;
+/// GT7's 512x256 depth grid and its mips, at the block's start.
+constexpr u64 GridTextureSize = 0xaae00;
+/// 0 off, 1 on with changed-word write-backs (GT7's default), 2 on with whole-block write-backs.
+int GridVramMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_GT7_GRID_VRAM");
+        if (env && *env) return std::atoi(env);
+        return Common::IsGt7() ? 1 : 0;
+    }();
+    return mode;
+}
+/// The copies, by the guest address of the block they hold (recorder thread only).
+struct GridState {
+    struct Entry {
+        std::unique_ptr<Native::Rhi::Buffer> buffer;
+        u64 used_frame = 0;
+        /// PERF-SGT-288: what guest memory holds (the block as last written back or filled).
+        std::unique_ptr<Native::Rhi::Buffer> before;
+        bool before_valid = false;
+    };
+    std::unordered_map<VAddr, Entry> places;
+    VAddr pending = 0; ///< written in video memory, not yet in guest memory
+};
+GridState& Grid() {
+    static GridState state;
+    return state;
+}
+} // namespace
+
+/// PERF-SGT-284: the grid texture (GT7 samples its depth grid and mips) is uploaded from the copy
+/// while that holds the newest bytes, not from guest memory over PCIe. Only the grid texture
+/// itself, at the block's start: other textures over a place are other data (GT7's post-race
+/// rewards screen keeps CPU-written textures in memory a place used before; from the copy, which
+/// can be frames old, the driver's lighting flickered).
+static const Native::Rhi::Buffer* GridUploadSource(VAddr address, u64 size, u64 frame) {
+    if (GridVramMode() == 0) return nullptr;
+    const auto& places = Grid().places;
+    const auto it = places.find(address);
+    if (it == places.end() || size > GridTextureSize || !it->second.buffer ||
+        frame - it->second.used_frame > 1) {
+        return nullptr;
+    }
+    return it->second.buffer.get();
+}
+
+std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shader::Info* stage,
+                                                                      VAddr base, u64 size) {
+    if (GridVramMode() == 0) return std::nullopt;
+    auto& places = Grid().places;
+    auto& pending = Grid().pending;
+    auto* direct = r.buffer_cache.GetDirectMemory();
+    const auto guest_view = [&](VAddr at) -> std::optional<std::pair<vk::Buffer, u64>> {
+        if (!direct || !direct->EnsureImported(at, GridBlockSize)) return std::nullopt;
+        const auto found = direct->FindBuffer(at, GridBlockSize);
+        if (!found) return std::nullopt;
+        return std::pair{found->first->Handle(), found->second};
+    };
+    const auto write_back = [&] {
+        const auto it = places.find(pending);
+        const auto view = it == places.end() ? std::nullopt : guest_view(pending);
+        if (!view) {
+            static std::atomic<u32> logged{};
+            if (Sample(logged)) {
+                LOG_ERROR(Render_Vulkan, "PERF-SGT-284: no guest view to write {:#x} back to",
+                          pending);
+            }
+            pending = 0;
+            return;
+        }
+        auto& e = it->second;
+        EndRendering();
+        Ctx().stream.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeTransfer);
+        const vk::Buffer src{Handle<VkBuffer_T>(e.buffer->NativeHandle())};
+        if (GridVramMode() == 1 && !e.before) {
+            e.before = device->CreateBuffer({.size = GridBlockSize,
+                                             .usage = Native::Rhi::BufferUsageStorage |
+                                                      Native::Rhi::BufferUsageTransferDst,
+                                             .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                                             .name = "GT7 grid written back"});
+            e.before_valid = false;
+        }
+        const bool diff = e.before && e.before_valid && writeback_pipeline &&
+                          view->second % r.instance.StorageMinAlignment() == 0;
+        if (diff) {
+            // PERF-SGT-288: the changed 16-byte words only.
+            auto guest = device->WrapBuffer(reinterpret_cast<u64>(static_cast<VkBuffer>(view->first)),
+                                            view->second + GridBlockSize);
+            const std::array<Native::Rhi::Binding, 3> inputs{{
+                {.slot = 0, .type = Native::Rhi::BindingType::StorageBuffer,
+                 .buffer = e.buffer.get(), .offset = 0, .size = GridBlockSize},
+                {.slot = 1, .type = Native::Rhi::BindingType::StorageBuffer,
+                 .buffer = e.before.get(), .offset = 0, .size = GridBlockSize},
+                {.slot = 2, .type = Native::Rhi::BindingType::StorageBuffer,
+                 .buffer = guest.get(), .offset = view->second, .size = GridBlockSize}}};
+            const u32 count = static_cast<u32>(GridBlockSize / 16);
+            Ctx().stream.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeAll);
+            Ctx().stream.list->BindPipeline(writeback_pipeline.get());
+            Ctx().stream.list->PushBindings(inputs);
+            Ctx().stream.list->PushConstants(
+                0, std::span<const u8>{reinterpret_cast<const u8*>(&count), sizeof(count)});
+            Ctx().stream.list->Dispatch((count + 63) / 64, 1, 1);
+            Ctx().stream.pipelines.Invalidate();
+            Ctx().stream.keep.push_back(std::move(guest));
+            Ctx().stream.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeTransfer);
+        } else {
+            Ctx().stream.cmd.copyBuffer(src, view->first,
+                                        vk::BufferCopy{.srcOffset = 0,
+                                                       .dstOffset = view->second,
+                                                       .size = GridBlockSize});
+        }
+        if (e.before) {
+            Ctx().stream.cmd.copyBuffer(src, vk::Buffer{Handle<VkBuffer_T>(e.before->NativeHandle())},
+                                        vk::BufferCopy{.srcOffset = 0, .dstOffset = 0,
+                                                       .size = GridBlockSize});
+            e.before_valid = true;
+        }
+        Ctx().stream.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeAll);
+        NoteGpuWrite(frame, pending, GridBlockSize); // PERF-SGT-247
+        pending = 0;
+    };
+    if (!stage) {
+        if (pending) write_back();
+        return std::nullopt;
+    }
+    if (size == 0 || stage->hw_stage != Shader::HwStage::Compute ||
+        std::ranges::find(GridPrograms, stage->pgm_hash) == std::end(GridPrograms)) {
+        return std::nullopt;
+    }
+    // A binding inside a known place uses the copy at its offset: 0x5ddb85fd clears and
+    // 0x02fd4648 reads only the grid (the first 512 KB), the others bind the whole block.
+    VAddr place = 0;
+    for (const auto& [at, known] : places) {
+        if (base >= at && base + size <= at + GridBlockSize) {
+            place = at;
+            break;
+        }
+    }
+    if (place && (base - place) % r.instance.StorageMinAlignment() != 0) {
+        static std::atomic<u32> logged{};
+        if (Sample(logged)) {
+            LOG_ERROR(Render_Vulkan, "PERF-SGT-284: {:#x} binds {:#x}+{:#x} at an offset the "
+                      "copy cannot be bound at; guest memory used",
+                      stage->pgm_hash, base, size);
+        }
+        return std::nullopt;
+    }
+    if (!place) {
+        // A new place starts where the block (or its grid, for the clear that opens the pass)
+        // is bound; not in a region, which is video memory already (0x5ddb85fd's second
+        // dispatch).
+        const bool opens = size == GridBlockSize ||
+                           (size == 0x80000 && stage->pgm_hash == GridPrograms[0]);
+        if (!opens || (base & 0xff) != 0 || RegionOver(base, GridBlockSize)) {
+            return std::nullopt;
+        }
+        place = base;
+        if (pending && pending != place) write_back();
+        // A place the block moved off (by a few hundred bytes) is not used again.
+        std::erase_if(places, [&](auto& known) {
+            if (known.first + GridBlockSize <= place || known.first >= place + GridBlockSize) {
+                return false;
+            }
+            Ctx().stream.keep.push_back(std::move(known.second.buffer));
+            if (known.second.before) Ctx().stream.keep.push_back(std::move(known.second.before));
+            return true;
+        });
+    }
+    if (pending && pending != place) write_back();
+    auto& entry = places[place];
+    if (!entry.buffer || frame - entry.used_frame > 4) {
+        // New, or not used for a while: guest memory may have moved on without the copy.
+        entry.before_valid = false;
+        const auto view = guest_view(place);
+        if (!entry.buffer) {
+            entry.buffer = device->CreateBuffer({.size = GridBlockSize,
+                                                 .usage = Native::Rhi::BufferUsageStorage |
+                                                          Native::Rhi::BufferUsageTransferSrc |
+                                                          Native::Rhi::BufferUsageTransferDst,
+                                                 .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                                                 .name = "GT7 occlusion block"});
+        }
+        if (!view || !entry.buffer) {
+            if (entry.buffer) Ctx().stream.keep.push_back(std::move(entry.buffer));
+            if (entry.before) Ctx().stream.keep.push_back(std::move(entry.before));
+            places.erase(place);
+            return std::nullopt;
+        }
+        EndRendering();
+        Ctx().stream.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeTransfer);
+        Ctx().stream.cmd.copyBuffer(
+            view->first, vk::Buffer{Handle<VkBuffer_T>(entry.buffer->NativeHandle())},
+            vk::BufferCopy{.srcOffset = view->second, .dstOffset = 0, .size = GridBlockSize});
+        if (entry.before) {
+            // Guest memory now equals the copy, so the next write-back can be by changed words.
+            Ctx().stream.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeTransfer);
+            Ctx().stream.cmd.copyBuffer(
+                vk::Buffer{Handle<VkBuffer_T>(entry.buffer->NativeHandle())},
+                vk::Buffer{Handle<VkBuffer_T>(entry.before->NativeHandle())},
+                vk::BufferCopy{.srcOffset = 0, .dstOffset = 0, .size = GridBlockSize});
+            entry.before_valid = true;
+        }
+        Ctx().stream.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeAll);
+        if (places.size() > 4) { // GT7 moved its frame memory on: drop the oldest
+            auto oldest = places.end();
+            for (auto it = places.begin(); it != places.end(); ++it) {
+                if (it->first != place &&
+                    (oldest == places.end() || it->second.used_frame < oldest->second.used_frame)) {
+                    oldest = it;
+                }
+            }
+            if (oldest != places.end()) {
+                if (oldest->second.before) Ctx().stream.keep.push_back(std::move(oldest->second.before));
+                Ctx().stream.keep.push_back(std::move(oldest->second.buffer));
+                places.erase(oldest);
+            }
+        }
+    }
+    entry.used_frame = frame;
+    pending = place;
+    return std::pair{vk::Buffer{Handle<VkBuffer_T>(entry.buffer->NativeHandle())}, base - place};
+}
+
 bool NativeRenderer::GpuTimeOn() {
     static const bool on = [] {
         const char* env = Common::DiagEnv("SHADGT_DIAG_GPU_TIME");
@@ -4820,6 +5376,22 @@ void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
         const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_EACH");
         return env && env[0] == '1';
     }();
+    // PERF-GT7-205: GT7's CPU reads back only its R16G16B16A16 float and R32 float small pictures
+    // (exposure-like: 16x16, 64x32). The rest (~7k a second at Tokyo, 64 KB tiles each, most of
+    // them 128x128 and 64x64 B10G11R11) were read back only by this renderer: region refreshes
+    // and texture hashes, which have the GPU's copy already. Not writing them back saved
+    // 121 +- 15 MB/s from the GPU over PCIe (RTX 4070, Tokyo replay, in-run A/B), picture the same.
+    // Pictures in CPU-mapped memory (0xe0'0000'0000 and up: photos, thumbnails) still go back.
+    static const bool gt7_cpu_formats_only = [] {
+        const char* env = std::getenv("SHADGT_GT7_WRITEBACK_ALL");
+        return Common::IsGt7() && !(env && env[0] == '1');
+    }();
+    if (gt7_cpu_formats_only && entry->info.guest_size <= 256_KB &&
+        entry->info.guest_address < 0xe000000000ULL &&
+        entry->info.pixel_format != vk::Format::eR16G16B16A16Sfloat &&
+        entry->info.pixel_format != vk::Format::eR32Sfloat) {
+        return;
+    }
     if (each || entry->info.guest_size > 64_KB || GtsCpuWritebackNow(entry)) {
         if (std::ranges::find(writebacks, entry) == writebacks.end()) {
             writebacks.push_back(const_cast<Native::ImageEntry*>(entry));
@@ -5332,6 +5904,7 @@ void NativeRenderer::FlushWritebacks() {
         const u64 size = entry->info.guest_size;
         SnapshotLease::MarkUnsafe(address, size, 16);
         NoteGpuWrite(frame, address, size); // PERF-SGT-247
+        DropGathers(address, size);         // FIX-SGT-282
         if (overlaps(deferred_ranges, address, size)) {
             flush_deferred();
         } else if (use_batch && overlaps(batch_ranges, address, size)) {
@@ -6421,6 +6994,19 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
     return std::nullopt;
 }
 
+// PERF-SGT-265 (SHADGT_COPIED_MIRRORS=0 off): with host imports refused (Wine/Proton, FIX-SGT-254)
+// there is no imported memory to fill a mirror from, so there were no mirrors, and every bind of a
+// read-only range copied it again (about 70% of the recorder in a GT7 race under Proton). Mirrors
+// are then filled from the CPU's view of guest memory: all pages once, then those the game writes.
+bool NativeRenderer::CopiedMirrors() const {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADGT_COPIED_MIRRORS");
+        return !(env && env[0] == '0');
+    }();
+    const auto* direct = r.buffer_cache.GetDirectMemory();
+    return enabled && direct && direct->ImportsRefused();
+}
+
 bool NativeRenderer::RefreshMirror(Mirror& mirror) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::RefreshMirror}; // DIAG-SGT-023
     { Native::CpuStackRegistry::Lease lease{Native::CpuStacks()};
@@ -6439,6 +7025,7 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
     std::vector<VAddr> pages;
     pages.swap(mirror.dirty_pages);
     GlobalBarrier();
+    const bool copied = CopiedMirrors(); // PERF-SGT-265
     const vk::Buffer dst{Handle<VkBuffer_T>(mirror.buffer->NativeHandle())};
     std::ranges::sort(pages);
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
@@ -6456,15 +7043,18 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
             ++j;
         }
         const VAddr run_end = std::min<VAddr>(pages[j - 1] + 4096, mirror.end);
-        direct->ForEachPart(run_begin, run_end - run_begin,
-                            [&](const VideoCore::Buffer& view, u64 view_offset, u64 offset,
-                                u64 bytes) {
-                                s.cmd.copyBuffer(view.Handle(), dst,
-                                                 vk::BufferCopy{.srcOffset = view_offset,
-                                                                .dstOffset = run_begin -
-                                                                             mirror.begin + offset,
-                                                                .size = bytes});
-                            });
+        if (!copied) {
+            direct->ForEachPart(run_begin, run_end - run_begin,
+                                [&](const VideoCore::Buffer& view, u64 view_offset, u64 offset,
+                                    u64 bytes) {
+                                    s.cmd.copyBuffer(
+                                        view.Handle(), dst,
+                                        vk::BufferCopy{.srcOffset = view_offset,
+                                                       .dstOffset = run_begin - mirror.begin +
+                                                                    offset,
+                                                       .size = bytes});
+                                });
+        }
         {
             Native::CpuStackRegistry::Lease lease{Native::CpuStacks()};
             if (!lease.Allowed(mirror.begin, mirror.end)) {
@@ -6473,6 +7063,23 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
                 return false;
             }
             WatchPages(run_begin, run_end - run_begin);
+        }
+        if (copied) {
+            // PERF-SGT-265: read after the pages are watched, so a write racing with the read
+            // faults and leaves its page dirty for the next use.
+            for (u64 offset = 0, size = run_end - run_begin; offset < size;) {
+                const u64 bytes = NativeRegionUploadStep(size - offset, ChunkSize());
+                const auto [upload, upload_offset, data] = Allocate(bytes, 4);
+                if (!Core::RytyMemory::GuardedCopy(
+                        data, reinterpret_cast<const void*>(run_begin + offset), bytes)) {
+                    r.memory->CopySparseMemory(run_begin + offset, data, bytes);
+                }
+                s.cmd.copyBuffer(upload, dst,
+                                 vk::BufferCopy{.srcOffset = upload_offset,
+                                                .dstOffset = run_begin - mirror.begin + offset,
+                                                .size = bytes});
+                offset += bytes;
+            }
         }
         for (u64 g = (run_begin - mirror.begin) / MirrorGranule;
              g <= (run_end - 1 - mirror.begin) / MirrorGranule && g < mirror.hashes.size();
@@ -6578,6 +7185,8 @@ void NativeRenderer::MakePendingMirrors() {
             const VAddr wide_begin = begin & ~(round - 1);
             const VAddr wide_end = (end + round - 1) & ~(round - 1);
             if ((wide_begin != begin || wide_end != end) && wide_end - wide_begin <= 256_MB &&
+                (!CopiedMirrors() || // PERF-SGT-265: a copy needs mapped memory, not a view
+                 r.memory->IsValidGpuMapping(wide_begin, wide_end - wide_begin)) &&
                 !RegionOver(wide_begin, wide_end - wide_begin) &&
                 !IsDynamic(wide_begin, wide_end, nullptr, nullptr)) {
                 bool allowed;
@@ -6590,7 +7199,8 @@ void NativeRenderer::MakePendingMirrors() {
                     direct->TryForEachPart(wide_begin, wide_end - wide_begin, [] { return false; },
                         [](const VideoCore::Buffer&, u64, u64, u64) {}, &outcome);
                 }
-                if (outcome == VideoCore::DirectMemory::PartOutcome::Covered) {
+                if (outcome == VideoCore::DirectMemory::PartOutcome::Covered ||
+                    (allowed && CopiedMirrors())) {
                     begin = wide_begin;
                     end = wide_end;
                     taken = 0;
@@ -6606,11 +7216,17 @@ void NativeRenderer::MakePendingMirrors() {
         if (end - begin > 256_MB) {
             continue;
         }
+        const bool copy_source = CopiedMirrors(); // PERF-SGT-265
+        if (copy_source && !r.memory->IsValidGpuMapping(begin, end - begin)) {
+            continue;
+        }
         using PartOutcome = VideoCore::DirectMemory::PartOutcome;
-        PartOutcome source_outcome = PartOutcome::Invalid;
+        PartOutcome source_outcome = copy_source ? PartOutcome::Covered : PartOutcome::Invalid;
         const auto probe_start = std::chrono::steady_clock::now();
-        direct->TryForEachPart(begin, end - begin, [] { return false; },
-            [](const VideoCore::Buffer&, u64, u64, u64) {}, &source_outcome);
+        if (!copy_source) {
+            direct->TryForEachPart(begin, end - begin, [] { return false; },
+                [](const VideoCore::Buffer&, u64, u64, u64) {}, &source_outcome);
+        }
         mirror_promotion_budget.Account(std::chrono::steady_clock::now() - probe_start);
         if (source_outcome != PartOutcome::Covered) {
             if (mirror_diag) {
@@ -6690,7 +7306,18 @@ void NativeRenderer::MakePendingMirrors() {
         bool source_callback=false;
         // Source views and destination must both be ready. Neither mutex may
         // make the recorder wait; a miss preserves the imported-buffer path.
-        const bool ready = direct->TryForEachPart(begin, end - begin, [&] {
+        // PERF-SGT-265: nothing to copy from here; the new mirror starts with every page dirty
+        // and RefreshMirror fills it before its first use.
+        if (copy_source) {
+            buffer = device->CreateBuffer({.size = end - begin,
+                .usage = Native::Rhi::BufferUsageStorage | Native::Rhi::BufferUsageVertex |
+                         Native::Rhi::BufferUsageIndex | Native::Rhi::BufferUsageTransferSrc |
+                         Native::Rhi::BufferUsageTransferDst,
+                .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                .name = "native mirror"});
+            if (!buffer) continue;
+        }
+        const bool ready = copy_source || direct->TryForEachPart(begin, end - begin, [&] {
             source_callback=true;
             buffer = mirror_preparation->TryAcquire(
                 {begin, end, unmap_generation.load()},&observation);
@@ -6766,11 +7393,16 @@ void NativeRenderer::MakePendingMirrors() {
         NATIVE_DIAGNOSTIC(stats.mirror_retaken_bytes += taken);
         NATIVE_DIAGNOSTIC(stats.mirror_largest = std::max<u64>(stats.mirror_largest, end - begin));
         promotion_trace.Next(6);
+        std::vector<VAddr> unfilled; // PERF-SGT-265
+        if (copy_source) {
+            unfilled.reserve((end - begin) / 4096);
+            for (VAddr page = begin; page < end; page += 4096) unfilled.push_back(page);
+        }
         NoteOwnedMapChange(); // PERF-GT7-133
         mirrors.emplace(begin, Mirror{.begin = begin,
                                       .end = end,
                                       .buffer = std::move(buffer),
-                                      .dirty_pages = {},
+                                      .dirty_pages = std::move(unfilled),
                                       .used_frame = frame});
         RebuildMirrorIndex(); // PERF-SGT-046
         copied = true;
@@ -6799,7 +7431,7 @@ void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason)
 static const std::vector<std::pair<VAddr, VAddr>>& NativeInplaceRanges() {
     static const auto ranges = [] {
         std::vector<std::pair<VAddr, VAddr>> result;
-        const char* configured = std::getenv("SHADGT_NATIVE_INPLACE_RANGES");
+        const char* configured = Common::NativeInplaceRangesSetting(); // FIX-SGT-261
         const char* extra = std::getenv("SHADGT_NATIVE_INPLACE_EXTRA");
         // FIX-GT7-034 (port): the listed ranges whose GPU writes go back under a region include
         // FIX-GT7-029's per-frame tail, as InplaceRanges() does (shadgt7 used one list for both).
@@ -6894,19 +7526,26 @@ bool NativeRenderer::PrepareRegionWritebackRange(WritebackPlan& plan,
                             plan.forget_pages.emplace_back(region.begin, page);
                         plan.skipped_listed |= listed;
                     };
-                    if (Native::RegionWritebackNeedsFallback(to - from, direct != nullptr, shader,
-                        writeback_pipeline != nullptr, device->Caps().max_push_bindings >= 3,
-                        page >= region.begin && page + 4096 <= region.end)) {
+                    const bool by_cpu = CpuWriteback(); // FIX-SGT-266
+                    if (by_cpu ? shader && !(page >= region.begin && page + 4096 <= region.end)
+                               : Native::RegionWritebackNeedsFallback(
+                                     to - from, direct != nullptr, shader,
+                                     writeback_pipeline != nullptr,
+                                     device->Caps().max_push_bindings >= 3,
+                                     page >= region.begin && page + 4096 <= region.end)) {
                         forget();
                         continue;
                     }
                     const VAddr part_begin = shader ? page : std::max(page, from);
                     const VAddr part_end = shader ? page + 4096 : std::min(page + 4096, to);
                     const u64 part_size = part_end - part_begin;
-                    if (!direct->EnsureImported(part_begin, part_size)) { forget(); continue; }
-                    auto parts = direct->PlanLeasedParts(part_begin, part_size,
+                    std::optional<std::vector<VideoCore::DirectMemory::LeasedPart>> parts;
+                    if (!by_cpu) {
+                        if (!direct->EnsureImported(part_begin, part_size)) { forget(); continue; }
+                        parts = direct->PlanLeasedParts(part_begin, part_size,
                                                         shader ? alignment : 4, shader ? 16 : 4);
-                    if (!parts) { forget(); continue; }
+                        if (!parts) { forget(); continue; }
+                    }
                     if (shader && before_index == plan.before.size()) {
                         const VAddr snapshot_begin = Common::AlignDown(from, 4096);
                         if (to > UINT64_MAX - 4095) { forget(); continue; }
@@ -6922,6 +7561,13 @@ bool NativeRenderer::PrepareRegionWritebackRange(WritebackPlan& plan,
                         if (!copy) { forget(); continue; }
                         plan.before.push_back({.address = address, .begin = snapshot_begin,
                             .end = snapshot_end, .size = size, .copy = std::move(copy)});
+                    }
+                    if (by_cpu) {
+                        // FIX-SGT-266: no imported buffer; guest_offset holds the guest address.
+                        plan.parts.push_back({region.begin, page, part_begin - region.begin,
+                            shader ? part_begin - plan.before[before_index].begin : 0, part_begin,
+                            part_size, region.buffer.get(), nullptr, nullptr, before_index});
+                        continue;
                     }
                     const auto first_part = plan.parts.size();
                     bool complete = true;
@@ -7060,12 +7706,18 @@ void NativeRenderer::RecordRegionWriteback(const std::shared_ptr<WritebackPlan>&
         const char* env = std::getenv("SHADGT_COMBINE_WRITEBACK_PAGES"); // PERF-SGT-226
         return !(env && env[0] == '0' && env[1] == '\0');
     }();
+    RecordCpuWriteback(plan); // FIX-SGT-266: the parts without an imported buffer
     for (size_t i = 0; i < plan.parts.size();) {
         auto& part = plan.parts[i];
+        if (!part.guest) {
+            ++i;
+            continue;
+        }
         u64 bytes = part.size;
         size_t end = i + 1;
         if (combine_pages && plan.shader) {
-            while (end < plan.parts.size() && Native::ExtendShaderWriteback(part, bytes, plan.parts[end])) {
+            while (end < plan.parts.size() && plan.parts[end].guest &&
+                   Native::ExtendShaderWriteback(part, bytes, plan.parts[end])) {
                 bytes += plan.parts[end++].size;
             }
         }
@@ -7073,6 +7725,7 @@ void NativeRenderer::RecordRegionWriteback(const std::shared_ptr<WritebackPlan>&
             const auto& page = plan.parts[i];
             SnapshotLease::MarkUnsafe(page.page, 4096, 16);
             NoteGpuWrite(frame, page.page, 4096); // PERF-SGT-247
+            DropGathers(page.page, 4096);         // FIX-SGT-282
             auto found = regions.find(page.region_begin);
             if (found == regions.end() || found->second.buffer.get() != page.region_buffer)
                 UNREACHABLE_MSG("native writeback region changed after preflight");
@@ -7103,6 +7756,154 @@ void NativeRenderer::RecordRegionWriteback(const std::shared_ptr<WritebackPlan>&
         if (s.pooled_snapshots.size() == s.pooled_snapshots.capacity()) break;
         s.pooled_snapshots.push_back(std::move(before.copy));
     }
+}
+
+// FIX-SGT-266 (SHADGT_CPU_WRITEBACK=0 off): with host imports refused (Wine/Proton, FIX-SGT-254) the
+// GPU cannot write a region's results back to guest memory, so they were dropped and GT7 raced on a
+// black track. The results are copied to readback memory instead, and the CPU writes them to guest
+// memory once the GPU is done, queued ahead of any fence deferred after the work.
+bool NativeRenderer::CpuWriteback() const {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADGT_CPU_WRITEBACK");
+        return !(env && env[0] == '0');
+    }();
+    const auto* direct = r.buffer_cache.GetDirectMemory();
+    return enabled && direct && direct->ImportsRefused();
+}
+
+void NativeRenderer::RecordCpuWriteback(WritebackPlan& plan) {
+    u64 total = 0;
+    for (const auto& part : plan.parts) {
+        if (!part.guest) total += part.size * (plan.shader ? 2 : 1);
+    }
+    if (!total) return;
+    CpuWritebackBatch batch;
+    const u64 class_size = std::max<u64>(std::bit_ceil(total), 64_KB);
+    {
+        std::scoped_lock lock{cpu_writeback_mutex};
+        const auto found = std::ranges::find_if(free_readbacks, [&](const auto& buffer) {
+            return buffer->Size() == class_size;
+        });
+        if (found != free_readbacks.end()) {
+            batch.buffer = std::move(*found);
+            free_readbacks.erase(found);
+        }
+    }
+    if (!batch.buffer) {
+        batch.buffer = device->CreateBuffer({.size = class_size,
+            .usage = Native::Rhi::BufferUsageStorage | Native::Rhi::BufferUsageTransferDst,
+            .memory = Native::Rhi::MemoryKind::Readback, .name = "native cpu write-back"});
+    }
+    if (!batch.buffer || !batch.buffer->Mapped()) {
+        static std::atomic<u32> failed{};
+        if (Sample(failed)) LOG_WARNING(Render_Vulkan, "FIX-SGT-266: no readback buffer");
+        return;
+    }
+    Stream& s = Begin();
+    const vk::Buffer staging{Handle<VkBuffer_T>(batch.buffer->NativeHandle())};
+    auto& gate = Common::GuestMappingWritebackGate();
+    u64 offset = 0;
+    for (const auto& part : plan.parts) {
+        if (part.guest) continue;
+        const VAddr address = part.guest_offset;
+        SnapshotLease::MarkUnsafe(part.page, 4096, 16);
+        NoteGpuWrite(frame, part.page, 4096); // PERF-SGT-247
+        DropGathers(part.page, 4096);         // FIX-SGT-282
+        if (plan.shader) { // the bytes before the work, then after it
+            auto* before = plan.before[part.before_index].recorded_copy;
+            s.cmd.copyBuffer(vk::Buffer{Handle<VkBuffer_T>(before->NativeHandle())}, staging,
+                             vk::BufferCopy{part.before_offset, offset, part.size});
+        }
+        const u64 after = offset + (plan.shader ? part.size : 0);
+        s.cmd.copyBuffer(vk::Buffer{Handle<VkBuffer_T>(part.region_buffer->NativeHandle())},
+                         staging, vk::BufferCopy{part.region_offset, after, part.size});
+        batch.items.push_back({address, offset, part.size, plan.shader,
+                               gate.Capture(address, part.size)});
+        offset = after + part.size;
+    }
+    const vk::MemoryBarrier2 to_host{
+        .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+        .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+    s.cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &to_host});
+    s.buffers_written = true;
+    ++s.commands;
+    std::scoped_lock lock{cpu_writeback_mutex};
+    cpu_writebacks.push_back(std::move(batch));
+}
+
+void NativeRenderer::QueueCpuWritebacks(u64 tick) {
+    std::vector<CpuWritebackBatch> batches;
+    {
+        std::scoped_lock lock{cpu_writeback_mutex};
+        if (cpu_writebacks.empty()) return;
+        batches.swap(cpu_writebacks);
+    }
+    r.scheduler.DeferPriorityOperationAt(tick, [this, batches = std::move(batches)]() mutable {
+        for (auto& batch : batches) CompleteCpuWriteback(batch);
+    });
+}
+
+// Runs on the scheduler's completion thread once the GPU has executed the copies.
+void NativeRenderer::CompleteCpuWriteback(CpuWritebackBatch& batch) {
+    batch.buffer->Invalidate();
+    const u8* const data = batch.buffer->Mapped();
+    auto& gate = Common::GuestMappingWritebackGate();
+    for (const auto& item : batch.items) {
+        const auto write = [&](u64 at, u64 bytes) {
+            const VAddr to = item.address + at;
+            const u8* const from = data + item.offset + (item.shader ? item.size : 0) + at;
+            Core::RytyMemory::PrepareCachedAlias(to, bytes); // before the gate (PERF-GTS-359)
+            bool written = true;
+            // Skipped when the game has unmapped the memory meanwhile.
+            gate.Complete(item.token, [&] {
+                written = r.memory->TryWriteBacking(reinterpret_cast<void*>(to), from, bytes);
+                if (!written) return;
+                // A page the CPU wrote and the region has not taken in yet: the GPU's bytes
+                // are not the CPU's, so they must not look changed against its snapshot.
+                std::scoped_lock lock{region_dirty_mutex};
+                const VAddr page = Common::AlignDown(to, 4096);
+                if (const auto it = page_snapshots.find(page); it != page_snapshots.end()) {
+                    std::memcpy(it->second->data() + (to - page), from,
+                                std::min<u64>(bytes, page + 4096 - to));
+                }
+            });
+            if (!written) {
+                static std::atomic<u32> failed{};
+                if (Sample(failed)) {
+                    LOG_WARNING(Render_Vulkan, "FIX-SGT-266: could not write {:#x}+{:#x}", to,
+                                bytes);
+                }
+            }
+        };
+        if (!item.shader) { // a fill or a copy: every byte is the GPU's
+            write(0, item.size);
+            continue;
+        }
+        // A shader: only the 16-byte pieces it changed, so the CPU's other bytes stay.
+        const u8* const before = data + item.offset;
+        const u8* const after = before + item.size;
+        u64 run = 0;
+        bool in_run = false;
+        for (u64 at = 0; at <= item.size; at += 16) {
+            const bool changed =
+                at < item.size && std::memcmp(before + at, after + at, 16) != 0;
+            if (changed && !in_run) {
+                run = at;
+                in_run = true;
+            } else if (!changed && in_run) {
+                write(run, at - run);
+                in_run = false;
+            }
+        }
+    }
+    static std::atomic<u32> logged{};
+    if (logged.fetch_add(1, std::memory_order_relaxed) == 0) {
+        LOG_WARNING(Render_Vulkan, "FIX-SGT-266: GPU results are written back by the CPU");
+    }
+    std::scoped_lock lock{cpu_writeback_mutex};
+    if (free_readbacks.size() < 64) free_readbacks.push_back(std::move(batch.buffer));
 }
 
 void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
@@ -8718,7 +9519,7 @@ static const std::vector<std::pair<VAddr, VAddr>>& InplaceRanges() {
         // (NAT-114): every CPU write then faults, ~100,000 protection calls in 2 s, and the frame
         // rate drops for the rest of the session. With a list (GT7's launcher), the tail stays in
         // guest memory too; SHADGT_NATIVE_INPLACE_EXTRA, in the same form, replaces it (empty: none).
-        const char* const ranges = std::getenv("SHADGT_NATIVE_INPLACE_RANGES");
+        const char* const ranges = Common::NativeInplaceRangesSetting(); // FIX-SGT-261
         const char* extra = std::getenv("SHADGT_NATIVE_INPLACE_EXTRA");
         if (!extra && ranges) {
             extra = "208000000+800000";
@@ -9444,6 +10245,27 @@ static VAddr NativeInplaceFrom() {
     return from;
 }
 
+// PERF-GTS-365: a gather from before a GPU write is stale where it overlaps it. Only those are
+// dropped: clearing them all at every written binding made the list gather again and again. The
+// scan starts the largest gather's size below the write: nothing starting earlier reaches it.
+// FIX-SGT-282: page-table writes and write-backs drop them too, not only bound writes (a merged
+// gather of ~100 MB is more likely to meet one).
+void NativeRenderer::DropGathers(VAddr address, u64 size) {
+    auto& gathers = Ctx().stream.gathers;
+    if (gathers.empty() || size == 0) {
+        return;
+    }
+    const u64 end = address + size;
+    const u64 from = address > Ctx().stream.gather_max ? address - Ctx().stream.gather_max : 0;
+    for (auto it = gathers.lower_bound({from, 0}); it != gathers.end() && it->first.first < end;) {
+        if (it->first.first + it->first.second > address) {
+            it = gathers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAddr address, u64 size,
                                                                             bool write,
                                                                             bool mirror) {
@@ -9451,20 +10273,8 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
         SnapshotLease::MarkUnsafe(address, size, 16);
         NoteGpuWrite(frame, address, size); // PERF-SGT-247
     }
-    // PERF-GTS-365: a gather from before this write is stale where it overlaps it. Only those are
-    // dropped: clearing them all at every written binding made the list gather again and again.
-    // The scan starts the largest gather's size below the write: nothing starting earlier reaches it.
-    if (write && !Ctx().stream.gathers.empty()) {
-        const u64 end = address + size;
-        const u64 from = address > Ctx().stream.gather_max ? address - Ctx().stream.gather_max : 0;
-        for (auto it = Ctx().stream.gathers.lower_bound({from, 0});
-             it != Ctx().stream.gathers.end() && it->first.first < end;) {
-            if (it->first.first + it->first.second > address) {
-                it = Ctx().stream.gathers.erase(it);
-            } else {
-                ++it;
-            }
-        }
+    if (write) {
+        DropGathers(address, size); // PERF-GTS-365
     }
     Ctx().last_bound = Bound::Region;
     NotePerFrameRange(address, size); // FIX-GT7-122
@@ -9984,26 +10794,89 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GatherOnGpu(VAddr addr
     // The open list's gathers; none when no list is open (they go with it), so a hit needs no
     // Begin(). The report reads the clock every 1024 calls, not on each one.
     static u64 reused = 0, made = 0, calls = 0; // recorder thread only
+    static u64 made_bytes = 0, capped = 0;       // FIX-SGT-282
     static auto since = std::chrono::steady_clock::now();
     if ((++calls & 1023) == 0) {
         if (const auto now = std::chrono::steady_clock::now(); now - since >= std::chrono::seconds{10}) {
-            LOG_INFO(Render_Vulkan, "PERF-GTS-365 (10 s): GPU gathers {} reused, {} made", reused, made);
-            reused = made = 0;
+            LOG_INFO(Render_Vulkan,
+                     "PERF-GTS-365 (10 s): GPU gathers {} reused, {} made ({} MB), {} over the "
+                     "list limit (FIX-SGT-282)",
+                     reused, made, made_bytes >> 20, capped);
+            reused = made = made_bytes = capped = 0;
             since = now;
         }
     }
+    // FIX-SGT-282: GT7's per-frame reads (~90-110 MB, one end, starts a few hundred bytes apart)
+    // are gathered once the 32 span views are taken. Matching only the exact range, each start
+    // made its own buffer: at a race's results 17 GB against a 7 GB budget, then the device was
+    // lost (RTX 4070 Laptop). A gather holding the range is used at an offset, a new one of 16 MB
+    // or more takes in the gathers it overlaps and starts at a MiB, and a list holds at most
+    // SHADGT_GATHER_LIST_MB of them (512; 0: no limit).
+    static const u64 list_cap = [] {
+        const char* env = std::getenv("SHADGT_GATHER_LIST_MB");
+        return (env && *env ? std::strtoull(env, nullptr, 10) : 512ull) << 20;
+    }();
+    const VAddr want_end = address + size;
+    VAddr lo = address, hi = want_end;
     if (reuse_gathers && !Ctx().stream.gathers.empty()) {
+        auto& gathers = Ctx().stream.gathers;
         if (const u64 unmaps = g_guest_unmaps.load(std::memory_order_acquire); unmaps != Ctx().stream.gather_unmaps) {
-            Ctx().stream.gathers.clear();
+            gathers.clear();
             Ctx().stream.gather_max = 0;
             Ctx().stream.gather_unmaps = unmaps;
-        } else if (const auto found = Ctx().stream.gathers.find({address, size}); found != Ctx().stream.gathers.end()) {
+        } else if (const auto found = gathers.find({address, size}); found != gathers.end()) {
             ++reused;
             return std::pair{found->second, u64{0}};
+        } else {
+            // A gather [b, b + n) holding the range starts at or after want_end - gather_max.
+            const u64 max = Ctx().stream.gather_max;
+            const VAddr from = want_end > max ? want_end - max : 0;
+            for (auto it = gathers.lower_bound({from, 0}); it != gathers.end() && it->first.first <= address; ++it) {
+                if (it->first.first + it->first.second >= want_end) {
+                    ++reused;
+                    return std::pair{it->second, u64{address - it->first.first}};
+                }
+            }
+            // The gathers this one overlaps or touches: the new one covers them too.
+            for (auto it = gathers.lower_bound({address > max ? address - max : 0, 0});
+                 it != gathers.end() && it->first.first <= want_end; ++it) {
+                if (it->first.first + it->first.second >= address) {
+                    lo = std::min<VAddr>(lo, it->first.first);
+                    hi = std::max<VAddr>(hi, it->first.first + it->first.second);
+                }
+            }
         }
     }
+    // Only large reads are widened: small ones (most gathers) copy just their bytes, as before.
+    constexpr u64 WidenFrom = 16_MB;
+    if (reuse_gathers && size >= WidenFrom) {
+        const VAddr rounded = lo & ~VAddr{1_MB - 1};
+        if (hi - rounded <= 256_MB && direct->EnsureImported(rounded, hi - rounded)) {
+            lo = rounded;
+        } else if ((lo != address || hi != want_end) &&
+                   (hi - lo > 256_MB || !direct->EnsureImported(lo, hi - lo))) {
+            lo = address; // the exact range was imported above
+            hi = want_end;
+        }
+    } else {
+        lo = address;
+        hi = want_end;
+    }
+    const u64 gather_size = hi - lo;
+    if (list_cap != 0 && Ctx().stream.gather_bytes + gather_size > list_cap) {
+        ++capped;
+        static std::atomic<u32> logged{};
+        if (Sample(logged)) {
+            LOG_WARNING(Render_Vulkan,
+                        "FIX-SGT-282: read {:#x}+{:#x} not gathered: this list's gathers hold {} "
+                        "MB (SHADGT_GATHER_LIST_MB={})",
+                        address, size, Ctx().stream.gather_bytes >> 20, list_cap >> 20);
+        }
+        return std::nullopt;
+    }
     ++made;
-    auto gathered = device->CreateBuffer({.size = size,
+    made_bytes += gather_size;
+    auto gathered = device->CreateBuffer({.size = gather_size,
                                           .usage = Native::Rhi::BufferUsageStorage |
                                                    Native::Rhi::BufferUsageVertex |
                                                    Native::Rhi::BufferUsageIndex |
@@ -10020,24 +10893,29 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GatherOnGpu(VAddr addr
     GlobalBarrier();
     const vk::Buffer dst{Handle<VkBuffer_T>(gathered->NativeHandle())};
     const bool all = direct->ForEachPart(
-        address, size, [&](const VideoCore::Buffer& view, u64 view_offset, u64 offset, u64 bytes) {
+        lo, gather_size, [&](const VideoCore::Buffer& view, u64 view_offset, u64 offset, u64 bytes) {
             s.cmd.copyBuffer(view.Handle(), dst,
                              vk::BufferCopy{.srcOffset = view_offset, .dstOffset = offset,
                                             .size = bytes});
         });
     s.buffers_written = true;
     s.keep.push_back(std::move(gathered));
+    s.gather_bytes += gather_size; // FIX-SGT-282: held until the list retires
     if (!all) {
         return std::nullopt;
     }
     if (reuse_gathers) { // PERF-GTS-365
         if (s.gathers.empty()) s.gather_unmaps = g_guest_unmaps.load(std::memory_order_acquire);
-        s.gathers.emplace(std::pair{address, size}, dst);
-        s.gather_max = std::max(s.gather_max, size);
+        // FIX-SGT-282: the gathers this one holds are not looked at again (newer bytes here).
+        std::erase_if(s.gathers, [&](const auto& entry) {
+            return entry.first.first >= lo && entry.first.first + entry.first.second <= hi;
+        });
+        s.gathers.emplace(std::pair{lo, gather_size}, dst);
+        s.gather_max = std::max(s.gather_max, gather_size);
     }
     NATIVE_DIAGNOSTIC(++stats.gathers);
-    NATIVE_DIAGNOSTIC(stats.gathered_bytes += size);
-    return std::pair{dst, u64{0}};
+    NATIVE_DIAGNOSTIC(stats.gathered_bytes += gather_size);
+    return std::pair{dst, u64{address - lo}};
 }
 
 // WIDE-001: temporal DLSS reconstructed the composed scene at the output's size; the display
@@ -12494,7 +13372,18 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             if (bindable) size = PerFrameReadCut(base, size, desc.is_written); // FIX-GT7-195
             if (bindable) size = PerFrameWriteCut(base, size, desc.is_written); // FIX-SGT-191
             if (bindable) size = ListedReadCut(base, size, desc.is_written); // FIX-GT7-196
-            if (bindable && size != 0) {
+            // PERF-SGT-284: GT7's occlusion block from video memory.
+            std::optional<std::pair<vk::Buffer, u64>> grid;
+            if (bindable && size != 0) grid = GridScratch(&stage, base, size);
+            if (grid) {
+                info = {grid->first, grid->second, size};
+                b.writes_buffers |= desc.is_written;
+                if (desc.is_written) {
+                    SnapshotLease::MarkUnsafe(base, size, 16);
+                    b.gpu_writes.emplace_back(base, size); // NAT-119
+                }
+            }
+            if (bindable && size != 0 && !grid) {
 #if !defined(NDEBUG)
                 // FIX-174 (diagnosis, SHADGT_NATIVE_WATCH_BUFFER=<hex address>+<hex size>): the
                 // shaders that bind a buffer over that range (the first ones, then now and then).
@@ -12596,6 +13485,33 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
 #if !defined(NDEBUG)
                 if (mirror_bound) note_path(2); // DIAG-GTS-456: bound from the mirror
 #endif
+                // PERF-SGT-257: a slot translated without the direct path (PERF-GTS-479's learned
+                // flag, or SHADGT_FRAGMENT_IN_PLACE) is read in place through its storage descriptor
+                // where the page table would have read it: the imported view holding the range,
+                // else one span alias over it (FIX-SGT-014). Without this it fell to GuestBuffer,
+                // which copies a range no single view holds (FIX-SGT-202's 59 -> 18 fps).
+                if (!freeze_fill_args && !mirror_bound && !in_view && readable_direct &&
+                    desc.IsDirectCandidate() && desc.NoDirect() &&
+                    !(descriptor_postprocess && !desc.is_written) && size < (u64{1} << 32) &&
+                    size > SnapshotBelow() && !RegionOver(base, size) &&
+                    readable_direct->EnsureImported(base, size)) {
+                    auto view = readable_direct->FindBuffer(base, size);
+#ifdef SHADGT_DIAGNOSTICS
+                    const bool single = view.has_value();
+#endif
+                    // Without span aliases two thirds of GT Sport's such reads were copied
+                    // (about 4 fps in a race).
+                    if (!view) {
+                        view = readable_direct->FindOrImportSpan(base, size);
+                    }
+                    if (view) {
+                        in_view = std::pair{view->first->Handle(), view->second};
+                        Ctx().last_bound = Bound::InPlace;
+                    }
+#ifdef SHADGT_DIAGNOSTICS
+                    NoteNoDirectBind(stage.sw_stage, single ? 0 : view ? 1 : 2, size);
+#endif
+                }
                 // PERF-GTS-479: a slot learned off that would read in place here is learned back.
                 // Not gated on RegionOver: the region over such a buffer is the one its copy made
                 // (and it kept the other shaders' direct reads off the range too).
@@ -12612,7 +13528,10 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     !RegionOver(base, size) && direct->EnsureImported(base, size)) {
                     // D3: read in place through the page table; nothing bound.
                     direct_entries[buffer_index] = {u32(base), u32(base >> 32), u32(size), 1u};
-                    if (desc.is_written) NoteGpuWrite(frame, base, size); // PERF-SGT-247
+                    if (desc.is_written) {
+                        NoteGpuWrite(frame, base, size); // PERF-SGT-247
+                        DropGathers(base, size);         // FIX-SGT-282
+                    }
                     if (BindSplitDiagOn()) { // DIAG-SGT-003
                         NoteBindSplit(base, size, desc.is_written ? BindDirectWrite : BindDirectRead,
                                       frame, stage.pgm_hash);
@@ -17239,6 +18158,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         targets.state.num_color_attachments == 1 &&
         IsDisplayAddress(targets.colors[0]->info.guest_address)) {
         HudLayer& layer = hud_layers[targets.colors[0]->info.guest_address];
+        bool gt7_scene_again = false; // FEAT-GT7-204 (F03)
+        if (Gt7WideMenusNow() && layer.composite_frame == frame && !world_hud) {
+            const Shader::Info* scene_fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+            gt7_scene_again = scene_fs && g_gt7_scene_shaders.contains(scene_fs->pgm_hash);
+        }
         if (layer.composite_frame != frame) {
             layer.composite_frame = frame;
             layer.clear_pending = true;
@@ -17253,6 +18177,12 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             // target so both their glyphs and their screen positions follow the cars.
             [[maybe_unused]] static const int seen =
                 std::fputs("[native] GT7 CarSign: drawing projected labels with the race scene\n", stderr);
+        } else if (gt7_scene_again) {
+            // The scene: into the display itself. The game draws it over what the interface drew
+            // before it (the garage's own page under a Scapes movie), so the HUD pictures start
+            // again with the next HUD draw (the movie's logo).
+            layer.clear_pending = true;
+            g_gt7_scene_over[targets.colors[0]->info.guest_address] = frame; // FEAT-GT7-204 (F06)
         } else if (layer.black && layer.white) {
             const VideoCore::TextureCache::ImageDesc desc{regs.color_buffers[0],
                                                           r.liverpool->DrawCbExtent(0)};
@@ -17534,6 +18464,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         bool reads_display = false;
         for (const auto* sampled : b.sampled) {
             reads_display |= sampled && IsDisplayAddress(sampled->info.guest_address);
+            // FEAT-GT7-204 (F01b): so does a draw that gets the middle of a wide picture (Gt7ShowMiddle).
+            reads_display |= Gt7WideNow() && Gt7WidePicture(sampled);
         }
         hud_batched = !reads_display;
     }
@@ -17548,6 +18480,68 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     {
         PhaseClock clock{stats.phase_ns[6]};
         PrepareImages(b); // PERF-109
+    }
+    if (g_gt7_title_frame != frame && Gt7WideMenusNow() && targets.colors[0] &&
+        IsDisplayAddress(targets.colors[0]->info.guest_address)) { // FEAT-GT7-204 (F04): the title's logo
+        // The logo's file texture: 1520x559 on a 1440-row display, 1225x450 on a 1080-row one (both
+        // measured). Another display size falls back to the 5400-frame start.
+        for (const auto* sampled : b.sampled) {
+            if (!sampled || !sampled->from_cpu) {
+                continue;
+            }
+            const u32 w = sampled->info.size.width;
+            const u32 h = sampled->info.size.height;
+            if ((w == 1520 && h == 559) || (w == 1225 && h == 450)) {
+                g_gt7_title_frame = frame;
+                break;
+            }
+        }
+    }
+    if (Gt7WideNow() && targets.colors[0]) { // FEAT-GT7-204 (F01b)
+        const auto& target_info = targets.colors[0]->info;
+        const bool into_display = IsDisplayAddress(target_info.guest_address);
+        u64 dw = target_info.size.width;
+        u64 dh = target_info.size.height;
+        if (regs.viewport_control.xscale_enable && regs.viewport_control.yscale_enable) {
+            const float vw = 2.0f * std::abs(regs.viewports[0].xscale);
+            const float vh = 2.0f * std::abs(regs.viewports[0].yscale);
+            if (vw >= 1.0f && vh >= 1.0f) {
+                dw = static_cast<u64>(vw + 0.5f);
+                dh = static_cast<u64>(vh + 0.5f);
+            }
+        }
+        const bool hud = hud_black_state && hud_white_state;
+        // FEAT-GT7-204 (F03): a draw into the display itself that shows the scene's float picture at the
+        // game's screen size: its shader is the scene's. FEAT-GT7-204 (F07): so is that of a draw taken
+        // for the interface that shows it over the whole screen; from the next frame on it goes
+        // to the display.
+        const u64 game_screen = RytyGt7ScreenExtent();
+        const u64 game_w = game_screen >> 32;
+        const u64 game_h = game_screen & 0xffffffffull;
+        const bool later_draw = hud || hud_batched;
+        const bool whole_screen = dw + 2 >= game_w && dw <= game_w + 2 && dh + 2 >= game_h &&
+                                  dh <= game_h + 2;
+        if (into_display && (!later_draw || whole_screen) && !g_gt7_title_page &&
+            !RytyGtsInRace() && b.sampled.size() <= 8) { // (five pictures as a rule)
+            for (const auto* sampled : b.sampled) {
+                if (sampled && sampled->image && !sampled->from_cpu &&
+                    sampled->info.pixel_format == vk::Format::eB10G11R11UfloatPack32 &&
+                    sampled->info.size.width == game_w && sampled->info.size.height == game_h) {
+                    const Shader::Info* scene_fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+                    if (scene_fs && g_gt7_scene_shaders.insert(scene_fs->pgm_hash).second) {
+                        std::fprintf(stderr, "[wide] FEAT-GT7-204 (F03): frame %llu the scene's shader is %#llx%s\n",
+                                     static_cast<unsigned long long>(frame),
+                                     static_cast<unsigned long long>(scene_fs->pgm_hash),
+                                     later_draw ? " (seen in a later draw)" : "");
+                        std::fflush(stderr);
+                    }
+                    break;
+                }
+            }
+        }
+        if (hud || !into_display) {
+            Gt7ShowMiddle(b, hud, dw, dh);
+        }
     }
     GtsSceneBinding scene_binding;
     const bool native_fsr_composition = !use_game_taa && !indirect &&
@@ -21881,8 +22875,29 @@ bool NativeRenderer::PrepareBuffers(const Shader::Info& stage, const AmdGpu::Reg
                     desc.IsDirectEligible() && size < (u64{1} << 32) && !region_over &&
                     direct->EnsureImported(base, size)) {
                     direct_entries[buffer_index] = {u32(base), u32(base >> 32), u32(size), 1u};
-                    if (desc.is_written) NoteGpuWrite(frame, base, size); // PERF-SGT-247
-                } else if (const auto found = JobGuestBuffer(base, size, desc.is_written, p)) {
+                    if (desc.is_written) {
+                        NoteGpuWrite(frame, base, size); // PERF-SGT-247
+                        DropGathers(base, size);         // FIX-SGT-282
+                    }
+                } else if (const auto found = [&]() -> std::optional<std::pair<vk::Buffer, u64>> {
+                               // PERF-SGT-257: as in BindBuffers, a slot without the direct path
+                               // reads in place through its descriptor where the page table
+                               // would have; a range no single view holds goes to the recorder
+                               // (it may need a span alias), never to a worker's copy.
+                               if (readable_direct && desc.IsDirectCandidate() && desc.NoDirect() &&
+                                   !(descriptor_postprocess && !desc.is_written) &&
+                                   size < (u64{1} << 32) && !region_over &&
+                                   readable_direct->EnsureImported(base, size)) {
+                                   if (const auto view = readable_direct->FindBuffer(base, size)) {
+#ifdef SHADGT_DIAGNOSTICS
+                                       NoteNoDirectBind(stage.sw_stage, 0, size);
+#endif
+                                       return std::pair{view->first->Handle(), view->second};
+                                   }
+                                   return std::nullopt;
+                               }
+                               return JobGuestBuffer(base, size, desc.is_written, p);
+                           }()) {
                     const u64 aligned = Common::AlignDown(found->second, alignment);
                     const u64 adjust = found->second - aligned;
                     b.push.AddOffset(binding.buffer, static_cast<u32>(adjust));
@@ -23596,6 +24611,9 @@ void NativeRenderer::DispatchDirect() {
         }
         ProbeDispatch(pipeline->GetStage(Shader::SwStage::Compute), b, false); // DIAG-175
         cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+        if (pipeline->GetStage(Shader::SwStage::Compute).pgm_hash == GridLastProgram) {
+            GridScratch(nullptr, 0, 0); // PERF-SGT-284: the pass is done
+        }
         if (GpuSegment* seg = GpuSeg()) { // DIAG-GT7-001
             ++seg->dispatches;
             const u64 groups = u64(cs_program.dim_x) * cs_program.dim_y * cs_program.dim_z;
@@ -23741,6 +24759,9 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         ++seg->dispatches;
     }
     SceneTrace::GpuEnd(s.cmd);
+    if (pipeline->GetStage(Shader::SwStage::Compute).pgm_hash == GridLastProgram) {
+        GridScratch(nullptr, 0, 0); // PERF-SGT-284: the pass is done
+    }
     NoteWrites(nullptr, b);
     StripDispatch(b); // DIAG-173 (diagnosis)
     s.buffers_written = true;
@@ -25661,6 +26682,7 @@ void NativeRenderer::Splice(std::source_location where) {
     s.upload_incarnation=s.upload_incarnation && s.upload_incarnation!=UINT64_MAX ? s.upload_incarnation+1 : 0;
     const u64 boundary_signal=ActiveSubmitSignal()?ActiveSubmitSignal():r.scheduler.CurrentTick();
     EndRendering();
+    GridScratch(nullptr, 0, 0); // PERF-SGT-284: the occlusion block back before the list ends
     if (!writebacks.empty()) {
         GlobalBarrier(); // NAT-112: written back in this submission
     }
@@ -25704,6 +26726,7 @@ void NativeRenderer::Splice(std::source_location where) {
                            late_bound_prepared.end());
     late_bound_prepared.clear();
     const u64 tick = r.scheduler.CurrentTick();
+    QueueCpuWritebacks(tick); // FIX-SGT-266: those not already queued ahead of a fence
     GpuTimeCollect(); // DIAG-GT7-001: lists the GPU finished
     SpliceHudStream(tick); // GT7-UW
     if (!s.remembered_fill_receipts.empty()) {
@@ -25764,6 +26787,7 @@ void NativeRenderer::Splice(std::source_location where) {
     s.keep.clear(); // freed by the device once the GPU ran this list (NAT-107)
     s.gathers.clear(); // PERF-GTS-365: they went with the list
     s.gather_max = 0;
+    s.gather_bytes = 0; // FIX-SGT-282
     device->Collect(); // objects the GPU finished with (staging buffers of uploads)
     s.wrapped_list.reset();
     s.list = nullptr;
@@ -25930,6 +26954,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     frame_writebacks.clear();
     // Use one routing decision for all draws and the presentation of the same frame.
     const bool finished_wide_menu = center_wide_menu;
+    const bool finished_title = g_gt7_title_page; // FEAT-GT7-204 (F04)
     // FIX-SGT-200: also on a screen taller than 16:9 (16:10, 4:3): the menus' 16:9 picture
     // goes between bars at the top and bottom instead of being stretched to the window's height
     // (the race camera's aspect is widened only for races, so menus are drawn for 16:9).
@@ -25944,6 +26969,26 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     const u32 native_rows = RytyGt7MenuHeight(info.size.width, info.size.height);
     center_wide_menu = native_panel ? RytyGt7MenuActive()
                                     : fit_gt7_menus && RytyGt7RaceHookInstalled() && !RytyGtsInRace();
+    {
+        // FEAT-GT7-204 (F04): a title frame is drawn and shown as a 16:9 screen (HudSplitNow, and the
+        // whole display in the 16:9 middle below).
+        const bool title = Gt7TitlePageAfter(frame);
+        if (title != g_gt7_title_page) {
+            static u32 lines = 0;
+            if (lines < 24) {
+                ++lines;
+                std::fprintf(stderr, "[wide] FEAT-GT7-204 (F04): frame %llu %s\n",
+                             static_cast<unsigned long long>(frame + 1),
+                             title ? "a title frame: one 16:9 screen, the HUD not split off"
+                                   : g_gt7_title_frame == ~0ull
+                                         ? "no title seen, the wide menus start"
+                                         : "the title is left, the wide menus go on");
+                std::fflush(stderr);
+            }
+        }
+        g_gt7_title_page = title;
+        center_wide_menu |= title;
+    }
     ++frame;
     BufferOrderFrame(); // PERF-SGT-120
     TrimIdleChunks();
@@ -26046,9 +27091,11 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     // An uncropped display returns the original entry without the crop path's
     // admission step. Refresh a dirty CPU-backed display before presentation too.
     ApplyRewrite(*entry);
+    // (FEAT-GT7-204 (F04): a title frame's screen is the whole display, not the menus' panel in it.)
     const bool narrow_flip = native_panel &&
                              ((entry->info.size.width == native_panel &&
-                               entry->info.size.height == native_rows) || finished_wide_menu);
+                               entry->info.size.height == native_rows) ||
+                              (finished_wide_menu && !finished_title));
     const auto* source = CropDisplay(*entry, {narrow_flip ? native_panel : info.size.width,
                                              narrow_flip ? native_rows : info.size.height});
     if (!source) {
@@ -26140,7 +27187,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     Splice();
     Display display{vk::Image{Handle<VkImage_T>(source->image->NativeHandle())}, view,
                     source->info.size.width, source->info.size.height};
-    display.center_menu = native_panel ? narrow_flip : finished_wide_menu;
+    display.center_menu = native_panel ? (narrow_flip || finished_title) : finished_wide_menu;
     r.scheduler.EndRendering(); // WIDE-042: TakeFrame may blit
 #ifndef NDEBUG
     display.capture_format = static_cast<vk::Format>(source->image->Desc().format);
@@ -26169,8 +27216,14 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     // GT7-UW: the HUD drawn into this display in the frame just finished (frame counted it).
     if (HudSplitOn()) {
         const auto it = hud_layers.find(info.guest_address);
+        // FEAT-GT7-204 (F06): not a HUD that lies under a later scene draw of that frame (see above).
+        bool hud_under_scene = false;
+        if (it != hud_layers.end() && it->second.clear_pending) {
+            const auto over = g_gt7_scene_over.find(info.guest_address);
+            hud_under_scene = over != g_gt7_scene_over.end() && over->second + 1 == frame;
+        }
         if (it != hud_layers.end() && it->second.black && it->second.white &&
-            it->second.hud_frame + 1 == frame) {
+            it->second.hud_frame + 1 == frame && !hud_under_scene) {
             VideoCore::ImageViewInfo hud_view{};
             hud_view.format = view_format;
             display.hud_black = View(*it->second.black, hud_view, ViewUse::Sampled);

@@ -16,6 +16,8 @@
 #pragma once
 
 #include <array>
+#include <chrono>
+#include <cstdio>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
@@ -34,6 +36,7 @@
 #include <fmt/format.h>
 #include <xxhash.h>
 
+#include "common/diagnostics.h"
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/path_util.h"
@@ -499,6 +502,50 @@ inline bool WriteFile(const std::filesystem::path& path, const std::vector<u8>& 
     return WriteWhole(path, index.data(), index.size());
 }
 
+#ifdef SHADGT_DIAGNOSTICS
+// FIX-SGT-255 (SHADGT_DIAG_CACHE_FILES=<file>): a line per create through the files, to tell
+// whether the driver reused a pipeline's file (by its create time, not only the feedback bit) and
+// whether a pipeline's key is the same from run to run. Diagnostics builds only.
+struct Trace {
+    std::mutex mutex;
+    std::FILE* file = nullptr;
+    Trace() {
+        if (const char* path = Common::DiagEnv("SHADGT_DIAG_CACHE_FILES"); path && *path) {
+            file = std::fopen(path, "ab");
+            if (file) std::fputs("# key kind flags stages had_file in out valid hit read_us cache_us create_us write_us\n", file);
+        }
+    }
+    ~Trace() {
+        if (file) std::fclose(file);
+    }
+};
+
+inline Trace& GetTrace() {
+    static Trace trace;
+    return trace;
+}
+
+// The stages' code hashes, an identity that leaves the state out, to pair keys across runs.
+inline u64 StagesOf(const VkGraphicsPipelineCreateInfo& info) {
+    Hasher h;
+    h.Add(info.flags);
+    for (u32 i = 0; i < info.stageCount; ++i) h.Add(ModuleHash(vk::ShaderModule{info.pStages[i].module}));
+    for (auto* base = static_cast<const VkBaseInStructure*>(info.pNext); base; base = base->pNext) {
+        if (base->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) {
+            h.Add(reinterpret_cast<const VkGraphicsPipelineLibraryCreateInfoEXT*>(base)->flags);
+        }
+    }
+    return h.Digest();
+}
+
+inline u64 StagesOf(const VkComputePipelineCreateInfo& info) {
+    Hasher h;
+    h.Add(info.flags);
+    h.Add(ModuleHash(vk::ShaderModule{info.stage.module}));
+    return h.Digest();
+}
+#endif
+
 inline void Report() {
     auto& s = GetStats();
     const u64 total = s.hits + s.written + s.unchanged;
@@ -543,7 +590,20 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
     }
     const auto path = folder / fmt::format("{:016x}.vkpc", key);
     std::vector<u8> data;
+#ifdef SHADGT_DIAGNOSTICS
+    using TraceClock = std::chrono::steady_clock;
+    const auto us = [](TraceClock::time_point a, TraceClock::time_point b) {
+        return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
+    };
+    const auto t_read = TraceClock::now();
+#endif
     const bool had_file = ReadFile(path, data);
+#ifdef SHADGT_DIAGNOSTICS
+    const auto t_cache = TraceClock::now();
+    TraceClock::time_point t_create{}, t_write{}, t_end{};
+    std::size_t traced_out = 0;
+    VkPipelineCreationFeedback traced_feedback{};
+#endif
     if (had_file) GetStats().bytes_read += data.size();
 
     const auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
@@ -565,8 +625,15 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
         VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, raw.pNext, &feedback, 0, nullptr};
     RawInfo with_feedback = raw;
     with_feedback.pNext = &feedback_info;
+#ifdef SHADGT_DIAGNOSTICS
+    t_create = TraceClock::now();
+#endif
     const VkResult result =
         Make(device, cache, with_feedback, pipeline);
+#ifdef SHADGT_DIAGNOSTICS
+    t_write = TraceClock::now();
+    traced_feedback = feedback;
+#endif
     if (result == VK_SUCCESS) {
         const bool valid = feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
         const bool hit = valid && (feedback.flags &
@@ -596,6 +663,22 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
         }
         Report();
     }
+#ifdef SHADGT_DIAGNOSTICS
+    t_end = TraceClock::now();
+    if (auto& trace = GetTrace(); trace.file) {
+        d.vkGetPipelineCacheData(device, cache, &traced_out, nullptr);
+        const auto line = fmt::format(
+            "{:016x} {} {:x} {:016x} {} {} {} {} {} {} {} {} {}\n", key,
+            std::is_same_v<RawInfo, VkGraphicsPipelineCreateInfo> ? 'g' : 'c', u32(raw.flags),
+            StagesOf(raw), int(had_file), data.size(), traced_out,
+            int((traced_feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0),
+            int((traced_feedback.flags &
+                 VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0),
+            us(t_read, t_cache), us(t_cache, t_create), us(t_create, t_write), us(t_write, t_end));
+        std::scoped_lock lock{trace.mutex};
+        std::fputs(line.c_str(), trace.file);
+    }
+#endif
     d.vkDestroyPipelineCache(device, cache, nullptr);
     return result;
 }

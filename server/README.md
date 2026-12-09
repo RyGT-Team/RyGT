@@ -31,7 +31,7 @@ poor.
 ## How it works
 
 ```
-GTSport.exe
+Gran Turismo Sport.exe
   libSceNpManager / libSceNpAuth  signed in as your online ID (no PSN account)
   libSceHttp                      every HTTP and HTTPS request, sent as plain HTTP
         |                         with the original Host header kept
@@ -57,7 +57,7 @@ To reach a host over the internet, either forward TCP port 7890 on the host's ro
 PC, or put everyone on a shared VPN such as Tailscale and use the host's VPN address. Windows may ask
 the host to let RyGTServer through the firewall: allow it.
 
-The settings live in the game's `<serial>.RyGT.ini` next to its exe (`CUSA03220.RyGT.ini` beside `GTSport.exe`). Environment variables override them:
+The settings live in the game's `<serial>.RyGT.ini` next to its exe (`CUSA03220.RyGT.ini` beside `Gran Turismo Sport.exe`). Environment variables override them:
 
 | <serial>.RyGT.ini | Environment | Default |
 | --- | --- | --- |

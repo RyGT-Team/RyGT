@@ -7,6 +7,7 @@
 #include "prx/libScePad/include/PadInputTypes.hpp"
 #include "prx/libScePad/include/PadState.hpp"
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -23,6 +24,10 @@ struct WheelState {
     std::uint16_t throttle = 0;
     std::uint16_t brake = 0;
     std::uint16_t clutch = 0;
+    // FEAT-RT-057: H-shifter gear byte, Pad::GearNeutral (0) when no gear button is held.
+    std::uint8_t gear = Pad::GearNeutral;
+    // FEAT-RT-057: handbrake pull, 0 released .. 65535 fully pulled.
+    std::uint16_t handbrake = 0;
     std::uint32_t buttons = 0;
 };
 
@@ -59,6 +64,7 @@ public:
     bool Update();
     void Apply(PadInputState& state) const;
     WheelState State() const;
+    bool HasGameControllerWheel() const;
     SDL_JoystickID AttachedWheel() const;
     // Called from any thread; the forces are played on the wheel by the next Update.
     void SetForces(const WheelForces& forces);
@@ -73,6 +79,7 @@ private:
         std::uint16_t vendor = 0;
         std::uint16_t product = 0;
         bool wheel = false;
+        bool gameController = false;
         std::vector<std::int16_t> rest;
         bool restCaptured = false;
         std::chrono::steady_clock::time_point restAt{};
@@ -108,8 +115,13 @@ private:
         std::uint16_t throttle = 0;
         std::uint16_t brake = 0;
         std::uint16_t clutch = 0;
+        std::uint8_t gear = Pad::GearNeutral;
+        std::uint16_t handbrake = 0;
         std::array<bool, 4> negative{};
         std::array<bool, 4> positive{};
+        // 0..255 per stick axis (128 is neutral), driven by JOYAXIS stick bindings
+        std::array<int, 4> stickValues{128, 128, 128, 128};
+        std::array<bool, 4> analogStick{};
         bool touchLeft = false;
         bool touchRight = false;
 
@@ -139,6 +151,7 @@ private:
     std::mutex forcesMutex;
     WheelForces forces{};
     std::chrono::steady_clock::time_point lastDriveCommand{}, nextCheck{};
+    std::atomic<bool> gameControllerWheel{false};
     int springStrength = 30;
 };
 

@@ -89,6 +89,30 @@ void applyStick(Pad::InputControl control, std::array<bool, 4>& negative, std::a
     }
 }
 
+// The stick axis index the control drives (0: left X, 1: left Y, 2: right X, 3: right Y) and
+// whether it names the high (255) end of it (Left/Up name the 0 end).
+constexpr int stickAxisIndex(Pad::InputControl control) {
+    switch (control) {
+        case Pad::InputControl::LeftStickLeft:
+        case Pad::InputControl::LeftStickRight: return 0;
+        case Pad::InputControl::LeftStickUp:
+        case Pad::InputControl::LeftStickDown: return 1;
+        case Pad::InputControl::RightStickLeft:
+        case Pad::InputControl::RightStickRight: return 2;
+        default: return 3;
+    }
+}
+
+constexpr bool stickNamesHighEnd(Pad::InputControl control) {
+    return control == Pad::InputControl::LeftStickRight || control == Pad::InputControl::LeftStickDown ||
+           control == Pad::InputControl::RightStickRight || control == Pad::InputControl::RightStickDown;
+}
+
+// Travel an axis must pass before a stick binding may take the channel from the controller: an
+// untouched axis drifts around its rest value, and Apply takes over on any value other than exact
+// 128. ~2% of the 32767 half-range.
+constexpr int StickTakeoverTravel = 655;
+
 }
 
 WheelInput::WheelInput(const Pad::InputConfig& config)
@@ -119,7 +143,9 @@ bool WheelInput::IsWheel(int deviceIndex) {
 }
 
 void WheelInput::open(int deviceIndex) {
-    if (!IsWheel(deviceIndex) && SDL_IsGameController(deviceIndex)) return;
+    const bool isWheel = IsWheel(deviceIndex);
+    const bool isGameController = SDL_IsGameController(deviceIndex) == SDL_TRUE;
+    if (!isWheel && isGameController) return;
     const SDL_JoystickID instanceId = SDL_JoystickGetDeviceInstanceID(deviceIndex);
     if (std::any_of(devices.begin(), devices.end(), [instanceId](const auto& device) { return device->instanceId == instanceId; })) return;
     SDL_Joystick* joystick = SDL_JoystickOpen(deviceIndex);
@@ -135,7 +161,8 @@ void WheelInput::open(int deviceIndex) {
     device->lowerName = lower(device->name);
     device->vendor = SDL_JoystickGetVendor(joystick);
     device->product = SDL_JoystickGetProduct(joystick);
-    device->wheel = IsWheel(deviceIndex);
+    device->wheel = isWheel;
+    device->gameController = isWheel && isGameController;
     const int axes = std::max(0, SDL_JoystickNumAxes(joystick));
     device->rest.assign(static_cast<std::size_t>(axes), 0);
     device->axisLogged.assign(static_cast<std::size_t>(axes), false);
@@ -322,6 +349,7 @@ void WheelInput::addDefaults(Device& wheel, std::vector<ActiveBinding>& out) con
 
 void WheelInput::rebuild() {
     active.clear();
+    gameControllerWheel.store(std::any_of(devices.begin(), devices.end(), [](const auto& device) { return device->gameController; }));
     Device* wheel = primary();
     for (const auto& binding : userBindings) {
         Device* device = nullptr;
@@ -348,6 +376,7 @@ void WheelInput::rebuild() {
     describe(Pad::InputControl::Throttle, "throttle");
     describe(Pad::InputControl::Brake, "brake");
     describe(Pad::InputControl::Clutch, "clutch");
+    describe(Pad::InputControl::Handbrake, "handbrake"); // FEAT-RT-057
     // DIAG-RT-039: every binding in use, the user's first, so a button reaching the game twice shows.
     if (Pad::WheelLog()) {
         for (const auto& entry : active) {
@@ -399,8 +428,9 @@ void WheelInput::logRest(const Device& device, const char* note) {
 // first moved, and the resting positions may be captured before that. A Logitech pedal read
 // against a middle rest loses the first half of its travel (it counts as a centred axis), so once
 // such an axis reports a released pedal (the top of its range), that becomes its rest. Only axes
-// bound to Throttle, Brake or Clutch are corrected: a centred axis that is not a pedal (G Hub's
-// combined-pedals axis, say) reaches the top of its range when pushed fully and must keep its
+// bound to Throttle, Brake, Clutch or Handbrake (FEAT-RT-057) are corrected: a centred axis that
+// is not one of them (G Hub's combined-pedals axis, say) reaches the top of its range when pushed
+// fully and must keep its
 // centred rest. Steering (axis 0) and other makers' wheels are left alone. Returns true when a
 // rest changed.
 bool WheelInput::correctLogitechPedalRest(Device& device) {
@@ -430,12 +460,14 @@ bool WheelInput::correctLogitechPedalRest(Device& device) {
     return corrected;
 }
 
-// True when one of the active bindings reads this axis of this device as Throttle, Brake or Clutch.
+// True when one of the active bindings reads this axis of this device as Throttle, Brake, Clutch
+// or Handbrake (FEAT-RT-057).
 bool WheelInput::isPedalAxis(const Device& device, std::size_t axis) const {
     return std::any_of(active.begin(), active.end(), [&device, axis](const ActiveBinding& entry) {
         const auto control = entry.binding.control;
         return entry.device == &device && entry.binding.axis == static_cast<int>(axis) &&
-               (control == Pad::InputControl::Throttle || control == Pad::InputControl::Brake || control == Pad::InputControl::Clutch);
+               (control == Pad::InputControl::Throttle || control == Pad::InputControl::Brake ||
+                control == Pad::InputControl::Clutch || Pad::isHandbrake(control));
     });
 }
 
@@ -485,10 +517,33 @@ bool WheelInput::Update() {
                 continue;
             }
             if (!entry.device->restCaptured) continue;
+            if (Pad::IsDpad(binding.button)) {
+                const int delta = value - entry.device->rest[binding.axis];
+                const int travel = binding.invert ? -delta : delta;
+                // Analog stick used as dpad. Count it as pressed once if it travels a third of the full
+                // distance (10000 of ~32767).
+                if (travel > 10000) next.buttons |= static_cast<std::uint32_t>(binding.button);
+                continue;
+            }
+            if (Pad::IsStick(binding.control)) {
+                const int delta = value - entry.device->rest[binding.axis];
+                const int travel = binding.invert ? -delta : delta;
+                // Positive travel is towards the end this binding names: the stick axis runs from
+                // 0 (named end) through 128 (rest) to 255 (opposite end), so one line drives the
+                // whole range.
+                const int toward = stickNamesHighEnd(binding.control) ? 128 + travel * 127 / 32767 : 128 - travel * 127 / 32767;
+                const int index = stickAxisIndex(binding.control);
+                if (std::abs(toward - 128) > std::abs(next.stickValues[index] - 128)) next.stickValues[index] = std::clamp(toward, 0, 255);
+                // An untouched axis is never exactly on its rest value: only claim the channel once the
+                // travel clearly passes drift, or the controller's own stick keeps it.
+                if (std::abs(travel) > StickTakeoverTravel) next.analogStick[index] = true;
+                continue;
+            }
             const auto amount = static_cast<std::uint16_t>(std::lround(pedalAmount(value, entry.device->rest[binding.axis], binding.invert, Pad::Wheel().pedalDeadzone) * 65535.0f));
             if (binding.control == Pad::InputControl::Throttle) next.throttle = std::max(next.throttle, amount);
             if (binding.control == Pad::InputControl::Brake) next.brake = std::max(next.brake, amount);
             if (binding.control == Pad::InputControl::Clutch) next.clutch = std::max(next.clutch, amount);
+            if (Pad::isHandbrake(binding.control)) next.handbrake = std::max(next.handbrake, amount); // FEAT-RT-057
             continue;
         }
         bool down = false;
@@ -496,6 +551,10 @@ bool WheelInput::Update() {
         else if (binding.hat != 0 && SDL_JoystickNumHats(joystick) > 0) down = (SDL_JoystickGetHat(joystick, 0) & binding.hat) != 0;
         if (!down) continue;
         if (binding.control == Pad::InputControl::Button) next.buttons |= static_cast<std::uint32_t>(binding.button);
+        // FEAT-RT-057: OR the bits so every held gear reaches the poll, with 0 for neutral.
+        else if (Pad::isGear(binding.control)) next.gear = static_cast<std::uint8_t>(next.gear | Pad::gearMask(binding.control));
+        // FEAT-RT-057: a held handbrake button or hat pulls the Fanatec handbrake byte fully.
+        else if (Pad::isHandbrake(binding.control)) next.handbrake = 65535;
         else if (binding.control == Pad::InputControl::TouchLeft) next.touchLeft = true;
         else if (binding.control == Pad::InputControl::TouchRight) next.touchRight = true;
         else applyStick(binding.control, next.negative, next.positive);
@@ -553,14 +612,20 @@ bool WheelInput::Update() {
 
 void WheelInput::Apply(PadInputState& state) const {
     std::lock_guard lock(sampleMutex);
-    state.buttons |= sample.buttons;
-    for (std::size_t axis = 0; axis < state.sticks.size(); ++axis) {
-        if (sample.negative[axis] || sample.positive[axis]) {
-            state.sticks[axis] = sample.negative[axis] == sample.positive[axis] ? 128 : sample.negative[axis] ? 0 : 255;
+        state.buttons |= sample.buttons;
+        for (std::size_t axis = 0; axis < state.sticks.size(); ++axis) {
+            if (sample.analogStick[axis] && sample.stickValues[axis] != 128) {
+                state.sticks[axis] = static_cast<std::uint8_t>(sample.stickValues[axis]);
+            } else if (sample.negative[axis] || sample.positive[axis]) {
+                state.sticks[axis] = sample.negative[axis] == sample.positive[axis] ? 128 : sample.negative[axis] ? 0 : 255;
+            }
         }
-    }
     state.touchLeft = state.touchLeft || sample.touchLeft;
     state.touchRight = state.touchRight || sample.touchRight;
+}
+
+bool WheelInput::HasGameControllerWheel() const {
+    return gameControllerWheel.load();
 }
 
 SDL_JoystickID WheelInput::AttachedWheel() const {
@@ -576,6 +641,8 @@ WheelState WheelInput::State() const {
     state.throttle = sample.throttle;
     state.brake = sample.brake;
     state.clutch = sample.clutch;
+    state.gear = sample.gear;
+    state.handbrake = sample.handbrake;
     state.buttons = sample.buttons;
     return state;
 }

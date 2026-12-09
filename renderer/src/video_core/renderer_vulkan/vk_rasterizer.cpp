@@ -3311,7 +3311,95 @@ static s64 NativeFenceBatchInterval() {
     }();
     return interval;
 }
+
+// FIX-SGT-273: in native mode a fence held for the GPU (D5) is submitted at once, as with
+// SHADGT_DIRECT_HOLD_FLUSH=1 (DIAG-134). Held labels written between draws used to ride the next
+// submit, and an end-of-pipe fence within the batch interval of the last one the one after: on
+// a slow GPU (Radeon 610M, AI cars on screen: 100-400 ms a frame) that was the next frame's, so
+// GT7 saw the label a whole GPU frame late. It frees the memory of its HUD text behind such
+// labels; with the overhead driver names on it ran short and left strings out for 1 to 28
+// frames: the standings' names, the timer, the pause menu's labels. Submitted 2 ms of
+// recording later instead, a label still waited for the GPU work recorded after it (on that GPU
+// 50 ms and more of a car pass), and batched by the fence interval the names still dropped out.
+// Sent at once every time, it cost the RTX 4070 5.8% of its frames in a heavy replay stretch
+// (about 10,000 more submits a second; in-run A/B). So by default it is on only while frames
+// are slow: the flip interval, averaged, above 50 ms (off again below 33 ms), where the
+// GPU runs a frame or more behind and the labels are late enough to matter. With 100 ms the
+// 610M at a 640x360 scene (frames at 50 to 65 ms) still dropped the names.
+// SHADGT_HELD_LABEL_FLUSH=0: as before; 1 (default): while frames are slow; 3: always;
+// =2: always on and off by turns every 2 s, with flips and submits counted by arm every 10 s
+// (pricing within one run).
+static int HeldLabelMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_HELD_LABEL_FLUSH");
+        if (env && env[0] >= '0' && env[0] <= '3') return env[0] - '0';
+        return 1;
+    }();
+    return mode;
+}
+
+static std::atomic<bool> g_held_slow_frames{false};
+
+static u32 HeldLabelAbArm() { // 0: the "on" arm, 1: the "off" arm
+    const s64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                       .count();
+    return u32((ns / 2'000'000'000) & 1);
+}
+
+static std::array<std::atomic<u64>, 2> g_held_ab_submits{};
+
+static bool HeldLabelFlushNow() {
+    const int mode = HeldLabelMode();
+    return mode == 3 || (mode == 1 && g_held_slow_frames.load(std::memory_order_relaxed)) ||
+           (mode == 2 && HeldLabelAbArm() == 0);
+}
 #endif
+
+void NoteHeldLabelAbFlip() {
+#ifdef RYTY_GPU
+    const int mode = HeldLabelMode();
+    if (mode == 1) {
+        // The presenter thread only: the averaged flip interval decides (see HeldLabelMode).
+        static s64 last_ns = 0;
+        static double average_ms = 0.0;
+        const s64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+        if (last_ns != 0) {
+            const double ms = double(now_ns - last_ns) / 1e6;
+            average_ms = average_ms == 0.0 ? ms : average_ms * 0.75 + ms * 0.25;
+            const bool slow = g_held_slow_frames.load(std::memory_order_relaxed);
+            if (slow != (slow ? average_ms > 33.0 : average_ms > 50.0)) {
+                g_held_slow_frames.store(!slow, std::memory_order_relaxed);
+                static u32 logged = 0;
+                if (logged++ < 20) {
+                    LOG_INFO(Render_Vulkan, "FIX-SGT-273: held fences {} (frames at {:.0f} ms)",
+                             slow ? "batched again" : "sent at once", average_ms);
+                }
+            }
+        }
+        last_ns = now_ns;
+        return;
+    }
+    if (mode != 2) {
+        return;
+    }
+    static std::array<std::atomic<u64>, 2> flips{};
+    static std::mutex report_mutex;
+    static auto next_report = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    flips[HeldLabelAbArm()].fetch_add(1, std::memory_order_relaxed);
+    std::scoped_lock lock{report_mutex};
+    if (const auto now = std::chrono::steady_clock::now(); now >= next_report) {
+        next_report = now + std::chrono::seconds(10);
+        LOG_INFO(Render_Vulkan,
+                 "FIX-SGT-273 A/B (10 s): flips with held labels sent at once {}, as before {}; "
+                 "held fence submits {} / {}",
+                 flips[0].exchange(0), flips[1].exchange(0), g_held_ab_submits[0].exchange(0),
+                 g_held_ab_submits[1].exchange(0));
+    }
+#endif
+}
 
 void Rasterizer::FlushDeferredFences() {
     if (deferred_unflushed.exchange(false, std::memory_order_acq_rel)) {
@@ -3485,6 +3573,10 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
 #ifdef RYTY_GPU
     auto mapping_token = Common::GuestMappingWritebackGate().Capture(address, value.empty() ? 8 : value.size());
 #endif
+#ifdef RYTY_GPU
+    // FIX-SGT-266: the work's results reach guest memory before the game sees this fence.
+    if (native) native->QueueCpuWritebacks(scheduler.CurrentTick());
+#endif
     scheduler.DeferPriorityOperation(
         [this, address,
 #ifdef RYTY_GPU
@@ -3526,12 +3618,18 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
         const char* env = std::getenv("SHADGT_DIRECT_HOLD_FLUSH");
         return env && env[0] == '1';
     }();
-    bool submit_now = flush || hold_flush || readbacks_pending || address_pending || !direct_hold;
+#ifdef RYTY_GPU
+    const bool held_flush = native && HeldLabelFlushNow(); // FIX-SGT-273
+#else
+    constexpr bool held_flush = false;
+#endif
+    bool submit_now =
+        flush || hold_flush || held_flush || readbacks_pending || address_pending || !direct_hold;
 #ifdef RYTY_GPU
     if (native && NativeFenceBatchInterval() > 0 && (submit_now || flush)) {
         const s64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
-        submit_now = SubmitNativeFence(liverpool && liverpool->Pipelined(), flush, hold_flush, readbacks_pending, address_pending,
+        submit_now = SubmitNativeFence(liverpool && liverpool->Pipelined(), flush, hold_flush || held_flush, readbacks_pending, address_pending,
             direct_hold, now, last_native_fence_submit_ns.load(std::memory_order_relaxed), NativeFenceBatchInterval()) ||
             (flush && Gt7SpunLabel(address)); // FIX-419-GTS: shadgt7's SpunLabel exemption
         if (submit_now) last_native_fence_submit_ns.store(now, std::memory_order_relaxed);
@@ -3541,6 +3639,11 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
     }
 #endif
     if (submit_now) {
+#ifdef RYTY_GPU
+        if (HeldLabelMode() == 2) {
+            g_held_ab_submits[HeldLabelAbArm()].fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
         scheduler.Flush();
         deferred_unflushed.store(false, std::memory_order_relaxed);
     } else {

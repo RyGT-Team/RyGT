@@ -14,7 +14,7 @@ Supported input sources are:
 
 Game-controller bindings are enabled automatically and are not affected by keyboard or mouse overrides in this file.
 
-Supported actions are `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left`, `LeftStickLeft`, `LeftStickRight`, `LeftStickUp`, `LeftStickDown`, `RightStickLeft`, `RightStickRight`, `RightStickUp`, `RightStickDown`, `TouchLeft`, `TouchRight`, `ToggleMouse`, and `ToggleFullscreen`.
+Supported actions are `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left`, `LeftStickLeft`, `LeftStickRight`, `LeftStickUp`, `LeftStickDown`, `RightStickLeft`, `RightStickRight`, `RightStickUp`, `RightStickDown`, `TouchLeft`, `TouchRight`, `ToggleMouse`, `ToggleFullscreen`, `Gear1`, `Gear2`, `Gear3`, `Gear4`, `Gear5`, `Gear6`, `Gear7`, `GearR`, and `Handbrake`.
 
 For example, this changes Cross to F or Space, moves the left stick to IJKL, uses the mouse buttons for Square and R2, and keeps all other built-in bindings:
 
@@ -51,9 +51,9 @@ When a wheel connects, the log lists it with its axis, button and hat counts and
 
 Wheel inputs can be set with these sources:
 
-- `JOYAXIS:<n>` for `Steering`, `Throttle`, `Brake` or `Clutch`. Add `:INVERT` to reverse the steering direction, or the direction of a pedal that rests in the middle of its range. Pedals that rest at one end find their direction automatically.
-- `JOYBUTTON:<n>` for any pad button or stick direction.
-- `JOYHAT:Up`, `JOYHAT:Down`, `JOYHAT:Left` or `JOYHAT:Right` for any pad button or stick direction.
+- `JOYAXIS:<n>` for `Steering`, `Throttle`, `Brake`, `Clutch` or `Handbrake`. Add `:INVERT` to reverse the steering direction, or the direction of an axis that rests in the middle of its range. Axes that rest at one end find their direction automatically.
+- `JOYBUTTON:<n>` for any pad button or stick direction, or for `Gear1` through `Gear7`, `GearR` and `Handbrake`.
+- `JOYHAT:Up`, `JOYHAT:Down`, `JOYHAT:Left` or `JOYHAT:Right` for any pad button or stick direction, or for a gear action or `Handbrake`.
 
 Any of them can end with `@<name>` to pick a device whose name contains `<name>` (case-insensitive), for example a pedal set connected by its own USB cable. Without it, the wheel is used. A joystick line replaces only the built-in wheel binding for that action; keyboard and mouse bindings for the same action stay. For example, for a Moza R3:
 
@@ -74,6 +74,33 @@ Brake = JOYAXIS:4
 ```
 
 The numbers above are an example; use the numbers your log shows.
+
+An H-shifter is mapped with the same lines. Gear actions are joystick-only; holding one reports its bit in the Fanatec gear byte (1-7 as bits 0-6, R as bit 7), and letting go reports neutral. `@<name>` can select a shifter connected separately from the wheel:
+
+```ini
+Gear1 = JOYBUTTON:16@Shifter
+Gear2 = JOYBUTTON:17@Shifter
+Gear3 = JOYBUTTON:18@Shifter
+Gear4 = JOYBUTTON:19@Shifter
+Gear5 = JOYBUTTON:20@Shifter
+Gear6 = JOYBUTTON:21@Shifter
+Gear7 = JOYBUTTON:22@Shifter
+GearR = JOYBUTTON:23@Shifter
+```
+
+`Handbrake` uses the same joystick sources as the other wheel inputs. It is joystick-only in RyGT:
+
+- `JOYAXIS:<n>[:INVERT][@<devicename>]` is analog. It uses the same rest-position and deadzone logic as the pedals: released reports `0xff`, fully pulled reports `0x00`, keeping the existing polarity. `:INVERT` and `@<name>` work as above.
+- `JOYBUTTON:<n>[@<devicename>]` and `JOYHAT:<direction>[@<devicename>]` are digital: held reports `0x00`, released reports `0xff`.
+
+`KEY`, `MOUSE` and `WHEEL` handbrake bindings are not supported yet. RyGT logs when one is ignored. Use one of the joystick bindings above.
+
+As with other actions, the first `Handbrake` line replaces any built-in binding and later lines add alternates. If several are active, the one showing the most pull wins. Clutch and handbrake are reported separately; RyGT chooses the Fanatec byte order for the running game. This is a config-only binding; the launcher has no handbrake row.
+
+```ini
+Handbrake = JOYAXIS:2@Handbrake
+Handbrake = JOYBUTTON:24@Shifter
+```
 
 ### ryty-wheel.ini
 

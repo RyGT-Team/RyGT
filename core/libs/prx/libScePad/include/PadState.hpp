@@ -62,6 +62,8 @@ void InstallWideCamera();
 // Hybrid CPUs: pins the busy threads to the P-cores, without power throttling (CoreBoost.cpp).
 void InstallCoreBoost();
 PadData ReadState(int slot);
+// FEAT-RT-057: the published handbrake pull for player 1's steering wheel.
+std::uint16_t ReadHandbrake();
 bool Connected(int slot);
 void SetVibration(int slot, std::uint8_t large, std::uint8_t small);
 void SetVibrationMode(int slot, int mode);
@@ -135,6 +137,9 @@ bool Readable(const void* address, std::size_t size);
 }
 
 extern "C" void PadPublishInput_nid_postfix(const PadInputState& input);
+// FEAT-RT-057: separate channel so the published PadInputState keeps its old layout.
+// 0 means released, 65535 means fully pulled.
+extern "C" void PadPublishHandbrake_nid_postfix(std::uint16_t pull);
 extern "C" void PadReportInputFailure_nid_postfix(std::exception_ptr error);
 extern "C" bool PadFetchOutput_nid_postfix(std::uint32_t* seenSequence, PadOutputState* out);
 extern "C" void PadPublishInputSlot_nid_postfix(int slot, const PadInputState& input);

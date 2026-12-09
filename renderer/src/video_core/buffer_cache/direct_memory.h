@@ -62,6 +62,7 @@ public:
     /// FIX-SGT-254 (RyGT #148): true once the driver has refused host-memory imports for good
     /// (Wine/Proton with RADV: guest memory is file-backed there, and only anonymous memory
     /// imports). No import is tried after that, and the renderer copies guest memory instead.
+    /// Always false on native Windows without SHADGT_FORCE_IMPORT_REFUSAL (FIX-SGT-274).
     bool ImportsRefused() const { return imports_refused.load(std::memory_order_relaxed); }
     /// FIX-205 (shadgt7's interface): no-ops here. Dropped views are leases that the native
     /// renderer holds through HoldNativeReleases / ReleaseHeldAfterSplice instead.
@@ -164,15 +165,20 @@ private:
     u64* L2For(VAddr address, bool create);
     void Release(View& view);
     /// FIX-SGT-254: counts an import the driver refused; turns imports off when none succeeded.
+    /// FIX-SGT-274: does nothing on native Windows unless the refusal is forced for testing.
     void NoteImportRefused(VkResult result);
-    static bool ForceImportRefusal();
+    /// FIX-SGT-258: the result SHADGT_FORCE_IMPORT_REFUSAL makes every import return
+    /// (VK_SUCCESS: imports go to the driver as usual).
+    static VkResult ForcedImportResult();
 
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
     mutable std::mutex mutex;
     ImportedPageCoverage<> imported_coverage;
     std::map<VAddr, View> views; // by begin
-    std::map<VAddr, View> span_views; // FIX-SGT-014: by begin; may overlap `views` and each other
+    // FIX-SGT-014: by begin; may overlap `views` and each other. PERF-SGT-257: a multimap, so a
+    // grown read can get a second alias at the same start while the first is still read.
+    std::multimap<VAddr, View> span_views;
     /// FIX-SGT-191: ranges no span view could alias, by begin: end and when it was tried.
     std::map<VAddr, std::pair<VAddr, std::chrono::steady_clock::time_point>> span_refused;
     bool hold_native_releases{};
@@ -190,6 +196,8 @@ private:
     std::atomic<bool> imports_refused{};      // FIX-SGT-254
     std::atomic<u64> imports_made{};          // FIX-SGT-254
     std::atomic<u32> imports_refused_count{}; // FIX-SGT-254
+    std::atomic<u32> imports_refused_memory_count{}; // FIX-SGT-258: out-of-memory results
+    std::atomic<u32> imports_refusals_logged{};      // FIX-SGT-258
     std::atomic<u64> volatile_pages{};
     std::shared_ptr<ImportCleanupWorker> import_cleanup;
 };

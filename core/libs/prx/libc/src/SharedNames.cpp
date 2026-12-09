@@ -1,5 +1,6 @@
 // FEAT-GTS-291: the serial names of a runtime folder's settings file, temp0 and data (SharedNames.hpp).
 #include "prx/libc/include/SharedNames.hpp"
+#include "GameSerial.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -118,7 +119,8 @@ fs::path Folder(const fs::path& root, const std::string& name, const std::string
 
 bool OwnsOldFiles(const fs::path& root, const std::string& serial) {
     const bool gt7 = serial == kGt7Serial;
-    const bool gtsExe = Exists(root / "GTSport.exe"), gt7Exe = Exists(root / "GT7.exe");
+    // FEAT-RT-082: either name of each game's exe.
+    const bool gtsExe = GameSerial::HasExe(root, false), gt7Exe = GameSerial::HasExe(root, true);
     const bool gt7Release = Exists(root / "RyGT7.ini") || Exists(root / "RyGT7.exe") || Exists(root / "RyGT7.exe.old");
     if (gt7) return !gtsExe && (gt7Exe || gt7Release);
     return !gt7Exe && !gt7Release;

@@ -1608,7 +1608,8 @@ namespace RyGT
 
         public static bool IsPrepared(string exe)
         {
-            return (Wine.Detected || HasIcon(exe)) && ReadSubsystem(exe) == GuiSubsystem;
+            return (Wine.Detected || HasIcon(exe)) && ReadSubsystem(exe) == GuiSubsystem &&
+                   (Wine.Detected || HasResource(exe, RtManifest));
         }
 
         public static void Prepare(string exe)
@@ -1617,6 +1618,37 @@ namespace RyGT
             // depending on Wine rewriting the resources of a 100 MB program.)
             if (!Wine.Detected && !HasIcon(exe)) ApplyIcon(exe, EmbeddedIcon());
             if (ReadSubsystem(exe) != GuiSubsystem) WriteSubsystem(exe, GuiSubsystem);
+            ApplyManifest(exe);
+        }
+
+        const int RtManifest = 24;
+
+        /// PERF-RT-069: the game runs on the Segment Heap (Windows 10 2004 and later; older Windows
+        /// ignores the setting). AMD's shader compiler allocates its large blocks from the process
+        /// heap, whose default (NT) heap takes one lock for them: on a Radeon 610M, 15 of 16
+        /// precompile workers waited there and GT7's cold precompile built ~1,000 pipelines in
+        /// 75 s on 3.7 logical processors; on the Segment Heap, in ~10 s on 12.7.
+        const string SegmentHeapManifest =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n" +
+            "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\r\n" +
+            "  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\r\n" +
+            "    <windowsSettings>\r\n" +
+            "      <heapType xmlns=\"http://schemas.microsoft.com/SMI/2020/WindowsSettings\">SegmentHeap</heapType>\r\n" +
+            "    </windowsSettings>\r\n" +
+            "  </application>\r\n" +
+            "</assembly>\r\n";
+
+        /// Writes the Segment Heap manifest into a game executable that has none (not under Wine, which
+        /// ignores it; an executable that already has a manifest keeps its own).
+        public static void ApplyManifest(string exe)
+        {
+            if (Wine.Detected || HasResource(exe, RtManifest)) return;
+            byte[] data = Encoding.UTF8.GetBytes(SegmentHeapManifest);
+            IntPtr update = BeginUpdateResource(exe, false);
+            if (update == IntPtr.Zero) throw new Exception("Could not open " + exe + " (error " + Marshal.GetLastWin32Error() + ").");
+            bool ok = UpdateResource(update, (IntPtr)RtManifest, (IntPtr)1, 0x0409, data, (uint)data.Length);
+            if (!EndUpdateResource(update, !ok) || !ok)
+                throw new Exception("Could not write the manifest into " + exe + " (error " + Marshal.GetLastWin32Error() + ").");
         }
 
         /// FEAT-GTS-290 (from ryGT7): GT7.exe gets the player's own game icon (sce_sys\icon0.png, by default
@@ -1626,6 +1658,7 @@ namespace RyGT
             if (iconPath == null) iconPath = Path.Combine(App0Layout.Top(Path.GetDirectoryName(exe), GameInfo.GT7.TitleId), "sce_sys", "icon0.png");
             if (!Wine.Detected && File.Exists(iconPath) && !HasIcon(exe)) ApplyIcon(exe, IconFromPng(iconPath));
             if (ReadSubsystem(exe) != GuiSubsystem) WriteSubsystem(exe, GuiSubsystem);
+            ApplyManifest(exe); // PERF-RT-069
         }
 
         static byte[] EmbeddedIcon()
@@ -1675,8 +1708,8 @@ namespace RyGT
                 new[] { "CompanyName", "RyGT Launcher" },
                 new[] { "FileDescription", "Gran Turismo Sport" },
                 new[] { "FileVersion", "1.69" },
-                new[] { "InternalName", "GTSport" },
-                new[] { "OriginalFilename", "GTSport.exe" },
+                new[] { "InternalName", "Gran Turismo Sport" },
+                new[] { "OriginalFilename", "Gran Turismo Sport.exe" }, // FEAT-RT-082
                 new[] { "ProductName", "Gran Turismo Sport" },
                 new[] { "ProductVersion", "1.69" },
             });
@@ -1856,8 +1889,7 @@ namespace RyGT
                     if (!process.WaitForExit(30000)) return;
                     if (process.ExitCode == 0) File.WriteAllText(marker, exe);
                     // The game whose exe this is: its logs\<serial> folder.
-                    string serial = GameInfo.Of(string.Equals(Path.GetFileName(exe), GameInfo.Of(GameKind.GT7).ExeName,
-                                                              StringComparison.OrdinalIgnoreCase) ? GameKind.GT7 : GameKind.GTSport).TitleId;
+                    string serial = GameInfo.Of(GameInfo.GT7.IsExeName(Path.GetFileName(exe)) ? GameKind.GT7 : GameKind.GTSport).TitleId; // FEAT-RT-082
                     Directory.CreateDirectory(LogFiles.Folder(root, serial));
                     File.AppendAllText(Path.Combine(LogFiles.Folder(root, serial), "setup.log"),
                                        "AMD Software game list: " + output.Trim() + Environment.NewLine);
@@ -2186,12 +2218,16 @@ namespace RyGT
         public LoaderForm() : this(null, null) { }
 
         /// The tests and --setup --game: a game (and a folder for it) instead of RyGT-Launcher.ini's.
-        internal LoaderForm(GameKind? game, string folder)
+        internal LoaderForm(GameKind? game, string folder) : this(game, folder, true) { }
+
+        /// FIX-RT-076: transient false is the launcher's own window opened with --game gts|gt7 (each RecompLauncher
+        /// tile, RyGT #181): that game is shown first, and the launcher saves its settings as usual.
+        internal LoaderForm(GameKind? game, string folder, bool transient)
         {
             state = new LauncherState(launcherRoot);
             if (game.HasValue)
             {
-                state.Transient = true;
+                state.Transient = transient;
                 state.Last = game.Value;
                 if (folder != null) state.SetRoot(game.Value, folder);
             }
@@ -2281,8 +2317,18 @@ namespace RyGT
                 ActiveControl = play.Enabled ? (Control)play : gear;
                 if (target == GameKind.GTSport) BeginInvoke((MethodInvoker)PromptObsoleteSettings); // once the window is up
                 if (RootReady(target) && ReadSetting("Launcher", "check_updates", true)) CheckForUpdate(false); // FEAT-GTS-272
+                // FEAT-RT-078: --play presses Play once the window is up (Shift held: the window as usual).
+                if (autoPlay && (ModifierKeys & Keys.Shift) == 0) BeginInvoke((MethodInvoker)AutoPlay);
             };
             FormClosing += delegate { CommitPaths(); };
+            // FIX-RT-075: under RecompLauncher the launcher only hides while the game runs, and ends with it.
+            FormClosing += delegate (object sender, FormClosingEventArgs e)
+            {
+                if (!KeepRunningForGame(e.CloseReason)) return;
+                e.Cancel = true;
+                Hide();
+                AppendSetupLog(root, info.TitleId, "The launcher was closed while the game runs: it is hidden and ends with the game, for RecompLauncher.");
+            };
             RefreshState();
             // GT7 (from ryGT7): Play and Set up follow whether GT7.exe is running.
             var stateTimer = new System.Windows.Forms.Timer { Interval = 1000 };
@@ -2335,6 +2381,9 @@ namespace RyGT
             // (SharedNames), before anything reads the settings.
             MigrateSharedNames(GameKind.GTSport);
             MigrateSharedNames(GameKind.GT7);
+            // FEAT-RT-082: GTSport.exe and GT7.exe take their new names.
+            foreach (var game in new[] { GameInfo.GTSport, GameInfo.GT7 })
+                if (RootReady(game.Kind)) LogFor(game.Kind, ExeNames.Migrate(state.RootOf(game.Kind), game));
         }
 
         /// FEAT-GTS-291: moves a game's old shared names in its folder (SharedNames.Migrate), each step in its
@@ -2877,6 +2926,12 @@ namespace RyGT
         /// Asks for the newest build for the selected game's folder in the background; never holds up Play.
         void CheckForUpdate(bool manual)
         {
+            // FIX-RT-071: under RecompLauncher no check at start, on a game or channel change, or by hand.
+            if (Updater.ManagedElsewhere)
+            {
+                if (manual) MessageBox.Show(this, Updater.ManagedElsewhereText);
+                return;
+            }
             if (!RootReady(target))
             {
                 if (manual) MessageBox.Show(this, "Pick the " + info.Product + " folder on the Game page first.");
@@ -2967,7 +3022,7 @@ namespace RyGT
         void InstallUpdate()
         {
             var release = pendingUpdate;
-            if (release == null || busy) return;
+            if (release == null || busy || Updater.ManagedElsewhere) return; // FIX-RT-071
             if (MessageBox.Show(this, "Update RyGT to " + Updater.Display(release.Version) + (release.Prerelease ? " (prerelease)" : "") + "?" +
                                 Environment.NewLine + Environment.NewLine +
                                 "The launcher restarts when it is done. Your game, saves and settings are kept, and you can roll back " +
@@ -3007,6 +3062,15 @@ namespace RyGT
         /// selected game's folder's last update.
         void AddUpdateSettings(TableLayoutPanel panel)
         {
+            // FIX-RT-071: under RecompLauncher one line in place of the check, the channel, Check now and Roll back.
+            if (Updater.ManagedElsewhere)
+            {
+                string current = Updater.InstalledVersion(root);
+                panel.Controls.Add(new Label { Text = "Launcher " + LauncherVersion.Value + (current == null ? "" : " (" + Updater.Display(current) + ")"),
+                                               AutoSize = true, BackColor = Color.Transparent, Margin = new Padding(0, 6, 8, 0) });
+                panel.Controls.Add(Hint(Updater.ManagedElsewhereText + " The launcher's own updater is off while RecompLauncher starts it."));
+                return;
+            }
             AddOption(panel, "Check for updates at start", "Launcher", "check_updates", true);
             var channelRow = new FlowLayoutPanel { AutoSize = true, BackColor = Color.Transparent, Margin = new Padding(0, 4, 0, 2), WrapContents = false };
             var channelLabel = new Label { Text = "Update channel", AutoSize = false, Width = 196, Height = 20, BackColor = Color.Transparent, Margin = new Padding(0, 6, 8, 0) };
@@ -3138,9 +3202,40 @@ namespace RyGT
         List<string> PictureFolders()
         {
             var folders = new List<string> { Path.Combine(root, "launcher", info.TitleId) };
-            bool gts = File.Exists(Path.Combine(root, GameInfo.GTSport.ExeName)), gt7 = File.Exists(Path.Combine(root, GameInfo.GT7.ExeName));
-            if (gt7 && !gts ? target == GameKind.GT7 : target == GameKind.GTSport) folders.Add(Path.Combine(root, "launcher"));
+            bool gts = GameInfo.GTSport.HasExe(root), gt7 = GameInfo.GT7.HasExe(root); // FEAT-RT-082: either name
+            // FIX-RT-077: a RyGT package's launcher\background.png is GT Sport's (the launcher's own gts-background.png)
+            // even where only GT7 is set up; GT7 then shows its own built-in picture (blue), not GT Sport's (red).
+            bool gt7Folder = gt7 && !gts && !SameAsEmbedded(Path.Combine(root, "launcher", "background.png"), "gts-background.png");
+            if (gt7 && !gts ? gt7Folder && target == GameKind.GT7 : target == GameKind.GTSport) folders.Add(Path.Combine(root, "launcher"));
             return folders;
+        }
+
+        /// FIX-RT-077: whether the file is byte for byte the picture built into RyGTLauncher.exe under that name.
+        static bool SameAsEmbedded(string path, string name)
+        {
+            try
+            {
+                using (var stream = typeof(LoaderForm).Assembly.GetManifestResourceStream(name))
+                    return stream != null && File.Exists(path) && SameBytes(path, stream);
+            }
+            catch { return false; }
+        }
+
+        internal static bool SameBytes(string path, Stream other)
+        {
+            using (var file = File.OpenRead(path))
+            {
+                if (other.CanSeek && file.Length != other.Length) return false;
+                byte[] a = new byte[65536], b = new byte[65536];
+                while (true)
+                {
+                    int read = file.Read(a, 0, a.Length);
+                    int got = 0;
+                    while (got < read) { int n = other.Read(b, got, read - got); if (n == 0) return false; got += n; }
+                    if (read == 0) return other.ReadByte() < 0;
+                    for (int i = 0; i < read; ++i) if (a[i] != b[i]) return false;
+                }
+            }
         }
 
         /// The pictures behind the home view: launcher\<serial>\background*.png or .jpg, else
@@ -3591,6 +3686,176 @@ namespace RyGT
             var status = new MemoryStatusEx { Length = (uint)Marshal.SizeOf(typeof(MemoryStatusEx)) };
             if (!GlobalMemoryStatusEx(ref status)) return 32;
             return (int)Math.Round(status.TotalPhys / (1024.0 * 1024 * 1024));
+        }
+
+
+        // FEAT-RT-080: the most memory Windows can commit is RAM plus the page file. GT7 with other
+        // programs open went past 20 GB (16 GB of RAM, a fixed 4 GB page file): shaders compiled one
+        // at a time (FIX-SGT-146) and the game closed at a race start with "The paging file is too
+        // small" (libkernel's direct memory). Below this, Play asks the player to raise it first.
+        internal const long PageFileWantedMb = 32 * 1024;
+
+
+        /// The most commit Windows can give, in MB: RAM plus each page file's largest size, from
+        /// Memory Management's PagingFiles ("C:\pagefile.sys 4096 4096"). A page file Windows sizes
+        /// itself ("?:\pagefile.sys", sizes 0 0 or none) grows as needed: -1, nothing to warn about.
+        internal static long MostCommitMb(long ramMb, string[] pagingFiles)
+        {
+            long total = ramMb;
+            if (pagingFiles == null) return total;
+            foreach (var raw in pagingFiles)
+            {
+                var parts = (raw ?? "").Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length == 0) continue;
+                if (parts[0].StartsWith("?:", StringComparison.Ordinal)) return -1;
+                long initial, maximum;
+                if (parts.Length < 3 || !long.TryParse(parts[1], out initial) || !long.TryParse(parts[2], out maximum)) return -1;
+                if (initial <= 0 && maximum <= 0) return -1;
+                total += Math.Max(initial, maximum);
+            }
+            return total;
+        }
+
+
+        /// FIX-RT-083: Memory Management's PagingFiles as its lines. Windows writes a multi-string, but
+        /// a plain string works too: "?:\pagefile.sys" as REG_SZ (left by a page file set back to
+        /// automatic) gave no lines, so a system-managed page file read as none and 32 GB of RAM was
+        /// warned about. Null when the value is missing or neither: nothing to judge by.
+        internal static string[] PagingFilesOf(object value)
+        {
+            var lines = value as string[];
+            if (lines != null) return lines;
+            var text = value as string;
+            if (text == null) return null;
+            return text.Split(new[] { '\0', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        }
+
+
+        /// FEAT-RT-080: true when the commit RyGT can count on is under PageFileWantedMb. A fixed page file
+        /// is judged by its largest size. One Windows sizes itself is judged by its size now
+        /// (currentLimitMb, RAM plus page file): it grows when commit runs short, but while it grows
+        /// Windows refuses memory, and GT7 commits in bursts (a race load, a compile wave).
+        internal static bool PageFileTooSmall(long ramMb, string[] pagingFiles, long currentLimitMb, out long mostMb, out bool managed)
+        {
+            long fixedMost = MostCommitMb(ramMb, pagingFiles);
+            managed = fixedMost < 0;
+            mostMb = managed ? currentLimitMb : fixedMost;
+            return mostMb > 0 && mostMb < PageFileWantedMb;
+        }
+
+
+        delegate bool EnumWindowsProc(IntPtr window, IntPtr data);
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr data);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
+        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+
+
+        /// FEAT-RT-080: Windows has no command for the Virtual Memory dialog. Performance Options opens on
+        /// Visual Effects, so its sheet is switched to Advanced (PSM_SETCURSEL, page 1) and that page's
+        /// Change button (dialog item 201, the same in every language) is pressed. Off the UI thread; if a
+        /// step finds nothing (another Windows build), Performance Options stays open as it is.
+        internal static void OpenVirtualMemorySettings()
+        {
+            var process = Process.Start(Path.Combine(Environment.SystemDirectory, "SystemPropertiesPerformance.exe"));
+            if (process == null) return;
+            uint processId = (uint)process.Id;
+            var thread = new Thread(delegate ()
+            {
+                try
+                {
+                    IntPtr sheet = IntPtr.Zero;
+                    for (int tries = 0; tries < 50 && sheet == IntPtr.Zero; ++tries)
+                    {
+                        Thread.Sleep(100);
+                        EnumWindows(delegate (IntPtr window, IntPtr data)
+                        {
+                            uint owner;
+                            GetWindowThreadProcessId(window, out owner);
+                            if (owner != processId || !IsWindowVisible(window)) return true;
+                            var name = new StringBuilder(32);
+                            GetClassName(window, name, name.Capacity);
+                            if (name.ToString() != "#32770" || GetDlgItem(window, 12320) == IntPtr.Zero) return true; // the sheet's tabs
+                            sheet = window;
+                            return false;
+                        }, IntPtr.Zero);
+                    }
+                    if (sheet == IntPtr.Zero) return;
+                    const uint PSM_SETCURSEL = 0x0400 + 101, PSM_GETCURRENTPAGEHWND = 0x0400 + 118, BM_CLICK = 0x00F5;
+                    SendMessage(sheet, PSM_SETCURSEL, new IntPtr(1), IntPtr.Zero);
+                    IntPtr page = SendMessage(sheet, PSM_GETCURRENTPAGEHWND, IntPtr.Zero, IntPtr.Zero);
+                    IntPtr change = page == IntPtr.Zero ? IntPtr.Zero : GetDlgItem(page, 201);
+                    if (change != IntPtr.Zero) PostMessage(change, BM_CLICK, IntPtr.Zero, IntPtr.Zero);
+                }
+                catch { }
+            });
+            thread.IsBackground = true;
+            thread.Start();
+        }
+
+
+        /// FEAT-RT-080: asked when Play is pressed. False when the game should not start now.
+        bool ConfirmPageFile()
+        {
+            long most;
+            long ramMb;
+            bool managed;
+            try
+            {
+                var status = new MemoryStatusEx { Length = (uint)Marshal.SizeOf(typeof(MemoryStatusEx)) };
+                if (!GlobalMemoryStatusEx(ref status)) return true;
+                ramMb = (long)(status.TotalPhys >> 20);
+                string[] files = null;
+                using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                           @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"))
+                    if (key != null) files = PagingFilesOf(key.GetValue("PagingFiles"));
+                if (files == null) return true; // FIX-RT-083: can't tell, so no warning
+                if (!PageFileTooSmall(ramMb, files, (long)(status.TotalPageFile >> 20), out most, out managed)) return true;
+            }
+            catch { return true; }
+            // Answered "Play anyway" already: asked again only when the page file changes. A page file
+            // Windows sizes itself changes size by itself, so it is remembered as -1, not by its size.
+            int remembered = managed ? -1 : (int)most;
+            if (ReadIntSetting("Launcher", "pagefile_warned_mb", 0) == remembered) return true;
+            var answer = MessageBox.Show(this, PageFileMessage(ramMb, most, managed), PageFileTitle, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Error);
+            if (answer == DialogResult.Yes)
+            {
+                try { OpenVirtualMemorySettings(); }
+                catch (Exception e) { MessageBox.Show(this, "Could not open the settings: " + e.Message); }
+                return false;
+            }
+            if (answer != DialogResult.No) return false;
+            try { WriteSetting("Launcher", "pagefile_warned_mb", remembered); } catch { }
+            return true;
+        }
+
+
+        internal const string PageFileTitle = "Page file too small: RyGT will crash";
+
+
+        internal static string PageFileMessage(long ramMb, long most, bool managed)
+        {
+            long pageMb = most - ramMb;
+            long wantedGb = (PageFileWantedMb - ramMb + 1023) / 1024;
+            string pageText = pageMb <= 0 ? "no page file"
+                            : "a " + (pageMb + 512) / 1024 + " GB page file" + (managed ? " that Windows sizes itself" : "");
+            string text = "Windows can give RyGT and your other programs " + (managed ? "" : "at most ") + (most + 512) / 1024 +
+                          " GB of memory" + (managed ? " right now" : "") + ": " + (ramMb + 512) / 1024 + " GB of RAM and " + pageText +
+                          ". That is not enough.\n\n" +
+                          (managed ? "Windows grows its page file when memory runs short, but while it grows it refuses memory to programs, " +
+                                     "and RyGT asks for a lot at once (loading a race, compiling shaders). "
+                                   : "") +
+                          "RyGT will run out of memory: shaders compile very slowly, then the game crashes " +
+                          "(\"The paging file is too small\"). When Windows runs out of memory, other programs can crash or freeze too, " +
+                          "and the screen can go black.\n\n" +
+                          "Untick \"Automatically manage paging file size\", choose \"Custom size\" and set both Initial and Maximum size " +
+                          "to at least " + wantedGb * 1024 + " MB (" + wantedGb + " GB), press Set, then restart Windows. " +
+                          "(Windows' Performance Options > Advanced > Virtual memory > Change.)\n\n" +
+                          "Yes: open the Virtual Memory settings now.\nNo: play anyway (not asked again until the page file changes).\nCancel: don't start.";
+            return text;
         }
 
 
@@ -4396,8 +4661,10 @@ namespace RyGT
                 try { return OnlinePlay.AddFirewallRules(args[1]); }
                 catch { return 1; }
             }
-            // FEAT-GTS-290: --game gts|gt7 picks the game for --setup and --snapshot (else the one picked last).
+            // FEAT-GTS-290: --game gts|gt7 picks the game for --setup and --snapshot (else the one picked last), and
+            // FIX-RT-076 for the launcher's window too.
             var forced = TakeGameArgument(ref args);
+            if (args.Contains("--recomp-setup")) return RecompSetup(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\'), args); // FEAT-RT-079
             if (args.Contains("--setup")) return new LoaderForm(forced, null).SetupWithoutWindow();
             if (args.Length == 2 && args[0] == "--prepare")
             {
@@ -4405,7 +4672,7 @@ namespace RyGT
                 try
                 {
                     string exe = Path.GetFullPath(args[1]);
-                    if (string.Equals(Path.GetFileName(exe), GameInfo.GT7.ExeName, StringComparison.OrdinalIgnoreCase)) GameExe.PrepareGt7(exe);
+                    if (GameInfo.GT7.IsExeName(Path.GetFileName(exe))) GameExe.PrepareGt7(exe); // FEAT-RT-082: either name
                     else GameExe.Prepare(exe);
                     return 0;
                 }
@@ -4507,8 +4774,136 @@ namespace RyGT
                 }
                 return 0;
             }
-            Application.Run(new LoaderForm());
+            autoPlay = args.Contains("--play"); // FEAT-RT-078
+            var launcher = new LoaderForm(forced, null, false); // FIX-RT-076: --game opens that game
+            mainForm = launcher; // FIX-RT-074: GameEnded closes it, hidden or not
+            Application.Run(launcher);
+            return sessionExitCode; // FIX-RT-074: 0 unless RecompLauncher's game session ended otherwise
+        }
+
+        /// FEAT-RT-079: every line Set up logs, while --recomp-setup runs.
+        static Action<string> logEcho;
+
+        /// FEAT-RT-079: RecompLauncher's setup step (recomplauncher.json's prepare, RyGT #181), no window:
+        /// RyGTLauncher.exe --recomp-setup --gts-game=<folder> --gts-update=<folder> --gt7-game=<folder>
+        /// --gt7-update=<folder> --modules=<folder> --fonts=<folder>, each one only when the player picked it. For every
+        /// game given a folder, the folders go into its <serial>.RyGT.ini (as the Game page saves them) and Set up runs as
+        /// with --setup. It prints RecompLauncher's "progress <0..1> <text>" lines and Set up's log, the reason last on a
+        /// failure, and exits with 0 when every game is set up.
+        internal static int RecompSetup(string root, string[] args)
+        {
+            Func<string, string> arg = delegate (string name)
+            {
+                string prefix = "--" + name + "=";
+                string found = args.FirstOrDefault(a => a.StartsWith(prefix, StringComparison.Ordinal));
+                return found == null ? null : found.Substring(prefix.Length).Trim().Trim('"');
+            };
+            var games = new[] { GameInfo.GTSport, GameInfo.GT7 }.Where(g => !string.IsNullOrEmpty(arg(g.Key + "-game"))).ToList();
+            if (games.Count == 0)
+            {
+                Console.WriteLine("No game folder was given. Pick your game's folder, then press Set Up again.");
+                return 3;
+            }
+            string modules = arg("modules"), fonts = arg("fonts");
+            for (int i = 0; i < games.Count; ++i)
+            {
+                var game = games[i];
+                var settings = new Settings(game.IniPath(root));
+                settings.Game = arg(game.Key + "-game");
+                settings.Update = arg(game.Key + "-update") ?? "";
+                if (modules != null) settings.Modules = modules;
+                if (fonts != null) settings.Fonts = fonts;
+                settings.Save();
+                double from = (double)i / games.Count, span = 1.0 / games.Count;
+                int steps = 0;
+                string lastError = null;
+                Console.WriteLine(Progress(from, "Setting up " + game.Short));
+                logEcho = delegate (string line)
+                {
+                    if (line.StartsWith("== ", StringComparison.Ordinal))
+                        Console.WriteLine(Progress(from + span * Math.Min(0.9, 0.1 * ++steps), game.Short + ": " + line.Substring(3)));
+                    else
+                    {
+                        Console.WriteLine(line);
+                        if (line.StartsWith("ERROR: ", StringComparison.Ordinal)) lastError = line.Substring(7);
+                    }
+                };
+                int result;
+                try { using (var form = new LoaderForm(game.Kind, null)) result = form.SetupWithoutWindow(); }
+                finally { logEcho = null; }
+                if (result != 0)
+                {
+                    Console.WriteLine(game.Short + " could not be set up" + (lastError != null ? ": " + lastError : ".") +
+                                      " Its full log is logs\\" + game.TitleId + "\\setup.log.");
+                    return 1;
+                }
+            }
+            Console.WriteLine(Progress(1, games.Count == 1 ? games[0].Short + " is set up." : "Both games are set up."));
             return 0;
+        }
+
+        static string Progress(double fraction, string text)
+        {
+            return "progress " + fraction.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + " " + text;
+        }
+
+        /// FIX-RT-074: the exit code the launcher returns, set when a game ends under RecompLauncher.
+        internal static int sessionExitCode;
+        static Form mainForm;
+        /// FIX-RT-075: games started from this launcher that have not ended yet.
+        static int runningGames;
+
+        internal static void GameStarted()
+        {
+            Interlocked.Increment(ref runningGames);
+            // FEAT-RT-078: started with --play, the launcher steps aside once its game runs.
+            var main = mainForm;
+            if (!autoPlay || main == null || !main.IsHandleCreated) return;
+            try { main.BeginInvoke((MethodInvoker)delegate { if (main.Visible) main.WindowState = FormWindowState.Minimized; }); }
+            catch (InvalidOperationException) { } // closed meanwhile
+        }
+
+        /// FEAT-RT-078: RyGTLauncher.exe --game gts|gt7 --play (RecompLauncher's Play, RyGT #181) starts the game without
+        /// a click: the launcher presses Play itself, so the same checks, progress, messages and online play run as
+        /// for a player's click. A game that isn't set up, or busy launcher, leaves the window as usual.
+        internal static bool autoPlay;
+
+        void AutoPlay()
+        {
+            if (play.Enabled)
+            {
+                AppendSetupLog(root, info.TitleId, "Started with --play: Play pressed for " + info.Short + ".");
+                play.PerformClick();
+            }
+            else AppendSetupLog(root, info.TitleId, "Started with --play, but " + info.Short + " can't be played yet (" + status.Text + "); the launcher stays open.");
+        }
+
+        /// FIX-RT-075: under RecompLauncher, closing the launcher while a game it started runs only hides it: the
+        /// launcher is what RecompLauncher watches, so it ends with the game (GameEnded), not before. Windows
+        /// shutting down or the Task Manager still close it.
+        internal static bool KeepRunningForGame(CloseReason reason)
+        {
+            return Updater.ManagedElsewhere && reason == CloseReason.UserClosing && Thread.VolatileRead(ref runningGames) > 0;
+        }
+
+        /// After a game's process ended (both games). Under RecompLauncher (RECOMPLAUNCHER=1, RyGT #181), which
+        /// watches this launcher and not the game: the session's log at the top of logs (FIX-RT-073), then the
+        /// launcher closes with the game's exit code, so a crash (an exception code such as 0xC0000005) shows
+        /// RecompLauncher's crash report and a normal quit (0, as the game's window closing gives) returns to it.
+        /// Started any other way, nothing: the launcher stays open.
+        internal static void GameEnded(string root, GameInfo game, int exitCode)
+        {
+            if (Interlocked.Decrement(ref runningGames) < 0) Interlocked.Exchange(ref runningGames, 0); // FIX-RT-075
+            if (!Updater.ManagedElsewhere) return;
+            try { LogFiles.ShowLastSession(root, game.TitleId); }
+            catch (Exception e) { AppendSetupLog(root, game.TitleId, "Could not write logs\\" + LogFiles.LastSessionName + ": " + e.Message); }
+            AppendSetupLog(root, game.TitleId, game.Short + " ended with exit code " + exitCode + " (0x" + exitCode.ToString("X8") +
+                                               "); the launcher closes with it for RecompLauncher.");
+            sessionExitCode = exitCode;
+            var main = mainForm;
+            if (main == null || !main.IsHandleCreated) return;
+            try { main.BeginInvoke((Action)Application.Exit); }
+            catch (InvalidOperationException) { } // closed meanwhile
         }
 
 
@@ -4642,6 +5037,8 @@ namespace RyGT
                 }
                 catch { }
             }
+            var echo = logEcho; // FEAT-RT-079: --recomp-setup prints what Set up does
+            if (echo != null) echo(line);
             if (!IsHandleCreated || IsDisposed) return;
             if (InvokeRequired) { BeginInvoke(new Action<string>(AppendLogText), line); return; }
             AppendLogText(line);
@@ -4987,6 +5384,12 @@ namespace RyGT
                 bool owns;
                 try { owns = instance.WaitOne(0, false); }
                 catch (AbandonedMutexException) { owns = true; }
+                if (!owns && args.Contains("--recomp-setup"))
+                {
+                    // FEAT-RT-079: RecompLauncher's setup step has no window; it shows this line.
+                    Console.WriteLine("RyGT Launcher is open. Close it, then press Set Up again.");
+                    return 2;
+                }
                 if (!owns)
                 {
                     MessageBox.Show("RyGT Launcher is already running.\n\n" +
@@ -4996,6 +5399,12 @@ namespace RyGT
                 }
                 // FEAT-GTS-291: an older launcher (RyGTS.exe, RyGT7.exe) beside this one goes to <name>.old.
                 try { startupNotes.AddRange(OldLaunchers.Retire(AppDomain.CurrentDomain.BaseDirectory, Application.ExecutablePath)); }
+                catch { }
+                // FIX-RT-072: the settings files a package ships as defaults, where the player has none yet.
+                try { startupNotes.AddRange(PackagedDefaults.Restore(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\'))); }
+                catch { }
+                // FEAT-RT-079: under RecompLauncher, this PC's Vulkan devices by name in its settings.
+                try { startupNotes.AddRange(RecompManifest.RefreshDevices(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\'))); }
                 catch { }
                 try { return RunLauncher(args); }
                 finally { instance.ReleaseMutex(); }

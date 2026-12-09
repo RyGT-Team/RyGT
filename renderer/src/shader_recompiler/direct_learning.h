@@ -29,6 +29,8 @@
 #include <unordered_map>
 
 #include "common/types.h"
+#include "shader_recompiler/runtime_info.h"
+#include "video_core/renderer_vulkan/native_mode.h"
 
 namespace Shader::DirectLearning {
 
@@ -131,8 +133,50 @@ struct IgnoreLearned {
     IgnoreLearned& operator=(const IgnoreLearned&) = delete;
 };
 
+/// PERF-SGT-257 (SHADGT_FRAGMENT_IN_PLACE, on by default; =0 off; native renderer only): every
+/// fragment-stage candidate is translated without the direct-memory path, and its draws read it in
+/// place through its storage descriptor where the page table would have
+/// (NativeRenderer::BindBuffers). The direct path was 60-74% of a fragment library's driver
+/// compile: GT Sport's cold fragment compiles went from a median of 394 to 142 ms of CPU, GT7's
+/// (Release, cold) from 717 to 158 ms of wall time (RTX 4070, 566.36). The old renderer has no
+/// such binding, so it keeps the path.
+inline bool FragmentInPlace() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_FRAGMENT_IN_PLACE");
+        return !(env && env[0] == '0') && Vulkan::NativeModeRequested();
+    }();
+    return on;
+}
+
+/// PERF-SGT-262 (SHADGT_VERTEX_IN_PLACE, on by default; =0 off; native renderer only): the same
+/// for vertex shaders run as the hardware VS stage (no tessellation or geometry). GT7's vertex
+/// libraries with the path took a median of 64 ms of driver CPU against 20 ms without it (RTX
+/// 4070, 566.36, Diag); its vertex reads bind through the mirror, so draws are unchanged.
+inline bool VertexInPlace() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_VERTEX_IN_PLACE");
+        return !(env && env[0] == '0') && Vulkan::NativeModeRequested();
+    }();
+    return on;
+}
+
+/// Whether any stage reads in place by descriptor (PERF-SGT-257/262).
+inline bool AnyInPlace() {
+    return FragmentInPlace() || VertexInPlace();
+}
+
+/// Whether a stage's direct candidates are translated without the path (PERF-SGT-257/262).
+inline bool StageInPlace(HwStage hw_stage, SwStage sw_stage) {
+    return (sw_stage == SwStage::Fragment && FragmentInPlace()) ||
+           (hw_stage == HwStage::Vertex && sw_stage == SwStage::Vertex && VertexInPlace());
+}
+
 /// Whether slot `slot` of shader `hash` is translated without the direct-memory path.
-inline bool NoDirect(u64 hash, u32 slot) {
+/// `in_place_stage`: StageInPlace for the shader's stage.
+inline bool NoDirect(u64 hash, u32 slot, bool in_place_stage = false) {
+    if (in_place_stage && !t_ignore_learned) {
+        return true;
+    }
     auto& state = GetState();
     if (!Enabled() || !state.loaded || slot >= MaxSlots || t_ignore_learned) {
         return false;

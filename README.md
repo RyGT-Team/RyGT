@@ -9,7 +9,7 @@
 
 RyGT ports Gran Turismo Sport (CUSA03220, update 1.69) and Gran Turismo 7 (CUSA24769, update 1.71) from
 PlayStation 4 to Windows. The games are not emulated: the converter turns each game's executable
-into `GTSport.exe` or `GT7.exe`, the game code runs directly on your CPU, and RyGT's libraries
+into `Gran Turismo Sport.exe` or `Gran Turismo 7.exe`, the game code runs directly on your CPU, and RyGT's libraries
 stand in for the PS4 system. Graphics go through
 [shadGT](https://github.com/rygt-team/shadGT/tree/ryty-gpu)'s Vulkan renderer, built as the
 games' video output library.
@@ -98,7 +98,7 @@ your dumps: GT Sport (CUSA03220, 1.69)        GT7 (CUSA24769, 1.71)
         |                                     |
         |  RyGTLauncher.exe: unwrap the SELF, convert with ryty.exe --windows --ps4 --app0 app0/<serial>
         v                                     v
-GTSport.exe                                   GT7.exe
+Gran Turismo Sport.exe                Gran Turismo 7.exe
 app0\CUSA03220\sce_module\*.guest.prx        app0\CUSA24769\sce_module\*.guest.prx
         |                                     |
         +------------------+------------------+
@@ -119,7 +119,7 @@ files:
 
 | What | GT Sport | GT7 |
 | --- | --- | --- |
-| Executable | `GTSport.exe` | `GT7.exe` |
+| Executable | `Gran Turismo Sport.exe` | `Gran Turismo 7.exe` |
 | Launcher and runtime settings | `CUSA03220.RyGT.ini` | `CUSA24769.RyGT.ini` |
 | Game settings | `user\custom_configs\CUSA03220.json` | `user\custom_configs\CUSA24769.json` |
 | Saves | `user\savedata\CUSA03220` | `user\savedata\CUSA24769` |
@@ -194,7 +194,7 @@ cd RyGT
 
 Already cloned without `--recursive`? Run `git submodule update --init --recursive`. Without the
 submodules (SDL2, FFmpeg, FreeType, stb, glslang and the others in `3rdparty`), CMake builds only
-the converter and **skips every runtime library**, so `GTSport.exe` then fails to load
+the converter and **skips every runtime library**, so `Gran Turismo Sport.exe` then fails to load
 `libScePad.prx` and the rest. The configure step warns about this.
 
 ### 2. Install the compiler (MSYS2)
@@ -221,7 +221,7 @@ Check that the configure output has no "3rdparty submodules are missing" warning
 - `build/windows-mingw/core/relinker/ryty.exe`: the converter. It goes in `converter`.
 
 The libraries also need `libgcc_s_seh-1.dll`, `libstdc++-6.dll` and `libwinpthread-1.dll` from
-`C:\msys64\ucrt64\bin` next to `GTSport.exe` and `GT7.exe` (a release already has them). The same
+`C:\msys64\ucrt64\bin` next to `Gran Turismo Sport.exe` and `Gran Turismo 7.exe` (a release already has them). The same
 libraries serve both games.
 
 Building from PowerShell or cmd instead of the UCRT64 shell? Put `C:\msys64\ucrt64\bin` first on

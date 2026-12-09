@@ -53,10 +53,14 @@ std::string_view BufferTypeName(MemoryType type) {
 }
 
 [[nodiscard]] VmaMemoryUsage MemoryUsageVma(MemoryType type) {
+    // FIX-SGT-291 (VRAM-SHARED-001): on a unified-memory GPU the device-local heaps are a small
+    // carve-out, so GPU-side buffers come from the shared heap like the renderer's other memory.
+    const VmaMemoryUsage gpu_side = Vulkan::GpuMemoryIsShared() ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
+                                                               : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     switch (type) {
     case MemoryType::DeviceLocal:
     case MemoryType::Stream:
-        return VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        return gpu_side;
     case MemoryType::HostUncached:
     case MemoryType::HostCached:
         return VMA_MEMORY_USAGE_AUTO_PREFER_HOST;

@@ -24,9 +24,11 @@
 #endif
 
 #include "common/thread.h"
+#include "common/game_title.h" // FIX-SGT-261
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "core/memory.h"
+#include "shader_recompiler/direct_learning.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/direct_memory.h"
 #include "video_core/buffer_cache/defer_import_releases.h"
@@ -281,21 +283,53 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindBuffer(VAddr addr
 // each draw mapped an alias and asked the driver again (1 FPS in the menus), and a region refresh
 // stopped the game at the World Map. After four refusals with no import ever made, imports are
 // off for the session and the renderer copies guest memory, as when an import fails on Windows.
-// A refusal for lack of memory doesn't count. On Windows imports succeed from the first one, so
-// this never turns them off there. SHADGT_FORCE_IMPORT_REFUSAL=1 refuses them all (testing).
-bool DirectMemory::ForceImportRefusal() {
-    static const bool force = [] {
-        const char* env = std::getenv("SHADGT_FORCE_IMPORT_REFUSAL");
-        return env && env[0] == '1';
+// FIX-SGT-274: only Wine can turn imports off. On Windows some drivers refuse the first imports
+// (more than these counts) and accept later ones, so nothing is counted there.
+// FIX-SGT-258 (RyGT #148): under Proton the refusals came back as out-of-memory results, which
+// FIX-SGT-254 left uncounted, so imports were never turned off and a picture's write-back stopped
+// the game at the first loading screen. While no import has succeeded, those count too, after 16
+// of them rather than 4 (a passing shortage refuses a few). The first refusals log their result.
+// SHADGT_FORCE_IMPORT_REFUSAL refuses them all (testing, on Windows too): 1 as an invalid handle,
+// 2 as out of host memory.
+static bool UnderWine() { // FIX-SGT-274: the launcher's check (DetectWine)
+#ifdef _WIN32
+    static const bool wine = [] {
+        const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+        return kernel && GetProcAddress(kernel, "wine_get_unix_file_name");
     }();
-    return force;
+    return wine;
+#else
+    return false;
+#endif
+}
+
+VkResult DirectMemory::ForcedImportResult() {
+    static const VkResult forced = [] {
+        const char* env = std::getenv("SHADGT_FORCE_IMPORT_REFUSAL");
+        if (!env) return VK_SUCCESS;
+        if (env[0] == '1') return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        if (env[0] == '2') return VK_ERROR_OUT_OF_HOST_MEMORY;
+        return VK_SUCCESS;
+    }();
+    return forced;
 }
 
 void DirectMemory::NoteImportRefused(VkResult result) {
-    if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) return;
-    const u32 refusals = imports_refused_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (imports_made.load(std::memory_order_relaxed) != 0 || refusals < 4 ||
-        imports_refused.exchange(true, std::memory_order_relaxed)) {
+    if (!UnderWine() && ForcedImportResult() == VK_SUCCESS) return; // FIX-SGT-274
+    const u64 made = imports_made.load(std::memory_order_relaxed);
+    if (imports_refusals_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        LOG_WARNING(Render_Vulkan,
+                    "FIX-SGT-258: host-memory import refused with result {} ({} imports made)",
+                    static_cast<int>(result), made);
+    }
+    if (made != 0) return;
+    const bool memory =
+        result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    const u32 refusals =
+        (memory ? imports_refused_memory_count : imports_refused_count)
+            .fetch_add(1, std::memory_order_relaxed) +
+        1;
+    if (refusals < (memory ? 16u : 4u) || imports_refused.exchange(true, std::memory_order_relaxed)) {
         return;
     }
     LOG_WARNING(Render_Vulkan,
@@ -304,6 +338,10 @@ void DirectMemory::NoteImportRefused(VkResult result) {
                 "memory is file-backed there). GPU results the CPU reads may be missing.",
                 refusals, static_cast<int>(result));
 }
+
+namespace {
+const std::vector<std::pair<VAddr, VAddr>>& ListedInPlaceRanges();
+} // namespace
 
 std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAddr address,
                                                                            u64 size) {
@@ -369,10 +407,50 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
             }
         }
     };
+    // PERF-SGT-257: with fragment reads in place by descriptor, a read inside a listed in-place
+    // range aliases all the guest memory around it there that is committed without a gap. GT7's
+    // per-frame reads in 0x200000000+128 MiB start lower and lower with one end (0x200bd540c..
+    // 0x207c00000): each start made its own alias (20-26 ms on the recorder), 32 of them filled
+    // the table within two races, and the reads after that were copied whole (~110 MB each). The
+    // whole listed range can't be aliased (it has gaps), so the alias grows down and up over the
+    // committed allocations next to the read, inside the listed range.
+    void* alias = nullptr;
+    if (Shader::DirectLearning::AnyInPlace()) {
+        for (const auto& [listed_begin, listed_end] : ListedInPlaceRanges()) {
+            // FIX-SGT-282: a read that starts in the range and ends past it grows too. GT7's
+            // per-frame reads end at 0x208600000, past the listed 0x200000000+128 MiB: none
+            // grew, each start took a span view, and once 32 were taken the reads were gathered
+            // (17 GB at a race's results, then the device was lost).
+            if (base < listed_begin || base >= listed_end) continue;
+            VAddr lo = GuestViewBase(base);
+            if (lo == 0 || lo < listed_begin || GuestViewEnd(lo, base - lo) < base) lo = base;
+            for (int step = 0; step < 256 && lo > listed_begin; ++step) {
+                const VAddr below = GuestViewBase(lo - 1);
+                if (below == 0 || below < listed_begin || GuestViewEnd(below, lo - below) < lo) break;
+                lo = below;
+            }
+            VAddr hi = end;
+            for (int step = 0; step < 256 && hi < listed_end; ++step) {
+                const VAddr more = GuestViewEnd(hi, listed_end - hi);
+                if (more <= hi) break;
+                hi = more;
+            }
+            lo = (lo + Granularity - 1) & ~(Granularity - 1);
+            hi = std::max(std::min(hi, listed_end) & ~(Granularity - 1), end); // FIX-SGT-282
+            if (lo <= base && end <= hi && hi - lo <= MaxSpan && (lo != base || hi != end)) {
+                alias = map_alias(lo, hi - lo);
+                if (alias) {
+                    base = lo;
+                    end = hi;
+                }
+            }
+            break;
+        }
+    }
     // Headroom: up to 32 MiB past the read where the memory goes on, so a read that grows keeps
     // its alias. Importing pins the memory: tens to hundreds of ms on the recorder for this size.
     VAddr padded_end = end;
-    {
+    if (!alias) {
         const VAddr target = std::min<VAddr>(base + MaxSpan, end + (32ull << 20));
         VAddr hi = end;
         for (int step = 0; step < 64 && hi < target; ++step) {
@@ -383,8 +461,9 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
         hi = std::min(hi, target) & ~(Granularity - 1);
         if (hi > end) padded_end = hi;
     }
-    void* alias = map_alias(base, padded_end - base);
     if (alias) {
+        // the whole listed range (PERF-SGT-257)
+    } else if ((alias = map_alias(base, padded_end - base))) {
         end = padded_end;
     } else if (padded_end != end) {
         alias = map_alias(base, end - base);
@@ -426,8 +505,9 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
     VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import, end - base,
                               memory_type_index};
     VkDeviceMemory memory{};
-    const VkResult allocated = ForceImportRefusal()
-                                   ? VK_ERROR_INVALID_EXTERNAL_HANDLE
+    const VkResult forced = ForcedImportResult(); // FIX-SGT-258
+    const VkResult allocated = forced != VK_SUCCESS
+                                   ? forced
                                    : d.vkAllocateMemory(device, &info, nullptr, &memory);
     if (allocated != VK_SUCCESS) {
         unmap_alias(alias);
@@ -457,6 +537,7 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
     const vk::DeviceAddress device_address = d.vkGetBufferDeviceAddress(device, &address_info);
     std::shared_ptr<Buffer> wrapper;
     std::shared_ptr<ImportedViewLease> lease;
+    decltype(span_views)::iterator made_it{};
     try {
         wrapper = std::make_shared<Buffer>(instance, base, end - base, vk::Buffer{buffer});
         lease = std::make_shared<ImportedViewLease>(
@@ -465,9 +546,15 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
                 VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(device, memory, nullptr);
                 unmap_alias(alias);
             });
-        retire_at(base); // FIX-SGT-191: the new alias is made
-        span_views.emplace(base, View{base, end, alias, memory, buffer, device_address, lease,
-                                      wrapper});
+        // PERF-SGT-257: with fragment reads in place by descriptor (thousands of span binds a
+        // second), the smaller alias is kept, beside the new one, until the unmap that meets
+        // it. Retiring it here lost the device at a GT Sport race's end (RTX 4070, once; a cold
+        // race with four restarts kept it and ran). FIX-SGT-191's rule otherwise.
+        if (!Shader::DirectLearning::AnyInPlace()) {
+            retire_at(base); // FIX-SGT-191: the new alias is made
+        }
+        made_it = span_views.emplace(base, View{base, end, alias, memory, buffer,
+                                                device_address, lease, wrapper});
     } catch (...) {
         const bool wrapper_owns_buffer = bool(wrapper);
         const bool lease_owns_memory = bool(lease);
@@ -492,7 +579,7 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
                     "over a listed in-place range, imported in {:.1f} ms ({} span views)", base,
                     end - base, address, size, took_ms, span_views.size());
     }
-    const View& made_view = span_views.at(base);
+    const View& made_view = made_it->second;
     return std::make_pair(static_cast<const Buffer*>(made_view.wrapper.get()), address - base);
 #else
     return std::nullopt;
@@ -505,7 +592,7 @@ namespace {
 const std::vector<std::pair<VAddr, VAddr>>& ListedInPlaceRanges() {
     static const auto ranges = [] {
         std::vector<std::pair<VAddr, VAddr>> out;
-        const char* value = std::getenv("SHADGT_NATIVE_INPLACE_RANGES");
+        const char* value = Common::NativeInplaceRangesSetting(); // FIX-SGT-261
         for (const char* at = value; at && *at;) {
             char* end = nullptr;
             const VAddr begin = std::strtoull(at, &end, 16);
@@ -692,9 +779,8 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
                               memory_type_index};
     VkDeviceMemory memory{};
     trace.Next(3);
-    if (const VkResult r = ForceImportRefusal()
-                               ? VK_ERROR_INVALID_EXTERNAL_HANDLE
-                               : d.vkAllocateMemory(device, &info, nullptr, &memory);
+    if (const VkResult forced = ForcedImportResult(), // FIX-SGT-258
+        r = forced != VK_SUCCESS ? forced : d.vkAllocateMemory(device, &info, nullptr, &memory);
         r != VK_SUCCESS) {
         UnmapAlias()(alias);
         NoteImportRefused(r); // FIX-SGT-254

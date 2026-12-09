@@ -76,7 +76,7 @@ namespace RyGT
             var xessDownload = new Button { Text = xessInstalled ? "Reinstall XeSS" : "Download XeSS (77 MB)", AutoSize = true, Margin = new Padding(22, 2, 0, 4) };
             xessDownload.Click += delegate
             {
-                if (MessageBox.Show(this, "Download Intel XeSS SDK 3.0.2 from github.com/intel/xess and install libxess.dll next to GTSport.exe? It uses Intel's Simplified Software License.",
+                if (MessageBox.Show(this, "Download Intel XeSS SDK 3.0.2 from github.com/intel/xess and install libxess.dll next to Gran Turismo Sport.exe? It uses Intel's Simplified Software License.",
                                     "Intel XeSS", MessageBoxButtons.OKCancel) != DialogResult.OK) return;
                 xessDownload.Enabled = false;
                 xessDownload.Text = "Downloading...";
@@ -281,7 +281,7 @@ namespace RyGT
             addDlss.Click += delegate
             {
                 // The game keeps the DLSS files open while it runs (#61).
-                var games = Process.GetProcessesByName("GTSport");
+                var games = GameInfo.GTSport.Running(); // FEAT-RT-082: either name
                 bool gameRunning = games.Length != 0;
                 foreach (var process in games) process.Dispose();
                 if (gameRunning)
@@ -320,7 +320,7 @@ namespace RyGT
             var nvidiaDownload = new Button { Text = "Download NVIDIA DLSS and Streamline (about 340 MB)", AutoSize = true, Margin = new Padding(22, 2, 0, 4) };
             nvidiaDownload.Click += delegate
             {
-                var games = Process.GetProcessesByName("GTSport");
+                var games = GameInfo.GTSport.Running(); // FEAT-RT-082: either name
                 bool gameRunning = games.Length != 0;
                 foreach (var process in games) process.Dispose();
                 if (gameRunning)
@@ -985,10 +985,10 @@ namespace RyGT
             foreach (string module in Directory.GetFiles(stagedModules))
                 File.Copy(module, Path.Combine(app0Target, "sce_module", Path.GetFileName(module)), true);
             string registry = Path.Combine(staging, "GTSport.registry.json");
-            if (File.Exists(registry)) File.Copy(registry, Path.Combine(root, "GTSport.registry.json"), true);
+            if (File.Exists(registry)) File.Copy(registry, Path.ChangeExtension(Exe, ".registry.json"), true); // FEAT-RT-082: after the exe
             if (File.Exists(Exe)) File.Replace(stagedExe, Exe, null);
             else File.Move(stagedExe, Exe);
-            Log(Wine.Detected ? "Made GTSport.exe a Windows program." : "Gave GTSport.exe the Gran Turismo Sport icon and made it a Windows program.");
+            Log(Wine.Detected ? "Made " + info.ExeName + " a Windows program." : "Gave " + info.ExeName + " the Gran Turismo Sport icon and made it a Windows program.");
 
             // 3. The game's files stay where they are: /app0 is read from the update, then the base game.
             SetStatus("Checking the game files...");
@@ -1006,14 +1006,14 @@ namespace RyGT
             UsePortableShaderCache();
 
             GameBuildIntegrity.Record(Exe);
-            Log("Recorded GTSport.exe SHA-256: " + GameBuildIntegrity.Hash(Exe));
+            Log("Recorded " + info.ExeName + " SHA-256: " + GameBuildIntegrity.Hash(Exe));
             Log("Set up finished.");
         }
 
 
         void RequireGameClosedForShaderPreparation()
         {
-            if (Process.GetProcessesByName("GTSport").Length != 0)
+            if (GameInfo.GTSport.Running().Length != 0) // FEAT-RT-082: either name
                 throw new IOException("Close the game before checking or updating its shader cache.");
         }
 
@@ -1110,6 +1110,7 @@ namespace RyGT
 
         void PlayGts()
         {
+            LogFor(GameKind.GTSport, ExeNames.Migrate(root, info)); // FEAT-RT-082: GTSport.exe takes its new name
             if (!File.Exists(Exe)) { MessageBox.Show(this, "Press Set up first."); return; }
             try { ApplyNativeRendererDefault(); ApplyExperimentalRenderScale(); ResolveVulkanDevice(); }
             catch (Exception e) { MessageBox.Show(this, e.Message); return; }
@@ -1122,6 +1123,7 @@ namespace RyGT
                                 "Check that the game and update folders on the Game page still exist, then press Set up again.");
                 return;
             }
+            if (!ConfirmPageFile()) return; // FEAT-RT-080
             // The one-time steps below can take minutes (copying shaders, preparing them), so they run
             // beside the window, which keeps showing their progress.
             string gameDir = settings.Game;
@@ -1136,7 +1138,7 @@ namespace RyGT
                 {
                     SetStatus("Checking the game executable...");
                     GameBuildIntegrity.Ensure(Exe, delegate {
-                        Log("GTSport.exe has changed or has no SHA-256 build record. Rebuilding from your game files...");
+                        Log(info.ExeName + " has changed or has no SHA-256 build record. Rebuilding from your game files...");
                         SetStatus("Rebuilding the game executable...");
                         RunSetupGts();
                     });
@@ -1180,7 +1182,7 @@ namespace RyGT
         static void StartGameGts(string root, bool hddStreaming, Size? sceneSize, bool antiLag, bool shaderPretranslate, List<EnvVar> customEnv,
                                  Action<string> failed)
         {
-            string exe = Path.Combine(root, "GTSport.exe");
+            string exe = GameInfo.GTSport.ExePath(root); // FEAT-RT-082
             // Preserve GT Sport metadata while migrating the launcher publisher field from older installs.
             try { GameExe.ApplyVersionInfo(exe); } catch (Exception e) { AppendSetupLog(root, GameInfo.GTSport.TitleId, "Could not update game publisher metadata: " + e.Message); }
             // Folders set up by an earlier RyGT launcher get the icon and Windows subsystem now.
@@ -1234,7 +1236,8 @@ namespace RyGT
                     ConfigureDisplayLaunch(start, root, GameInfo.GTSport, customEnv);
                     string customLine = CustomEnvironment.Describe(customEnv);
                     if (customLine != null) AppendSetupLog(root, GameInfo.GTSport.TitleId, customLine);
-                    started = Process.Start(start);
+                    // FIX-RT-084: not as the launcher's child, so Discord finds the game.
+                    started = DetachedStart.Start(start, line => AppendSetupLog(root, GameInfo.GTSport.TitleId, line));
                 }
                 catch (Exception e)
                 {
@@ -1243,13 +1246,18 @@ namespace RyGT
                     return;
                 }
                 if (started == null) return;
-                using (Process game = started) game.WaitForExit();
+                GameStarted(); // FIX-RT-075: GameEnded below ends the count
+                int exitCode = -1; // FIX-RT-075: GameEnded always runs, so the count never stays up
+                try { using (Process game = started) { game.WaitForExit(); exitCode = game.ExitCode; } }
+                catch (Exception e) { AppendSetupLog(root, GameInfo.GTSport.TitleId, "Could not wait for GT Sport: " + e.Message); }
+                bool deviceLost = RendererReportedDeviceLoss(logDirectory);
 
                 // FIX-GTS-491: after a GPU device loss the game is not started again. The interrupted
                 // session could not be resumed anyway, and the restart hid the crash from the player
                 // and ran a second session under the first one's launch (tests mixed the two).
-                if (RendererReportedDeviceLoss(logDirectory))
+                if (deviceLost)
                     AppendSetupLog(root, GameInfo.GTSport.TitleId, "Vulkan lost the GPU device (" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "); GT Sport was closed and is not started again. Its log: " + Path.Combine(logDirectory, "stdout.log") + ", renamed stdout-<UTC time>.log at the next start (the first one after this time).");
+                GameEnded(root, GameInfo.GTSport, exitCode); // FIX-RT-073, FIX-RT-074
             });
         }
     }

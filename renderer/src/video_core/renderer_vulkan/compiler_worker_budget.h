@@ -8,14 +8,14 @@
 namespace Vulkan {
 std::counting_semaphore<64>& HeavyPipelineGate();
 // PERF-419-GTS (follows shadgt7 PERF-171/PERF-172): SHADGT_TESS_BUILDS tessellated pipelines
-// (1..16, default 4) build at once, under HeavyBuildGate's memory check. 1 keeps the shared
+// (1..16, default 16 since PERF-SGT-272) build at once, under HeavyBuildGate's memory check. 1 keeps the shared
 // one-at-a-time limit (HeavyPipelineGate and the build queue's heavy slot).
 inline unsigned TessBuildsAsked() {
     static const unsigned asked = [] {
         if (const char* env = std::getenv("SHADGT_TESS_BUILDS"); env && *env) {
             return std::clamp(static_cast<unsigned>(std::strtoul(env, nullptr, 10)), 1u, 16u);
         }
-        return 4u;
+        return 16u; // PERF-SGT-272: the maximum (was 4)
     }();
     return asked;
 }
@@ -35,6 +35,12 @@ struct CompilerWorkerBudget {
     // Concurrent tessellation compiles exhausted system commit in NVIDIA LLVM.
     // Share one admission limit between dispatch and direct driver calls.
     static constexpr unsigned HeavyPipelineLimit = 1;
+    // PERF-SGT-271: how many queued heavy (tessellated) jobs a worker may hold at once: the
+    // driver-call gate's own limit (SHADGT_TESS_BUILDS, default 16), so a worker never takes a
+    // tessellated job only to wait at that gate while other jobs are queued.
+    static unsigned HeavyQueueLimit() {
+        return std::max(HeavyPipelineLimit, TessBuildsAsked());
+    }
     // Splash-screen work may use every logical processor; gameplay stays bounded.
     static constexpr unsigned StartupPipelineWorkers(unsigned logical) {
         return std::max(1u, logical);
