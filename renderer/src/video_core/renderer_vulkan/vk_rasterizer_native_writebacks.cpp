@@ -780,16 +780,21 @@ void NativeRenderer::ChunkFlushCheck() {
         r.scheduler.Flush();
         return;
     }
+    // PERF-SGT-450: an idle GPU is fed lists of 128 commands or more, not 32. Each feed ends the
+    // list and submits it, and the next list begins with a full barrier: in GT7's cockpit view
+    // (~3,000 draws a frame, the recorder the bottleneck) ~80 a frame, now ~15 (~70 fewer list
+    // starts and full barriers a frame). Tokyo replay, RTX 4070 laptop, in-run A/B over 4 min:
+    // frame time -0.6 +- 0.6 ms, GPU busy -0.9 +- 0.4 ms. SHADGT_FEED_GPU_MIN=32: as before.
     static const u32 feed_min = [] {
         const char* on = std::getenv("SHADGT_FEED_GPU");
         if (on && on[0] == '0') {
             return 0u;
         }
         const char* env = std::getenv("SHADGT_FEED_GPU_MIN");
-        if (!env || !*env) return 32u;
+        if (!env || !*env) return 128u;
         char* end = nullptr;
         const auto value = std::strtoull(env, &end, 10);
-        if (*env == '-' || end == env || *end || value > UINT32_MAX) return 32u;
+        if (*env == '-' || end == env || *end || value > UINT32_MAX) return 128u;
         return std::max<u32>(u32(value), 1u);
     }();
     if (feed_min == 0 || Ctx().stream.commands < feed_min || (Ctx().stream.commands & 15) != 0) {
