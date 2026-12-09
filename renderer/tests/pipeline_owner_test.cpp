@@ -96,3 +96,24 @@ TEST(PipelineOwner, GpuIdleClearsActiveAndPendingOwners) {
     EXPECT_TRUE(weak_first.expired());
     EXPECT_TRUE(weak_second.expired());
 }
+
+// PERF-SGT-371: the distinct pipelines are a flat set, cleared at each retirement.
+TEST(PipelineOwner, ManyFramesOfManyPipelinesHoldEachOnceAndReleaseThemAll) {
+    Vulkan::PipelineOwnerRetirement retirement;
+    std::vector<std::shared_ptr<Pipeline>> pipelines;
+    for (int i = 0; i < 300; ++i) pipelines.push_back(std::make_shared<Pipeline>(i));
+    std::size_t released = 0;
+    const auto release = [&](std::vector<std::shared_ptr<const void>> owners) {
+        released += owners.size();
+    };
+    for (std::uint64_t frame = 1; frame <= 50; ++frame) {
+        const std::size_t count = 100 + frame * 4; // a new peak each frame
+        for (std::size_t i = 0; i < count; ++i) retirement.Hold(pipelines[i]);
+        for (std::size_t i = count; i-- > 0;) retirement.Hold(pipelines[i]); // each again
+        retirement.Retire(frame);
+        retirement.Collect(frame, release);
+        EXPECT_EQ(released, count) << "frame " << frame;
+        released = 0;
+    }
+    for (const auto& pipeline : pipelines) EXPECT_EQ(pipeline.use_count(), 1);
+}

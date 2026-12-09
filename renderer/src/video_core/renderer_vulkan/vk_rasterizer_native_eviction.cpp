@@ -686,23 +686,9 @@ void NativeRenderer::EvictImages() {
             });
         }
         if (kept_texture_shard >= shards) {
-            std::ranges::sort(kept_texture_scan, std::greater{},
-                              &KeptTextureCandidate::last_use);
-            kept_textures.clear();
-            std::unordered_map<VAddr, u32> kept_at;
-            u64 bytes = 0;
-            for (const auto& candidate : kept_texture_scan) {
-                if (kept_at[candidate.address] >= 4) {
-                    continue;
-                }
-                if (bytes + candidate.size > texture_budget) {
-                    break;
-                }
-                bytes += candidate.size;
-                ++kept_at[candidate.address];
-                kept_textures.insert(candidate.entry);
-            }
-            kept_texture_bytes = bytes;
+            // PERF-SGT-370: the count per address is kept between walks (no node per address).
+            kept_texture_bytes = ChooseKeptTextures(kept_texture_scan, texture_budget, 4,
+                                                    kept_textures_per_address, kept_textures);
             kept_texture_scan.clear();
             kept_texture_shard = 0;
         }

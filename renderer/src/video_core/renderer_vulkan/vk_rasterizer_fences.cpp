@@ -247,7 +247,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
         if (value.empty()) {
             pending_fence_bytes.erase(address);
         } else {
-            pending_fence_bytes[address].assign(value.begin(), value.end());
+            AmdGpu::AssignLabelBytes(pending_fence_bytes[address], value);
         }
     }
     ++deferred_fences;

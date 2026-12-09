@@ -16,6 +16,7 @@
 #include "video_core/renderer_vulkan/occlusion_predication.h"
 #include "video_core/renderer_vulkan/pipeline_owner.h"
 #include "common/fast_hash.h"
+#include "common/fifo_queue.h"
 #include "common/mapping_writeback_gate.h"
 #include <tsl/robin_map.h>
 
@@ -50,6 +51,7 @@
 #include "ryty_gpu/native/retired_snapshot_pool.h"
 #include "ryty_gpu/native/poll_stride.h"
 #include "ryty_gpu/native/writeback_plan.h"
+#include "ryty_gpu/native/page_download_ranges.h"
 #include "ryty_gpu/ryty_upscale.h"
 #include "video_core/renderer_vulkan/pipeline_binding_state.h"
 #include "video_core/renderer_vulkan/kept_texture_set.h"
@@ -646,7 +648,7 @@ private:
         Native::KeptSetTable<vk::DescriptorSet> entries;                ///< by 128-bit key hash
         /// FIX-SGT-044: handle -> the kept sets that hold it (DropLongSets).
         Native::KeptSetUsers users;
-        std::deque<Retired> retired;
+        Common::FifoQueue<Retired> retired; ///< PERF-SGT-372: no allocation per set
         std::unordered_map<u64, std::vector<vk::DescriptorSet>> spare;  ///< by layout
         std::vector<vk::DescriptorPool> pools;
         u64 unused_sets = 0; ///< sets whose layout was destroyed, still in the pools
@@ -770,7 +772,8 @@ private:
     };
     std::unordered_map<VAddr, DiagRegionRefresh> diag_region_refresh; ///< recorder, by begin
     std::unordered_map<VAddr, u64> fault_chunks; ///< under region_dirty_mutex
-    std::unordered_map<VAddr, std::vector<std::pair<VAddr, VAddr>>> downloaded_ranges;
+    /// PERF-SGT-373: flat, and a page's ranges held in place (no allocation per page).
+    tsl::robin_map<VAddr, Native::PageDownloadRanges, Common::AddressHash> downloaded_ranges;
     void FaultAhead(VAddr begin, VAddr end);
     struct WrittenBefore {
         VAddr address{}, begin{}, end{};
@@ -1598,15 +1601,10 @@ private:
     /// FIX-157: bytes of pictures kept past their idle time.
     u64 kept_bytes = 0;
     /// PERF-GTS-450: idle textures kept past their idle time. The registry is walked a few
-    /// shards per frame; a full walk chooses the set again. Pointers are keys only.
-    struct KeptTextureCandidate {
-        const Native::ImageEntry* entry;
-        u64 last_use;
-        u64 size;
-        VAddr address;
-    };
+    /// shards per frame; a full walk chooses the set again (ChooseKeptTextures).
     KeptTextureSet kept_texture_cache;
     std::vector<KeptTextureCandidate> kept_texture_scan;
+    KeptTexturesPerAddress kept_textures_per_address; ///< PERF-SGT-370: scratch, kept for its storage
     u32 kept_texture_shard = 0;
     u64 kept_texture_bytes = 0;
     /// FIX-GT7-153: bytes of circuit shadow maps kept past their idle time (a budget of their own).
