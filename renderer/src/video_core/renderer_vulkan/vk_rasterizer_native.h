@@ -415,6 +415,11 @@ private:
         /// (~0: none yet in this list). Nothing recorded since: the next one has nothing to order.
         u64 full_barrier_mark = ~u64{0};
         const void* full_barrier_ring = nullptr; ///< the ring that mark is in
+        /// PERF-SGT-448: the last feedback draw's pictures are still in the feedback-loop layout;
+        /// fb_restore puts them back in GENERAL (recorded before the ring's next command, unless
+        /// the next feedback draw on the same pictures takes them as they are).
+        bool fb_held = false;
+        boost::container::static_vector<vk::ImageMemoryBarrier2, 9> fb_restore;
         /// NAT-140: attachments drawn since the last pass or global barrier, and pictures
         /// sampled since the last global barrier: what a new pass has to wait for.
         std::vector<const Native::ImageEntry*> attach_dirty;
@@ -614,6 +619,10 @@ private:
     /// PERF-SGT-447: a full barrier and these image barriers in one command.
     void GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> images,
                            std::source_location where = std::source_location::current());
+    /// PERF-SGT-448: records a held feedback draw's change back to GENERAL (the ring's hook).
+    static void FlushFeedbackHold(void* stream);
+    /// PERF-SGT-448: the same, from the recorder (a list's end, eviction).
+    static void ReleaseFeedbackHold(Stream& s);
     /// NAT-140: attachment writes before it finish before attachment access after it (a pass
     /// drawing into what an earlier pass drew), without waiting for anything else.
     void PassBarrier(std::source_location where = std::source_location::current());

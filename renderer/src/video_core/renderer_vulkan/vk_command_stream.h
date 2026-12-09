@@ -177,7 +177,18 @@ public:
 
     u64 full_waits{}; ///< Times the recorder waited for space.
 
+    /// PERF-SGT-448: runs once before the next command is recorded (then cleared), so a
+    /// recorder can put off a command until something else is recorded after it.
+    using PreRecordFn = void (*)(void* context);
+    void SetPreRecord(PreRecordFn fn, void* context) noexcept {
+        pre_record = fn;
+        pre_record_context = context;
+    }
+
 private:
+    PreRecordFn pre_record = nullptr;
+    void* pre_record_context = nullptr;
+
     template <typename T>
     static T* AlignPtr(T* ptr, size_t align) noexcept {
         const auto value = reinterpret_cast<uintptr_t>(ptr);
@@ -206,6 +217,10 @@ private:
     template <typename F, typename Build>
     void Emit(size_t extra_bytes, Build& build, ExecFn exec) {
         static_assert(alignof(F) <= 16);
+        if (pre_record) [[unlikely]] { // PERF-SGT-448 (cleared first: it records a command)
+            const PreRecordFn fn = std::exchange(pre_record, nullptr);
+            fn(pre_record_context);
+        }
         const size_t reserve = sizeof(Header) + sizeof(F) + extra_bytes + 32;
         u8* const base = Reserve(reserve);
         u8* const fn_at = base + sizeof(Header);

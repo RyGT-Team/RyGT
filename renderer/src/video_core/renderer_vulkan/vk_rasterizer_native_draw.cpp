@@ -2290,8 +2290,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
         return true;
     };
-    const auto feedback_layout = [&](vk::ImageLayout from, vk::ImageLayout to, bool with_full) {
-        boost::container::static_vector<vk::ImageMemoryBarrier2, 9> barriers;
+    using FeedbackBarriers = boost::container::static_vector<vk::ImageMemoryBarrier2, 9>;
+    const auto feedback_barriers = [&](vk::ImageLayout from, vk::ImageLayout to) {
+        FeedbackBarriers barriers;
         for (const auto* entry : feedback) {
             const vk::ImageAspectFlags aspects = entry->info.props.is_depth
                 ? vk::ImageAspectFlagBits::eDepth |
@@ -2318,6 +2319,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 },
             });
         }
+        return barriers;
+    };
+    const auto feedback_layout = [&](vk::ImageLayout from, vk::ImageLayout to, bool with_full) {
+        FeedbackBarriers barriers = feedback_barriers(from, to);
         // NEO-GTS-508: a multi-sample depth target written with the game's sample positions
         // keeps them through its layout change (VkSampleLocationsInfoEXT in its barrier).
         // Recorded with the structure built when the command runs (the ring copies no chained
@@ -2356,10 +2361,31 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         });
     };
     if (!feedback.empty()) {
-        const bool merged = feedback_merges(); // PERF-SGT-447
-        if (!merged) GlobalBarrier();
-        feedback_layout(vk::ImageLayout::eGeneral,
-                        vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT, merged);
+        // PERF-SGT-448: the last feedback draw left the same pictures in the same layouts, with
+        // nothing recorded since: they stay, and only its writes are ordered before this draw.
+        bool kept = false;
+        if (s.fb_held) {
+            const FeedbackBarriers in = feedback_barriers(
+                vk::ImageLayout::eGeneral, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT);
+            kept = std::ranges::equal(in, s.fb_restore, [](const auto& next, const auto& held) {
+                return next.image == held.image && next.newLayout == held.oldLayout &&
+                       next.subresourceRange.aspectMask == held.subresourceRange.aspectMask;
+            });
+            if (kept) {
+                s.fb_held = false;
+                s.cmd.Ring()->SetPreRecord(nullptr, nullptr);
+            } else {
+                ReleaseFeedbackHold(s);
+            }
+        }
+        if (kept) {
+            GlobalBarrier();
+        } else {
+            const bool merged = feedback_merges(); // PERF-SGT-447
+            if (!merged) GlobalBarrier();
+            feedback_layout(vk::ImageLayout::eGeneral,
+                            vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT, merged);
+        }
         for (u32 cb = 0; cb < targets.colors.size(); ++cb) {
             if (std::ranges::find(feedback, targets.colors[cb]) != feedback.end()) {
                 targets.state.color_attachments[cb].image_layout =
@@ -4606,9 +4632,29 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         // PERF-SGT-447: the full barrier the next draw took for this one's writes
         // (buffers_written), now in the layout change's command when they merge.
         const bool merged = feedback_merges();
-        feedback_layout(vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
-                        vk::ImageLayout::eGeneral, merged);
-        if (!merged) s.buffers_written = true;
+        // PERF-SGT-448: the change back to GENERAL waits for the ring's next command; the next
+        // feedback draw on the same pictures takes them as they are (~22 a frame in GT7 races,
+        // 80% of feedback draws, each a layout change back and in again). Its writes are
+        // ordered before what follows by the full barrier buffers_written asks for, as before
+        // PERF-SGT-447. Not with sample positions (their own command) or write-backs due
+        // (feedback_merges), nor without a ring (nothing to hook). SHADGT_NATIVE_HOLD_FEEDBACK=0
+        // changes them back at once.
+        static const bool hold_feedback = [] {
+            const char* env = std::getenv("SHADGT_NATIVE_HOLD_FEEDBACK");
+            return !(env && env[0] == '0');
+        }();
+        CommandRing* const hold_ring = s.cmd.Ring();
+        if (merged && hold_feedback && hold_ring) {
+            s.fb_restore = feedback_barriers(vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
+                                             vk::ImageLayout::eGeneral);
+            s.fb_held = true;
+            hold_ring->SetPreRecord(&FlushFeedbackHold, &s);
+            s.buffers_written = true;
+        } else {
+            feedback_layout(vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
+                            vk::ImageLayout::eGeneral, merged);
+            if (!merged) s.buffers_written = true;
+        }
     }
 
     // DIAG-208 (SHADGT_PIXEL_TRACE=1): while a frame is dumped, the scene target's traced pixels

@@ -1028,6 +1028,22 @@ void DiagNotePassEnd(std::source_location where) {
 #endif
 
 
+void NativeRenderer::FlushFeedbackHold(void* stream) {
+    Stream& s = *static_cast<Stream*>(stream);
+    if (!s.fb_held) return;
+    s.fb_held = false;
+    s.cmd.pipelineBarrier2(vk::DependencyInfo{
+        .imageMemoryBarrierCount = static_cast<u32>(s.fb_restore.size()),
+        .pImageMemoryBarriers = s.fb_restore.data(),
+    });
+}
+
+void NativeRenderer::ReleaseFeedbackHold(Stream& s) {
+    if (!s.fb_held) return;
+    if (CommandRing* ring = s.cmd.Ring()) ring->SetPreRecord(nullptr, nullptr);
+    FlushFeedbackHold(&s);
+}
+
 void NativeRenderer::GlobalBarrier(std::source_location where) {
     GlobalBarrierWith({}, where);
 }

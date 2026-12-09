@@ -1151,6 +1151,7 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
         return;
     }
     DrainBinder(); // FEAT-SGT-022: its jobs use the list's pools and binds
+    ReleaseFeedbackHold(s); // PERF-SGT-448
     if (s.rendering) {
         s.cmd.endRendering();
         s.rendering = false;
