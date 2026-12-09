@@ -411,6 +411,10 @@ private:
         /// stored without a key (FIX-GT7-081).
         Native::SameTexelRun run_texels;
         u64 resource_recording_serial = 0;
+        /// PERF-SGT-447: where the command ring stood right after this list's last full barrier
+        /// (~0: none yet in this list). Nothing recorded since: the next one has nothing to order.
+        u64 full_barrier_mark = ~u64{0};
+        const void* full_barrier_ring = nullptr; ///< the ring that mark is in
         /// NAT-140: attachments drawn since the last pass or global barrier, and pictures
         /// sampled since the last global barrier: what a new pass has to wait for.
         std::vector<const Native::ImageEntry*> attach_dirty;
@@ -607,6 +611,9 @@ private:
     void BeginRendering(const RenderState& state);
     /// DIAG-GTS-451: Diagnostics builds count full barriers by the line that asked for them.
     void GlobalBarrier(std::source_location where = std::source_location::current());
+    /// PERF-SGT-447: a full barrier and these image barriers in one command.
+    void GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> images,
+                           std::source_location where = std::source_location::current());
     /// NAT-140: attachment writes before it finish before attachment access after it (a pass
     /// drawing into what an earlier pass drew), without waiting for anything else.
     void PassBarrier(std::source_location where = std::source_location::current());
