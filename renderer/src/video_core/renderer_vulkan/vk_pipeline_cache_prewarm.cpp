@@ -173,8 +173,7 @@ std::string PipelineCache::PrecompiledFingerprint() {
     auto& store = Storage::DataBase::Instance();
     std::string version;
     if (store.IsOpened()) {
-        std::ifstream in{store.StorePath() / "store-version.txt", std::ios::binary};
-        version.assign(std::istreambuf_iterator<char>{in}, {});
+        version = store.ReadStoreText("store-version.txt"); // PERF-SGT-443: in its pack
     }
     const auto props = instance.GetPhysicalDevice().getProperties();
     const std::string mode = PipelineBinaryStore::StoresEverything(instance)
@@ -190,14 +189,9 @@ std::string PipelineCache::PrecompiledFingerprint() {
 // How much of the driver's cache is there: per-pipeline files, or the bytes of the one file.
 static u64 DriverCacheHolding(const Instance& instance, vk::Device device, vk::PipelineCache cache) {
     if (PipelineCacheFiles::On(instance)) {
-        const auto& folder = PipelineCacheFiles::detail::Folder(instance);
-        u64 files = 0;
-        std::error_code ec;
-        for (auto it = std::filesystem::directory_iterator(folder, ec);
-             !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
-            files += it->path().extension() == ".vkpc";
-        }
-        return files;
+        // PERF-SGT-443: in the pack and in files of earlier builds alike.
+        return PipelineCacheFiles::detail::CountPipelines(PipelineCacheFiles::detail::Pack(instance),
+                                                          PipelineCacheFiles::detail::Folder(instance));
     }
     if (PipelineBinaryStore::StoresEverything(instance)) return 0;
     size_t size = 0;

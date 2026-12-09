@@ -1,5 +1,10 @@
 // REFACTOR-SGT-308: PipelineCache's compiled modules, stored listings and pipeline recipes, moved from vk_pipeline_cache.cpp.
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
+#include "video_core/shader_store_codec.h"
+#include "video_core/shader_store_policy.h"
+
+#include <span>
+#include <sstream>
 
 namespace Vulkan {
 
@@ -280,30 +285,14 @@ void PipelineCache::ImportForeignPipelines(std::stop_token stop) {
     if (!store.IsOpened() || EmulatorSettings.IsPipelineCacheArchived()) return;
     const fs::path local = store.StorePath();
     std::error_code ec;
-    const auto read_bytes = [](const fs::path& path) {
-        std::vector<u8> bytes;
-        std::ifstream in{path, std::ios::binary};
-        if (!in) return bytes;
-        in.seekg(0, std::ios::end);
-        const auto size = std::streamoff(in.tellg());
-        if (size <= 0) return bytes;
-        bytes.resize(size_t(size));
-        in.seekg(0);
-        in.read(reinterpret_cast<char*>(bytes.data()), size);
-        if (!in) bytes.clear();
-        return bytes;
-    };
-    const auto read_text = [&](const fs::path& path) {
-        const auto bytes = read_bytes(path);
-        return std::string{bytes.begin(), bytes.end()};
-    };
     // "RyGT shader store N (what N is), the switches": the family is before the ')'.
     const auto family = [](const std::string& v) { return v.substr(0, v.find(')') + 1); };
     const auto switches = [](const std::string& v) {
         const auto close = v.find(')');
         return close == std::string::npos ? std::string{} : v.substr(close + 1);
     };
-    const std::string local_version = read_text(local / "store-version.txt");
+    // PERF-SGT-443: the store's own files are in its pack (a file of earlier builds read too).
+    const std::string local_version = store.ReadStoreText("store-version.txt");
     if (local_version.empty()) return;
     std::string base = local.filename().string();
     if (const auto dot = base.rfind(".v"); dot != std::string::npos && dot + 2 < base.size() &&
@@ -315,7 +304,8 @@ void PipelineCache::ImportForeignPipelines(std::stop_token stop) {
         if (!entry.is_directory() || entry.path() == local) continue;
         const auto name = entry.path().filename().string();
         if (name != base && !name.starts_with(base + ".v")) continue;
-        const auto version = read_text(entry.path() / "store-version.txt");
+        const auto version =
+            VideoCore::ShaderStoreVersionText(entry.path()).value_or(std::string{});
         if (version.empty() || family(version) == family(local_version) ||
             switches(version) != switches(local_version)) {
             continue;
@@ -360,7 +350,7 @@ void PipelineCache::ImportForeignPipelines(std::stop_token stop) {
         });
         own != recipe_files.end()) {
         // The export's mark: "<store pipelines> <records> <mapped permutations>".
-        const std::string exported = read_text(local / "recipe-export.txt");
+        const std::string exported = store.ReadStoreText("recipe-export.txt");
         unsigned long long exported_keys{};
         const bool has_mark = std::sscanf(exported.c_str(), "%llu", &exported_keys) == 1;
         const auto listed = own_recipe_count(*own);
@@ -369,7 +359,7 @@ void PipelineCache::ImportForeignPipelines(std::stop_token stop) {
     if (foreign.empty() && recipe_files.empty()) return;
     std::unordered_map<u64, size_t> local_perm; // HashCombine(program, record SPIR-V hash)
     {
-        std::ifstream in{local / "recipe-perms.txt"};
+        std::istringstream in{store.ReadStoreText("recipe-perms.txt")};
         std::string line;
         while (std::getline(in, line)) {
             unsigned long long pgm{}, spv{}, perm{};
@@ -379,8 +369,11 @@ void PipelineCache::ImportForeignPipelines(std::stop_token stop) {
         }
     }
     if (local_perm.empty()) return;
-    const fs::path marker = local / "recipe-imports.txt";
-    std::string done = read_text(marker);
+    const std::string_view marker = "recipe-imports.txt";
+    std::string done = store.ReadStoreText(marker);
+    const auto append_mark = [&store, marker](const std::string& mark) {
+        store.AppendStoreFile(marker, std::span{reinterpret_cast<const u8*>(mark.data()), mark.size()});
+    };
     enum class Installed { Imported, Present, Unresolved, Failed };
     // FIX-SGT-097: recipe-perms.txt of a start that ended before its writes names permutations the
     // store doesn't have; a recipe mapped to one is unresolved, not imported.
@@ -406,19 +399,21 @@ void PipelineCache::ImportForeignPipelines(std::stop_token stop) {
             if (!on_disk(key.stage_hashes[i])) return Installed::Unresolved;
         }
         const u64 hash = std::hash<GraphicsPipelineKey>{}(key);
-        const auto target = local / fmt::format("g_{:#018x}.key", hash);
-        if (fs::exists(target, ec)) return Installed::Present;
+        // PERF-SGT-443: through the store, which keeps it in its pack.
+        const auto target = fmt::format("g_{:#018x}", hash);
+        if (store.Exists(Storage::BlobType::PipelineKey, target)) return Installed::Present;
         return WriteStoredGraphicsPipeline(target, key, sdata) ? Installed::Imported
                                                                 : Installed::Failed;
     };
     for (const auto& dir : foreign) {
-        std::vector<std::pair<fs::path, fs::file_time_type>> keys;
-        for (const auto& entry : fs::directory_iterator(dir, ec)) {
-            const auto name = entry.path().filename().string();
-            if (name.starts_with("g_") && entry.path().extension() == ".key") {
-                keys.emplace_back(entry.path(), entry.last_write_time(ec));
-            }
-        }
+        // PERF-SGT-443: the other store's pack (read only), and files of earlier builds.
+        const Storage::StoreReader reader{dir};
+        const auto read_blob = [&reader](const std::string& name) {
+            std::vector<u8> bytes;
+            if (!reader.Read(name, bytes)) bytes.clear();
+            return bytes;
+        };
+        auto keys = reader.List("g_", ".key");
         const std::string mark = fmt::format("{} {} {}\n", dir.filename().string(), keys.size(),
                                              local_perm.size());
         if (done.find(mark) != std::string::npos) continue; // imported with this mapping already
@@ -432,7 +427,7 @@ void PipelineCache::ImportForeignPipelines(std::stop_token stop) {
             if (stop.stop_requested()) return;
             GraphicsPipelineKey key{};
             GraphicsPipeline::SerializationSupport sdata{};
-            if (!LoadStoredGraphicsPipeline(read_bytes(file), key, sdata)) {
+            if (!LoadStoredGraphicsPipeline(read_blob(file), key, sdata)) {
                 ++unreadable;
                 continue;
             }
@@ -449,10 +444,10 @@ void PipelineCache::ImportForeignPipelines(std::stop_token stop) {
                     Stage stage{};
                     u64 pgm{};
                     size_t perm{};
-                    if (PeekShaderMeta(read_bytes(dir / fmt::format("{:#018x}.meta", foreign_hash)), pgm,
+                    if (PeekShaderMeta(read_blob(fmt::format("{:#018x}.meta", foreign_hash)), pgm,
                                        perm) &&
                         HashCombine(pgm, u64{perm}) == foreign_hash) {
-                        const auto spv = read_bytes(dir / fmt::format("{:#018x}_{}.spv", pgm, perm));
+                        const auto spv = read_blob(fmt::format("{:#018x}_{}.spv", pgm, perm));
                         if (!spv.empty()) {
                             stage = {pgm, XXH3_64bits(spv.data(), spv.size()), true};
                         }
@@ -473,10 +468,7 @@ void PipelineCache::ImportForeignPipelines(std::stop_token stop) {
                     "maps here, {} unreadable", keys.size(), dir.filename().string(), imported, present,
                     helpers, unresolved, unreadable);
         done += mark;
-        if (std::FILE* f = std::fopen(marker.string().c_str(), "ab")) {
-            std::fwrite(mark.data(), 1, mark.size(), f);
-            std::fclose(f);
-        }
+        append_mark(mark);
     }
     for (const auto& file : recipe_files) {
         if (stop.stop_requested()) return;
@@ -515,10 +507,7 @@ void PipelineCache::ImportForeignPipelines(std::stop_token stop) {
                         ? ""
                         : " (FIX-SGT-268: from a store with other switches)");
         done += mark;
-        if (std::FILE* f = std::fopen(marker.string().c_str(), "ab")) {
-            std::fwrite(mark.data(), 1, mark.size(), f);
-            std::fclose(f);
-        }
+        append_mark(mark);
     }
 }
 
@@ -580,25 +569,10 @@ void PipelineCache::ExportPipelineRecipes(std::stop_token stop) {
     if (g_manifest_dir.empty() || !store.IsOpened() || EmulatorSettings.IsPipelineCacheArchived()) {
         return;
     }
-    const fs::path local = store.StorePath();
     std::error_code ec;
-    const auto read_bytes = [](const fs::path& path) {
-        std::vector<u8> bytes;
-        std::ifstream in{path, std::ios::binary};
-        if (!in) return bytes;
-        in.seekg(0, std::ios::end);
-        const auto size = std::streamoff(in.tellg());
-        if (size <= 0) return bytes;
-        bytes.resize(size_t(size));
-        in.seekg(0);
-        in.read(reinterpret_cast<char*>(bytes.data()), size);
-        if (!in) bytes.clear();
-        return bytes;
-    };
     std::string switches;
     {
-        const auto bytes = read_bytes(local / "store-version.txt");
-        const std::string version{bytes.begin(), bytes.end()};
+        const std::string version = store.ReadStoreText("store-version.txt"); // PERF-SGT-443
         const auto close = version.find(')');
         if (close == std::string::npos) return;
         switches = version.substr(close + 1);
@@ -616,7 +590,7 @@ void PipelineCache::ExportPipelineRecipes(std::stop_token stop) {
     // Permutations pre-translated from other GPUs' records are named by those records.
     std::unordered_map<u64, u64> record_of_perm; // HashCombine(program, permutation) -> SPIR-V hash
     {
-        std::ifstream in{local / "recipe-perms.txt"};
+        std::istringstream in{store.ReadStoreText("recipe-perms.txt")};
         std::string line;
         while (std::getline(in, line)) {
             unsigned long long pgm{}, spv{}, perm{};
@@ -626,20 +600,22 @@ void PipelineCache::ExportPipelineRecipes(std::stop_token stop) {
             }
         }
     }
-    std::vector<std::pair<fs::path, fs::file_time_type>> keys;
-    for (const auto& entry : fs::directory_iterator(local, ec)) {
-        const auto name = entry.path().filename().string();
-        if (name.starts_with("g_") && entry.path().extension() == ".key") {
-            keys.emplace_back(entry.path(), entry.last_write_time(ec));
-        }
+    // PERF-SGT-443: the store's pipelines and translations through the store (its pack).
+    const auto load = [&store](Storage::BlobType type, const std::string& name) {
+        std::vector<u8> bytes;
+        store.Load(type, name, bytes);
+        return bytes;
+    };
+    std::vector<std::pair<std::string, fs::file_time_type>> keys;
+    for (auto& [name, time] : store.ListBlobs(Storage::BlobType::PipelineKey)) {
+        if (name.starts_with("g_")) keys.emplace_back(std::move(name), time);
     }
     const auto target = g_manifest_dir / RecipeFileName(switches); // FIX-SGT-268
-    const fs::path marker = local / "recipe-export.txt";
+    const std::string_view marker = "recipe-export.txt";
     // FIX-SGT-135: a recipe file exported before the zeroing has another mark: written again once.
     const std::string mark = fmt::format("{} {} {} FIX-SGT-135", keys.size(), records.size(),
                                          record_of_perm.size());
-    if (const auto old = read_bytes(marker);
-        std::string{old.begin(), old.end()} == mark && fs::exists(target, ec)) {
+    if (store.ReadStoreText(marker) == mark && fs::exists(target, ec)) {
         return;
     }
     const auto start_time = std::chrono::steady_clock::now();
@@ -660,7 +636,7 @@ void PipelineCache::ExportPipelineRecipes(std::stop_token stop) {
     u32 written = 0, helpers = 0, unnamed = 0, uncleared = 0;
     for (const auto& [file, time] : keys) {
         if (stop.stop_requested()) return;
-        auto blob = read_bytes(file);
+        auto blob = load(Storage::BlobType::PipelineKey, file);
         GraphicsPipelineKey key{};
         GraphicsPipeline::SerializationSupport sdata{};
         if (!LoadStoredGraphicsPipeline(std::vector<u8>{blob}, key, sdata)) continue;
@@ -682,11 +658,12 @@ void PipelineCache::ExportPipelineRecipes(std::stop_token stop) {
                 Name name{};
                 u64 pgm{};
                 size_t perm{};
-                if (PeekShaderMeta(read_bytes(local / fmt::format("{:#018x}.meta", stage_hash)), pgm,
-                                   perm) &&
+                if (PeekShaderMeta(load(Storage::BlobType::ShaderMeta, fmt::format("{:#018x}", stage_hash)),
+                                   pgm, perm) &&
                     HashCombine(pgm, u64{perm}) == stage_hash) {
                     // Recorded here: the record is named by this store's SPIR-V.
-                    const auto spv = read_bytes(local / fmt::format("{:#018x}_{}.spv", pgm, perm));
+                    const auto spv =
+                        load(Storage::BlobType::ShaderBinary, fmt::format("{:#018x}_{}", pgm, perm));
                     const u64 spv_xxh = spv.empty() ? 0 : XXH3_64bits(spv.data(), spv.size());
                     if (spv_xxh && records.contains(HashCombine(pgm, spv_xxh))) {
                         name = {pgm, spv_xxh, true};
@@ -722,10 +699,7 @@ void PipelineCache::ExportPipelineRecipes(std::stop_token stop) {
     }
     fs::rename(temp, target, ec);
     if (ec) return;
-    if (std::FILE* f = std::fopen(marker.string().c_str(), "wb")) {
-        std::fwrite(mark.data(), 1, mark.size(), f);
-        std::fclose(f);
-    }
+    store.WriteStoreFile(marker, std::span{reinterpret_cast<const u8*>(mark.data()), mark.size()});
     LOG_WARNING(Render_Vulkan, "FEAT-GTS-471: {} pipeline recipes written to {} ({} KB) in {:.1f} s; "
                 "{} with host helper shaders, {} with a shader no record names, {} whose unread bytes "
                 "could not be told apart (FIX-SGT-135)",

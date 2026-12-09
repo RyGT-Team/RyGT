@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include "video_core/blob_pack.h"
+#include "video_core/pack_dictionary.h"
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -22,6 +24,7 @@
 #include <cstddef>
 #include <cstring>
 #include <list>
+#include <memory>
 #include <span>
 #include <filesystem>
 #include <fstream>
@@ -41,6 +44,7 @@
 #include "common/logging/log.h"
 #include "common/path_util.h"
 #include "common/singleton.h"
+#include "common/thread.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -71,6 +75,7 @@ struct Stats {
     std::atomic<u64> rewritten{};   // of those, a file that was there but missed
     std::atomic<u64> unchanged{};   // a miss or no feedback, but the file already had it all
     std::atomic<u64> no_key{};      // a module or library the key cannot name: the shared cache
+    std::atomic<u64> shaderless{};  // PERF-SGT-444: a library without shaders, made without a cache
     std::atomic<u64> refused{};     // a file the driver refused: started empty
     std::atomic<u64> write_failed{};
     std::atomic<u64> bytes_read{};
@@ -372,6 +377,83 @@ inline const std::filesystem::path& Folder(const Instance& instance) {
     return folder;
 }
 
+// PERF-SGT-443: the pack's chunk dictionaries (pack_dictionary.h); null without a pack. Set once,
+// with the pack, and never destroyed (as the pack).
+inline Storage::PackDictionaries*& ChunkDictionaries() {
+    static Storage::PackDictionaries* dicts = nullptr;
+    return dicts;
+}
+
+// PERF-SGT-443: the folder's pack (pack-NNN.dat, pack.idx): every pipeline's index and every chunk
+// in a few files instead of a file each (GT7: 687,451). Files of earlier builds still in the folder
+// are read when the pack lacks them (the converter moves them in). Null when the folder is unusable.
+inline Storage::BlobPack* Pack(const Instance& instance) {
+    static std::once_flag once;
+    // Never destroyed: the mover below may still run while statics are torn down at exit (the
+    // operating system closes the files; every Put is with it already).
+    static Storage::BlobPack* pack = nullptr;
+    std::call_once(once, [&instance] {
+        const auto& folder = Folder(instance);
+        if (folder.empty()) return;
+        pack = Storage::BlobPack::Open(folder, Storage::BlobPack::Mode::Write).release();
+        if (!pack) {
+            LOG_WARNING(Render_Vulkan, "PERF-SGT-443: cannot open the pack in {}; a file per pipeline",
+                        folder.string());
+        } else if (!pack->Writable()) {
+            LOG_WARNING(Render_Vulkan, "PERF-SGT-443: another process writes the pack in {}; read only",
+                        folder.string());
+        }
+        if (pack) ChunkDictionaries() = new Storage::PackDictionaries(*pack);
+        if (pack && pack->Writable()) {
+            // The files of earlier builds move into the pack, on a low-priority thread; reads find
+            // a blob in either place meanwhile. Never joined (a join in a DLL's static teardown
+            // can hang): the process ending stops it, between a batch's Sync and its deletes at
+            // worst, which leaves files the next start finds in the pack and deletes.
+            // Then the chunks are compressed with the pack's dictionary (trained once).
+            new std::jthread{[folder, p = pack, dicts = ChunkDictionaries()](std::stop_token stop) {
+                Common::SetCurrentThreadName("shadGT:PackDriverFiles");
+                Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+                const auto start = std::chrono::steady_clock::now();
+                const auto result = Storage::PackLooseFiles(
+                    *p, folder, true,
+                    [](std::string_view name) {
+                        return name.ends_with(".vkpc") || name.starts_with("chunks/");
+                    },
+                    {}, stop);
+                if (result.packed || result.stale || result.failed) {
+                    LOG_WARNING(Render_Vulkan,
+                                "PERF-SGT-443: {} driver cache files moved into its pack, {} older "
+                                "than the pack's deleted, {} failed (left as files) in {} s",
+                                result.packed, result.stale, result.failed,
+                                std::chrono::duration_cast<std::chrono::seconds>(
+                                    std::chrono::steady_clock::now() - start)
+                                    .count());
+                }
+                if (stop.stop_requested()) return;
+                const auto compress_start = std::chrono::steady_clock::now();
+                const auto compressed = Storage::CompressPackChunks(*p, *dicts, "chunks/", 20000, stop);
+                if (compressed.trained || compressed.files || compressed.chunks) {
+                    LOG_WARNING(Render_Vulkan,
+                                "PERF-SGT-443: driver cache chunks {}: {} data files written again, "
+                                "{} chunks {} MB -> {} MB{} in {} s",
+                                compressed.trained ? "dictionary trained" : "compressed",
+                                compressed.files, compressed.chunks, compressed.bytes_before >> 20,
+                                compressed.bytes_after >> 20,
+                                compressed.done ? "" : " (goes on at the next start)",
+                                std::chrono::duration_cast<std::chrono::seconds>(
+                                    std::chrono::steady_clock::now() - compress_start)
+                                    .count());
+                }
+            }};
+        }
+    });
+    return pack;
+}
+
+inline std::string IndexName(u64 key) {
+    return fmt::format("{:016x}.vkpc", key);
+}
+
 inline bool ReadWhole(const std::filesystem::path& path, std::vector<u8>& data) {
     std::ifstream file{path, std::ios::binary | std::ios::ate};
     if (!file) return false;
@@ -453,29 +535,32 @@ struct Ref {
 };
 
 // Recently read chunks, so the shared block is not read from disk for every pipeline.
+// PERF-SGT-444: a chunk is handed out shared, not copied under the lock: a hit is ~54 chunks
+// (2 MB, 95% of them from here), and build threads queued behind each other's copies (GT7's
+// pack, 8 threads: 135 us of wall time per hit, 42 us shared).
 struct Memo {
+    using Piece = std::shared_ptr<const std::vector<u8>>;
     std::mutex mutex;
-    std::list<std::pair<u64, std::vector<u8>>> order; // most recent first
+    std::list<std::pair<u64, Piece>> order; // most recent first
     std::unordered_map<u64, decltype(order)::iterator> index;
     std::size_t bytes = 0;
     static constexpr std::size_t Limit = 16 << 20;
 
-    bool Get(u64 hash, std::vector<u8>& out) {
+    Piece Get(u64 hash) {
         std::scoped_lock lock{mutex};
         const auto it = index.find(hash);
-        if (it == index.end()) return false;
+        if (it == index.end()) return nullptr;
         order.splice(order.begin(), order, it->second);
-        out = it->second->second;
-        return true;
+        return it->second->second;
     }
-    void Put(u64 hash, std::span<const u8> data) {
+    void Put(u64 hash, Piece piece) {
         std::scoped_lock lock{mutex};
         if (index.contains(hash)) return;
-        order.emplace_front(hash, std::vector<u8>(data.begin(), data.end()));
+        bytes += piece->size();
+        order.emplace_front(hash, std::move(piece));
         index.emplace(hash, order.begin());
-        bytes += data.size();
         while (bytes > Limit && !order.empty()) {
-            bytes -= order.back().second.size();
+            bytes -= order.back().second->size();
             index.erase(order.back().first);
             order.pop_back();
         }
@@ -487,17 +572,30 @@ inline Memo& GetMemo() {
     return memo;
 }
 
+inline std::string NameOf(const Ref& ref) {
+    return fmt::format("chunks/{:016x}-{:x}", ref.hash, ref.size);
+}
+
 inline std::filesystem::path PathOf(const std::filesystem::path& folder, const Ref& ref) {
     return folder / "chunks" / fmt::format("{:016x}-{:x}", ref.hash, ref.size);
 }
 
 } // namespace chunk
 
-// A pipeline's file: u32 "PCC1", u64 size, u64 XXH3 of the data, u32 chunk count, then per
+// A blob of the pack, or the file of that name an earlier build left in the folder.
+inline bool ReadBlob(Storage::BlobPack* pack, const std::filesystem::path& folder, const std::string& name,
+                     std::vector<u8>& data) {
+    if (pack && pack->Get(name, data)) return true;
+    if (ReadWhole(folder / std::filesystem::path{name}.make_preferred(), data)) return true;
+    return pack && pack->Get(name, data); // moved into the pack just now (PackDriverFiles)
+}
+
+// A pipeline's index: u32 "PCC1", u64 size, u64 XXH3 of the data, u32 chunk count, then per
 // chunk u64 hash and u32 size. The data is checked whole after it is put together.
-inline bool ReadFile(const std::filesystem::path& path, std::vector<u8>& data) {
+inline bool ReadFile(Storage::BlobPack* pack, const std::filesystem::path& folder, u64 key,
+                     std::vector<u8>& data) {
     std::vector<u8> index;
-    if (!ReadWhole(path, index) || index.size() < 24) return false;
+    if (!ReadBlob(pack, folder, IndexName(key), index) || index.size() < 24) return false;
     u32 magic, count;
     u64 size, hash;
     std::memcpy(&magic, index.data(), 4);
@@ -510,34 +608,48 @@ inline bool ReadFile(const std::filesystem::path& path, std::vector<u8>& data) {
     }
     data.clear();
     data.reserve(size);
-    std::vector<u8> piece;
     for (u32 i = 0; i < count; ++i) {
         chunk::Ref ref;
         std::memcpy(&ref.hash, index.data() + 24 + i * 12, 8);
         std::memcpy(&ref.size, index.data() + 32 + i * 12, 4);
-        if (!chunk::GetMemo().Get(ref.hash, piece)) {
-            if (!ReadWhole(chunk::PathOf(path.parent_path(), ref), piece)) return false;
+        auto piece = chunk::GetMemo().Get(ref.hash);
+        if (!piece) {
+            std::vector<u8> read;
+            if (!ReadBlob(pack, folder, chunk::NameOf(ref), read)) return false;
+            if (const auto* dicts = ChunkDictionaries()) dicts->Decode(read, ref.size); // PERF-SGT-443
+            if (read.size() != ref.size) return false;
+            piece = std::make_shared<const std::vector<u8>>(std::move(read));
             chunk::GetMemo().Put(ref.hash, piece);
         }
-        if (piece.size() != ref.size) return false;
-        data.insert(data.end(), piece.begin(), piece.end());
+        if (piece->size() != ref.size) return false;
+        data.insert(data.end(), piece->begin(), piece->end());
     }
     return data.size() == size && XXH3_64bits(data.data(), data.size()) == hash;
 }
 
-inline bool WriteFile(const std::filesystem::path& path, const std::vector<u8>& data) {
-    const auto folder = path.parent_path();
+inline bool WriteFile(Storage::BlobPack* pack, const std::filesystem::path& folder, u64 key,
+                      const std::vector<u8>& data) {
+    // Without a pack of ours (another process writes it): files, as before.
+    if (pack && !pack->Writable()) pack = nullptr;
     std::error_code error;
-    std::filesystem::create_directories(folder / "chunks", error);
+    if (!pack) std::filesystem::create_directories(folder / "chunks", error);
     std::vector<chunk::Ref> refs;
     std::size_t start = 0;
     for (const std::size_t end : chunk::Cuts(data)) {
         const chunk::Ref ref{XXH3_64bits(data.data() + start, end - start),
                              static_cast<u32>(end - start)};
-        const auto chunk_path = chunk::PathOf(folder, ref);
         // A chunk already kept is not written again.
-        if (!std::filesystem::exists(chunk_path, error) &&
-            !WriteWhole(chunk_path, data.data() + start, end - start)) {
+        if (pack) {
+            const auto name = chunk::NameOf(ref);
+            const std::span<const u8> piece{data.data() + start, end - start};
+            const auto* dicts = ChunkDictionaries();
+            if (!pack->Has(name) &&
+                !pack->PutIfAbsent(name, dicts ? dicts->Encode(piece) : std::vector<u8>(piece.begin(), piece.end()))) {
+                return false;
+            }
+        } else if (const auto chunk_path = chunk::PathOf(folder, ref);
+                   !std::filesystem::exists(chunk_path, error) &&
+                   !WriteWhole(chunk_path, data.data() + start, end - start)) {
             return false;
         }
         refs.push_back(ref);
@@ -556,7 +668,25 @@ inline bool WriteFile(const std::filesystem::path& path, const std::vector<u8>& 
         std::memcpy(index.data() + 24 + i * 12, &refs[i].hash, 8);
         std::memcpy(index.data() + 32 + i * 12, &refs[i].size, 4);
     }
-    return WriteWhole(path, index.data(), index.size());
+    if (pack) return pack->Put(IndexName(key), index);
+    return WriteWhole(folder / IndexName(key), index.data(), index.size());
+}
+
+/// FIX-SGT-255's count of what the driver's cache holds: the pipelines in the pack and those still
+/// in files of their own (not in the pack), each once.
+inline u64 CountPipelines(Storage::BlobPack* pack, const std::filesystem::path& folder) {
+    // The files first: one moved into the pack meanwhile (PackDriverFiles) is then in the pack.
+    std::vector<std::string> loose;
+    std::error_code ec;
+    for (auto it = std::filesystem::directory_iterator(folder, ec);
+         !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+        if (it->path().extension() == ".vkpc") loose.push_back(it->path().filename().string());
+    }
+    u64 count = pack ? pack->Count([](std::string_view name) { return name.ends_with(".vkpc"); }) : 0;
+    for (const auto& name : loose) {
+        count += !(pack && pack->Has(name));
+    }
+    return count;
 }
 
 #ifdef SHADGT_DIAGNOSTICS
@@ -630,9 +760,10 @@ template <class RawInfo>
 bool Stored(const Instance& instance, const RawInfo& raw) {
     const auto& folder = detail::Folder(instance);
     const u64 key = detail::KeyOf(raw);
+    if (key == 0 || folder.empty()) return false;
+    if (auto* pack = detail::Pack(instance); pack && pack->Has(detail::IndexName(key))) return true;
     std::error_code error;
-    return key != 0 && !folder.empty() &&
-           std::filesystem::exists(folder / fmt::format("{:016x}.vkpc", key), error);
+    return std::filesystem::exists(folder / detail::IndexName(key), error);
 }
 
 /// Creates a pipeline with a cache of its own; `shared` (the shared driver cache) when the create
@@ -647,7 +778,19 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
         if (key == 0) ++GetStats().no_key;
         return Make(device, shared, raw, pipeline);
     }
-    const auto path = folder / fmt::format("{:016x}.vkpc", key);
+    // PERF-SGT-444: a library without shaders (vertex input or fragment output interface) is made
+    // in microseconds and no cache helps it: GT7 read a 194 KB file for each of ~10,000 a start
+    // (0.76 ms each) and the driver never hit it. Made without one; its key is still remembered
+    // for the pipelines linked from it.
+    if constexpr (std::is_same_v<RawInfo, VkGraphicsPipelineCreateInfo>) {
+        if (raw.stageCount == 0 && (raw.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR)) {
+            ++GetStats().shaderless;
+            const VkResult result = Make(device, VK_NULL_HANDLE, raw, pipeline);
+            if (result == VK_SUCCESS) RememberLibrary(*pipeline, key);
+            return result;
+        }
+    }
+    auto* pack = Pack(instance);
     std::vector<u8> data;
 #ifdef SHADGT_DIAGNOSTICS
     using TraceClock = std::chrono::steady_clock;
@@ -656,7 +799,7 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
     };
     const auto t_read = TraceClock::now();
 #endif
-    const bool had_file = ReadFile(path, data);
+    const bool had_file = ReadFile(pack, folder, key, data);
 #ifdef SHADGT_DIAGNOSTICS
     const auto t_cache = TraceClock::now();
     TraceClock::time_point t_create{}, t_write{}, t_end{};
@@ -707,7 +850,7 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
                 std::vector<u8> out(size);
                 if (d.vkGetPipelineCacheData(device, cache, &size, out.data()) == VK_SUCCESS) {
                     out.resize(size);
-                    const bool wrote = WriteFile(path, out);
+                    const bool wrote = WriteFile(pack, folder, key, out);
                     ++(wrote ? GetStats().written : GetStats().write_failed);
                     // A file that was there and still missed: the key named another pipeline,
                     // or the driver gave no feedback.
@@ -745,13 +888,14 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
 /// The totals so far, logged at shutdown.
 inline void Summary() {
     auto& s = detail::GetStats();
-    if (s.hits + s.written + s.unchanged + s.no_key == 0) return;
+    if (s.hits + s.written + s.unchanged + s.no_key + s.shaderless == 0) return;
     LOG_WARNING(Render_Vulkan,
                 "FIX-SGT-192: at exit {} pipelines from their cache files, {} compiled and "
-                "written ({} of them over a file that missed), {} unchanged, {} without a key (shared cache), {} files refused, {} "
+                "written ({} of them over a file that missed), {} unchanged, {} without a key (shared cache), "
+                "{} libraries without shaders (no cache, PERF-SGT-444), {} files refused, {} "
                 "writes failed, {} MB read",
                 s.hits.load(), s.written.load(), s.rewritten.load(), s.unchanged.load(), s.no_key.load(),
-                s.refused.load(), s.write_failed.load(), s.bytes_read.load() >> 20);
+                s.shaderless.load(), s.refused.load(), s.write_failed.load(), s.bytes_read.load() >> 20);
 }
 
 } // namespace Vulkan::PipelineCacheFiles

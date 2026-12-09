@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "video_core/shader_store_codec.h"
+
 namespace Storage {
 
 // Readers must see either the previous complete blob or the replacement, even if the
@@ -55,11 +57,13 @@ std::error_code PublishShaderBlob(const std::filesystem::path& target, Writer wr
 // it anew read the whole store folder twice (a new temporary name, then the rename to a name it
 // takes over): GT7 stores again every pipeline it uses, about 2,100 at a replay's start, and the
 // store's writer kept a core busy for minutes. True: the file holds these bytes and is touched.
+// PERF-SGT-441: a file holding a zstd frame is compared by what it holds, so a blob stored raw or
+// at another level isn't written again for that alone.
 inline bool RefreshUnchangedBlob(const std::filesystem::path& target, const void* data,
                                  std::size_t size) {
     std::error_code error;
     const auto on_disk_size = std::filesystem::file_size(target, error);
-    if (error || on_disk_size != size) {
+    if (error || on_disk_size > Codec::MaxBlobSize) {
         return false;
     }
 #ifdef _WIN32
@@ -70,10 +74,11 @@ inline bool RefreshUnchangedBlob(const std::filesystem::path& target, const void
     if (!file) {
         return false;
     }
-    std::vector<unsigned char> stored(size);
-    const bool read = std::fread(stored.data(), 1, size, file) == size;
+    std::vector<std::uint8_t> stored(on_disk_size);
+    const bool read = std::fread(stored.data(), 1, stored.size(), file) == stored.size();
     std::fclose(file);
-    if (!read || (size != 0 && std::memcmp(stored.data(), data, size) != 0)) {
+    if (!read || !Codec::Decode(stored) || stored.size() != size ||
+        (size != 0 && std::memcmp(stored.data(), data, size) != 0)) {
         return false;
     }
     std::filesystem::last_write_time(target, std::filesystem::file_time_type::clock::now(), error);

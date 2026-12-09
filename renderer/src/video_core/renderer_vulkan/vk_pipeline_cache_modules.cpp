@@ -165,7 +165,14 @@ void PipelineCache::LoadElseScopeFixed() {
     else_scope_fixed_path = VideoCore::ShaderStoreMarksPath(
         Common::FS::GetUserPath(Common::FS::PathType::CacheDir), serial, store.StorePath(),
         store.UsesCompatibleSibling());
-    std::ifstream file{else_scope_fixed_path};
+    // PERF-SGT-443: kept in the store's pack; the file of earlier builds (beside the store for the
+    // first store, in it for a sibling) is read until the marks are saved there.
+    std::string text = store.IsOpened() ? store.ReadStoreText("else-scope-fix", false) : std::string{};
+    if (text.empty()) {
+        std::ifstream file{else_scope_fixed_path, std::ios::binary};
+        text.assign(std::istreambuf_iterator<char>{file}, {});
+    }
+    std::istringstream file{text};
     std::string line;
     while (std::getline(file, line)) {
         std::istringstream fields{line};
@@ -187,11 +194,24 @@ void PipelineCache::SaveElseScopeFixed() const {
     if (else_scope_fixed_path.empty()) {
         return;
     }
-    std::ofstream file{else_scope_fixed_path, std::ios::trunc};
+    std::ostringstream file;
     for (const auto& [hash, program] : else_scope_fixed) {
         file << std::hex << hash << ' ' << std::dec << program.boundary << ' ' << program.fixes
              << '\n';
     }
+    const std::string text = file.str();
+    auto& store = Storage::DataBase::Instance();
+    // PERF-SGT-443: into the store's pack; the file of earlier builds goes (a first store's
+    // in-store file was never read: it went too).
+    if (store.IsOpened() && store.StoreFilesPacked()) {
+        if (store.WriteStoreFile("else-scope-fix",
+                                 std::span{reinterpret_cast<const u8*>(text.data()), text.size()})) {
+            std::error_code ec;
+            std::filesystem::remove(else_scope_fixed_path, ec);
+        }
+        return;
+    }
+    std::ofstream{else_scope_fixed_path, std::ios::trunc} << text;
 }
 
 bool PipelineCache::HullWaitBudgeted(SwStage sw_stage, const Shader::ShaderParams& params) {

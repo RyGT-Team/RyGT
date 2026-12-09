@@ -76,7 +76,7 @@ set(RYTY_COMMON_LIBRARIES spdlog::spdlog magic_enum::magic_enum fmt::fmt toml11:
     xbyak::xbyak Tracy::TracyClient RenderDoc::API Dear_ImGui gcn half::half Boost::headers
     GPUOpen::VulkanMemoryAllocator sirit Vulkan::Headers xxHash::xxhash Zydis::Zydis SDL3::SDL3
     pugixml::pugixml stb::headers nlohmann_json::nlohmann_json ZLIB::ZLIB PNG::PNG Freetype::Freetype
-    miniz::miniz res::embedded absl::flat_hash_map absl::flat_hash_set)
+    miniz::miniz res::embedded absl::flat_hash_map absl::flat_hash_set shadgt::zstd)
 
 # ryty_add_library(<target> <output name> EXPORT_SOURCES <files registering NIDs> SOURCES <files>
 #                  [HLE_HEADER <header> HLE_REGISTER <RegisterLib> LOG <log file>])
