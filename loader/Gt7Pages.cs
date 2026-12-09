@@ -1280,6 +1280,11 @@ namespace RyGT
                         start.EnvironmentVariables["RYGT_MANIFEST_RECORD"] = "1";
                         start.EnvironmentVariables["RYGT_MANIFEST_PRETRANSLATE"] = "1";
                     }
+                    // FEAT-SGT-400 from the Shaders page: the preparation tour. Unset (on), the renderer
+                    // runs it with a new shader store only (FEAT-SGT-322); only off is set, so the
+                    // Advanced page can still force it on.
+                    if (GpuSetting(root, "prepare_shaders") is bool && !(bool)GpuSetting(root, "prepare_shaders"))
+                        start.EnvironmentVariables["SHADGT_PREPARE_SHADERS"] = "0";
                     // DLSS frame multiplier from the Graphics page (generated frames, 1-5).
                     start.EnvironmentVariables["RYGT_DLSSG_FRAMES"] = DlssgFrames(root).ToString();
                     // Upscaling quality from the Graphics page (the size DLSS and FSR 3.1 scale to).
