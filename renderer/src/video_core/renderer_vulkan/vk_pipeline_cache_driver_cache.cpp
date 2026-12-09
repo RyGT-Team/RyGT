@@ -613,6 +613,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 #ifndef NDEBUG
                     prewarm_stats.since = std::chrono::steady_clock::now();
 #endif
+                    // FIX-SGT-440: the record of the builds finished so far, while they run.
+                    precompiled_saver = std::jthread{
+                        [this](std::stop_token stop) { PrecompiledProgressSaver(stop); }};
                     prewarm_reader = std::jthread{[this](std::stop_token stop) {
                         PrewarmRead(stop);
                         // FIX-SGT-255: once every queued build is done (the hold's limit may let
@@ -704,7 +707,9 @@ PipelineCache::~PipelineCache() {
     }
     // Join producers and compiler workers while their cache, shader modules and descriptor
     // heap are still alive. Do not serialize the driver cache concurrently with teardown.
+    precompiled_saver.request_stop(); // FIX-SGT-440: before the cache it measures goes
     prewarm_reader.request_stop();
+    if (precompiled_saver.joinable()) precompiled_saver.join();
     if (prewarm_reader.joinable()) prewarm_reader.join();
     translate_workers.reset();
     build_workers.reset();
