@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstring>
 #include <list>
+#include <memory>
 #include <span>
 #include <filesystem>
 #include <fstream>
@@ -74,6 +75,7 @@ struct Stats {
     std::atomic<u64> rewritten{};   // of those, a file that was there but missed
     std::atomic<u64> unchanged{};   // a miss or no feedback, but the file already had it all
     std::atomic<u64> no_key{};      // a module or library the key cannot name: the shared cache
+    std::atomic<u64> shaderless{};  // PERF-SGT-444: a library without shaders, made without a cache
     std::atomic<u64> refused{};     // a file the driver refused: started empty
     std::atomic<u64> write_failed{};
     std::atomic<u64> bytes_read{};
@@ -533,29 +535,32 @@ struct Ref {
 };
 
 // Recently read chunks, so the shared block is not read from disk for every pipeline.
+// PERF-SGT-444: a chunk is handed out shared, not copied under the lock: a hit is ~54 chunks
+// (2 MB, 95% of them from here), and build threads queued behind each other's copies (GT7's
+// pack, 8 threads: 135 us of wall time per hit, 42 us shared).
 struct Memo {
+    using Piece = std::shared_ptr<const std::vector<u8>>;
     std::mutex mutex;
-    std::list<std::pair<u64, std::vector<u8>>> order; // most recent first
+    std::list<std::pair<u64, Piece>> order; // most recent first
     std::unordered_map<u64, decltype(order)::iterator> index;
     std::size_t bytes = 0;
     static constexpr std::size_t Limit = 16 << 20;
 
-    bool Get(u64 hash, std::vector<u8>& out) {
+    Piece Get(u64 hash) {
         std::scoped_lock lock{mutex};
         const auto it = index.find(hash);
-        if (it == index.end()) return false;
+        if (it == index.end()) return nullptr;
         order.splice(order.begin(), order, it->second);
-        out = it->second->second;
-        return true;
+        return it->second->second;
     }
-    void Put(u64 hash, std::span<const u8> data) {
+    void Put(u64 hash, Piece piece) {
         std::scoped_lock lock{mutex};
         if (index.contains(hash)) return;
-        order.emplace_front(hash, std::vector<u8>(data.begin(), data.end()));
+        bytes += piece->size();
+        order.emplace_front(hash, std::move(piece));
         index.emplace(hash, order.begin());
-        bytes += data.size();
         while (bytes > Limit && !order.empty()) {
-            bytes -= order.back().second.size();
+            bytes -= order.back().second->size();
             index.erase(order.back().first);
             order.pop_back();
         }
@@ -603,18 +608,21 @@ inline bool ReadFile(Storage::BlobPack* pack, const std::filesystem::path& folde
     }
     data.clear();
     data.reserve(size);
-    std::vector<u8> piece;
     for (u32 i = 0; i < count; ++i) {
         chunk::Ref ref;
         std::memcpy(&ref.hash, index.data() + 24 + i * 12, 8);
         std::memcpy(&ref.size, index.data() + 32 + i * 12, 4);
-        if (!chunk::GetMemo().Get(ref.hash, piece)) {
-            if (!ReadBlob(pack, folder, chunk::NameOf(ref), piece)) return false;
-            if (const auto* dicts = ChunkDictionaries()) dicts->Decode(piece, ref.size); // PERF-SGT-443
+        auto piece = chunk::GetMemo().Get(ref.hash);
+        if (!piece) {
+            std::vector<u8> read;
+            if (!ReadBlob(pack, folder, chunk::NameOf(ref), read)) return false;
+            if (const auto* dicts = ChunkDictionaries()) dicts->Decode(read, ref.size); // PERF-SGT-443
+            if (read.size() != ref.size) return false;
+            piece = std::make_shared<const std::vector<u8>>(std::move(read));
             chunk::GetMemo().Put(ref.hash, piece);
         }
-        if (piece.size() != ref.size) return false;
-        data.insert(data.end(), piece.begin(), piece.end());
+        if (piece->size() != ref.size) return false;
+        data.insert(data.end(), piece->begin(), piece->end());
     }
     return data.size() == size && XXH3_64bits(data.data(), data.size()) == hash;
 }
@@ -770,6 +778,18 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
         if (key == 0) ++GetStats().no_key;
         return Make(device, shared, raw, pipeline);
     }
+    // PERF-SGT-444: a library without shaders (vertex input or fragment output interface) is made
+    // in microseconds and no cache helps it: GT7 read a 194 KB file for each of ~10,000 a start
+    // (0.76 ms each) and the driver never hit it. Made without one; its key is still remembered
+    // for the pipelines linked from it.
+    if constexpr (std::is_same_v<RawInfo, VkGraphicsPipelineCreateInfo>) {
+        if (raw.stageCount == 0 && (raw.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR)) {
+            ++GetStats().shaderless;
+            const VkResult result = Make(device, VK_NULL_HANDLE, raw, pipeline);
+            if (result == VK_SUCCESS) RememberLibrary(*pipeline, key);
+            return result;
+        }
+    }
     auto* pack = Pack(instance);
     std::vector<u8> data;
 #ifdef SHADGT_DIAGNOSTICS
@@ -868,13 +888,14 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
 /// The totals so far, logged at shutdown.
 inline void Summary() {
     auto& s = detail::GetStats();
-    if (s.hits + s.written + s.unchanged + s.no_key == 0) return;
+    if (s.hits + s.written + s.unchanged + s.no_key + s.shaderless == 0) return;
     LOG_WARNING(Render_Vulkan,
                 "FIX-SGT-192: at exit {} pipelines from their cache files, {} compiled and "
-                "written ({} of them over a file that missed), {} unchanged, {} without a key (shared cache), {} files refused, {} "
+                "written ({} of them over a file that missed), {} unchanged, {} without a key (shared cache), "
+                "{} libraries without shaders (no cache, PERF-SGT-444), {} files refused, {} "
                 "writes failed, {} MB read",
                 s.hits.load(), s.written.load(), s.rewritten.load(), s.unchanged.load(), s.no_key.load(),
-                s.refused.load(), s.write_failed.load(), s.bytes_read.load() >> 20);
+                s.shaderless.load(), s.refused.load(), s.write_failed.load(), s.bytes_read.load() >> 20);
 }
 
 } // namespace Vulkan::PipelineCacheFiles
