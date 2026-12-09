@@ -29,6 +29,7 @@ void NativeRenderer::Splice(std::source_location where) {
         return;
     }
     DrainBinder(); // FEAT-SGT-022: its jobs use the list's pools and binds
+    ReleaseFeedbackHold(s); // PERF-SGT-448: pictures leave the list in GENERAL
     // DIAG-SGT-023: only a splice that ends a list drains (the submit callback after
     // ChunkFlushCheck's own splice finds none open).
     Native::OrderedTiming::NoteSplice(where.line());

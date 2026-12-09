@@ -1637,6 +1637,12 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
                                         .dstOffset = from - region.begin,
                                         .size = bytes});
     };
+    // PERF-SGT-446: a page's downloads (the GPU's writes in it) land over its CPU copy, so they
+    // wait for that copy. They were copied right after it, behind a barrier per page: ~240
+    // barriers a frame in GT7 races (DIAG-GTS-460). A download range lies inside its own
+    // page (checked above), so no other page's copy touches it: all pages' CPU copies go first,
+    // then one barrier, then all downloads.
+    std::vector<size_t> download_pages;
     for (size_t i = 0; i < pages.size(); ++i) {
         const VAddr page = pages[i];
         if (page < region.begin || page >= region.end) {
@@ -1660,14 +1666,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
             (*region.cpu_pages)[page] = frame;
         const auto copy_downloads = [&] {
             if (downloads[i].empty() || refresh[i].cpu_whole) return; // FIX-SGT-254: none planned
-            const vk::MemoryBarrier2 after_cpu_copy{
-                .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
-                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
-                .dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite};
-            s.cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &after_cpu_copy});
-            for (size_t n = 0; n < downloads[i].size(); ++n)
-                copy_imported(downloads[i][n].first, refresh[i].download_parts[n]);
+            download_pages.push_back(i); // PERF-SGT-446: copied after the loop
         };
         if (refresh[i].remapped && refresh[i].cpu_whole) { copy_snapshot(i, page, page_bytes); continue; }
         if (refresh[i].remapped) { copy_imported(page, refresh[i].whole); copy_downloads(); continue; }
@@ -1720,6 +1719,17 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         copy_downloads();
         NATIVE_DIAGNOSTIC(++stats.region_partial_pages);
         NATIVE_DIAGNOSTIC(stats.region_partial_bytes += changed);
+    }
+    if (!download_pages.empty()) {
+        const vk::MemoryBarrier2 after_cpu_copy{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite};
+        s.cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &after_cpu_copy});
+        for (const size_t i : download_pages)
+            for (size_t n = 0; n < downloads[i].size(); ++n)
+                copy_imported(downloads[i][n].first, refresh[i].download_parts[n]);
     }
     {
         std::scoped_lock lock{region_dirty_mutex};

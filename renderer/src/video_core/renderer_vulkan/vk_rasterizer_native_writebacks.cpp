@@ -467,9 +467,18 @@ void NativeRenderer::FlushWritebacks() {
     }();
     std::vector<DeferredCopies> deferred;
     std::vector<std::pair<VAddr, VAddr>> deferred_ranges;
-    const auto flush_deferred = [&] {
+    // PERF-SGT-449: the re-tiling's closing barrier (transfer to transfer and host) is left out
+    // when a wider one comes straight after it: the region copies' (all writes to transfer) or,
+    // at the flush's end, the closing full barrier, which then takes in the host too. ~20 a
+    // frame in GT7 races. SHADGT_NATIVE_MERGE_WRITEBACK_BARRIERS=0 records each, as before.
+    static const bool merge_barriers = [] {
+        const char* env = std::getenv("SHADGT_NATIVE_MERGE_WRITEBACK_BARRIERS");
+        return !(env && env[0] == '0');
+    }();
+    const auto flush_deferred = [&](bool last = false) {
         if (use_batch) {
-            registry->FinishDownloads(*s.list, batch);
+            registry->FinishDownloads(*s.list, batch,
+                                      !(merge_barriers && (last || !deferred.empty())));
             batch_ranges.clear();
         }
         if (deferred.empty()) return;
@@ -686,22 +695,36 @@ void NativeRenderer::FlushWritebacks() {
         s.keep.push_back(std::move(plan.out));
         for (auto& part : plan.imports) s.imported_view_leases.push_back(std::move(part.lease));
     }
-    flush_deferred();
+    flush_deferred(true);
     writebacks.clear();
     writebacks_due = false;
     s.pipelines.Invalidate(); // the re-tiling binds its own pipeline
     ForgetBindings(s);            // OPT-014: and its own bindings
     // What reads guest memory next (shaders, the CPU after the GPU) sees the pictures.
+    // PERF-SGT-449: and the CPU, after the submission, sees what the copies wrote.
+    const vk::PipelineStageFlags2 host_stage =
+        merge_barriers ? vk::PipelineStageFlagBits2::eHost : vk::PipelineStageFlags2{};
+    const vk::AccessFlags2 host_access = merge_barriers
+        ? vk::AccessFlagBits2::eHostRead | vk::AccessFlagBits2::eHostWrite
+        : vk::AccessFlags2{};
     const vk::MemoryBarrier2 barrier{
         .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
         .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands | host_stage,
+        .dstAccessMask =
+            vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite | host_access,
     };
     s.cmd.pipelineBarrier2(vk::DependencyInfo{
         .memoryBarrierCount = 1,
         .pMemoryBarriers = &barrier,
     });
+    if (merge_barriers) {
+        // PERF-SGT-449: a full barrier too; a GlobalBarrier straight after it has nothing to
+        // order (PERF-SGT-447).
+        CommandRing* const ring = s.cmd.Ring();
+        s.full_barrier_ring = ring;
+        if (ring) s.full_barrier_mark = ring->Recorded();
+    }
 }
 
 void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bound) {
@@ -757,16 +780,21 @@ void NativeRenderer::ChunkFlushCheck() {
         r.scheduler.Flush();
         return;
     }
+    // PERF-SGT-450: an idle GPU is fed lists of 128 commands or more, not 32. Each feed ends the
+    // list and submits it, and the next list begins with a full barrier: in GT7's cockpit view
+    // (~3,000 draws a frame, the recorder the bottleneck) ~80 a frame, now ~15 (~70 fewer list
+    // starts and full barriers a frame). Tokyo replay, RTX 4070 laptop, in-run A/B over 4 min:
+    // frame time -0.6 +- 0.6 ms, GPU busy -0.9 +- 0.4 ms. SHADGT_FEED_GPU_MIN=32: as before.
     static const u32 feed_min = [] {
         const char* on = std::getenv("SHADGT_FEED_GPU");
         if (on && on[0] == '0') {
             return 0u;
         }
         const char* env = std::getenv("SHADGT_FEED_GPU_MIN");
-        if (!env || !*env) return 32u;
+        if (!env || !*env) return 128u;
         char* end = nullptr;
         const auto value = std::strtoull(env, &end, 10);
-        if (*env == '-' || end == env || *end || value > UINT32_MAX) return 32u;
+        if (*env == '-' || end == env || *end || value > UINT32_MAX) return 128u;
         return std::max<u32>(u32(value), 1u);
     }();
     if (feed_min == 0 || Ctx().stream.commands < feed_min || (Ctx().stream.commands & 15) != 0) {

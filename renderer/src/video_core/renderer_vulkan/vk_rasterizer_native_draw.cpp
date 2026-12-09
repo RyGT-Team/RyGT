@@ -2266,8 +2266,33 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     if (depth_feedback.active || depth_feedback.read_only) feedback.push_back(targets.depth);
     const bool has_feedback = Native::BlocksParallelFeedback(!feedback.empty(), bool(depth_snapshot));
     const auto depth_read_layout = vk::ImageLayout::eDepthStencilReadOnlyOptimal;
-    const auto feedback_layout = [&](vk::ImageLayout from, vk::ImageLayout to) {
-        boost::container::static_vector<vk::ImageMemoryBarrier2, 9> barriers;
+    // NEO-GTS-508: whether a layout change of the feedback pictures carries sample positions.
+    const auto feedback_locations = [&](size_t i) {
+        const auto* entry = feedback[i];
+        const SampleLocations::Pattern locations = entry->written_locations;
+        return entry == targets.depth && entry->info.props.is_depth && locations.samples != 0 &&
+               entry->image->Desc().samples == locations.samples;
+    };
+    // PERF-SGT-447: a feedback draw had a full barrier and its pictures' layout change straight
+    // after each other, before it and again after it (~45 pairs a frame in GT7 races): they go
+    // in one command when nothing else has to come between. Write-backs due are recorded by the
+    // full barrier and copy pictures in GENERAL, and sample positions need a command of their
+    // own: then the two stay apart.
+    // SHADGT_NATIVE_SKIP_REPEAT_BARRIERS=0 keeps them apart.
+    static const bool merge_feedback = [] {
+        const char* env = std::getenv("SHADGT_NATIVE_SKIP_REPEAT_BARRIERS");
+        return !(env && env[0] == '0');
+    }();
+    const auto feedback_merges = [&] {
+        if (!merge_feedback || !writebacks.empty()) return false;
+        for (size_t i = 0; i < feedback.size(); ++i) {
+            if (feedback_locations(i)) return false;
+        }
+        return true;
+    };
+    using FeedbackBarriers = boost::container::static_vector<vk::ImageMemoryBarrier2, 9>;
+    const auto feedback_barriers = [&](vk::ImageLayout from, vk::ImageLayout to) {
+        FeedbackBarriers barriers;
         for (const auto* entry : feedback) {
             const vk::ImageAspectFlags aspects = entry->info.props.is_depth
                 ? vk::ImageAspectFlagBits::eDepth |
@@ -2294,6 +2319,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 },
             });
         }
+        return barriers;
+    };
+    const auto feedback_layout = [&](vk::ImageLayout from, vk::ImageLayout to, bool with_full) {
+        FeedbackBarriers barriers = feedback_barriers(from, to);
         // NEO-GTS-508: a multi-sample depth target written with the game's sample positions
         // keeps them through its layout change (VkSampleLocationsInfoEXT in its barrier).
         // Recorded with the structure built when the command runs (the ring copies no chained
@@ -2304,13 +2333,16 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         // DLSS and FSR copy the depth into their own images. On a 1x1-grid GPU only 4-sample and
         // larger draws whose quad pixels ask for the same positions take the game's; 2-sample
         // draws stay standard (TakesSampleLocations).
+        if (with_full) {
+            GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2>{barriers.data(),
+                                                                       barriers.size()});
+            return;
+        }
         for (size_t i = 0; i < feedback.size(); ++i) {
-            const auto* entry = feedback[i];
-            const SampleLocations::Pattern locations = entry->written_locations;
-            if (entry != targets.depth || !entry->info.props.is_depth || locations.samples == 0 ||
-                entry->image->Desc().samples != locations.samples) {
+            if (!feedback_locations(i)) {
                 continue;
             }
+            const SampleLocations::Pattern locations = feedback[i]->written_locations;
             s.cmd.Run([barriers, locations, i](vk::CommandBuffer cmd) mutable {
                 std::array<vk::SampleLocationEXT, 64> storage;
                 const vk::SampleLocationsInfoEXT info =
@@ -2329,9 +2361,31 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         });
     };
     if (!feedback.empty()) {
-        GlobalBarrier();
-        feedback_layout(vk::ImageLayout::eGeneral,
-                        vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT);
+        // PERF-SGT-448: the last feedback draw left the same pictures in the same layouts, with
+        // nothing recorded since: they stay, and only its writes are ordered before this draw.
+        bool kept = false;
+        if (s.fb_held) {
+            const FeedbackBarriers in = feedback_barriers(
+                vk::ImageLayout::eGeneral, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT);
+            kept = std::ranges::equal(in, s.fb_restore, [](const auto& next, const auto& held) {
+                return next.image == held.image && next.newLayout == held.oldLayout &&
+                       next.subresourceRange.aspectMask == held.subresourceRange.aspectMask;
+            });
+            if (kept) {
+                s.fb_held = false;
+                s.cmd.Ring()->SetPreRecord(nullptr, nullptr);
+            } else {
+                ReleaseFeedbackHold(s);
+            }
+        }
+        if (kept) {
+            GlobalBarrier();
+        } else {
+            const bool merged = feedback_merges(); // PERF-SGT-447
+            if (!merged) GlobalBarrier();
+            feedback_layout(vk::ImageLayout::eGeneral,
+                            vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT, merged);
+        }
         for (u32 cb = 0; cb < targets.colors.size(); ++cb) {
             if (std::ranges::find(feedback, targets.colors[cb]) != feedback.end()) {
                 targets.state.color_attachments[cb].image_layout =
@@ -4575,9 +4629,32 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     RecordPartitionClock tail_partition{parallel?&parallel->record_partition[partition_mode][1]:nullptr};
     if (!feedback.empty()) {
         EndRendering();
-        feedback_layout(vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
-                        vk::ImageLayout::eGeneral);
-        s.buffers_written = true;
+        // PERF-SGT-447: the full barrier the next draw took for this one's writes
+        // (buffers_written), now in the layout change's command when they merge.
+        const bool merged = feedback_merges();
+        // PERF-SGT-448: the change back to GENERAL waits for the ring's next command; the next
+        // feedback draw on the same pictures takes them as they are (~22 a frame in GT7 races,
+        // 80% of feedback draws, each a layout change back and in again). Its writes are
+        // ordered before what follows by the full barrier buffers_written asks for, as before
+        // PERF-SGT-447. Not with sample positions (their own command) or write-backs due
+        // (feedback_merges), nor without a ring (nothing to hook). SHADGT_NATIVE_HOLD_FEEDBACK=0
+        // changes them back at once.
+        static const bool hold_feedback = [] {
+            const char* env = std::getenv("SHADGT_NATIVE_HOLD_FEEDBACK");
+            return !(env && env[0] == '0');
+        }();
+        CommandRing* const hold_ring = s.cmd.Ring();
+        if (merged && hold_feedback && hold_ring) {
+            s.fb_restore = feedback_barriers(vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
+                                             vk::ImageLayout::eGeneral);
+            s.fb_held = true;
+            hold_ring->SetPreRecord(&FlushFeedbackHold, &s);
+            s.buffers_written = true;
+        } else {
+            feedback_layout(vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
+                            vk::ImageLayout::eGeneral, merged);
+            if (!merged) s.buffers_written = true;
+        }
     }
 
     // DIAG-208 (SHADGT_PIXEL_TRACE=1): while a frame is dumped, the scene target's traced pixels
