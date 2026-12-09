@@ -170,7 +170,11 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 if (watched) {
                     CompareFlatSources(stage); // DIAG-211 (diagnosis)
                 }
-                NoteStaleFlats(stage); // DIAG-237 (diagnosis)
+#ifdef SHADGT_DIAGNOSTICS
+                if (g_note_stale_flats.On()) {
+                    NoteStaleFlats(stage); // DIAG-237 (diagnosis)
+                }
+#endif
                 break;
             }
             case Shader::BufferType::ClipPlanes:
