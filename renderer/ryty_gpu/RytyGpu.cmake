@@ -43,6 +43,14 @@ if (RYGT_RELEASE_LTO_PGO AND NOT RYGT_PGO_TRAIN AND NOT rygt_release_diagnostics
             list(APPEND RYGT_LTO_PGO_FLAGS "-fprofile-use=${RYGT_PGO_PROFILE}"
                  "SHELL:-mllvm -static-func-full-module-prefix=false"
                  -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin)
+            # Ninja does not see the profile as an input of the objects: a new profile rebuilt only
+            # changed sources, and ThinLTO refused to link objects from two profiles ("linking
+            # module flags 'ProfileSummary': IDs have conflicting values"). The profile's hash in
+            # every command line rebuilds them all, and CMake reconfigures when the profile changes.
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${RYGT_PGO_PROFILE}")
+            file(SHA256 "${RYGT_PGO_PROFILE}" rygt_pgo_profile_hash)
+            string(SUBSTRING "${rygt_pgo_profile_hash}" 0 16 rygt_pgo_profile_hash)
+            list(APPEND RYGT_LTO_PGO_FLAGS "-DRYGT_PGO_PROFILE_ID=0x${rygt_pgo_profile_hash}")
         else()
             message(WARNING "PERF-SGT-122: ${RYGT_PGO_PROFILE} is missing; ThinLTO without PGO")
         endif()
