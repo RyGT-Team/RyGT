@@ -2060,6 +2060,37 @@ inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
     }
 }
 
+inline bool GpuWroteLately(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
+    std::scoped_lock lock{gpu_writes_mutex};
+    for (u64 page = address >> 14; page <= (address + size - 1) >> 14; ++page) {
+        const auto it = gpu_write_pages.find(page);
+        if (it != gpu_write_pages.end() && it->second + 4 >= frame) return true;
+    }
+    return std::ranges::any_of(gpu_write_ranges, [&](const auto& w) {
+        return std::get<0>(w) + 4 >= frame && std::get<1>(w) < address + size &&
+               address < std::get<2>(w);
+    });
+}
+
+// PERF-SGT-462: in races and replays small read-only shader buffers (constants) were read by the
+// GPU in place, from imported guest memory in system RAM: GT7 rewrites most of them every frame,
+// so they never get a mirror in video memory, and each draw's reads went over PCIe. Buffers up
+// to this many bytes are copied into the list's upload memory when the draw is recorded, as the
+// menus already do (FIX-170), unless GPU work bound or wrote their memory in the last four
+// frames (PERF-SGT-247's record) or a region holds them. GT7's paused Tokyo cockpit replay,
+// RTX 4070 Laptop: GPU 78-87% -> 69-79% busy at 2-3 W less, 630 in-place binds a frame left,
+// for 3.9 MB copied a frame (frame rate on against off not timed on this form). Larger limits
+// cost the CPU more than they save (8 KB: 21 MB a frame, 16 KB: 69 MB). SHADGT_SMALL_BUFFER_COPY=<bytes>: the limit (0: off, at most 64 KiB);
+// unset: 4 KiB in GT7, off elsewhere. Needs PERF-SGT-247's record.
+inline u64 SmallBufferCopyBytes() {
+    static const u64 bytes = [] {
+        const char* env = std::getenv("SHADGT_SMALL_BUFFER_COPY");
+        if (env && *env) return std::min<u64>(std::strtoull(env, nullptr, 0), 64_KB);
+        return Common::IsGt7() ? u64{4_KB} : u64{0};
+    }();
+    return ComputePrefixSnapshotOn() ? bytes : 0;
+}
+
 inline VAddr NativeInplaceFrom() {
     static const VAddr from = [] {
         const char* env = std::getenv("SHADGT_NATIVE_INPLACE_FROM");
