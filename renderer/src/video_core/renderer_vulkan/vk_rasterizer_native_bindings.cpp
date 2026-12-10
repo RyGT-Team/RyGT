@@ -709,6 +709,15 @@ size_t NativeRenderer::TextureMemoSlot(const std::array<u64, 4>& raw_sharp, u32 
     return hash & (Ctx().texture_memos.size() - 1);
 }
 
+/// PERF-SGT-456: see BindTextures.
+static bool QuietTextureBinds() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_QUIET_TEXTURE_BIND");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
 void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs& regs,
                                   Shader::Backend::Bindings& binding, DrawBindings& b) {
     if (NextMemoEnabled() && stage.images.size() > 1 && !r.FrameDumpCollecting()) {
@@ -975,6 +984,30 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             if (memo->entry && memo->flags == memo_flags && memo->sharp == raw_sharp &&
                 memo->generation == registry->Generation() + unmap_generation) {
                 Native::ImageEntry* entry = memo->entry;
+                // PERF-SGT-456 (SHADGT_QUIET_TEXTURE_BIND=0: off): a sampled picture with nothing
+                // pending. Each call of the block below returns at its first test for it
+                // (ApplyRewrite: no upload due, no rewrite, no stencil clear; SyncDepthTwin: a CPU
+                // texture, or a drawn picture that can have no twin; RewrittenSmall: nothing
+                // rewritten since seen; LayersRewritten: under 16 layers or 4 MB; RefreshSources:
+                // sources clean), so none is called: 99% of 46,000 binds a frame in GT7's cockpit
+                // view. A large layered texture's change check is still made, once (the block
+                // makes it twice; the second finds the frame already checked).
+                bool quiet = QuietTextureBinds() && !storage && read_clean_sources &&
+                             !Common::DiagnosticsBuilt && !Native::OrderedTiming::Enabled() &&
+                             entry->rewrite == Native::ImageEntry::Rewrite::None &&
+                             !entry->stencil_clear_pending &&
+                             !entry->sources_dirty.load(std::memory_order_relaxed);
+                if (quiet && entry->from_cpu) {
+                    quiet = !entry->needs_upload.load(std::memory_order_acquire) &&
+                            entry->gpu_rewritten.load(std::memory_order_relaxed) <=
+                                entry->rewrite_seen &&
+                            !(entry->info.resources.layers >= 16 &&
+                              entry->info.guest_size > (4ull << 20) &&
+                              registry->LayersRewritten(*entry, frame));
+                } else if (quiet) {
+                    quiet = !(entry->image &&
+                              entry->possible_depth_twin.load(std::memory_order_acquire));
+                }
                 entry->last_use.store(frame, std::memory_order_relaxed);
 #if !defined(NDEBUG)
                 if (Native::WatchedTexture(entry->info.guest_address,
@@ -985,19 +1018,21 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 }
 #endif
                 SeqBind(*entry, tsharp, storage, stage.pgm_hash); // DIAG-208 (diagnosis)
-                if (!storage && entry->from_cpu) registry->LayersRewritten(*entry, frame);
-                ApplyRewrite(*entry); // NAT-120
-                SyncDepthTwin(*entry); // FIX-212
-                if (!storage) {
-                    if (entry->from_cpu && registry->RewrittenSmall(*entry)) {
-                        ++stats.small_rewrites; // FIX-202
+                if (!quiet) {
+                    if (!storage && entry->from_cpu) registry->LayersRewritten(*entry, frame);
+                    ApplyRewrite(*entry); // NAT-120
+                    SyncDepthTwin(*entry); // FIX-212
+                    if (!storage) {
+                        if (entry->from_cpu && registry->RewrittenSmall(*entry)) {
+                            ++stats.small_rewrites; // FIX-202
+                        }
+                        if (entry->from_cpu) {
+                            registry->LayersRewritten(*entry, frame); // FIX-221
+                        }
+                        RefreshSources(*entry); // NAT-104 (FIX-197: targets too)
+                    } else if (PartSyncOn()) {
+                        RefreshSources(*entry); // FIX-210: a store counts as writing all of it
                     }
-                    if (entry->from_cpu) {
-                        registry->LayersRewritten(*entry, frame); // FIX-221
-                    }
-                    RefreshSources(*entry); // NAT-104 (FIX-197: targets too)
-                } else if (PartSyncOn()) {
-                    RefreshSources(*entry); // FIX-210: a store counts as writing all of it
                 }
                 for (u32 i = 0; i < num_bindings; ++i) {
                     b.images.push_back({VK_NULL_HANDLE, memo->views[i], vk::ImageLayout::eGeneral});
