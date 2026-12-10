@@ -1003,7 +1003,24 @@ bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
             }
             continue;
         }
-        auto& shadow = ShadowOf(canonical[stage], selected.seed.get());
+        // PERF-SGT-458 (SHADGT_STAGE_SHADOW_SLOT=0: off): the recorder's copy of the stage's
+        // info is kept in the pipeline's own line beside the pointers installed below. ShadowOf
+        // finds it through a 512-slot table by the canonical info's address and then reads the
+        // canonical info's identity; skipping both was 2 to 6% of the recorder's time in GT7's
+        // cockpit view, by launch (which of the two costs it was not told apart). See
+        // Pipeline::StageShadow for why the copy found once stays the right one.
+        static const bool shadow_slot = [] {
+            const char* env = std::getenv("SHADGT_STAGE_SHADOW_SLOT");
+            return !(env && env[0] == '0');
+        }();
+        void*& slot = pipeline->StageShadow(stage);
+        ShadowInfo* found = shadow_slot ? static_cast<ShadowInfo*>(slot) : nullptr;
+        if (!found) {
+            found = &ShadowOf(canonical[stage], selected.seed.get());
+            slot = found;
+        }
+        DEBUG_ASSERT(found->info && found->identity == canonical[stage]->identity);
+        auto& shadow = *found;
         auto& info = *shadow.info;
         std::copy_n(selected.user_data.begin(), selected.num_user_data, shadow.user_data.begin());
         info.user_data = std::span<const u32>{shadow.user_data.data(), selected.num_user_data};
