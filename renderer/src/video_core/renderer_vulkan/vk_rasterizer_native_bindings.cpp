@@ -44,18 +44,6 @@ static void NoteCheckerboardRead(VAddr address, u64 program, bool storage) {
                                "2-sample-depth draw wrote{}",
                 program, address, storage ? " as storage" : "");
 }
-static bool GpuWroteLately(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
-    std::scoped_lock lock{gpu_writes_mutex};
-    for (u64 page = address >> 14; page <= (address + size - 1) >> 14; ++page) {
-        const auto it = gpu_write_pages.find(page);
-        if (it != gpu_write_pages.end() && it->second + 4 >= frame) return true;
-    }
-    return std::ranges::any_of(gpu_write_ranges, [&](const auto& w) {
-        return std::get<0>(w) + 4 >= frame && std::get<1>(w) < address + size &&
-               address < std::get<2>(w);
-    });
-}
-
 void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& regs, bool compute,
                                  Shader::Backend::Bindings& binding, DrawBindings& b) {
     const u64 alignment = r.instance.StorageMinAlignment();
@@ -291,8 +279,11 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 } else if (memo_set[1].base == base && memo_set[1].key == memo_key) {
                     memo_found = &memo_set[1];
                 }
+                // PERF-SGT-462: not what may be copied when recorded (its size as bound, after
+                // the cuts: the V#'s own is often far larger). A copy is never remembered.
                 memo_hit = memo_found && memo_found->epoch == memo_epoch &&
-                           memo_found->cut == memo_cut;
+                           memo_found->cut == memo_cut &&
+                           memo_found->info.range - memo_found->adjust > SmallBufferCopyBytes();
                 if (memo_hit && memo_mode == 1) {
                     const u64 size = memo_found->info.range - memo_found->adjust;
                     if ((memo_found->frame_try & 0x7fffffffu) != memo_frame) {
@@ -445,8 +436,14 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     if (*env == '-' || end == env || *end || mb > 4096) return u64{64} * 1_MB;
                     return u64{mb} * 1_MB;
                 }();
+                // PERF-SGT-462: a small read-only buffer no GPU work touched lately is copied
+                // when recorded, as below the menus' limit: no mirror, no read in place.
+                const u64 menu_below = SnapshotBelow();
+                const bool copy_small = !desc.is_written && size > menu_below &&
+                    size <= SmallBufferCopyBytes() && !GpuWroteLately(frame, base, size);
+                const u64 snapshot_below = copy_small ? size : menu_below;
                 const bool mirrored_read = !freeze_fill_args && !desc.is_written &&
-                    size <= mirror_storage && size > SnapshotBelow() &&
+                    size <= mirror_storage && size > snapshot_below &&
                     vsharp.num_records != UINT32_MAX;
                 bool mirror_bound = mirrored_read;
                 std::optional<std::pair<vk::Buffer, u64>> in_view;
@@ -486,7 +483,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 if (!freeze_fill_args && !mirror_bound && !in_view && readable_direct &&
                     desc.IsDirectCandidate() && desc.NoDirect() &&
                     !(descriptor_postprocess && !desc.is_written) && size < (u64{1} << 32) &&
-                    size > SnapshotBelow() && !RegionOver(base, size) &&
+                    size > snapshot_below && !RegionOver(base, size) &&
                     readable_direct->EnsureImported(base, size)) {
                     auto view = readable_direct->FindBuffer(base, size);
 #ifdef SHADGT_DIAGNOSTICS
@@ -511,13 +508,13 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 if (desc.IsDirectCandidate() && desc.NoDirect() && !freeze_fill_args &&
                     !mirror_bound && !in_view && direct &&
                     !(descriptor_postprocess && !desc.is_written) && size < (u64{1} << 32) &&
-                    (desc.is_written || size > SnapshotBelow())) {
+                    (desc.is_written || size > snapshot_below)) {
                     Shader::DirectLearning::NoteWouldReadInPlace(stage.pgm_hash, buffer_index);
                 }
                 if (!freeze_fill_args && !mirror_bound && !in_view && direct &&
                     !(descriptor_postprocess && !desc.is_written) &&
                     desc.IsDirectEligible() && size < (u64{1} << 32) &&
-                    (desc.is_written || size > SnapshotBelow()) && // FIX-170
+                    (desc.is_written || size > snapshot_below) && // FIX-170
                     !RegionOver(base, size) && direct->EnsureImported(base, size)) {
                     // D3: read in place through the page table; nothing bound.
                     direct_entries[buffer_index] = {u32(base), u32(base >> 32), u32(size), 1u};
@@ -615,7 +612,8 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 } else if (const auto found = freeze_fill_args
                                                   ? SnapshotRange(base, 12)
                                                   : (in_view ? in_view : GuestBuffer(
-                                                        base, size, desc.is_written, mirror_bound))) {
+                                                        base, size, desc.is_written, mirror_bound,
+                                                        copy_small))) {
                     log_buffer(Ctx().last_bound == Bound::Region   ? "region"
                                : Ctx().last_bound == Bound::Mirror ? "mirror"
                                                              : "in place");

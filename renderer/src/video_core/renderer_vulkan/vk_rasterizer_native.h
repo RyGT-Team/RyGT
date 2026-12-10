@@ -1181,7 +1181,7 @@ private:
     std::optional<std::pair<vk::Buffer, u64>> SnapshotRange(VAddr address, u64 size);
     void DropGathers(VAddr address, u64 size); // PERF-GTS-365, FIX-SGT-282
     std::optional<std::pair<vk::Buffer, u64>> GuestBufferLookup(VAddr address, u64 size, bool write,
-                                                                bool mirror);
+                                                                bool mirror, bool copy_small);
     /// OPT-002: what a T# resolved to the last time (picture and views), by the T# and how the
     /// shader reads it, valid while the registry made or dropped no picture and no memory was
     /// unmapped since.
@@ -1211,8 +1211,11 @@ private:
     /// A guest range as a buffer the GPU can bind: imported guest memory read and written in
     /// place, else (reads only) a copy in upload memory.
     /// `mirror`: read-only data worth a copy in video memory (NAT-150: vertices, indices).
+    /// copy_small (PERF-SGT-462): a read that is not in a region is copied into the list's
+    /// upload memory.
     std::optional<std::pair<vk::Buffer, u64>> GuestBuffer(VAddr address, u64 size, bool write,
-                                                          bool mirror = false);
+                                                          bool mirror = false,
+                                                          bool copy_small = false);
 
     /// OPT-013: the targets the previous draw resolved, by the registers that name them, while
     /// the registry made or dropped no picture and no memory was unmapped. Clears, rewrites,

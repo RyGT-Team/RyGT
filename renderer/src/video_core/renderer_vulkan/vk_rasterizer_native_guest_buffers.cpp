@@ -215,7 +215,8 @@ static void NoteBoundBytes(VAddr address, u64 size, bool write, int kind, u64 fr
 }
 
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr address, u64 size,
-                                                                      bool write, bool mirror) {
+                                                                      bool write, bool mirror,
+                                                                      bool copy_small) {
     if (size == 0) {
         return std::nullopt;
     }
@@ -227,7 +228,11 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     NATIVE_DIAGNOSTIC(++stats.guest_buffer_calls);
     Ctx().last_mirror = nullptr; // OPT-004
     // OPT-003: the range's last result, when nothing it depends on changed.
-    const u32 flags = u32(write) | (u32(mirror) << 1);
+    // PERF-SGT-462: a lookup that copies a small buffer keeps its own results (the region that
+    // held it instead), under the flags nothing else asks for: a written mirror. The same range
+    // remembered as read in place would otherwise answer for it.
+    copy_small = copy_small && !write && !mirror;
+    const u32 flags = copy_small ? 3u : u32(write) | (u32(mirror) << 1);
     const std::array<u64, 3> memo_key{address, size, flags};
     // PERF-SGT-120: GT7 binds nearly the same ranges in nearly the same order every frame (92-95%
     // of calls are the next one of the frame before's). The frame before's results are read in
@@ -331,7 +336,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     Ctx().memo_mirror = nullptr;
     g_inplace_diag_snapshot = false; // DIAG-GTS-524
     g_mirror_miss = 0;
-    const auto result = GuestBufferLookup(address, size, write, mirror);
+    const auto result = GuestBufferLookup(address, size, write, mirror, copy_small);
     if (result && BindSplitDiagOn() && Ctx().last_bound != Bound::Mirror &&
         !(Ctx().last_bound == Bound::InPlace && g_inplace_diag_snapshot)) { // DIAG-SGT-003
         NoteBindSplit(address, size,
@@ -438,7 +443,8 @@ void NativeRenderer::DropGathers(VAddr address, u64 size) {
 
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAddr address, u64 size,
                                                                             bool write,
-                                                                            bool mirror) {
+                                                                            bool mirror,
+                                                                            bool copy_small) {
     if (write) {
         SnapshotLease::MarkUnsafe(address, size, 16);
         NoteGpuWrite(frame, address, size); // PERF-SGT-247
@@ -448,6 +454,15 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
     }
     Ctx().last_bound = Bound::Region;
     NotePerFrameRange(address, size); // FIX-GT7-122
+    // PERF-SGT-462: a small read-only shader buffer the binding found untouched by GPU work
+    // lately (SmallBufferCopyBytes) is copied now. Before the listed ranges: GT7's per-frame
+    // memory is listed, and nearly all of these buffers lie there. Never over a region, whose
+    // bytes may be newer than guest memory's.
+    if (copy_small && !RegionOver(address, size)) {
+        Ctx().last_bound = Bound::InPlace;
+        g_inplace_diag_snapshot = true; // DIAG-GTS-524
+        return SnapshotRange(address, size);
+    }
     // FIX-SGT-004 (SHADGT_LISTED_IN_PLACE=0: as before): a range in the listed in-place ranges is
     // bound in guest memory even when a region reaches over it. Writes there never made a region,
     // but reads took any region over them: a neighbour's region grown over the list (PERF-GTS-369's
