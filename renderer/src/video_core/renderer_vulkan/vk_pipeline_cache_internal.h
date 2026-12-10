@@ -226,9 +226,6 @@ std::array<u64, MaxShaderStages> KeyTracePrograms(const Stages& stages) {
 // native report prints them. Allocated once and never freed (diagnosis only).
 inline std::atomic<u32*> g_lds_read_counters{};
 
-// PERF-SGT-155: set by the pipeline cache before any draw: AMD's driver runs without the hull
-// shader LDS emulation by default.
-inline std::atomic<bool> g_tess_lds_off_by_default{false};
 inline namespace PipelineCacheShared {
 
 inline ExitSaveRegistry<PipelineCache>& ExitCacheRegistry() {

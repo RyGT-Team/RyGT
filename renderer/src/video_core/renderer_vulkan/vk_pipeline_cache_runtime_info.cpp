@@ -5,16 +5,21 @@ namespace Vulkan {
 
 
 u32 TessLdsEmulation(const AmdGpu::Regs& regs) {
-    // FIX-227 mode 2 (on elsewhere): a writer pass, a full barrier and scratch reads for every
-    // tessellated draw with several patches a group, for hull shaders that read other patches'
-    // control points. PERF-SGT-155: off by default on AMD's driver. On a Radeon 610M it cost 7.7%
-    // of GT7's GPU time (Tokyo rain replay paused on the chase cam: 176.2 -> 162.7 ms a frame),
-    // and GT7's race-start close-ups, the black car patches it was made for (on NVIDIA), showed
-    // none without it. SHADGT_TESS_LDS_EMULATION=<mode> still decides, on any GPU.
+    // FIX-227 mode 2: a writer pass, a full barrier and scratch reads for every tessellated draw
+    // with several patches a group, for hull shaders that read other patches' control points.
+    // PERF-SGT-155: off by default on AMD's driver. On a Radeon 610M it cost 7.7% of GT7's GPU
+    // time (Tokyo rain replay paused on the chase cam: 176.2 -> 162.7 ms a frame), and GT7's
+    // race-start close-ups, the black car patches it was made for (on NVIDIA), showed none
+    // without it.
+    // PERF-SGT-459: off by default on every GPU. On an RTX 4070 Laptop GT7's tessellated draws
+    // were 13.9 ms of a frame's 19.7 ms of GPU draw time with it (Tokyo cockpit replay paused in
+    // the tunnel, 711 of 3,643 draws), and the frame went from 38-39 to 43 a second without it;
+    // the replay's opening close-ups showed no black patches. The depth pyramid those hull
+    // shaders cull against has been corrected since FIX-227 (FIX-226, FIX-228, FIX-GT7-028).
+    // SHADGT_TESS_LDS_EMULATION=2 turns it on, on any GPU.
     static const u32 mode = [] {
         const char* env = std::getenv("SHADGT_TESS_LDS_EMULATION");
-        if (env && *env) return u32(env[0] - '0');
-        return g_tess_lds_off_by_default.load(std::memory_order_relaxed) ? 0u : 2u;
+        return env && *env ? u32(env[0] - '0') : 0u;
     }();
     if (mode == 0 || !regs.stage_enable.hs_en || regs.ls_hs_config.hs_input_control_points == 0 ||
         regs.ls_hs_config.num_patches <= 1) return 0;

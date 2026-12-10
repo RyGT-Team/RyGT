@@ -252,8 +252,6 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         liverpool->on_command_buffer_start = [this] { ReadAheadAtBufferStart(); };
     }
     PipelineUses::Preload(); // FIX-SGT-192: the use counts are read here, not by a draw
-    g_tess_lds_off_by_default.store(instance.GetDriverID() == vk::DriverId::eAmdProprietary,
-                                    std::memory_order_relaxed); // PERF-SGT-155
     // FIX-SGT-289 (RyGT #220): no relaxed float by default on NVIDIA drivers 600+ (black GT7 tyres).
     Shader::relaxed_float_default.store(
         !(instance.GetVendorID() == 0x10DE && ((instance.GetDriverVersion() >> 22) & 0x3ff) >= 600),
