@@ -369,6 +369,10 @@ bool ParallelDirectViewCoherent(const DirectMemory* owner, std::uint64_t base, s
     return TrackParallelDirect() && direct_coherence.Covers(owner,base,size);
 }
 
+u64 DirectMemory::ImportedViewEpoch() {
+    return imported_view_epoch.load(std::memory_order_acquire);
+}
+
 DirectMemory::DirectMemory(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_}, imported_coverage{[] {
           const char* flag = std::getenv("SHADGT_IMPORT_COVERAGE_SUMMARY"); // PERF-SGT-224

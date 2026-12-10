@@ -60,6 +60,8 @@ public:
     /// Imports the views covering [address, address + size) not imported yet. True when every
     /// page of the range is now mapped for the GPU.
     bool EnsureImported(VAddr address, u64 size);
+    /// PERF-SGT-457: moves on whenever an imported view is made or dropped.
+    static u64 ImportedViewEpoch();
     /// FIX-SGT-254 (RyGT #148): true once the driver has refused host-memory imports for good
     /// (Wine/Proton with RADV: guest memory is file-backed there, and only anonymous memory
     /// imports). No import is tried after that, and the renderer copies guest memory instead.

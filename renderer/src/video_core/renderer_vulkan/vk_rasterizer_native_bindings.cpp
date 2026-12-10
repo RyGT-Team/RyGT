@@ -235,6 +235,88 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             const auto vsharp = desc.GetSharp(stage);
             const u64 base = vsharp.base_address;
             const u64 sharp_size = vsharp.GetSize();
+            // PERF-SGT-457 (SHADGT_BUFFER_BIND_MEMO=0: off, =check: the full path still runs and
+            // its answer is compared): a buffer read in place resolves to the same imported view
+            // and offset while nothing it was resolved from has changed, so the answer is
+            // remembered by address, size and the descriptor properties the path below tests.
+            // What it was resolved from: the regions, mirrors and mappings (buffer_generation
+            // and unmap_generation), the imported views (their epoch) and the end of the game's
+            // per-frame memory; the listed ranges behind the cuts are fixed at start. In GT7's
+            // cockpit view 90% of 19,500 such binds a frame repeat an earlier one, each at about
+            // a quarter of the full path's cost. The table is small on purpose: at 1 MB its own
+            // lines pushed the recorder's data out of the cache and took back most of the gain.
+            struct alignas(64) BufferBindMemo {
+                u64 base = 0, key = 0, epoch = 0, cut = 0;
+                vk::DescriptorBufferInfo info{};
+                u32 adjust = 0;
+                u32 frame_try = 0; // frame's low 31 bits; top bit: the full path tried a mirror
+            };
+            constexpr u32 MemoSets = 256; // two ways each, 32 KB
+            static const int memo_mode = [] {
+                const char* env = std::getenv("SHADGT_BUFFER_BIND_MEMO");
+#if !defined(NDEBUG)
+                // A hit skips this path's debug probes and watches: off unless asked for.
+                if (!env || !*env) return 0;
+#endif
+                return !env || !*env ? 1 : env[0] == '0' ? 0 : env[0] == 'c' ? 2 : 1;
+            }();
+            static thread_local std::unique_ptr<BufferBindMemo[]> bind_memos;
+            BufferBindMemo* memo_set = nullptr;
+            BufferBindMemo* memo_found = nullptr; // the entry holding this key
+            bool memo_hit = false, memo_bound = false;
+            bool memo_in_view = false, memo_mirror_try = false;
+            u32 memo_adjust = 0;
+            const u64 memo_key = (sharp_size << 8) | 0x80 |
+                                 (vsharp.num_records == UINT32_MAX ? 1 : 0) |
+                                 (desc.IsDirectCandidate() ? 2 : 0) | (desc.NoDirect() ? 4 : 0) |
+                                 (desc.IsDirectEligible() ? 8 : 0) |
+                                 (descriptor_postprocess ? 16 : 0) | (direct ? 32 : 0);
+            // Each of the three only ever counts up, so their sum moves when any does.
+            const u64 memo_epoch = buffer_generation +
+                                   unmap_generation.load(std::memory_order_acquire) +
+                                   VideoCore::DirectMemory::ImportedViewEpoch();
+            const u64 memo_cut = PerFrameEnd();
+            const u32 memo_frame = static_cast<u32>(frame) & 0x7fffffffu;
+            if (memo_mode != 0 && !desc.is_written && stage.pgm_hash != 0x8aa6e00c &&
+                !BindSplitDiagOn() && !watched && !log_watched && GridVramMode() == 0 &&
+                !Common::DiagnosticsBuilt && !Native::OrderedTiming::Enabled() &&
+                base != 0 && sharp_size != 0 && sharp_size < GpuAddressLimit) {
+                if (!bind_memos) {
+                    bind_memos = std::make_unique<BufferBindMemo[]>(MemoSets * 2);
+                }
+                const u64 mixed = (base ^ (memo_key << 20)) * 0x9E3779B97F4A7C15ull;
+                memo_set = &bind_memos[(mixed >> 56) * 2];
+                if (memo_set[0].base == base && memo_set[0].key == memo_key) {
+                    memo_found = &memo_set[0];
+                } else if (memo_set[1].base == base && memo_set[1].key == memo_key) {
+                    memo_found = &memo_set[1];
+                }
+                memo_hit = memo_found && memo_found->epoch == memo_epoch &&
+                           memo_found->cut == memo_cut;
+                if (memo_hit && memo_mode == 1) {
+                    const u64 size = memo_found->info.range - memo_found->adjust;
+                    if ((memo_found->frame_try & 0x7fffffffu) != memo_frame) {
+                        // Its first bind of a frame: the full path asks once a frame whether
+                        // the range deserves a mirror (a mirror made moves the epoch on).
+                        if (memo_found->frame_try & 0x80000000u) {
+                            std::ignore = MirrorBuffer(base, size);
+                        }
+                        memo_found->frame_try = (memo_found->frame_try & 0x80000000u) | memo_frame;
+                    }
+                    info = memo_found->info;
+                    b.push.AddOffset(binding.buffer, memo_found->adjust);
+                    Ctx().last_bound = Bound::InPlace;
+                    g_bind_hash = stage.pgm_hash; // DIAG-SGT-003
+                    if (vsharp.GetStride() == 144) {
+                        b.diag_records = base; // DIAG-214 (diagnosis)
+                    }
+                    if (InPlaceSampled()) {
+                        in_place.Note(BoundKind(3), base, size); // NAT-142
+                    }
+                    memo_bound = true;
+                }
+            }
+            if (!memo_bound) {
 #if !defined(NDEBUG)
             // DIAG-204 (SHADGT_PROBE_SHADER=<hash>): that program's buffers and their first bytes.
             static const u64 probe_hash = [] {
@@ -381,6 +463,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     note_path(4); // first use: mirror made, this bind reads a direct view
 #endif
                     std::ignore = MirrorBuffer(base, size);
+                    memo_mirror_try = true;
                     mirror_bound = false;
                     if (direct && direct->EnsureImported(base, size)) {
                         if (const auto view = direct->FindBuffer(base, size)) {
@@ -560,6 +643,8 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     const u64 adjust = found->second - aligned;
                     b.push.AddOffset(binding.buffer, static_cast<u32>(adjust));
                     const u64 bound_size = freeze_fill_args ? 12 : size;
+                    memo_in_view = in_view.has_value();
+                    memo_adjust = static_cast<u32>(adjust);
                     info = {found->first, aligned, bound_size + adjust};
                     b.writes_buffers |= desc.is_written;
                     if (InPlaceSampled()) {
@@ -575,6 +660,39 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     b.failed = true;
                 }
             }
+            if (memo_set) {
+                if (memo_hit && !(memo_in_view && memo_found->info.buffer == info.buffer &&
+                                  memo_found->info.offset == info.offset &&
+                                  memo_found->info.range == info.range &&
+                                  memo_found->adjust == memo_adjust)) {
+                    static std::atomic<u32> logged{};
+                    if (Sample(logged)) {
+                        LOG_ERROR(Render_Vulkan,
+                                  "PERF-SGT-457 check: shader {:#x} buffer {:#x}+{:#x} key {:#x} "
+                                  "in view {} offset {:#x} range {:#x} adjust {}, remembered "
+                                  "{:#x} {:#x} {} (frame {})",
+                                  stage.pgm_hash, base, sharp_size, memo_key & 0xff, memo_in_view,
+                                  u64(info.offset), u64(info.range), memo_adjust,
+                                  u64(memo_found->info.offset), u64(memo_found->info.range),
+                                  memo_found->adjust, frame);
+                    }
+                }
+                if (memo_in_view) {
+                    BufferBindMemo* into = memo_found;
+                    if (!into) {
+                        // An empty way, else the one not used for longer, else either.
+                        const u32 f0 = memo_set[0].frame_try & 0x7fffffffu;
+                        const u32 f1 = memo_set[1].frame_try & 0x7fffffffu;
+                        into = &memo_set[memo_set[0].base == 0 ? 0 : memo_set[1].base == 0 ? 1
+                                         : f0 != f1 ? (f0 < f1 ? 0 : 1) : (base >> 6) & 1];
+                    }
+                    *into = {base, memo_key, memo_epoch, memo_cut, info, memo_adjust,
+                             memo_frame | (memo_mirror_try ? 0x80000000u : 0u)};
+                } else if (memo_found) {
+                    *memo_found = {}; // bound another way now
+                }
+            }
+            } // PERF-SGT-457
         }
         if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-buffer id={} stage={} program={:#x} binding={} descriptor={} special={} written={} handle={:#x} offset={} range={} direct={}",SceneTrace::Id(),u32(stage.sw_stage),stage.pgm_hash,binding.unified,buffer_index,desc.IsSpecial(),desc.is_written,reinterpret_cast<u64>(static_cast<VkBuffer>(info.buffer)),info.offset,info.range,stage.uses_direct));
         b.buffers.push_back(info);
