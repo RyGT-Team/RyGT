@@ -26,6 +26,10 @@ namespace Vulkan::RytyDlssG {
 /// True when DLSS frame generation is on in the config (the AMD frame generation then stays off).
 bool Requested();
 u32 RequestedGeneratedFrames();
+/// Whether the game's settings allow the startup Vulkan HDR probe.
+bool HybridEligible();
+/// Called by the windowed renderer before initializing Streamline.
+void SetHybridRequested(bool requested);
 bool HybridRequested();
 bool HybridGameplayReady();
 

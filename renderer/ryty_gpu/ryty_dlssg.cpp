@@ -546,6 +546,7 @@ struct Streamline {
     sl::FrameToken* upscale_frame{};
 };
 Streamline g_sl;
+bool g_hybrid_requested{};
 
 std::wstring DlssDir() {
     wchar_t exe[MAX_PATH] = {};
@@ -825,12 +826,25 @@ u32 RequestedGeneratedFrames() {
     return frames;
 }
 
-// FEAT-GT7-267: Hybrid HDR owns Streamline for D3D12 FG. Vulkan SR uses the NGX plugin.
-bool HybridRequested() {
+// FIX-GT7-268: The ordinary DLSS-G setting opts in when Hybrid HDR is enabled.
+bool HybridEligible() {
     const char* hdr = std::getenv("RYGT_HYBRID_HDR");
     const char* trial = std::getenv("SHADGT_HYBRID_DLSSG");
-    return hdr && std::strcmp(hdr, "1") == 0 && trial && std::strcmp(trial, "1") == 0 &&
+    return hdr && std::strcmp(hdr, "1") == 0 &&
+           (!trial || !*trial || std::strcmp(trial, "1") == 0) &&
            Common::IsGt7() && EmulatorSettings.IsHdrAllowed() && Requested();
+}
+
+void SetHybridRequested(bool requested) {
+    // Streamline's device API is fixed for the lifetime of this renderer.
+    if (!g_sl.tried) {
+        g_hybrid_requested = requested;
+    }
+}
+
+// FEAT-GT7-267: Hybrid HDR owns Streamline for D3D12 FG. Vulkan SR uses the NGX plugin.
+bool HybridRequested() {
+    return g_hybrid_requested;
 }
 
 bool HybridGameplayReady() {

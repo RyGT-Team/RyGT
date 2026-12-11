@@ -92,11 +92,6 @@ static bool RecoverSwapchainTimeout(vk::Result result, const char* operation) {
     return true;
 }
 
-static constexpr vk::SurfaceFormatKHR SURFACE_FORMAT_HDR = {
-    .format = vk::Format::eA2B10G10R10UnormPack32,
-    .colorSpace = vk::ColorSpaceKHR::eHdr10St2084EXT,
-};
-
 // FIX-SGT-292: after a GPU reset (TDR) NVIDIA's driver may never return from the present call. Seen
 // with DLSS frame generation on and RivaTuner hooked: the present thread waited forever inside it
 // (sl.dlss_g, rtsshooks64, nvoglv64), never saw the lost device, and the game hung on its last
