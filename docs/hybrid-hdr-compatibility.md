@@ -10,7 +10,7 @@ The tables assume Windows HDR is on for the target display, GT7 HDR is enabled w
 
 This includes the test laptop in NVIDIA-only mode and a desktop whose discrete GPU exposes native Vulkan HDR10 on the target monitor. Presentation, SR and FG remain on the original Vulkan paths.
 
-| Use case | Original behaviour | Our behaviour | Evidence |
+| Use case | Upstream behaviour | Updated behaviour | Evidence |
 | --- | --- | --- | --- |
 | HDR only | Vulkan HDR10 | Same Vulkan HDR10 | Menu |
 | HDR + DLSS SR | Vulkan HDR10 + Vulkan DLSS SR via Streamline | Same; launcher forwards the selected SR quality | Menu |
@@ -18,7 +18,7 @@ This includes the test laptop in NVIDIA-only mode and a desktop whose discrete G
 | HDR + FSR FG | Vulkan HDR10 + FidelityFX Vulkan FG | Same | Code |
 | HDR + DLSS FG / MFG | Vulkan HDR10 + Vulkan Streamline FG | Same; launcher forwards the selected multiplier | Code |
 | HDR + DLSS SR + FSR FG | Vulkan DLSS SR via Streamline + FidelityFX Vulkan FG | Same | Code |
-| HDR + DLSS SR + DLSS FG / MFG | SR and FG via Vulkan Streamline on the native HDR10 swapchain | Same; the selected Quality and multiplier reach the renderer | 2× race, 3× menu |
+| HDR + DLSS SR + DLSS FG / MFG | SR and FG via Vulkan Streamline on the native HDR10 swapchain | Same; the selected Quality and multiplier reach the renderer | 2× and 3× menus on final build; 2× race on preceding build |
 | HDR + FSR SR + FSR FG | Vulkan FSR SR + FidelityFX Vulkan FG | Same | Menu |
 | HDR + FSR SR + DLSS FG / MFG | Vulkan FSR SR + Vulkan Streamline FG | Same | Code |
 
@@ -26,7 +26,7 @@ This includes the test laptop in NVIDIA-only mode and a desktop whose discrete G
 
 These rows describe a working Windows HDR10 output for which the selected Vulkan adapter lacks the required HDR10 surface format. The new route transfers the finished Vulkan image to DXGI. Under DLSS FG, the frame inputs are shared with D3D12, and Vulkan keeps SR on its own device.
 
-| Use case | Original behaviour on this Auto route | Our behaviour | Evidence |
+| Use case | Upstream behaviour | Updated behaviour | Evidence |
 | --- | --- | --- | --- |
 | HDR only | Vulkan SDR | DXGI HDR10 on D3D11 | Menu |
 | HDR + DLSS SR | Vulkan SDR + Vulkan DLSS SR via Streamline | DXGI HDR10 on D3D11 + the existing Vulkan Streamline SR path | Menu |
@@ -42,7 +42,7 @@ These rows describe a working Windows HDR10 output for which the selected Vulkan
 
 SDR still uses the original Vulkan renderer and its native swapchain. The HDR interop path is bypassed when HDR is disabled. The launcher’s SR quality and MFG multiplier forwarding fixes also apply to SDR.
 
-| Use case | Original behaviour | Our behaviour | Evidence |
+| Use case | Upstream behaviour | Updated behaviour | Evidence |
 | --- | --- | --- | --- |
 | SDR only | Vulkan SDR | Same | Menu in Auto and NVIDIA-only |
 | SDR + DLSS SR | Vulkan SDR + Vulkan DLSS SR | Same | Code |
@@ -67,7 +67,7 @@ SDR still uses the original Vulkan renderer and its native swapchain. The HDR in
 
 GT7 needs no Advanced mode entries or user-set environment variables. Set Windows HDR as desired and use the launcher's normal graphics controls. The launcher passes quality and multiplier internally.
 
-The final default was tested in Auto with the HDR overrides unset, including HDR alone, SDR, FSR SR + FSR FG, DLSS SR alone, FSR SR + DLSS FG and DLSS SR + DLSS FG at 2× and 3×. NVIDIA-only gameplay and the 3× launcher selector were verified on the preceding build, which used the same Vulkan and Streamline selection logic with the Hybrid HDR switch enabled. The final build has no additional NVIDIA-only run recorded.
+The final build was tested with the HDR overrides unset. In Auto, GT7 selected DXGI HDR10 and passed the menu checks for HDR alone, SDR, FSR SR + FSR FG, DLSS SR alone, FSR SR + DLSS FG, and DLSS SR + DLSS FG at 2× and 3×. In NVIDIA-only, the same build selected native Vulkan HDR10 and confirmed DLSS Quality and both multipliers from the launcher. The 2× run recorded 803 presentations across 417 queries. The 3× run recorded 1,200 presentations across 420 queries. The preceding build also passed 45-second 2× races in both display modes.
 
 | Optional override | Default and effect |
 | --- | --- |
