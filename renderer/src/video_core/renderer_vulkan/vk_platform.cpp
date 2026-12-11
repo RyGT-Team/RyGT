@@ -203,6 +203,9 @@ std::vector<const char*> GetInstanceExtensions(Frontend::WindowSystemType window
 
     if (EmulatorSettings.IsHdrAllowed()) {
         extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+#ifdef _WIN32
+        extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+#endif
     }
 
     if (enable_debug_utils) {

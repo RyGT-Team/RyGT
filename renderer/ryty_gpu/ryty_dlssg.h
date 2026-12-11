@@ -25,6 +25,9 @@ namespace Vulkan::RytyDlssG {
 
 /// True when DLSS frame generation is on in the config (the AMD frame generation then stays off).
 bool Requested();
+u32 RequestedGeneratedFrames();
+bool HybridRequested();
+bool HybridGameplayReady();
 
 /// Loads and starts Streamline before the Vulkan instance exists. Returns its
 /// vkGetInstanceProcAddr, or null when DLSS-G is off or Streamline is missing or fails (the
@@ -66,6 +69,9 @@ bool Upscale(vk::Device device, VmaAllocator allocator, vk::CommandBuffer cmdbuf
 /// Around the swapchain present (Reflex/PCL markers DLSS-G needs to pair frames).
 void PresentStart();
 void PresentEnd();
+
+bool HybridPresentStart(vk::Queue queue);
+void HybridPresentEnd();
 
 /// Releases the images (the device must be idle).
 void Shutdown();

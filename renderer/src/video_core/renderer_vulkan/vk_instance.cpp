@@ -34,6 +34,7 @@
 #include "video_core/renderer_vulkan/vk_platform.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_dlss.h"
+#include "ryty_gpu/ryty_dlssg.h"
 #include "ryty_gpu/native/gpu_checkpoints.h"
 #include "ryty_gpu/ryty_xess.h"
 #endif
@@ -459,6 +460,25 @@ bool Instance::CreateDevice() {
         LOG_WARNING(Render_Vulkan, "Extension {} unavailable.", extension);
         return false;
     };
+
+#ifdef _WIN32
+    if (const char* hybrid_hdr = std::getenv("RYGT_HYBRID_HDR");
+        hybrid_hdr && std::strcmp(hybrid_hdr, "1") == 0) {
+        const bool shared_memory =
+            add_extension("VK_KHR_external_memory_win32");
+        const bool keyed_mutex =
+            add_extension("VK_KHR_win32_keyed_mutex");
+#ifdef RYTY_GPU
+        if (RytyDlssG::HybridRequested()) {
+            add_extension("VK_KHR_external_semaphore_win32"); // FEAT-GT7-263
+        }
+#endif
+
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-HDR3: external memory={} keyed mutex={}",
+            shared_memory, keyed_mutex);
+    }
+#endif
 
     // Required
     ASSERT_MSG(add_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME),
@@ -1174,6 +1194,18 @@ bool Instance::CreateDevice() {
 #endif
 
     const auto family_properties = physical_device.getQueueFamilyProperties();
+
+    if (const char* diag = std::getenv("RYGT_HYBRID_HDR_DIAG");
+        diag && diag[0] == '1') {
+        for (u32 i = 0; i < family_properties.size(); ++i) {
+            const auto& family = family_properties[i];
+
+            LOG_INFO(Render_Vulkan,
+                "HYBRID-QUEUES: family={} count={} flags={}",
+                i, family.queueCount,
+                vk::to_string(family.queueFlags));
+        }
+    }
     if (family_properties.empty()) {
         LOG_CRITICAL(Render_Vulkan, "Physical device reported no queues.");
         return false;

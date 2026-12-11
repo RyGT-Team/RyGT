@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/guest_clock.h"
+#include "common/game_title.h"
 #include "common/logging/log.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
@@ -41,6 +42,7 @@ extern std::atomic<u64> g_shown_frames; // ryty_framegen.cpp, read by the FPS co
 
 namespace Vulkan {
 bool RytyGtsInRace();
+bool RytyRaceRunning();
 }
 
 namespace Vulkan::RytyDlssG {
@@ -747,13 +749,7 @@ bool SetGenerationMode(bool enabled, VmaAllocator allocator) {
     // multi-frame generation needs an RTX 50, 6x a recent driver). DLSS-G reports what the GPU
     // supports only once it runs, so the request goes in as asked and falls back to one generated
     // frame when refused.
-    static const u32 frames_asked = [] {
-        u32 frames = 1;
-        if (const char* env = std::getenv("SHADGT_DLSSG_FRAMES"); env && *env) {
-            frames = std::clamp<u32>(static_cast<u32>(std::strtoul(env, nullptr, 10)), 1u, 5u);
-        }
-        return frames;
-    }();
+    const u32 frames_asked = RequestedGeneratedFrames();
     u32 frames_set = frames_asked;
     const auto update = g_sl.options.Apply(now, enabled, [&](bool target) {
         sl::DLSSGOptions options{};
@@ -818,6 +814,30 @@ bool Requested() {
     return EmulatorSettings.IsDlssgEnabled();
 }
 
+// FEAT-GT7-265: Hybrid HDR and native Vulkan share the existing multiplier setting.
+u32 RequestedGeneratedFrames() {
+    static const u32 frames = [] {
+        const char* setting = std::getenv("SHADGT_DLSSG_FRAMES");
+        return setting && *setting
+            ? std::clamp<u32>(static_cast<u32>(std::strtoul(setting, nullptr, 10)), 1u, 5u)
+            : 1u;
+    }();
+    return frames;
+}
+
+// FEAT-GT7-263: The HDR/D3D12 experiment owns the process's Streamline instance.
+bool HybridRequested() {
+    const char* hdr = std::getenv("RYGT_HYBRID_HDR");
+    const char* trial = std::getenv("SHADGT_HYBRID_DLSSG");
+    return hdr && std::strcmp(hdr, "1") == 0 && trial && std::strcmp(trial, "1") == 0 &&
+           Common::IsGt7() && EmulatorSettings.IsHdrAllowed() && Requested() &&
+           !EmulatorSettings.IsDlssEnabled();
+}
+
+bool HybridGameplayReady() {
+    return RytyRaceRunning() && !Common::GuestClock::IsPaused() && !DebugState.IsGuestThreadsPaused();
+}
+
 bool Active() {
     return g_sl.get_instance_proc_addr != nullptr;
 }
@@ -851,6 +871,9 @@ PFN_vkGetInstanceProcAddr LoadInterposer() {
         return g_sl.get_instance_proc_addr;
     }
     g_sl.tried = true;
+    if (HybridRequested()) {
+        return nullptr;
+    }
     g_sl.upscale_requested = UpscaleRequested();
     if (!Requested() && !g_sl.upscale_requested) {
         return nullptr;
@@ -1472,6 +1495,101 @@ void PresentEnd() {
     if (Active()) {
         std::scoped_lock lock{g_sl.mutex};
         Marker(sl::PCLMarker::ePresentEnd);
+    }
+}
+
+namespace {
+
+using HybridGetPluginFunction =
+    void* (*)(const char*);
+
+using HybridVkPresentHook =
+    VkResult (*)(VkQueue, const VkPresentInfoKHR*, bool&);
+
+using HybridVkAfterPresentHook =
+    VkResult (*)();
+
+HybridVkPresentHook hybrid_vk_present{};
+HybridVkAfterPresentHook hybrid_vk_after_present{};
+
+}
+
+bool HybridPresentStart(vk::Queue queue) {
+    const char* enabled =
+        std::getenv("RYGT_HYBRID_SL_PRESENT");
+
+    if ((enabled && enabled[0] == '0') ||
+        !Active() || !UpscaleRequested() || Requested()) {
+        return false;
+    }
+
+    std::scoped_lock lock{g_sl.mutex};
+
+    if (!hybrid_vk_present || !hybrid_vk_after_present) {
+        const auto module =
+            GetModuleHandleW(L"sl.common.dll");
+
+        if (!module) {
+            return false;
+        }
+
+        const auto get =
+            reinterpret_cast<HybridGetPluginFunction>(
+                GetProcAddress(module, "slGetPluginFunction"));
+
+        if (!get) {
+            return false;
+        }
+
+        hybrid_vk_present =
+            reinterpret_cast<HybridVkPresentHook>(
+                get("slHookVkPresent"));
+
+        hybrid_vk_after_present =
+            reinterpret_cast<HybridVkAfterPresentHook>(
+                get("slHookVkAfterPresent"));
+
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-SL: common hooks resolved: before={} after={}",
+            hybrid_vk_present != nullptr,
+            hybrid_vk_after_present != nullptr);
+
+        if (!hybrid_vk_present || !hybrid_vk_after_present) {
+            return false;
+        }
+    }
+
+    bool skip = false;
+
+    const auto result = hybrid_vk_present(
+        static_cast<VkQueue>(queue), nullptr, skip);
+
+    static u64 calls{};
+
+    if (++calls <= 3 || calls % 600 == 0) {
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-SL: before present frame={} result={} skip={}",
+            calls, static_cast<int>(result), skip);
+    }
+
+    return result == VK_SUCCESS;
+}
+
+void HybridPresentEnd() {
+    std::scoped_lock lock{g_sl.mutex};
+
+    if (!hybrid_vk_after_present) {
+        return;
+    }
+
+    const auto result = hybrid_vk_after_present();
+
+    static u64 calls{};
+
+    if (++calls <= 3 || calls % 600 == 0) {
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-SL: after present frame={} result={}",
+            calls, static_cast<int>(result));
     }
 }
 
