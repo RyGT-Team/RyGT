@@ -1059,8 +1059,20 @@ bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
             keep_sources = native && NativeRenderer::NextOn() &&
                            info.flattened_ud_src.size() == info.flattened_ud_buf.size();
 #endif
-            if (!keep_sources) {
+            // PERF-SGT-463: nor is it repeated over zeros. The draws here take their dwords from
+            // the selection, so nothing fills the sources between two of them, and GT7's paused
+            // Tokyo cockpit replay zeroed 11.4 MB a frame again (9,900 installs, 2.4% of the
+            // recorder's time in the fill alone). Zeroed when RefreshFlatBuf ran on this shadow
+            // since, or the size changed. SHADGT_FLAT_SOURCES_REFILL=1: at every draw, as before.
+            static const bool refill_always = [] {
+                const char* env = std::getenv("SHADGT_FLAT_SOURCES_REFILL");
+                return env && env[0] == '1';
+            }();
+            if (!keep_sources &&
+                (refill_always || info.flattened_ud_src_filled ||
+                 info.flattened_ud_src.size() != info.flattened_ud_buf.size())) {
                 info.flattened_ud_src.assign(info.flattened_ud_buf.size(), 0);
+                info.flattened_ud_src_filled = false;
             }
         } else {
             // The sharps are read again from the memory as the recorder sees it now.

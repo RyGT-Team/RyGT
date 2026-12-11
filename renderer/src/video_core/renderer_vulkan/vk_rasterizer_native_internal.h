@@ -2038,6 +2038,14 @@ inline std::mutex gpu_writes_mutex;
 inline std::unordered_map<u64, u64> gpu_write_pages;
 inline std::vector<std::tuple<u64, VAddr, VAddr>> gpu_write_ranges;
 inline u64 gpu_writes_pruned = 0, gpu_pages_pruned = 0;
+// PERF-SGT-463: the latest frame + 1 that wrote any page whose number hashes to a slot, and the
+// latest frame + 1 of a kept range. Only raised, by writers holding the mutex. A slot can say
+// "lately" for a page that was not written (the record above is asked then), never the reverse.
+inline std::array<std::atomic<u64>, 65536> gpu_write_stamps{};
+inline std::atomic<u64> gpu_write_range_stamp{0};
+inline size_t GpuWriteSlot(u64 page) {
+    return size_t((page * 0x9E3779B97F4A7C15ull) >> 48);
+}
 } // namespace NativeRendererShared
 
 inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
@@ -2051,16 +2059,41 @@ inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
         gpu_writes_pruned = frame;
         std::erase_if(gpu_write_ranges, [&](const auto& w) { return std::get<0>(w) + 4 < frame; });
     }
+    const u64 stamp = frame + 1;
     if (size > 16_MB) {
         gpu_write_ranges.emplace_back(frame, address, address + size);
+        if (gpu_write_range_stamp.load(std::memory_order_relaxed) < stamp) {
+            gpu_write_range_stamp.store(stamp);
+        }
         return;
     }
     for (u64 page = address >> 14; page <= (address + size - 1) >> 14; ++page) {
         gpu_write_pages[page] = frame;
+        auto& slot = gpu_write_stamps[GpuWriteSlot(page)];
+        if (slot.load(std::memory_order_relaxed) < stamp) {
+            slot.store(stamp);
+        }
     }
 }
 
 inline bool GpuWroteLately(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
+    // PERF-SGT-463: PERF-SGT-462 asks this for every small read-only buffer a draw binds
+    // (8,000 times a frame in GT7's paused Tokyo cockpit replay), and taking the mutex each time
+    // was over a quarter of what the copy cost the recorder. The stamps answer "no" without it;
+    // one ask in five goes on to the record. SHADGT_GPU_WRITE_STAMPS=0: the record every time.
+    static const bool stamps = [] {
+        const char* env = std::getenv("SHADGT_GPU_WRITE_STAMPS");
+        return !(env && env[0] == '0');
+    }();
+    if (stamps) {
+        bool maybe = gpu_write_range_stamp.load() + 4 > frame; // a stamp is its frame + 1
+        for (u64 page = address >> 14; !maybe && page <= (address + size - 1) >> 14; ++page) {
+            maybe = gpu_write_stamps[GpuWriteSlot(page)].load() + 4 > frame;
+        }
+        if (!maybe) {
+            return false;
+        }
+    }
     std::scoped_lock lock{gpu_writes_mutex};
     for (u64 page = address >> 14; page <= (address + size - 1) >> 14; ++page) {
         const auto it = gpu_write_pages.find(page);

@@ -123,11 +123,40 @@ public:
         using G = std::decay_t<F>;
         auto build = [&](Extra&) -> G { return G(std::forward<F>(fn)); };
         Emit<G>(0, build, &ExecControl<G>);
+        PublishHeld(); // PERF-SGT-463: control commands are waited for
     }
 
     /// Bytes recorded so far (a position the command thread reaches).
     u64 Recorded() const noexcept {
         return head_local;
+    }
+
+    /// PERF-SGT-463: while held, recorded commands are published together: at Release(), and
+    /// before anything that waits for the command thread (PublishHeld). Recorder side only.
+    void Hold() noexcept {
+        ++hold_depth;
+        held_here = this;
+    }
+    void Release() noexcept {
+        if (--hold_depth == 0) {
+            held_here = nullptr;
+            PublishHeld();
+        }
+    }
+    /// For waits other threads make too (the presenter's): only the thread that holds the ring
+    /// knows what it recorded, and only it may publish.
+    void PublishHeldHere() noexcept {
+        if (held_here == this) {
+            PublishHeld();
+        }
+    }
+    void PublishHeld() noexcept {
+        if (!PublishesAtJobEnd() && head.load(std::memory_order_relaxed) != head_local) {
+            head.store(head_local, std::memory_order_seq_cst);
+            if (sleeping.load(std::memory_order_seq_cst)) {
+                Wake();
+            }
+        }
     }
 
     bool PublishesAtJobEnd() const noexcept {
@@ -256,7 +285,7 @@ private:
 
     void Publish(u32 bytes) noexcept {
         head_local += bytes;
-        if (PublishesAtJobEnd()) {
+        if (PublishesAtJobEnd() || hold_depth != 0) {
             return;
         }
         head.store(head_local, std::memory_order_seq_cst);
@@ -268,6 +297,8 @@ private:
     u8* storage;
     const Publication publication;
     u64 head_local{}; ///< Recorder side.
+    u32 hold_depth{}; ///< Recorder side (PERF-SGT-463).
+    static inline thread_local const CommandRing* held_here = nullptr;
     alignas(64) std::atomic<u64> head{};
     alignas(64) std::atomic<u64> tail{};
     alignas(64) std::atomic<u32> wake{};

@@ -1911,7 +1911,27 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if (from_prepared && prepared_vertices_valid) {
             vi = prepared->vertex_index.get(); // OPT-011
         } else {
-            vertex_index = {};
+            // PERF-SGT-463: emptied in place. Assigning a new state built and copied six
+            // 32-entry arrays' bookkeeping at every draw (2% of the recorder's time in GT7's
+            // paused Tokyo cockpit replay). SHADGT_VERTEX_STATE_ASSIGN=1: as before.
+            static const bool assign_state = [] {
+                const char* env = std::getenv("SHADGT_VERTEX_STATE_ASSIGN");
+                return env && env[0] == '1';
+            }();
+            if (assign_state) {
+                vertex_index = {};
+            } else {
+                vertex_index.attributes.clear();
+                vertex_index.input_bindings.clear();
+                vertex_index.buffers.clear();
+                vertex_index.offsets.clear();
+                vertex_index.sizes.clear();
+                vertex_index.strides.clear();
+                vertex_index.index_buffer = vk::Buffer{};
+                vertex_index.index_offset = 0;
+                vertex_index.index_type = vk::IndexType::eUint32;
+                vertex_index.index_count = 0;
+            }
             ResolveVertexBuffers(*pipeline, regs, vertex_index);
             // NAT-161: an indexed indirect draw's indices start at the index base; num_indices
             // is then the index buffer's size (INDEX_BUFFER_SIZE), as the old path binds it.
@@ -2509,6 +2529,26 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     Native::OrderedTiming::NoteResolve(resolve_recorded); // DIAG-SGT-023
     // DIAG-SGT-023: the rest of the draw is the encode side (ends with the draw's scope).
     Native::OrderedTiming::Scope encode_phase{Native::OrderedTiming::EncodePhase};
+    // PERF-SGT-463: the draw's commands (about six) are published to the command thread together
+    // when the draw is recorded, not one by one: each publication is a full-barrier store and a
+    // read of the sleeping flag on a line the command thread spins on. GT7's paused Tokyo
+    // cockpit replay: 56% fewer publications, the encode phase 8-9% shorter. Anything that waits
+    // for the command thread publishes first. SHADGT_DRAW_PUBLISH_ONCE=0: one by one, as before.
+    static const bool publish_once = [] {
+        const char* env = std::getenv("SHADGT_DRAW_PUBLISH_ONCE");
+        return !(env && env[0] == '0');
+    }();
+    struct RingHold {
+        CommandRing* ring;
+        explicit RingHold(CommandRing* ring_) : ring{ring_} {
+            if (ring) ring->Hold();
+        }
+        ~RingHold() {
+            if (ring) ring->Release();
+        }
+        RingHold(const RingHold&) = delete;
+        RingHold& operator=(const RingHold&) = delete;
+    } ring_hold{publish_once ? r.scheduler.CommandThreadRing() : nullptr};
     auto* parallel=FindParallelRuntime(this);
     const auto partition_mode=parallel && parallel->applied_mode.Enabled()?1u:0u;
     RecordPartitionEndGuard end_partition_guard{parallel?&parallel->record_partition[partition_mode][4]:nullptr};
