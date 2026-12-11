@@ -15,10 +15,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 #include <fmt/ranges.h>
 
 #include "common/assert.h"
+#include "common/game_title.h"
 #include "common/logging/log.h"
 #include "common/path_util.h"
 #include "core/emulator_settings.h"
@@ -292,6 +295,24 @@ static vk::ApplicationInfo GetApplicationInfo(u32 api_version) {
     };
 }
 
+bool HybridHdrAllowed() {
+#if defined(VK_USE_PLATFORM_WIN32_KHR) && defined(RYTY_GPU)
+    if (!EmulatorSettings.IsHdrAllowed()) {
+        return false;
+    }
+    // FIX-GT7-270: Enable the fallback automatically for GT7 and honour existing overrides.
+    if (const char* setting = std::getenv("SHADGT_HYBRID_HDR"); setting && *setting) {
+        return std::strcmp(setting, "1") == 0;
+    }
+    if (const char* setting = std::getenv("RYGT_HYBRID_HDR"); setting && *setting) {
+        return std::strcmp(setting, "1") == 0;
+    }
+    return Common::IsGt7();
+#else
+    return false;
+#endif
+}
+
 #if defined(VK_USE_PLATFORM_WIN32_KHR) && defined(RYTY_GPU)
 // FIX-GT7-268: The monitor can be attached to a different adapter than the Vulkan device.
 static bool WindowOutputIsHdr(HWND hwnd) {
@@ -388,7 +409,7 @@ static std::string_view HybridHdrUnavailable(const Frontend::WindowSDL& window, 
     if (info.type != Frontend::WindowSystemType::Windows || !hwnd) {
         return "no Win32 window";
     }
-    if (!WindowOutputIsHdr(hwnd)) {
+    if (!WindowOutputsHdr10(window)) {
         return "active HDR10 was not confirmed on the window's monitor";
     }
 
@@ -471,6 +492,16 @@ static std::string_view HybridHdrUnavailable(const Frontend::WindowSDL& window, 
     return {};
 }
 #endif
+
+bool WindowOutputsHdr10(const Frontend::WindowSDL& window) {
+#if defined(VK_USE_PLATFORM_WIN32_KHR) && defined(RYTY_GPU)
+    const auto info = window.GetWindowInfo();
+    return info.type == Frontend::WindowSystemType::Windows && info.render_surface &&
+           WindowOutputIsHdr(static_cast<HWND>(info.render_surface));
+#else
+    return false;
+#endif
+}
 
 vk::UniqueInstance CreateInstance(const Frontend::WindowSDL& window, bool enable_validation,
                                   bool enable_crash_diagnostic, s32 physical_device_index,

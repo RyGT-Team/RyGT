@@ -40,6 +40,7 @@
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 
 #ifdef _WIN32
@@ -387,11 +388,9 @@ void Swapchain::Create(u32 width_, u32 height_) {
     SetSurfaceProperties();
 
 #ifdef _WIN32
-    const char* hybrid_env = std::getenv("RYGT_HYBRID_HDR");
-
-    if (hybrid_env && std::strcmp(hybrid_env, "1") == 0 &&
-        EmulatorSettings.IsHdrAllowed() &&
-        (was_hybrid || !supports_hdr)) {
+    const bool try_hybrid = (was_hybrid || !supports_hdr) && HybridHdrAllowed() &&
+                            WindowOutputsHdr10(window);
+    if (try_hybrid) {
 
         const auto [er, extensions] =
             instance.GetPhysicalDevice().enumerateDeviceExtensionProperties();
@@ -462,7 +461,9 @@ void Swapchain::Create(u32 width_, u32 height_) {
 
         LOG_WARNING(Render_Vulkan,
             "HYBRID-HDR3: initialization failed, falling back to Vulkan");
+    }
 
+    if (try_hybrid || was_hybrid) {
         images.clear();
         supports_hdr = false;
         needs_hdr = false;

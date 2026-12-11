@@ -30,6 +30,9 @@ inline constexpr vk::SurfaceFormatKHR SURFACE_FORMAT_HDR = {
 
 vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::WindowSDL& emu_window);
 
+bool HybridHdrAllowed();
+bool WindowOutputsHdr10(const Frontend::WindowSDL& window);
+
 vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool enable_validation,
                                   bool enable_crash_diagnostic);
 

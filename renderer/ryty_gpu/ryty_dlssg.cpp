@@ -23,6 +23,7 @@
 #include "ryty_gpu/ryty_dlssg_state.h"
 #include "ryty_gpu/ryty_upscale.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/host_shaders/dlss_motion_comp.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/texture_cache/image.h"
@@ -828,11 +829,9 @@ u32 RequestedGeneratedFrames() {
 
 // FIX-GT7-268: The ordinary DLSS-G setting opts in when Hybrid HDR is enabled.
 bool HybridEligible() {
-    const char* hdr = std::getenv("RYGT_HYBRID_HDR");
     const char* trial = std::getenv("SHADGT_HYBRID_DLSSG");
-    return hdr && std::strcmp(hdr, "1") == 0 &&
-           (!trial || !*trial || std::strcmp(trial, "1") == 0) &&
-           Common::IsGt7() && EmulatorSettings.IsHdrAllowed() && Requested();
+    return Common::IsGt7() && Requested() && HybridHdrAllowed() &&
+           (!trial || !*trial || std::strcmp(trial, "1") == 0);
 }
 
 void SetHybridRequested(bool requested) {

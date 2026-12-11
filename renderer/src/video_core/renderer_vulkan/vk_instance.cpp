@@ -472,8 +472,7 @@ bool Instance::CreateDevice() {
     };
 
 #ifdef _WIN32
-    if (const char* hybrid_hdr = std::getenv("RYGT_HYBRID_HDR");
-        hybrid_hdr && std::strcmp(hybrid_hdr, "1") == 0) {
+    if (HybridHdrAllowed()) {
         const bool shared_memory =
             add_extension("VK_KHR_external_memory_win32");
         const bool keyed_mutex =
