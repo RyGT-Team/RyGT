@@ -38,6 +38,7 @@
 #include "core/libraries/ime/ime_dialog.h"
 #include "core/libraries/videoout/video_out.h"
 #include "core/memory.h"
+#include "video_core/page_manager.h"
 #include "ryty_gpu/native/job_walker.h"
 #include "ryty_gpu/native/cpu_stack_registry.h"
 #include "ryty_gpu/fault_xstate_check.h"
@@ -795,6 +796,7 @@ static bool SerializedMapProtocolAvailable() {
 }
 
 extern "C" __declspec(dllexport) void RytyGpuUnmapMemory(u64 address, u64 size) {
+    VideoCore::ProtectCauseScope cause{VideoCore::ProtectCause::GuestUnmap}; // DIAG-SGT-380
     auto& gate = Common::GuestMappingWritebackGate();
     if (gate.ProtocolAvailable()) gate.BeginUnmap(address, size);
 #ifndef NDEBUG
@@ -838,11 +840,13 @@ extern "C" __declspec(dllexport) void RytyGpuProtectionChanged(u64 address, u64 
     Core::RytyMemory::NoteMappingChange(address, size);
     ForgetReadableAfterChange(address, size); // FIX-GT7-085
     if (auto* rasterizer = Core::Memory::Instance()->GetRasterizer()) {
+        VideoCore::ProtectCauseScope cause{VideoCore::ProtectCause::GameProtect}; // DIAG-SGT-380
         rasterizer->GetPageManager().ReapplyProtection(address, size);
     }
 }
 
 extern "C" __declspec(dllexport) void RytyGpuMapMemory(u64 address, u64 size) {
+    VideoCore::ProtectCauseScope cause{VideoCore::ProtectCause::GuestMap}; // DIAG-SGT-380
     auto& gate = Common::GuestMappingWritebackGate();
     Native::ForgetReadable(address, size);
 #ifndef NDEBUG
@@ -859,6 +863,7 @@ extern "C" __declspec(dllexport) void RytyGpuMapMemory(u64 address, u64 size) {
         // FIX-153: new memory comes writable. Pages the renderer still tracks there (tracked
         // between Ryty's unmap report and this map, or never released at the unmap) get their
         // protection back, or writes to them would go unseen while they count as tracked.
+        VideoCore::ProtectCauseScope reapply{VideoCore::ProtectCause::MapReapply};
         rasterizer->GetPageManager().ReapplyProtection(address, size);
     }
     if (gate.ProtocolAvailable()) gate.PublishMap(address, size);
@@ -1106,6 +1111,7 @@ extern "C" __declspec(dllexport) void RytyGpuInvalidateMemory(u64 address, u64 s
     }
 #endif
     if (auto* rasterizer = Core::Memory::Instance()->GetRasterizer()) {
+        VideoCore::ProtectCauseScope cause{VideoCore::ProtectCause::FileRead}; // DIAG-SGT-380
         rasterizer->InvalidateMemory(address, size);
     }
 }

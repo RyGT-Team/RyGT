@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <memory>
 #include "common/alignment.h"
+#include "common/diagnostics.h"
 #include "common/types.h"
 #include "core/address_space.h"
 #include "video_core/buffer_cache/region_definitions.h"
@@ -33,6 +34,42 @@ enum class PageOp : s8 {
     None = 0,
     Track = 1,
     Untrack = -1,
+};
+
+/// DIAG-SGT-380 (diagnostics builds, SHADGT_DIAG_FAULT_COST=1): what the calling thread's page
+/// protections are for. The 10 s report counts them by cause; Release builds keep none of it.
+enum class ProtectCause : u8 {
+    Other,       // the renderer's own threads: watches at uploads, retired watches
+    WriteFault,  // a CPU write to a watched page
+    FileRead,    // the game reads a file into watched pages (RytyGpuInvalidateMemory)
+    GuestUnmap,  // the renderer's work at Ryty's unmap report
+    GuestMap,    // its work at a map report (stale views, copies and mirrors dropped)
+    MapReapply,  // tracked pages get their protection back after a map
+    GameProtect, // or after the game's own protection change
+    Count,
+};
+
+class ProtectCauseScope {
+public:
+#ifdef SHADGT_DIAGNOSTICS
+    explicit ProtectCauseScope(ProtectCause cause) : before{Current()} {
+        Current() = cause;
+    }
+    ~ProtectCauseScope() {
+        Current() = before;
+    }
+    static ProtectCause& Current() {
+        thread_local ProtectCause cause = ProtectCause::Other;
+        return cause;
+    }
+
+private:
+    ProtectCause before;
+#else
+    explicit constexpr ProtectCauseScope(ProtectCause) {}
+#endif
+    ProtectCauseScope(const ProtectCauseScope&) = delete;
+    ProtectCauseScope& operator=(const ProtectCauseScope&) = delete;
 };
 
 class PageManager {
