@@ -825,13 +825,12 @@ u32 RequestedGeneratedFrames() {
     return frames;
 }
 
-// FEAT-GT7-263: The HDR/D3D12 experiment owns the process's Streamline instance.
+// FEAT-GT7-267: Hybrid HDR owns Streamline for D3D12 FG. Vulkan SR uses the NGX plugin.
 bool HybridRequested() {
     const char* hdr = std::getenv("RYGT_HYBRID_HDR");
     const char* trial = std::getenv("SHADGT_HYBRID_DLSSG");
     return hdr && std::strcmp(hdr, "1") == 0 && trial && std::strcmp(trial, "1") == 0 &&
-           Common::IsGt7() && EmulatorSettings.IsHdrAllowed() && Requested() &&
-           !EmulatorSettings.IsDlssEnabled();
+           Common::IsGt7() && EmulatorSettings.IsHdrAllowed() && Requested();
 }
 
 bool HybridGameplayReady() {
@@ -843,7 +842,7 @@ bool Active() {
 }
 
 bool UpscaleRequested() {
-    if (!EmulatorSettings.IsDlssEnabled()) {
+    if (!EmulatorSettings.IsDlssEnabled() || HybridRequested()) {
         return false;
     }
     // SHADGT_DLSS_STREAMLINE=0 keeps upscaling on the self-built ryGT_dlss.dll plugin.
