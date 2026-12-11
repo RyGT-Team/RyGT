@@ -176,6 +176,7 @@ void CommandRing::WaitForSpace(size_t needed) {
 #ifndef NDEBUG
     ++full_waits;
 #endif
+    PublishHeld(); // PERF-SGT-463: the command thread frees space only past what it can see
     while (head_local + needed - tail.load(std::memory_order_acquire) > Capacity) {
         std::this_thread::yield();
     }
@@ -209,6 +210,7 @@ void Scheduler::SyncCommandThread() {
     if (!ring) {
         return;
     }
+    ring->PublishHeldHere(); // PERF-SGT-463
     const u64 target = ring->Recorded();
     if (ring->Replayed() >= target) {
         return;
@@ -238,6 +240,7 @@ void Scheduler::WaitSubmitted(u64 tick) {
     if (!ring) {
         return;
     }
+    ring->PublishHeldHere(); // PERF-SGT-463
     u64 submitted = submitted_tick.load(std::memory_order_acquire);
     while (submitted < tick) {
         submitted_tick.wait(submitted, std::memory_order_acquire);

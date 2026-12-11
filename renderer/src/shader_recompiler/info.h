@@ -147,6 +147,9 @@ struct Info : InfoPersistent {
     std::vector<u32> flattened_ud_buf;
     // Guest source address of each flattened dword, or zero for user data and unread slots.
     std::vector<u64> flattened_ud_src;
+    // PERF-SGT-463: the sources may hold something else than zeros (RefreshFlatBuf fills them; a
+    // draw that takes its dwords from the selection zeroes them and says so here).
+    bool flattened_ud_src_filled = true;
     PersistentSrtInfo srt_info;
     // Outside the serialized POD: keeps executable walker storage alive across Info copies.
     std::shared_ptr<void> srt_walker_owner;
@@ -256,6 +259,7 @@ struct Info : InfoPersistent {
     }
 
     void RefreshFlatBuf() {
+        flattened_ud_src_filled = true; // PERF-SGT-463
         if (t_replay && t_replay->flat) { // PB-1
             flattened_ud_buf = *t_replay->flat;
             flattened_ud_buf.resize(std::max<size_t>(flattened_ud_buf.size(), srt_info.flattened_bufsize_dw));
