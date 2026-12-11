@@ -473,10 +473,16 @@ namespace RyGT
             dlssAdvice.ForeColor = Dark.AccentText;
             dlssAdvice.Visible = false;
             upscaling.Controls.Add(dlssAdvice);
+            // FIX-RT-168: an accent line while an AMD FSR upscaler is the method, until the FSR crashes are fixed.
+            var fsrAdvice = Hint(FsrCrashAdvice);
+            fsrAdvice.ForeColor = Dark.AccentText;
+            fsrAdvice.Visible = false;
+            upscaling.Controls.Add(fsrAdvice);
             bool fillingQuality = false;
             Action updateQualityGuide = delegate {
                 dlssAdvice.Text = upscaler.SelectedIndex == 4 ? DlssAdvice : "";
                 dlssAdvice.Visible = upscaler.SelectedIndex == 4;
+                fsrAdvice.Visible = upscaler.SelectedIndex >= 1 && upscaler.SelectedIndex <= 3;
                 if (quality.SelectedIndex < 0) return;
                 qualityGuide.Text = upscaler.SelectedIndex == 4
                     ? UseDlssGuide + " " + DlssModeGuide(quality.SelectedIndex)
@@ -537,9 +543,14 @@ namespace RyGT
                 dlssg.Checked = frames.SelectedIndex == 2;
             };
             row(frameGen, "Method", frames);
+            // FIX-RT-168: the FSR crash advice while AMD FSR frame generation is the method.
+            var fsrFramesAdvice = Hint(FsrCrashAdvice);
+            fsrFramesAdvice.ForeColor = Dark.AccentText;
+            frameGen.Controls.Add(fsrFramesAdvice);
             Action updateAntiLag = delegate
             {
                 bool generated = frames.SelectedIndex != 0;
+                fsrFramesAdvice.Visible = frames.SelectedIndex == 1;
                 antiLag.Enabled = !generated;
                 antiLag.Text = generated ? "AMD Anti-Lag (off while frame generation is on)"
                                          : "AMD Anti-Lag: lower input lag (AMD GPUs)";

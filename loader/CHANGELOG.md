@@ -9,6 +9,9 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FIX-RT-168: the Graphics page advises against AMD FSR for now. While an FSR upscaler or FSR frame generation is
+  chosen, on GT7's page or GT Sport's, a warning line says several players report crashes with it, on NVIDIA
+  cards too, and to leave it off until a fix is out. The settings themselves are unchanged.
 * FIX-RT-166: under RecompLauncher, its crash report quotes the session's logs, not three lines of setup.log
   (RyGT #321). It quotes the newest .log under `logs`, and `logs\last-session.log` was a link to the game's
   stdout.log with that file's older time, so setup.log, written after the game ended, came first. last-session.log is
