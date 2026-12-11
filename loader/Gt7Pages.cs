@@ -67,6 +67,12 @@ namespace RyGT
             dlssAdvice.ForeColor = Dark.AccentText;
             dlssAdvice.Visible = false;
             upscaling.Controls.Add(dlssAdvice);
+            // FIX-RT-168: an accent line while AMD FSR is the method, until the FSR crashes are fixed.
+            var fsrAdvice = noteLabel();
+            fsrAdvice.ForeColor = Dark.AccentText;
+            fsrAdvice.Text = FsrCrashAdvice;
+            fsrAdvice.Visible = false;
+            upscaling.Controls.Add(fsrAdvice);
             // FEAT-GT7-180: shown when a configuration saved before has both NVIDIA DLSS and the PS4 Pro
             // 3200 x 1800 picture on (see the PS4 Pro mode section).
             var methodProWarning = noteLabel();
@@ -182,6 +188,7 @@ namespace RyGT
                                          : "RTX cards only. Download the NVIDIA files below first.";
                 dlssAdvice.Text = m == 3 ? DlssAdvice : "";
                 dlssAdvice.Visible = m == 3;
+                fsrAdvice.Visible = m == 1 || m == 2;
                 bool scaler = m == 2 || m == 3;
                 quality.Enabled = scaler;
                 int q = Math.Max(0, quality.SelectedIndex);
@@ -237,7 +244,10 @@ namespace RyGT
                 // The launcher turns the label + list rows into SettingRows (Rowify), so the row on
                 // screen is the list's parent, not multRow.
                 (mult.Parent ?? multRow).Visible = fg.SelectedIndex == 2;
-                fgAdvice.Visible = fg.SelectedIndex == 2;
+                // FIX-RT-168: AMD FSR frame generation gets the FSR crash advice.
+                fgAdvice.Text = fg.SelectedIndex == 1 ? FsrCrashAdvice
+                              : "Not recommended for now: in our tests the game ran smoother without NVIDIA DLSS frame generation.";
+                fgAdvice.Visible = fg.SelectedIndex == 1 || fg.SelectedIndex == 2;
                 var missing = new List<string>();
                 if (!has("nvngx_dlss.dll")) missing.Add("nvngx_dlss.dll");
                 if (!has("sl.interposer.dll") || !has("sl.common.dll")) missing.Add("Streamline");
