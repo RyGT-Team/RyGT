@@ -248,8 +248,9 @@ void NativeRenderer::CopyDisplayCrop(const Native::ImageEntry& source, Native::I
                             vk::ImageLayout::eGeneral, region);
     crop.rewrite = Native::ImageEntry::Rewrite::None;
     Written(&crop);
-    s.read.push_back(&source);
-    s.written.push_back(&crop);
+    // PERF-SGT-466
+    s.read.Add(&source, s.hud);
+    s.written.Add(&crop, s.hud);
     s.buffers_written = true;
     ++s.commands;
 }

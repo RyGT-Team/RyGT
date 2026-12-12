@@ -2457,16 +2457,17 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if (draw_barrier) {
             GlobalBarrier();
         }
-        const auto targets_in = [&](const std::vector<const Native::ImageEntry*>& list) {
-            if (list.empty()) {
+        // PERF-SGT-466
+        const auto targets_in = [&](const auto& uses) {
+            if (uses.entries.empty()) {
                 return false;
             }
             for (const auto* entry : targets.colors) {
-                if (entry && std::ranges::find(list, entry) != list.end()) {
+                if (uses.Contains(entry, s.hud)) {
                     return true;
                 }
             }
-            return targets.depth && std::ranges::find(list, targets.depth) != list.end();
+            return uses.Contains(targets.depth, s.hud);
         };
         // NAT-161: an indirect draw reads its arguments (and count) at the draw-indirect stage.
         // Buffers written since the last global barrier (by the dispatch that wrote them) get
@@ -4852,7 +4853,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                             vk::ImageLayout::eGeneral, blit, vk::Filter::eLinear);
         }
         s.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeAll);
-        s.written.push_back(targets.colors[0]);
+        s.written.Add(targets.colors[0], s.hud);
         static std::atomic<u32> scale_logged{};
         if (Sample(scale_logged)) {
             LOG_WARNING(Render_Vulkan, "COMPOSITION-SCALE: 960x540 shading, 1920x1080 output; HUD unchanged");

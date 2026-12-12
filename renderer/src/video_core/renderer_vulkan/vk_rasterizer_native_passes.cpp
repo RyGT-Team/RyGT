@@ -1099,10 +1099,11 @@ void NativeRenderer::GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> 
     GpuTimeMark(s); // DIAG-GT7-001
     s.full_barrier_ring = ring; // PERF-SGT-447
     if (ring) s.full_barrier_mark = ring->Recorded();
-    s.written.clear();
+    // PERF-SGT-466
+    s.written.Clear();
     s.buffers_written = false;
-    s.attach_dirty.clear();
-    s.read.clear();
+    s.attach_dirty.Clear();
+    s.read.Clear();
     s.run_texels.Clear();
     NATIVE_DIAGNOSTIC(++stats.barriers);
     FlushWritebacks();
@@ -1128,7 +1129,7 @@ void NativeRenderer::PassBarrier(std::source_location where) {
         .memoryBarrierCount = 1,
         .pMemoryBarriers = &barrier,
     }, where);
-    s.attach_dirty.clear();
+    s.attach_dirty.Clear();
     NATIVE_DIAGNOSTIC(++stats.pass_barriers);
 }
 

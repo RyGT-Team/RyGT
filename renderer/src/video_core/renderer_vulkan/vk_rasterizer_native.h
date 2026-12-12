@@ -19,6 +19,7 @@
 #include "common/mapping_writeback_gate.h"
 #include <tsl/robin_map.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -342,6 +343,39 @@ private:
 
     struct LdsReader; ///< PERF-GT7-060
 
+    // PERF-SGT-466
+    template <size_t Slot>
+    struct ImageUses {
+        std::vector<const Native::ImageEntry*> entries;
+        u64 epoch = 1;
+
+        bool Contains(const Native::ImageEntry* entry, bool hud) const {
+            if (!entry) {
+                return false;
+            }
+            if (!hud && epoch != 0) {
+                return entry->stream_epochs[Slot] == epoch;
+            }
+            return std::ranges::find(entries, entry) != entries.end();
+        }
+        bool Add(const Native::ImageEntry* entry, bool hud) {
+            if (!entry || Contains(entry, hud)) {
+                return false;
+            }
+            entries.push_back(entry);
+            if (!hud && epoch != 0) {
+                entry->stream_epochs[Slot] = epoch;
+            }
+            return true;
+        }
+        void Clear() {
+            entries.clear();
+            if (epoch != 0) {
+                ++epoch;
+            }
+        }
+    };
+
     /// The command list being recorded and its state.
     struct Stream {
         std::unique_ptr<Native::Rhi::CommandList> wrapped_list;
@@ -373,7 +407,7 @@ private:
         vk::Buffer index_buffer{};
         u64 index_offset = 0;
         vk::IndexType index_type = vk::IndexType::eUint32;
-        std::vector<const Native::ImageEntry*> written; ///< since the last barrier
+        ImageUses<0> written; ///< since the last barrier
         /// PERF-GT7-043: `foreign` says something else than a dispatch wrote them.
         struct WrittenFlag {
             bool value = false;
@@ -422,8 +456,8 @@ private:
         boost::container::static_vector<vk::ImageMemoryBarrier2, 9> fb_restore;
         /// NAT-140: attachments drawn since the last pass or global barrier, and pictures
         /// sampled since the last global barrier: what a new pass has to wait for.
-        std::vector<const Native::ImageEntry*> attach_dirty;
-        std::vector<const Native::ImageEntry*> read;
+        ImageUses<2> attach_dirty;
+        ImageUses<1> read;
         std::vector<Chunk> chunks;
         u64 chunk_used = 0;
         u64 upload_incarnation = 1;
