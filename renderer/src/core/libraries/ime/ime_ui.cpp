@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -22,6 +23,8 @@ namespace Libraries::Ime {
 
 using namespace ImGui;
 namespace {
+// FEAT-SGT-339: the text field's caret while it owns the PC keyboard, -1 when it does not.
+std::atomic<int> g_typed_caret_utf16{-1};
 
 constexpr ImU32 kSelectorBorderColor = IM_COL32(248, 248, 248, 255);
 constexpr ImU32 kSelectorOverlayColor = IM_COL32(255, 255, 255, 18);
@@ -199,6 +202,12 @@ void ImeState::SetText(const char16_t* text, u32 length) {
 }
 
 void ImeState::SetCaret(u32 position) {
+    // FEAT-SGT-339: while the text field owns the PC keyboard, its caret wins. GT7 echoes a caret
+    // after each typed letter; applied a frame late (after the next letter went in) or stale (0
+    // after the first letter), it left the cursor a letter behind.
+    if (const int typed = g_typed_caret_utf16.load(std::memory_order_relaxed); typed >= 0) {
+        return;
+    }
     const int len_utf16 = Utf16CountFromUtf8Range(
         current_text.begin(), current_text.begin() + static_cast<int>(current_text.size()));
     const int next_caret = std::clamp(static_cast<int>(position), 0, len_utf16);
@@ -371,6 +380,14 @@ void ImeUi::Draw() {
 
     const auto& ctx = *GetCurrentContext();
     const auto& io = ctx.IO;
+    // FEAT-SGT-339: a key typed on the PC keyboard switches the text field to typing, as a click
+    // on it does; the caret stays where the on-screen keyboard left it.
+    bool typed_into_field = false;
+    if (ImGui::Core::TakeImeTypingRequest() && !native_input_active) {
+        native_input_active = true;
+        state->caret_dirty = true;
+        typed_into_field = true;
+    }
     const bool imgui_typing_mode_active =
         native_input_active || request_input_focus || pending_input_selection_apply;
     const bool ps4_typing_mode_active = !imgui_typing_mode_active;
@@ -458,7 +475,8 @@ void ImeUi::Draw() {
     SetNextWindowDockID(0, ImGuiCond_Always);
     SetNextWindowCollapsed(false);
 
-    if (first_render || !io.NavActive) {
+    // FEAT-SGT-339: the panel window needs focus too, else the text field cannot take the keys.
+    if (first_render || !io.NavActive || typed_into_field || request_input_focus) {
         SetNextWindowFocus();
     }
 
@@ -1482,6 +1500,16 @@ void ImeUi::Draw() {
 
         Dummy({metrics.kb_size.x, metrics.kb_size.y + metrics.padding_bottom});
 
+        // FEAT-SGT-339: typing on the PC keyboard, Enter confirms and Esc cancels.
+        if (native_input_active && !accept_pressed && !cancel_pressed) {
+            const bool enter_key =
+                IsKeyPressed(ImGuiKey_Enter, false) || IsKeyPressed(ImGuiKey_KeypadEnter, false);
+            if (enter_key && true) {
+                accept_pressed = true;
+            } else if (IsKeyPressed(ImGuiKey_Escape, false)) {
+                cancel_pressed = true;
+            }
+        }
         if (accept_pressed) {
             state->SendEnterEvent();
         } else if (cancel_pressed) {
@@ -1500,6 +1528,7 @@ void ImeUi::Draw() {
 bool ImeUi::DrawInputText(const ImePanelMetrics& metrics, bool pointer_selection_enabled) {
     const ImVec2 input_size = metrics.input_size;
     SetCursorPos(metrics.input_pos_local);
+    const bool activate_input = request_input_focus;
     if (request_input_focus) {
         SetKeyboardFocusHere();
         request_input_focus = false;
@@ -1558,6 +1587,21 @@ bool ImeUi::DrawInputText(const ImePanelMetrics& metrics, bool pointer_selection
                            state->max_text_length * 4 + 1, input_size, flags,
                            state->max_text_length, InputTextCallback, this)) {
     }
+    // FEAT-SGT-339: the field is drawn NoNav, so SetKeyboardFocusHere never reaches it; activate it
+    // directly (next frame), keeping the caret, as a click on it would.
+    if (activate_input && native_input_active && !IsItemActive()) {
+        ImGuiContext& g = *GImGui;
+        g.NavNextActivateId = GetItemID();
+        g.NavNextActivateFlags = ImGuiActivateFlags_TryToPreserveState;
+    }
+    // FEAT-SGT-339: what was typed before the field took the keyboard, then where keys go.
+    if (native_input_active && IsItemActive()) {
+        ImGui::Core::FeedImeTypedText();
+    }
+    if (!(native_input_active && IsItemActive())) {
+        g_typed_caret_utf16.store(-1, std::memory_order_relaxed);
+    }
+    ImGui::Core::NoteImeTextEntry(native_input_active, IsItemActive());
     PopItemFlag();
     PopStyleColor(4);
 
@@ -1599,6 +1643,7 @@ int ImeUi::InputTextCallback(ImGuiInputTextCallbackData* data) {
         last_ui = nullptr;
         last_text.clear();
         lastCaretPos = -1;
+        g_typed_caret_utf16.store(-1, std::memory_order_relaxed);
         const int cursor_byte = std::clamp(ui->input_cursor_byte, 0, buf_len);
         const int selection_start = std::clamp(ui->input_selection_start_byte, 0, buf_len);
         const int selection_end = std::clamp(ui->input_selection_end_byte, 0, buf_len);
@@ -1779,6 +1824,7 @@ int ImeUi::InputTextCallback(ImGuiInputTextCallbackData* data) {
     ui->state->caret_byte_index = cursor_byte;
     ui->state->caret_index = ui->input_cursor_utf16;
     ui->state->caret_dirty = false;
+    g_typed_caret_utf16.store(ui->input_cursor_utf16, std::memory_order_relaxed);
 
     if (!ui->text_select_mode) {
         ui->text_select_anchor_utf16 = ui->input_cursor_utf16;

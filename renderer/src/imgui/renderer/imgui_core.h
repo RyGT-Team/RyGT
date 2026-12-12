@@ -32,6 +32,15 @@ void AcquireGamepadInputCapture();
 void ReleaseGamepadInputCapture();
 bool IsGamepadInputCaptured();
 
+// FEAT-SGT-339: the PC keyboard types in the on-screen keyboard's text field. The IME UIs call
+// NoteImeTextEntry every frame they draw the field (typing: it takes the keyboard; active: the ImGui
+// widget is active). While a text field is shown, a printable key starts typing (TakeImeTypingRequest)
+// and is kept from the pad bindings; the characters typed before the widget is active are kept and
+// handed back to it (FeedImeTypedText).
+void NoteImeTextEntry(bool typing, bool active);
+bool TakeImeTypingRequest();
+void FeedImeTypedText();
+
 ImGuiID NewFrame(bool is_reusing_frame = false);
 
 void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
