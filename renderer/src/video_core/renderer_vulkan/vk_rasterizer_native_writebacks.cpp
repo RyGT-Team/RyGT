@@ -727,7 +727,8 @@ void NativeRenderer::FlushWritebacks() {
     }
 }
 
-void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bound) {
+void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> sampled,
+                                   std::span<const Native::ImageEntry* const> stored) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::PrepareImages}; // DIAG-SGT-023
     AmdGpu::RecorderParts::Scope part{AmdGpu::RecorderParts::Part::Uploads}; // DIAG-GT7-005
     Native::SlowCallTrace<6> trace{t_timed, "prepare-images",
@@ -735,11 +736,12 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bo
     const bool init = device->PendingImageInit();
     trace.Next(1);
     registry->SetUploadFrame(frame); // PERF-GTS-384
-    // PERF-109: the stale textures the work uses, with the uploads queued.
-    const bool bound_stale = std::ranges::any_of(bound, [&](const Native::ImageEntry* entry) {
+    // PERF-SGT-467
+    const auto stale = [&](const Native::ImageEntry* entry) {
         return entry && entry->from_cpu && registry->UploadDue(*entry);
-    });
-    const bool uploads = bound_stale || registry->HasPendingUploads();
+    };
+    const bool uploads = std::ranges::any_of(sampled, stale) ||
+                         std::ranges::any_of(stored, stale) || registry->HasPendingUploads();
     if (!init && !uploads) {
         return;
     }
@@ -754,6 +756,13 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bo
         trace.Next(4);
         GlobalBarrier(); // NAT-107: uploads read guest memory as earlier GPU work left it
         trace.Next(5);
+        boost::container::small_vector<const Native::ImageEntry*, 32> both;
+        auto bound = sampled.empty() ? stored : sampled;
+        if (!sampled.empty() && !stored.empty()) {
+            both.insert(both.end(), sampled.begin(), sampled.end());
+            both.insert(both.end(), stored.begin(), stored.end());
+            bound = {both.data(), both.size()};
+        }
         registry->RecordUploads(
             *s.list,
             std::span<Native::ImageEntry* const>{
@@ -762,14 +771,6 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bo
         s.pipelines.Invalidate(); // the uploads bind their own pipelines
         ForgetBindings(s);            // OPT-014: and their own bindings
     }
-}
-
-void NativeRenderer::PrepareImages(const DrawBindings& b) {
-    // PERF-109: the pictures the work samples and stores into.
-    boost::container::small_vector<const Native::ImageEntry*, 32> bound;
-    bound.insert(bound.end(), b.sampled.begin(), b.sampled.end());
-    bound.insert(bound.end(), b.stored.begin(), b.stored.end());
-    PrepareImages(std::span<const Native::ImageEntry* const>{bound.data(), bound.size()});
 }
 
 void NativeRenderer::ChunkFlushCheck() {

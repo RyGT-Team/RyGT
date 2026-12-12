@@ -93,6 +93,8 @@ struct SourceLink {
 
 class ImageEntry {
 public:
+    // PERF-SGT-466
+    mutable std::array<u64, 3> stream_epochs{};
     VideoCore::ImageInfo info;
     std::unique_ptr<Rhi::Image> image;
     /// PERF-314: a write-back's re-tiling buffers (linear and tiled scratch, tiling parameters),

@@ -19,6 +19,7 @@
 #include "common/mapping_writeback_gate.h"
 #include <tsl/robin_map.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -342,6 +343,39 @@ private:
 
     struct LdsReader; ///< PERF-GT7-060
 
+    // PERF-SGT-466
+    template <size_t Slot>
+    struct ImageUses {
+        std::vector<const Native::ImageEntry*> entries;
+        u64 epoch = 1;
+
+        bool Contains(const Native::ImageEntry* entry, bool hud) const {
+            if (!entry) {
+                return false;
+            }
+            if (!hud && epoch != 0) {
+                return entry->stream_epochs[Slot] == epoch;
+            }
+            return std::ranges::find(entries, entry) != entries.end();
+        }
+        bool Add(const Native::ImageEntry* entry, bool hud) {
+            if (!entry || Contains(entry, hud)) {
+                return false;
+            }
+            entries.push_back(entry);
+            if (!hud && epoch != 0) {
+                entry->stream_epochs[Slot] = epoch;
+            }
+            return true;
+        }
+        void Clear() {
+            entries.clear();
+            if (epoch != 0) {
+                ++epoch;
+            }
+        }
+    };
+
     /// The command list being recorded and its state.
     struct Stream {
         std::unique_ptr<Native::Rhi::CommandList> wrapped_list;
@@ -373,7 +407,7 @@ private:
         vk::Buffer index_buffer{};
         u64 index_offset = 0;
         vk::IndexType index_type = vk::IndexType::eUint32;
-        std::vector<const Native::ImageEntry*> written; ///< since the last barrier
+        ImageUses<0> written; ///< since the last barrier
         /// PERF-GT7-043: `foreign` says something else than a dispatch wrote them.
         struct WrittenFlag {
             bool value = false;
@@ -422,8 +456,8 @@ private:
         boost::container::static_vector<vk::ImageMemoryBarrier2, 9> fb_restore;
         /// NAT-140: attachments drawn since the last pass or global barrier, and pictures
         /// sampled since the last global barrier: what a new pass has to wait for.
-        std::vector<const Native::ImageEntry*> attach_dirty;
-        std::vector<const Native::ImageEntry*> read;
+        ImageUses<2> attach_dirty;
+        ImageUses<1> read;
         std::vector<Chunk> chunks;
         u64 chunk_used = 0;
         u64 upload_incarnation = 1;
@@ -626,9 +660,9 @@ private:
     /// NAT-140: attachment writes before it finish before attachment access after it (a pass
     /// drawing into what an earlier pass drew), without waiting for anything else.
     void PassBarrier(std::source_location where = std::source_location::current());
-    /// PERF-109: `bound` are the pictures the work about to be recorded uses.
-    void PrepareImages(std::span<const Native::ImageEntry* const> bound = {});
-    void PrepareImages(const DrawBindings& b);
+    // PERF-109, PERF-SGT-467
+    void PrepareImages(std::span<const Native::ImageEntry* const> sampled = {},
+                       std::span<const Native::ImageEntry* const> stored = {});
     const Native::ImageEntry* CropDisplay(const Native::ImageEntry& entry, vk::Extent2D visible);
     void CopyDisplayCrop(const Native::ImageEntry& source, Native::ImageEntry& crop,
                          vk::Extent2D visible);
@@ -2034,6 +2068,15 @@ private:
     /// DLSS-GT7-001: the open batch of HUD draws runs (main list first, then the HUD lists).
     void CloseHudBatch();
     static bool HudBatchOn();
+    // PERF-SGT-468
+    struct alignas(64) BufferBindMemo {
+        u64 base = 0, key = 0, epoch = 0, cut = 0;
+        vk::DescriptorBufferInfo info{};
+        u32 adjust = 0;
+        u32 frame_try = 0; // frame's low 31 bits; top bit: the full path tried a mirror
+    };
+    static constexpr u32 BindMemoSets = 256; // two ways each, 32 KB
+
     /// FEAT-SGT-022 step 1: what a recorder thread keeps for itself. The two recorder threads of
     /// the dual recorder each get one; until then there is one, so Ctx() is a plain member read.
     /// Lists and their memos (the streams), the snapshot upload memo, the per-draw bindings
@@ -2056,6 +2099,7 @@ private:
         std::array<DrawBindings, BindingSlots> binding_slots;
         std::array<u64, BindingSlots> binding_jobs{}; ///< each slot's last binder job
         u32 binding_next = 0;
+        std::unique_ptr<BufferBindMemo[]> bind_memos;
         std::array<BufferMemo, 16384> buffer_memos{}; ///< OPT-006: 2048 thrashed
         /// PERF-SGT-120: the frame before's GuestBuffer results in call order, this frame's so
         /// far, the next one expected, and a range's hash -> its place in order_last (~0u: none).

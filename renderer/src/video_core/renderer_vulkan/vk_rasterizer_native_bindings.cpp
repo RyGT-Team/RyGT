@@ -136,6 +136,12 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
     static thread_local DirectTableScratch table_scratch;
     auto direct_entries = table_scratch.Begin(stage.buffers.size(), direct != nullptr);
     constexpr u64 GpuAddressLimit = 1ULL << 40;
+    // PERF-SGT-468
+    auto& bind_memos = Ctx().bind_memos;
+    const bool memo_stage = stage.pgm_hash != 0x8aa6e00c && stage.pgm_hash != 0xd0af5a54 &&
+                            !BindSplitDiagOn() && !watched && !log_watched && GridVramMode() == 0 &&
+                            !Common::DiagnosticsBuilt && !Native::OrderedTiming::Enabled();
+    const u64 small_copy_bytes = SmallBufferCopyBytes();
     u32 index = 0;
     for (const auto& desc : stage.buffers) {
         const u32 buffer_index = index++;
@@ -233,13 +239,6 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             // cockpit view 90% of 19,500 such binds a frame repeat an earlier one, each at about
             // a quarter of the full path's cost. The table is small on purpose: at 1 MB its own
             // lines pushed the recorder's data out of the cache and took back most of the gain.
-            struct alignas(64) BufferBindMemo {
-                u64 base = 0, key = 0, epoch = 0, cut = 0;
-                vk::DescriptorBufferInfo info{};
-                u32 adjust = 0;
-                u32 frame_try = 0; // frame's low 31 bits; top bit: the full path tried a mirror
-            };
-            constexpr u32 MemoSets = 256; // two ways each, 32 KB
             static const int memo_mode = [] {
                 const char* env = std::getenv("SHADGT_BUFFER_BIND_MEMO");
 #if !defined(NDEBUG)
@@ -248,7 +247,6 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
 #endif
                 return !env || !*env ? 1 : env[0] == '0' ? 0 : env[0] == 'c' ? 2 : 1;
             }();
-            static thread_local std::unique_ptr<BufferBindMemo[]> bind_memos;
             BufferBindMemo* memo_set = nullptr;
             BufferBindMemo* memo_found = nullptr; // the entry holding this key
             bool memo_hit = false, memo_bound = false;
@@ -260,17 +258,17 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                                  (desc.IsDirectEligible() ? 8 : 0) |
                                  (descriptor_postprocess ? 16 : 0) | (direct ? 32 : 0);
             // Each of the three only ever counts up, so their sum moves when any does.
-            const u64 memo_epoch = buffer_generation +
-                                   unmap_generation.load(std::memory_order_acquire) +
-                                   VideoCore::DirectMemory::ImportedViewEpoch();
+            const auto binding_epoch = [&] {
+                return buffer_generation + unmap_generation.load(std::memory_order_acquire) +
+                       VideoCore::DirectMemory::ImportedViewEpoch();
+            };
+            const u64 memo_epoch = binding_epoch();
             const u64 memo_cut = PerFrameEnd();
             const u32 memo_frame = static_cast<u32>(frame) & 0x7fffffffu;
-            if (memo_mode != 0 && !desc.is_written && stage.pgm_hash != 0x8aa6e00c &&
-                !BindSplitDiagOn() && !watched && !log_watched && GridVramMode() == 0 &&
-                !Common::DiagnosticsBuilt && !Native::OrderedTiming::Enabled() &&
+            if (memo_mode != 0 && memo_stage && !desc.is_written &&
                 base != 0 && sharp_size != 0 && sharp_size < GpuAddressLimit) {
                 if (!bind_memos) {
-                    bind_memos = std::make_unique<BufferBindMemo[]>(MemoSets * 2);
+                    bind_memos = std::make_unique<BufferBindMemo[]>(BindMemoSets * 2);
                 }
                 const u64 mixed = (base ^ (memo_key << 20)) * 0x9E3779B97F4A7C15ull;
                 memo_set = &bind_memos[(mixed >> 56) * 2];
@@ -283,16 +281,14 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 // the cuts: the V#'s own is often far larger). A copy is never remembered.
                 memo_hit = memo_found && memo_found->epoch == memo_epoch &&
                            memo_found->cut == memo_cut &&
-                           memo_found->info.range - memo_found->adjust > SmallBufferCopyBytes();
+                           (!(memo_found->frame_try & 0x80000000u) ||
+                            (memo_found->frame_try & 0x7fffffffu) == memo_frame) &&
+                           memo_found->info.range - memo_found->adjust >
+                               std::max(small_copy_bytes, SnapshotBelow());
                 if (memo_hit && memo_mode == 1) {
                     const u64 size = memo_found->info.range - memo_found->adjust;
                     if ((memo_found->frame_try & 0x7fffffffu) != memo_frame) {
-                        // Its first bind of a frame: the full path asks once a frame whether
-                        // the range deserves a mirror (a mirror made moves the epoch on).
-                        if (memo_found->frame_try & 0x80000000u) {
-                            std::ignore = MirrorBuffer(base, size);
-                        }
-                        memo_found->frame_try = (memo_found->frame_try & 0x80000000u) | memo_frame;
+                        memo_found->frame_try = memo_frame;
                     }
                     info = memo_found->info;
                     b.push.AddOffset(binding.buffer, memo_found->adjust);
@@ -440,7 +436,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 // when recorded, as below the menus' limit: no mirror, no read in place.
                 const u64 menu_below = SnapshotBelow();
                 const bool copy_small = !desc.is_written && size > menu_below &&
-                    size <= SmallBufferCopyBytes() && !GpuWroteLately(frame, base, size);
+                    size <= small_copy_bytes && !GpuWroteLately(frame, base, size);
                 const u64 snapshot_below = copy_small ? size : menu_below;
                 const bool mirrored_read = !freeze_fill_args && !desc.is_written &&
                     size <= mirror_storage && size > snapshot_below &&
@@ -675,7 +671,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                                   memo_found->adjust, frame);
                     }
                 }
-                if (memo_in_view) {
+                if (memo_in_view && memo_epoch == binding_epoch() && memo_cut == PerFrameEnd()) {
                     BufferBindMemo* into = memo_found;
                     if (!into) {
                         // An empty way, else the one not used for longer, else either.

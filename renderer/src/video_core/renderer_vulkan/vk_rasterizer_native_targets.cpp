@@ -606,8 +606,10 @@ void NativeRenderer::BindStagesStable(std::span<const Shader::Info* const> stage
 
 void NativeRenderer::BindStages(std::span<const Shader::Info* const> stages,
                                 const AmdGpu::Regs& regs, bool compute, DrawBindings& b) {
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     const u64 nulls_before = stats.null_images; // DIAG-170
     const auto reasons_before = stats.null_reasons;
+#endif
     size_t total = 0;
     for (const auto* stage : stages) {
         if (stage) {
@@ -637,6 +639,7 @@ void NativeRenderer::BindStages(std::span<const Shader::Info* const> stages,
             BindTextures(*stage, regs, texture_binding, b);
         }
     }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     // DIAG-169 (diagnosis, SHADGT_WATCH_DRAW_TEXTURE=<w>x<h>[,<w>x<h>...]): for draws sampling a
     // picture of that size, what guest memory holds now under each buffer they read.
     static const std::vector<std::pair<u32, u32>> watch_sizes = [] {
@@ -839,6 +842,7 @@ void NativeRenderer::BindStages(std::span<const Shader::Info* const> stages,
             }
         }
     }
+#endif
 }
 
 } // namespace Vulkan

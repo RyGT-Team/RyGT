@@ -808,7 +808,14 @@ void NativeRenderer::EvictImages() {
             }
         }
         held_versions.erase(&entry);
-        std::erase(Ctx().stream.written, &entry);
+        // PERF-SGT-466
+        auto& ctx = Ctx();
+        for (Stream* list : {&ctx.stream, &ctx.hud_stream, &ctx.hud_black_stream}) {
+            std::erase(list->written.entries, &entry);
+            std::erase(list->read.entries, &entry);
+            std::erase(list->attach_dirty.entries, &entry);
+        }
+        entry.stream_epochs = {};
         std::erase(writebacks, &entry);
         pending_linear_downloads.erase(&entry);
         std::erase(frame_writebacks, &entry);

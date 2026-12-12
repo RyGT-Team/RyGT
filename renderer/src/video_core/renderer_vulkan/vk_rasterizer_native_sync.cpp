@@ -77,7 +77,7 @@ bool NativeRenderer::RunNeedsBarrier(const Stream& s, const DrawBindings& b, con
     if (const auto& guest = AmdGpu::t_guest_dispatch;
         guest_sync && guest.unsynced && guest.queue != ~0u && guest.queue == s.run_queue &&
         s.run_commands == s.commands && s.run_serial == s.resource_recording_serial && !recorded &&
-        writebacks.empty() && !s.buffers_written.foreign && s.attach_dirty.empty()) {
+        writebacks.empty() && !s.buffers_written.foreign && s.attach_dirty.entries.empty()) {
         return false;
     }
     const u64 program = cs.pgm_hash;
@@ -108,7 +108,7 @@ bool NativeRenderer::RunNeedsBarrier(const Stream& s, const DrawBindings& b, con
         note(3, recorded);
         note(4, !writebacks.empty());
         note(5, b.writes_buffers);
-        note(6, !s.attach_dirty.empty());
+        note(6, !s.attach_dirty.entries.empty());
         ++g_run_barrier_reasons[7]; // listed dispatches seen
     }
 #endif
@@ -121,7 +121,7 @@ bool NativeRenderer::RunNeedsBarrier(const Stream& s, const DrawBindings& b, con
                              !b.stored.empty(); // PERF-GT7-136
     if ((!is_listed && !texel && !independent) ||
         s.run_program != program || s.run_commands != s.commands || s.buffers_written.foreign ||
-        recorded || !writebacks.empty() || b.writes_buffers || !s.attach_dirty.empty()) {
+        recorded || !writebacks.empty() || b.writes_buffers || !s.attach_dirty.entries.empty()) {
         return true;
     }
     const auto meets = [](const std::vector<const Native::ImageEntry*>& pictures,
@@ -136,7 +136,7 @@ bool NativeRenderer::RunNeedsBarrier(const Stream& s, const DrawBindings& b, con
         // PERF-GT7-136: an unlisted program's dispatches may not store over each other: their
         // order would no longer be defined.
         for (const auto* entry : b.stored) {
-            if (entry && meets(s.written, entry)) {
+            if (entry && meets(s.written.entries, entry)) {
                 return true; // writes what the run wrote
             }
         }
@@ -165,14 +165,14 @@ bool NativeRenderer::RunNeedsBarrier(const Stream& s, const DrawBindings& b, con
         });
     };
     for (const auto* entry : b.sampled) {
-        if (entry && meets(s.written, entry) &&
-            !(texel_new && same_picture(entry) && !meets_other(s.written, entry))) {
+        if (entry && meets(s.written.entries, entry) &&
+            !(texel_new && same_picture(entry) && !meets_other(s.written.entries, entry))) {
             return true; // reads what the run wrote
         }
     }
     for (const auto* entry : b.stored) {
-        if (entry && meets(s.read, entry) &&
-            !(texel_new && same_picture(entry) && !meets_other(s.read, entry))) {
+        if (entry && meets(s.read.entries, entry) &&
+            !(texel_new && same_picture(entry) && !meets_other(s.read.entries, entry))) {
             return true; // writes what the run read
         }
     }
@@ -197,12 +197,12 @@ bool NativeRenderer::NeedsBarrierFor(const DrawBindings& b) const {
         return true;
     }
     for (const auto* entry : b.sampled) {
-        if (std::ranges::find(s.written, entry) != s.written.end()) {
+        if (s.written.Contains(entry, s.hud)) {
             return true;
         }
     }
     for (const auto* entry : b.stored) {
-        if (std::ranges::find(s.written, entry) != s.written.end()) {
+        if (s.written.Contains(entry, s.hud)) {
             return true;
         }
     }
@@ -684,7 +684,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
                         place.mip, place.layer);
         }
     }
-    s.written.push_back(&texture); // read after the next barrier
+    s.written.Add(&texture, s.hud); // read after the next barrier
     if (traced) {
         std::string what;
         for (const auto& pick : picks) {
@@ -782,7 +782,7 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
     s.cmd.copyBufferToImage(buffer, vk::Image{Handle<VkImage_T>(entry.image->NativeHandle())},
                             vk::ImageLayout::eGeneral, into);
     s.keep.push_back(std::move(staging)); // freed once the GPU ran this list
-    s.written.push_back(&entry);          // read after the next barrier
+    s.written.Add(&entry, s.hud);          // read after the next barrier
     ++s.commands;
     WrittenSubresources(&entry, version, nullptr);
     static std::atomic<u32> logged{};
@@ -1049,6 +1049,7 @@ void NativeRenderer::DiagWrites(const Targets* targets, const DrawBindings& b) {
 
 void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::NoteWrites}; // DIAG-SGT-023
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     DiagWrites(targets, b);               // DIAG-178 (diagnosis)
     NoteProgramTextureWrites(targets, b); // DIAG-185 (diagnosis)
     if (WriteHistoryOn()) {
@@ -1075,6 +1076,7 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
             NoteHistory(address, size, 3, history_program);
         }
     }
+#endif
     Stream& s = Ctx().stream;
     const auto note = [&](const Native::ImageEntry* entry, const DrawnRange* range = nullptr) {
         if (range && range->mips != 0) {
@@ -1086,8 +1088,8 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
             std::ranges::find(dump_entries, entry) == dump_entries.end()) {
             dump_entries.push_back(entry); // NAT-116
         }
-        if (entry && std::ranges::find(s.written, entry) == s.written.end()) {
-            s.written.push_back(entry);
+        // PERF-SGT-466
+        if (s.written.Add(entry, s.hud)) {
             registry->ForgetFillHistory(entry->info.guest_address, entry->info.guest_size, entry);
         }
     };
@@ -1115,15 +1117,11 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
         return !(env && env[0] == '0');
     }();
     for (const auto* entry : b.sampled) {
-        if (entry && std::ranges::find(s.read, entry) == s.read.end()) {
-            s.read.push_back(entry); // NAT-140
-        }
+        s.read.Add(entry, s.hud); // NAT-140
     }
     if (targets) {
         const auto attached = [&](const Native::ImageEntry* entry) {
-            if (entry && std::ranges::find(s.attach_dirty, entry) == s.attach_dirty.end()) {
-                s.attach_dirty.push_back(entry); // NAT-140
-            }
+            s.attach_dirty.Add(entry, s.hud); // NAT-140
         };
         for (const auto* entry : targets->colors) {
             attached(entry);
