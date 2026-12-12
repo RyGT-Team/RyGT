@@ -961,6 +961,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
     } indirect_skip{indirect ? &stats.indirect_skipped : nullptr};
     const auto& regs = r.liverpool->DrawRegs();
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     if (WriteHistoryOn()) {
         // DIAG-189 (diagnosis): every draw's targets as it comes in, drawn or skipped later
         // (the filter in the program field: 0 draw, 1 fast clear eliminate, 2 FMASK decompress,
@@ -978,6 +979,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                         regs.depth_buffer.GetDepthSliceSize(), 14, filter);
         }
     }
+#endif
     switch (Classify(regs)) {
     case Filter::EliminateFastClear: {
         // Fast-cleared tiles get the clear colour now when nothing drew into the target since
@@ -1446,6 +1448,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             ++stats.skipped;
             return;
         }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
         // DIAG-211 (diagnosis): a watched shader's arguments as the GPU reads them.
         static const bool watching = Common::DiagEnv("SHADGT_WATCH_SHADERS") != nullptr;
         if (watching && frame % 10 == 0) {
@@ -1461,6 +1464,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 }
             }
         }
+#endif
     }
     // DIAG-SGT-023: the binding phase's time, and whether it recorded resource work (a barrier
     // into the stream) at the draw's place, which a draw resolved ahead could not leave out.
@@ -2436,7 +2440,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
         b.key_layout = nullptr; // attachment layout changes descriptor image layouts
     }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     SnapProgramMips(pipeline->GetStages(), b); // DIAG-234 (diagnosis)
+#endif
     PhaseClock record_clock{stats.phase_ns[7]};
     {
         PhaseClock part{stats.record_ns[0]}; // OPT-011
@@ -3699,6 +3705,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                                      !pipeline->UsesShaderObjects();
     if (!s.lds_readers.empty() && (!lds_batch_candidate || s.lds_readers.size() >= 1024 ||
         s.lds_bytes + lds_proposed_size->size > (32ull << 20))) FlushLdsReaders(0);
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     {
         // DIAG-214 (diagnosis, SHADGT_DIAG_RECORD_DRAWS=1): every 30th frame, each draw reading a
         // 144-byte-stride buffer (GT7's crowd records): its programs, records, depth test, targets.
@@ -3805,6 +3812,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                                                   i, vi->strides[i], color->info.guest_address)});
         }
     }
+#endif
     {
         PhaseClock part{stats.record_ns[1]};
         if(!parallel_draw) BeginRendering(hud_black_state ? *hud_black_state : targets.state); // GT7-UW
@@ -4643,6 +4651,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         PhaseClock part{stats.record_ns[7]};
         NoteWrites(&targets, b);
     }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     for (size_t cb = 0; cb < targets.colors.size(); ++cb) {
         const auto* color = targets.colors[cb];
         if (!SeqTraced(color)) {
@@ -4658,6 +4667,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     ProbeDraw(targets, regs); // DIAG-170 (diagnosis)
     StripDraw(targets);       // DIAG-173 (diagnosis)
+#endif
     if (GpuSegment* seg = GpuSeg()) { // DIAG-GT7-001
         ++seg->draws;
         const u64 prims = u64(regs.num_indices) * std::max<u32>(regs.num_instances.NumInstances(), 1);

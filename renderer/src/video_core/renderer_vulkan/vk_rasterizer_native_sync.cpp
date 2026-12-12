@@ -1049,6 +1049,7 @@ void NativeRenderer::DiagWrites(const Targets* targets, const DrawBindings& b) {
 
 void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::NoteWrites}; // DIAG-SGT-023
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     DiagWrites(targets, b);               // DIAG-178 (diagnosis)
     NoteProgramTextureWrites(targets, b); // DIAG-185 (diagnosis)
     if (WriteHistoryOn()) {
@@ -1075,6 +1076,7 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
             NoteHistory(address, size, 3, history_program);
         }
     }
+#endif
     Stream& s = Ctx().stream;
     const auto note = [&](const Native::ImageEntry* entry, const DrawnRange* range = nullptr) {
         if (range && range->mips != 0) {

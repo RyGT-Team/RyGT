@@ -63,11 +63,13 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
     Mirror* near = nullptr;
     u64 near_generation = 0;
     const bool sampled = InPlaceSampled();
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     static const bool probing = [] {
         const char* env = Common::DiagEnv("SHADGT_PROBE_AT");
         return env && *env; // DIAG-170
     }();
     probe_vertices.clear();
+#endif
     for (u32 index = 0; index < guest_buffers.size(); ++index) {
         const auto& guest = guest_buffers[index];
         std::optional<std::pair<vk::Buffer, u64>> found;
@@ -88,7 +90,7 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
         }();
         const bool near_allowed = near && near_generation == buffer_generation &&
                                   MirrorOutsideCpuStacks(near->begin, near->end);
-        bool via_near = false; // DIAG-170
+        [[maybe_unused]] bool via_near = false; // DIAG-170
         if (near_on && near_allowed && !sampled && base != 0 && sharp_size > 0 &&
             near_generation == buffer_generation && base >= near->begin &&
             base + sharp_size <= near->end && near->dirty_pages.empty()) {
@@ -120,6 +122,7 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
                 index, found ? size : 0, frame, r.scheduler.CurrentTick());
         }
 #endif
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
         {
             // DIAG-211 (diagnosis, SHADGT_DIAG_REGION_COMPARE with SHADGT_WATCH_SHADERS): a watched
             // shader's vertex buffers, how they are bound, every 10th frame.
@@ -166,7 +169,10 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
                                           head});
             }
         }
-        Mirror* bound_mirror = found && near && base >= near->begin &&
+#endif
+#ifndef NDEBUG // PERF-SGT-470
+        Mirror* bound_mirror = found && near && near_generation == buffer_generation &&
+                                       base >= near->begin &&
                                        base + std::max<u64>(size, 1) <= near->end
                                    ? near
                                    : nullptr;
@@ -174,6 +180,7 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
                                                 bound_mirror->buffer->NativeHandle())}) {
             CheckMirrorBind(*bound_mirror, base, size); // FIX-179 (diagnosis)
         }
+#endif
     }
 }
 
