@@ -816,7 +816,7 @@ bool Requested() {
     return EmulatorSettings.IsDlssgEnabled();
 }
 
-// FEAT-GT7-265: Hybrid HDR and native Vulkan share the existing multiplier setting.
+// FEAT-GT7-265
 u32 RequestedGeneratedFrames() {
     static const u32 frames = [] {
         const char* setting = std::getenv("SHADGT_DLSSG_FRAMES");
@@ -827,21 +827,20 @@ u32 RequestedGeneratedFrames() {
     return frames;
 }
 
-// FIX-GT7-268: The ordinary DLSS-G setting opts in when Hybrid HDR is enabled.
+// FIX-GT7-268
 bool HybridEligible() {
-    const char* trial = std::getenv("SHADGT_HYBRID_DLSSG");
+    const char* hybrid = std::getenv("SHADGT_HYBRID_DLSSG");
     return Common::IsGt7() && Requested() && HybridHdrAllowed() &&
-           (!trial || !*trial || std::strcmp(trial, "1") == 0);
+           (!hybrid || !*hybrid || std::strcmp(hybrid, "1") == 0);
 }
 
 void SetHybridRequested(bool requested) {
-    // Streamline's device API is fixed for the lifetime of this renderer.
     if (!g_sl.tried) {
         g_hybrid_requested = requested;
     }
 }
 
-// FEAT-GT7-267: Hybrid HDR owns Streamline for D3D12 FG. Vulkan SR uses the NGX plugin.
+// FEAT-GT7-267
 bool HybridRequested() {
     return g_hybrid_requested;
 }
@@ -1527,11 +1526,7 @@ HybridVkAfterPresentHook hybrid_vk_after_present{};
 }
 
 bool HybridPresentStart(vk::Queue queue) {
-    const char* enabled =
-        std::getenv("RYGT_HYBRID_SL_PRESENT");
-
-    if ((enabled && enabled[0] == '0') ||
-        !Active() || !UpscaleRequested() || Requested()) {
+    if (!Active() || !UpscaleRequested() || Requested()) {
         return false;
     }
 
@@ -1561,11 +1556,6 @@ bool HybridPresentStart(vk::Queue queue) {
             reinterpret_cast<HybridVkAfterPresentHook>(
                 get("slHookVkAfterPresent"));
 
-        LOG_INFO(Render_Vulkan,
-            "HYBRID-SL: common hooks resolved: before={} after={}",
-            hybrid_vk_present != nullptr,
-            hybrid_vk_after_present != nullptr);
-
         if (!hybrid_vk_present || !hybrid_vk_after_present) {
             return false;
         }
@@ -1575,14 +1565,6 @@ bool HybridPresentStart(vk::Queue queue) {
 
     const auto result = hybrid_vk_present(
         static_cast<VkQueue>(queue), nullptr, skip);
-
-    static u64 calls{};
-
-    if (++calls <= 3 || calls % 600 == 0) {
-        LOG_INFO(Render_Vulkan,
-            "HYBRID-SL: before present frame={} result={} skip={}",
-            calls, static_cast<int>(result), skip);
-    }
 
     return result == VK_SUCCESS;
 }
@@ -1594,15 +1576,7 @@ void HybridPresentEnd() {
         return;
     }
 
-    const auto result = hybrid_vk_after_present();
-
-    static u64 calls{};
-
-    if (++calls <= 3 || calls % 600 == 0) {
-        LOG_INFO(Render_Vulkan,
-            "HYBRID-SL: after present frame={} result={}",
-            calls, static_cast<int>(result));
-    }
+    hybrid_vk_after_present();
 }
 
 void Shutdown() {

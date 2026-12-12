@@ -72,14 +72,6 @@ bool IsHybridHdrBackendActive() {
 #include "video_core/renderer_vulkan/vk_hybrid_dlssg.inl"
 #include "video_core/renderer_vulkan/vk_hybrid_hdr.inl"
 
-#ifdef _WIN32
-static void LogHybridHdrFormats2(
-    const Instance& instance,
-    vk::SurfaceKHR surface,
-    const Frontend::WindowSDL& window,
-    const char* stage);
-#endif
-
 // FIX-SGT-068: a presentation provider may impose a deadline on its internal image acquisition.
 static bool RecoverSwapchainTimeout(vk::Result result, const char* operation) {
     if (result != vk::Result::eTimeout) {
@@ -376,12 +368,6 @@ void Swapchain::Create(u32 width_, u32 height_) {
     }
     // FIX-SGT-296: the startup format was only checked against the surface at startup; pick a
     // new one if the surface no longer lists it.
-#ifdef _WIN32
-    if (const char* diag = std::getenv("RYGT_HYBRID_HDR_DIAG");
-        diag && diag[0] == '1') {
-        LogHybridHdrFormats2(instance, surface, window, "create");
-    }
-#endif
     if (!was_hybrid) {
         RefreshSurfaceFormat(false);
     }
@@ -437,13 +423,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
                     Libraries::SystemService::IsSplashVisible();
 
                 if (RytyFrameGen::Requested() && !framegen_deferred) {
-                    const bool manual_ready =
-                        framegen.CreateManual(
-                            instance, extent, SURFACE_FORMAT_HDR.format);
-
-                    LOG_INFO(Render_Vulkan,
-                        "HYBRID-FG: manual initialization result={}",
-                        manual_ready);
+                    framegen.CreateManual(instance, extent, SURFACE_FORMAT_HDR.format);
                 }
 #endif
 
@@ -491,8 +471,6 @@ void Swapchain::Create(u32 width_, u32 height_) {
     const vk::SharingMode sharing_mode =
         exclusive ? vk::SharingMode::eExclusive : vk::SharingMode::eConcurrent;
     const auto format = needs_hdr ? SURFACE_FORMAT_HDR : surface_format;
-    LOG_INFO(Render_Vulkan, "HYBRID-HDR: creating swapchain format={} colorspace={} HDR={}",
-             vk::to_string(format.format), vk::to_string(format.colorSpace), needs_hdr);
     vk::SwapchainCreateInfoKHR swapchain_info = {
         .surface = surface,
         .minImageCount = image_count,
@@ -685,7 +663,7 @@ bool Swapchain::AcquireNextImage() {
 }
 
 #ifdef RYTY_GPU
-// FEAT-GT7-263: Snapshot handles stay valid through Present's Vulkan copy and completion fence.
+// FEAT-GT7-263
 void Swapchain::PrepareFrameGeneration(vk::CommandBuffer cmdbuf,
                                        const RytyFrameGen::SceneInputs* scene, bool fresh_frame,
                                        vk::Rect2D picture) {
@@ -735,7 +713,7 @@ bool Swapchain::Present(u64 anti_lag_frame) {
             const bool generated_presented =
                 hybrid_hdr->Present(
                     static_cast<VkImage>(
-                        framegen.GetGeneratedImage()), true);
+                        framegen.GetGeneratedImage()));
 
             RytyFrameGen::ReportWorking(generated_presented);
         }
@@ -879,215 +857,11 @@ void Swapchain::RefreshSurfaceFormat(bool force) {
     }
 }
 
-#ifdef _WIN32
-// Diagnostic only: enumerate desktop outputs independently of the Vulkan render adapter.
-static void LogHybridHdrOutputs(const Instance& instance) {
-    const auto properties = instance.GetPhysicalDevice()
-        .getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceIDProperties>();
-    const auto& ids = properties.get<vk::PhysicalDeviceIDProperties>();
-    const HMODULE module = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!module) {
-        LOG_WARNING(Render_Vulkan, "HYBRID-HDR: cannot load system DXGI");
-        return;
-    }
-    using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
-    const auto create = reinterpret_cast<CreateFactory>(GetProcAddress(module, "CreateDXGIFactory1"));
-    IDXGIFactory1* factory = nullptr;
-    if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) ||
-        !factory) {
-        LOG_WARNING(Render_Vulkan, "HYBRID-HDR: cannot create DXGI factory");
-        FreeLibrary(module);
-        return;
-    }
-    for (UINT a = 0;; ++a) {
-        IDXGIAdapter1* adapter = nullptr;
-        if (factory->EnumAdapters1(a, &adapter) != S_OK || !adapter) break;
-        DXGI_ADAPTER_DESC1 ad{};
-        if (SUCCEEDED(adapter->GetDesc1(&ad))) {
-            const bool match = ids.deviceLUIDValid &&
-                std::memcmp(&ad.AdapterLuid, ids.deviceLUID.data(), sizeof(LUID)) == 0;
-            LOG_INFO(Render_Vulkan,
-                "HYBRID-HDR: DXGI adapter {} vendor={:04x} device={:04x} LUID={:08x}:{:08x} VulkanMatch={}",
-                a, ad.VendorId, ad.DeviceId, static_cast<u32>(ad.AdapterLuid.HighPart),
-                static_cast<u32>(ad.AdapterLuid.LowPart), match);
-        }
-        for (UINT o = 0;; ++o) {
-            IDXGIOutput* output = nullptr;
-            if (adapter->EnumOutputs(o, &output) != S_OK || !output) break;
-            IDXGIOutput6* output6 = nullptr;
-            if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6),
-                    reinterpret_cast<void**>(&output6))) && output6) {
-                DXGI_OUTPUT_DESC1 d{};
-                if (SUCCEEDED(output6->GetDesc1(&d))) {
-                    LOG_INFO(Render_Vulkan,
-                        "HYBRID-HDR: DXGI output {}:{} attached={} desktop=({},{})-({},{}) "
-                        "bits={} colorspace={} peak={} full={} min={}",
-                        a, o, d.AttachedToDesktop != FALSE, d.DesktopCoordinates.left,
-                        d.DesktopCoordinates.top, d.DesktopCoordinates.right,
-                        d.DesktopCoordinates.bottom, d.BitsPerColor, static_cast<int>(d.ColorSpace),
-                        d.MaxLuminance, d.MaxFullFrameLuminance, d.MinLuminance);
-                }
-                output6->Release();
-            }
-            output->Release();
-        }
-        adapter->Release();
-    }
-    factory->Release();
-    FreeLibrary(module);
-}
-#endif
-
-#ifdef _WIN32
-static void LogHybridHdrFormats2(
-    const Instance& instance,
-    vk::SurfaceKHR surface,
-    const Frontend::WindowSDL& window,
-    const char* stage) {
-
-    const auto query2 = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceFormats2KHR>(
-        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr(
-            static_cast<VkInstance>(instance.GetInstance()),
-            "vkGetPhysicalDeviceSurfaceFormats2KHR"));
-
-    const auto hwnd = static_cast<HWND>(
-        window.GetWindowInfo().render_surface);
-
-    LOG_INFO(Render_Vulkan,
-        "HYBRID-HDR2: stage={} visible={} query2={}",
-        stage, IsWindowVisible(hwnd) != FALSE, query2 != nullptr);
-
-    for (const auto& gpu : instance.GetPhysicalDevices()) {
-        const auto props = gpu.getProperties();
-
-        LOG_INFO(Render_Vulkan,
-            "HYBRID-HDR2: GPU={} vendor={:04x} selected={}",
-            props.deviceName.data(), props.vendorID,
-            gpu == instance.GetPhysicalDevice());
-
-        const auto [result, formats] =
-            gpu.getSurfaceFormatsKHR(surface);
-
-        LOG_INFO(Render_Vulkan,
-            "HYBRID-HDR2: legacy result={} count={}",
-            vk::to_string(result), formats.size());
-
-        if (result == vk::Result::eSuccess) {
-            for (const auto& f : formats) {
-                LOG_INFO(Render_Vulkan,
-                    "HYBRID-HDR2: legacy format={} colorspace={}",
-                    vk::to_string(f.format),
-                    vk::to_string(f.colorSpace));
-            }
-        }
-
-        if (!query2) continue;
-
-        const auto [er, extensions] =
-            gpu.enumerateDeviceExtensionProperties();
-
-        const bool fse = er == vk::Result::eSuccess &&
-            std::ranges::any_of(extensions, [](const auto& e) {
-                return std::strcmp(e.extensionName,
-                    VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME) == 0;
-            });
-
-        LOG_INFO(Render_Vulkan,
-            "HYBRID-HDR2: fullscreen exclusive extension={}", fse);
-
-        VkPhysicalDeviceSurfaceInfo2KHR info{};
-        info.sType =
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR;
-        info.surface = static_cast<VkSurfaceKHR>(surface);
-
-        VkSurfaceFullScreenExclusiveWin32InfoEXT monitor{};
-        monitor.sType =
-            VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT;
-        monitor.hmonitor =
-            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-
-        VkSurfaceFullScreenExclusiveInfoEXT exclusive{};
-        exclusive.sType =
-            VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT;
-
-        const auto probe = [&](const char* mode) {
-            uint32_t count = 0;
-            const auto r = query2(
-                static_cast<VkPhysicalDevice>(gpu),
-                &info, &count, nullptr);
-
-            LOG_INFO(Render_Vulkan,
-                "HYBRID-HDR2: query2 mode={} result={} count={}",
-                mode, static_cast<int>(r), count);
-
-            if (r != VK_SUCCESS || count == 0) return;
-
-            std::vector<VkSurfaceFormat2KHR> values(count);
-
-            for (auto& v : values) {
-                v.sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR;
-            }
-
-            const auto rr = query2(
-                static_cast<VkPhysicalDevice>(gpu),
-                &info, &count, values.data());
-
-            if (rr != VK_SUCCESS && rr != VK_INCOMPLETE) return;
-
-            for (uint32_t i = 0; i < count; ++i) {
-                const auto& f = values[i].surfaceFormat;
-                LOG_INFO(Render_Vulkan,
-                    "HYBRID-HDR2: query2 mode={} format={} colorspace={}",
-                    mode,
-                    vk::to_string(static_cast<vk::Format>(f.format)),
-                    vk::to_string(static_cast<vk::ColorSpaceKHR>(f.colorSpace)));
-            }
-        };
-
-        probe("default");
-
-        if (fse) {
-            info.pNext = &exclusive;
-
-            exclusive.fullScreenExclusive =
-                VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
-            probe("disallowed");
-
-            exclusive.fullScreenExclusive =
-                VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT;
-            probe("allowed");
-
-            exclusive.fullScreenExclusive =
-                VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT;
-            exclusive.pNext = &monitor;
-            probe("application-controlled");
-        }
-    }
-}
-#endif
-
 void Swapchain::FindPresentFormat() {
     const auto [formats_result, formats] =
         instance.GetPhysicalDevice().getSurfaceFormatsKHR(surface);
     ASSERT_MSG(formats_result == vk::Result::eSuccess, "Failed to query surface formats: {}",
                vk::to_string(formats_result));
-
-    LOG_INFO(Render_Vulkan, "HYBRID-HDR: surface formats count={} hdr_allowed={}",
-             formats.size(), EmulatorSettings.IsHdrAllowed());
-    for (const auto& f : formats) {
-        LOG_INFO(Render_Vulkan, "HYBRID-HDR: Vulkan format={} colorspace={}",
-                 vk::to_string(f.format), vk::to_string(f.colorSpace));
-    }
-#ifdef _WIN32
-    if (const char* diag = std::getenv("RYGT_HYBRID_HDR_DIAG");
-        diag && diag[0] == '1') {
-        LogHybridHdrOutputs(instance);
-    }
-    if (const char* diag = std::getenv("RYGT_HYBRID_HDR_DIAG");
-        diag && diag[0] == '1') {
-        LogHybridHdrFormats2(instance, surface, window, "initial");
-    }
-#endif
 
     // Check if the device supports HDR formats. Here we care of Rec.2020 PQ only as it is expected
     // game output. Other variants as e.g. linear Rec.2020 will require additional color space
@@ -1099,7 +873,6 @@ void Swapchain::FindPresentFormat() {
     // Also make sure that user allowed us to use HDR
     supports_hdr &= EmulatorSettings.IsHdrAllowed();
     g_swapchain_hdr10.store(supports_hdr, std::memory_order_relaxed); // FIX-SGT-134
-    LOG_INFO(Render_Vulkan, "HYBRID-HDR: supports_hdr={}", supports_hdr);
 
     // If there is a single undefined surface format, the device doesn't care, so we'll just use
     // RGBA sRGB.

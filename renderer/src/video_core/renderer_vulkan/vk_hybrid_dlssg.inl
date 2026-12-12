@@ -3,8 +3,7 @@
 
 #if defined(_WIN32) && defined(RYTY_GPU)
 
-// FEAT-GT7-263: One set of imported images for the experimental D3D12 backend. The return
-// fence protects both the shared images and the two command allocators before the next frame.
+// FEAT-GT7-263
 class HybridDlssGBackend {
 public:
     explicit HybridDlssGBackend(const Instance& instance)
@@ -35,7 +34,6 @@ public:
         if (timeline) {
             device.destroySemaphore(timeline);
         }
-        // COM destructors still need the interposer loaded.
         return_list.Reset();
         commands.Reset();
         allocator.Reset();
@@ -121,7 +119,7 @@ public:
             return false;
         }
         factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-        // FEAT-GT7-265: Query the supported count with the HDR swapchain in place and FG off.
+        // FEAT-GT7-265
         const u32 requested = RytyDlssG::RequestedGeneratedFrames();
         if (requested > 1) {
             sl::DLSSGState state{};
@@ -144,8 +142,7 @@ public:
         if (!WaitForReturn(submitted) || !Dx(allocator->Reset(), "reset D3D12 allocator")) {
             return false;
         }
-        // FIX-GT7-266: Keep generation on after splash. As on native Vulkan, use flat
-        // inputs while the captured scene is unavailable or its history is warming up.
+        // FIX-GT7-266
         const bool allow_generation = !Libraries::SystemService::IsSplashVisible();
         const bool valid = allow_generation && scene && scene->valid && scene->depth &&
                            scene->motion && scene->hudless && scene->size.width &&
@@ -210,11 +207,6 @@ public:
         }
         if (!Dx(d3d_queue->Signal(fence.Get(), submitted), "return shared images to Vulkan")) {
             return false;
-        }
-        if (tagged && input != previous_input) {
-            LOG_INFO(Render_Vulkan, "HYBRID-DLSSG: {} inputs, presents={}, status={:#x}",
-                     tagged_scene ? "scene" : "flat", state.numFramesActuallyPresented,
-                     static_cast<u32>(state.status));
         }
         previous_input = input;
         Report(valid, tagged, reported, state);
@@ -482,7 +474,6 @@ private:
             rejected_size = size;
             return false;
         }
-        LOG_INFO(Render_Vulkan, "HYBRID-DLSSG: shared scene inputs {}x{}", size.width, size.height);
         return true;
     }
 
@@ -609,7 +600,6 @@ private:
         desc.DepthOrArraySize = desc.MipLevels = 1;
         desc.SampleDesc.Count = 1;
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-        // The CPU-only RTV descriptor can be reused immediately after recording the clear.
         const auto view = views->GetCPUDescriptorHandleForHeapStart();
         const auto create = [&](DxPtr<ID3D12Resource>& resource, DXGI_FORMAT format) {
             desc.Format = format;
@@ -674,7 +664,6 @@ private:
         c.cameraFar = 10000.0f;
         c.cameraFOV = 1.0f;
         c.cameraAspectRatio = float(color.size.width) / color.size.height;
-        // GT7's captured depth is reversed. Its motion texture contains camera motion.
         c.depthInverted = scene ? sl::Boolean::eTrue : sl::Boolean::eFalse;
         c.cameraMotionIncluded = sl::Boolean::eTrue;
         c.motionVectors3D = sl::Boolean::eFalse;
@@ -718,8 +707,7 @@ private:
         sl::DLSSGOptions options{};
         options.mode = on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
         options.numFramesToGenerate = generated_frames;
-        // FIX-GT7-266: Match the native path during brief suspensions. Shutdown releases
-        // the Streamline resources when this backend is destroyed.
+        // FIX-GT7-266
         options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
         auto result = set_options(viewport, options);
         if (on && generated_frames > 1 && !RytyDlssG::OptionsAccepted(result)) {
@@ -743,16 +731,6 @@ private:
     void Report(bool valid, bool tagged, bool reported, const sl::DLSSGState& state) {
         const bool working = tagged && reported && state.status == sl::DLSSGStatus::eOk &&
                              state.numFramesActuallyPresented > 1;
-        if (working != RytyFrameGen::Working()) {
-            LOG_INFO(Render_Vulkan, "HYBRID-DLSSG: generation {} ({}x), presents={}, status={:#x}",
-                     working ? "active" : "suspended", generated_frames + 1,
-                     state.numFramesActuallyPresented, static_cast<u32>(state.status));
-        }
-        if (!multiplier_confirmed && working && state.numFramesActuallyPresented == generated_frames + 1) {
-            LOG_INFO(Render_Vulkan, "HYBRID-DLSSG: confirmed {}x, presents={}, status=0x0",
-                     generated_frames + 1, state.numFramesActuallyPresented);
-            multiplier_confirmed = true;
-        }
         RytyFrameGen::ReportWorking(working);
         RytyFrameGen::g_shown_frames.fetch_add(
             reported ? std::max(1u, state.numFramesActuallyPresented) : 1u,
@@ -809,7 +787,7 @@ private:
     const sl::ViewportHandle viewport{0};
     u32 frame_index{};
     u32 generated_frames{1};
-    bool initialized{}, enabled{}, multiplier_confirmed{};
+    bool initialized{}, enabled{};
     InputSource previous_input{InputSource::None};
 #ifdef SHADGT_DIAGNOSTICS
     u64 frames{};

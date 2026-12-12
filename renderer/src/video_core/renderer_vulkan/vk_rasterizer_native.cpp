@@ -225,10 +225,10 @@ void NativeRenderer::CaptureNativeFsr(const GraphicsPipeline& pipeline, const Ta
         (!gt7 || RytyUpscale::GuestOutputDlss()) &&
         r.temporalDlss.Enabled();
 
-    const bool fg_probe =
+    const bool hybrid_fg_capture =
         gt7 && IsHybridHdrBackendActive() && (RytyFrameGen::Requested() || IsHybridDlssGActive());
 
-    if (!original_capture && !fg_probe) return;
+    if (!original_capture && !hybrid_fg_capture) return;
 
     const auto& regs = r.liverpool->DrawRegs();
     const auto* fs = pipeline.GetStages()[u32(Shader::SwStage::Fragment)];
@@ -290,24 +290,8 @@ void NativeRenderer::CaptureNativeFsr(const GraphicsPipeline& pipeline, const Ta
         break;
     }
     if (!valid) { NATIVE_DIAGNOSTIC(static u32 rejected{}; if (rejected++ < 3) LOG_INFO(Render_Vulkan, "NATIVE-FSR: capture gate 7, fs {:#x}", fs ? fs->pgm_hash : 0);); return; }
-    if (fg_probe) {
-        static u64 fg_probe_count{};
-        if (++fg_probe_count <= 10 || fg_probe_count % 600 == 0) {
-            LOG_INFO(Render_Vulkan,
-                "HYBRID-FG-SCENE: validated={} frame={} size={}x{} depth={} motion={} c14={} c15={} jitter=({}, {}) original_capture={}",
-                fg_probe_count,
-                g_prepared_frames.load(std::memory_order_relaxed),
-                size.width, size.height,
-                vk::to_string(depth->info.pixel_format),
-                vk::to_string(motion->info.pixel_format),
-                constants[14], constants[15],
-                constants[20], constants[21],
-                original_capture);
-        }
-    }
-
     if (!original_capture &&
-        (!fg_probe || r.temporalDlss.Enabled())) return;
+        (!hybrid_fg_capture || r.temporalDlss.Enabled())) return;
 
     Splice();
     const auto captured_frame = g_prepared_frames.load(std::memory_order_relaxed);
@@ -1095,14 +1079,8 @@ static bool IsPrimaryDisplayExtent(vk::Extent2D extent) {
            g_display_slots[0].extent == extent;
 }
 
-
-
 static bool HybridFgHudSplitRequested() {
-
-    const char* hud = std::getenv("RYGT_HYBRID_FG_HUD");
-
     return IsHybridHdrBackendActive() &&
-           (!hud || hud[0] != '0') &&
            (RytyFrameGen::Requested() || IsHybridDlssGActive());
 }
 

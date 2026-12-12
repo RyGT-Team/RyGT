@@ -300,11 +300,8 @@ bool HybridHdrAllowed() {
     if (!EmulatorSettings.IsHdrAllowed()) {
         return false;
     }
-    // FIX-GT7-270: Enable the fallback automatically for GT7 and honour existing overrides.
+    // FIX-GT7-270
     if (const char* setting = std::getenv("SHADGT_HYBRID_HDR"); setting && *setting) {
-        return std::strcmp(setting, "1") == 0;
-    }
-    if (const char* setting = std::getenv("RYGT_HYBRID_HDR"); setting && *setting) {
         return std::strcmp(setting, "1") == 0;
     }
     return Common::IsGt7();
@@ -314,7 +311,7 @@ bool HybridHdrAllowed() {
 }
 
 #if defined(VK_USE_PLATFORM_WIN32_KHR) && defined(RYTY_GPU)
-// FIX-GT7-268: The monitor can be attached to a different adapter than the Vulkan device.
+// FIX-GT7-268
 static bool WindowOutputIsHdr(HWND hwnd) {
     const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
     if (!monitor) {
@@ -375,7 +372,6 @@ static bool CanImportD3D12Resources(vk::PhysicalDevice physical,
         return false;
     }
 
-    // The Hybrid HDR backend imports color, HUD-less color, depth, and motion images.
     constexpr auto image_handle = vk::ExternalMemoryHandleTypeFlagBits::eD3D12Resource;
     const vk::PhysicalDeviceExternalImageFormatInfo external{.handleType = image_handle};
     constexpr auto usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc |
@@ -401,7 +397,7 @@ static bool CanImportD3D12Resources(vk::PhysicalDevice physical,
     });
 }
 
-// FIX-GT7-268: Inspect the real window with plain Vulkan before picking a Streamline API.
+// FIX-GT7-268
 static std::string_view HybridHdrUnavailable(const Frontend::WindowSDL& window, s32 device_index,
                                              std::string_view device_uuid) {
     const auto& info = window.GetWindowInfo();
