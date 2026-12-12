@@ -1996,7 +1996,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     {
         PhaseClock clock{stats.phase_ns[6]};
-        PrepareImages(b); // PERF-109
+        PrepareImages(b.sampled, b.stored); // PERF-SGT-467
     }
     if (g_gt7_title_frame != frame && Gt7WideMenusNow() && targets.colors[0] &&
         IsDisplayAddress(targets.colors[0]->info.guest_address)) { // FEAT-GT7-204 (F04): the title's logo

@@ -660,9 +660,9 @@ private:
     /// NAT-140: attachment writes before it finish before attachment access after it (a pass
     /// drawing into what an earlier pass drew), without waiting for anything else.
     void PassBarrier(std::source_location where = std::source_location::current());
-    /// PERF-109: `bound` are the pictures the work about to be recorded uses.
-    void PrepareImages(std::span<const Native::ImageEntry* const> bound = {});
-    void PrepareImages(const DrawBindings& b);
+    // PERF-109, PERF-SGT-467
+    void PrepareImages(std::span<const Native::ImageEntry* const> sampled = {},
+                       std::span<const Native::ImageEntry* const> stored = {});
     const Native::ImageEntry* CropDisplay(const Native::ImageEntry& entry, vk::Extent2D visible);
     void CopyDisplayCrop(const Native::ImageEntry& source, Native::ImageEntry& crop,
                          vk::Extent2D visible);

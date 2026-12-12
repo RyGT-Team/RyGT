@@ -232,6 +232,13 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     // held it instead), under the flags nothing else asks for: a written mirror. The same range
     // remembered as read in place would otherwise answer for it.
     copy_small = copy_small && !write && !mirror;
+    // PERF-SGT-467
+    if (copy_small && !BindSplitDiagOn() && !InPlaceDiagOn() && !RegionOver(address, size)) {
+        NotePerFrameRange(address, size);
+        Ctx().last_bound = Bound::InPlace;
+        Ctx().memo_kind = MemoKind::None;
+        return SnapshotRange(address, size);
+    }
     const u32 flags = copy_small ? 3u : u32(write) | (u32(mirror) << 1);
     const std::array<u64, 3> memo_key{address, size, flags};
     // PERF-SGT-120: GT7 binds nearly the same ranges in nearly the same order every frame (92-95%
