@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2026 RyGT Team
+// SPDX-FileCopyrightText: Copyright 2027 RyGT Team
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
