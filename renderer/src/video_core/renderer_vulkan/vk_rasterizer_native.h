@@ -2068,6 +2068,15 @@ private:
     /// DLSS-GT7-001: the open batch of HUD draws runs (main list first, then the HUD lists).
     void CloseHudBatch();
     static bool HudBatchOn();
+    // PERF-SGT-468
+    struct alignas(64) BufferBindMemo {
+        u64 base = 0, key = 0, epoch = 0, cut = 0;
+        vk::DescriptorBufferInfo info{};
+        u32 adjust = 0;
+        u32 frame_try = 0; // frame's low 31 bits; top bit: the full path tried a mirror
+    };
+    static constexpr u32 BindMemoSets = 256; // two ways each, 32 KB
+
     /// FEAT-SGT-022 step 1: what a recorder thread keeps for itself. The two recorder threads of
     /// the dual recorder each get one; until then there is one, so Ctx() is a plain member read.
     /// Lists and their memos (the streams), the snapshot upload memo, the per-draw bindings
@@ -2090,6 +2099,7 @@ private:
         std::array<DrawBindings, BindingSlots> binding_slots;
         std::array<u64, BindingSlots> binding_jobs{}; ///< each slot's last binder job
         u32 binding_next = 0;
+        std::unique_ptr<BufferBindMemo[]> bind_memos;
         std::array<BufferMemo, 16384> buffer_memos{}; ///< OPT-006: 2048 thrashed
         /// PERF-SGT-120: the frame before's GuestBuffer results in call order, this frame's so
         /// far, the next one expected, and a range's hash -> its place in order_last (~0u: none).
