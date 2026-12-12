@@ -223,7 +223,9 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
 
 void NativeRenderer::SortRegionWrites() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::SortRegionWrites}; // DIAG-SGT-023
-    if (!has_pending_region_writes.exchange(false, std::memory_order_acq_rel)) {
+    // PERF-SGT-469
+    if (!has_pending_region_writes.load(std::memory_order_acquire) ||
+        !has_pending_region_writes.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
     const bool mirror_diag=MirrorDiagnosticEnabled();

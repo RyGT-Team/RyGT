@@ -482,11 +482,15 @@ void Scheduler::Wait(u64 tick, std::source_location loc) {
 }
 
 void Scheduler::PopPendingOperations() {
-    std::unique_lock lk(pending_ops_mutex);
     // PERF-045: called before every draw; reading the timeline semaphore is a driver call, so
     // only when an operation waits for the GPU. Submits and Scheduler::IsFree refresh it too.
     // -DisablePerf 57 reads it every time.
     static const bool skip_idle_refresh = Common::PerfFeatureEnabled(57);
+    // PERF-SGT-469
+    if (skip_idle_refresh && !has_pending_ops.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::unique_lock lk(pending_ops_mutex);
     if (skip_idle_refresh && pending_ops.empty()) {
         return;
     }
@@ -494,6 +498,9 @@ void Scheduler::PopPendingOperations() {
     while (!pending_ops.empty() && work_semaphore.IsFree(pending_ops.front().gpu_tick)) {
         pending_ops.front().callback();
         pending_ops.pop();
+    }
+    if (pending_ops.empty()) {
+        has_pending_ops.store(false, std::memory_order_release);
     }
 }
 
