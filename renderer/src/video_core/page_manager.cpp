@@ -135,8 +135,34 @@ void TracePageEvent(const char* source, u64 addr, u64 size, int op, int read_op,
 // DIAG-196 (diagnosis): what protecting pages costs, reported with DIAG-190.
 struct ProtectCost {
     std::atomic<u64> calls{}, lock_ns{}, imported_ns{}, rest_ns{};
+    // DIAG-SGT-380: the same protections by what they are for (the outermost call of each).
+    struct Cause {
+        std::atomic<u64> calls{}, bytes{}, ns{};
+    };
+    std::array<Cause, static_cast<size_t>(VideoCore::ProtectCause::Count)> causes{};
 };
 static ProtectCost g_protect_cost;
+
+#ifdef SHADGT_DIAGNOSTICS
+/// DIAG-SGT-380: " <cause> <calls> (<MB>, <ms>);" for each cause that protected, then zeroed.
+static std::string TakeProtectCauses() {
+    static constexpr std::array<const char*, static_cast<size_t>(VideoCore::ProtectCause::Count)>
+        names{"other",       "write faults", "file reads",          "unmap reports",
+              "map reports", "reapplied after a map", "reapplied after the game's change"};
+    std::string out;
+    for (size_t i = 0; i < names.size(); ++i) {
+        auto& cause = g_protect_cost.causes[i];
+        const u64 calls = cause.calls.exchange(0);
+        const u64 bytes = cause.bytes.exchange(0);
+        const u64 ns = cause.ns.exchange(0);
+        if (calls != 0) {
+            out += fmt::format(" {} {} ({:.1f} MB, {:.1f} ms);", names[i], calls,
+                               bytes / 1048576.0, ns / 1e6);
+        }
+    }
+    return out;
+}
+#endif
 
 /// DIAG-190/196 (diagnosis, SHADGT_DIAG_FAULT_COST=1): fault and protection costs are timed.
 /// PERF-GT7-051 (diagnosis, SHADGT_PROTECT_MAP=1): protections, unprotections and CPU write
@@ -311,6 +337,47 @@ struct PageManager::Impl {
         locks.reserve(start_page, end_page);
     }
 
+    /// A run of consecutive pages that get the same protection in one call. Each page is added
+    /// locked and stays locked until its run is protected; a page left out ends the run, so no
+    /// lock is held across a gap and a write fault never waits for a whole region (PERF-105).
+    class ProtectRun {
+    public:
+        explicit ProtectRun(Impl& impl_) : impl{impl_} {}
+        ~ProtectRun() {
+            Flush();
+        }
+
+        /// The caller holds the page's lock; the run releases it.
+        void Add(u64 page, Core::MemoryPermission page_perms) {
+            if (pages != 0 && (page_perms != perms || begin + pages != page || pages >= MaxPages)) {
+                Flush();
+            }
+            if (pages == 0) {
+                begin = page;
+                perms = page_perms;
+            }
+            ++pages;
+        }
+
+        void Flush() {
+            if (pages == 0) {
+                return;
+            }
+            impl.Protect(begin << PM_PAGE_BITS, pages << PM_PAGE_BITS, perms);
+            for (u64 page = begin; page != begin + pages; ++page) {
+                impl.locks.find(page)->unlock();
+            }
+            pages = 0;
+        }
+
+    private:
+        static constexpr u64 MaxPages = 1024;
+        Impl& impl;
+        u64 begin = 0;
+        u64 pages = 0;
+        Core::MemoryPermission perms{};
+    };
+
     /// PERF-070: adds (or removes) a guard on each tracked page of the range and applies the
     /// resulting protection. Returns the number of pages guarded.
     u64 Guard(VAddr addr, u64 size, bool add) {
@@ -355,19 +422,30 @@ struct PageManager::Impl {
     void ReapplyProtection(VAddr addr, u64 size) {
         const u64 page_start = addr >> PM_PAGE_BITS;
         const u64 page_end = Common::DivCeil(addr + size, PM_PAGE_SIZE);
+        // PERF-SGT-381: one protection for a run of tracked pages, not one a page. GT7 maps
+        // its track textures back over pages the renderer still tracks, 300 to 700 runs of
+        // 64 KB in a burst: a race frame then made up to 7 300 protections (42 ms), each one
+        // a system call that interrupts every core.
+        ProtectRun run{*this};
         for (u64 page = page_start; page != page_end; ++page) {
             PageState* state = cached_pages.find(page);
             if (!state) {
+                run.Flush();
                 continue;
             }
-            std::scoped_lock lk{locks[page]};
+            auto& lock = locks[page];
+            lock.lock();
 #if defined(_WIN32) && !defined(NDEBUG)
             TraceState("ReapplyProtection", addr, size, 0, 0, page, *state, *state);
 #endif
             if (const auto perms = state->Perms(); perms != Core::MemoryPermission::ReadWrite) {
-                Protect(page << PM_PAGE_BITS, PM_PAGE_SIZE, perms);
+                run.Add(page, perms);
+            } else {
+                lock.unlock();
+                run.Flush();
             }
         }
+        run.Flush();
     }
 #endif
 
@@ -490,31 +568,18 @@ struct PageManager::Impl {
         const u64 page_start = addr >> PM_PAGE_BITS;
         const u64 page_end = Common::DivCeil(addr + size, PM_PAGE_SIZE);
         EnsurePages(page_start << PM_PAGE_BITS, page_end << PM_PAGE_BITS);
-        constexpr u64 MaxRunPages = 1024;
-        u64 run_begin = 0;
-        u64 run_pages = 0;
-        Core::MemoryPermission run_perms{};
-        const auto flush = [&] {
-            if (run_pages == 0) {
-                return;
-            }
-            Protect(run_begin << PM_PAGE_BITS, run_pages << PM_PAGE_BITS, run_perms);
-            for (u64 page = run_begin; page != run_begin + run_pages; ++page) {
-                locks.find(page)->unlock();
-            }
-            run_pages = 0;
-        };
+        ProtectRun run{*this};
         for (u64 page = page_start; page != page_end; ++page) {
             PageState* state = cached_pages.find(page);
             if (!state) {
-                flush();
+                run.Flush();
                 continue;
             }
             auto& lock = locks[page];
             lock.lock();
             if ((state->native_watch != 0) == watch) {
                 lock.unlock();
-                flush();
+                run.Flush();
                 continue;
             }
             const auto old_perms = state->Perms();
@@ -522,20 +587,12 @@ struct PageManager::Impl {
             const auto new_perms = state->Update(watch ? PageOp::Track : PageOp::Untrack);
             if (new_perms == old_perms) {
                 lock.unlock();
-                flush();
+                run.Flush();
                 continue;
             }
-            if (run_pages != 0 && (new_perms != run_perms || run_begin + run_pages != page ||
-                                   run_pages >= MaxRunPages)) {
-                flush();
-            }
-            if (run_pages == 0) {
-                run_begin = page;
-                run_perms = new_perms;
-            }
-            ++run_pages;
+            run.Add(page, new_perms);
         }
-        flush();
+        run.Flush();
     }
 
     void UpdatePageWatchersForRegion(VAddr base_addr, const Bounds& bounds,
@@ -841,6 +898,26 @@ struct SignalImpl : public PageManager::Impl {
                 }
             }
         } rest{timed, &lap};
+#ifdef SHADGT_DIAGNOSTICS
+        // DIAG-SGT-380: by cause, the outermost call only (a range over imported views calls
+        // this again for each part).
+        thread_local u32 depth = 0;
+        struct ByCause {
+            bool counted;
+            std::chrono::steady_clock::time_point start;
+            size_t bytes;
+            ~ByCause() {
+                --depth;
+                if (counted) {
+                    auto& cause = g_protect_cost.causes[static_cast<size_t>(
+                        ProtectCauseScope::Current())];
+                    ++cause.calls;
+                    cause.bytes += bytes;
+                    cause.ns += u64((std::chrono::steady_clock::now() - start).count());
+                }
+            }
+        } by_cause{depth++ == 0 && timed, protect_start, size};
+#endif
         ++Common::GetWorkCounters().protects;
         Common::GetWorkCounters().protect_bytes += size;
         if (ProtectMapOn()) {
@@ -1146,10 +1223,14 @@ struct SignalImpl : public PageManager::Impl {
                  g_protect_cost.calls.exchange(0), g_protect_cost.lock_ns.exchange(0) / 1e6,
                  g_protect_cost.imported_ns.exchange(0) / 1e6,
                  g_protect_cost.rest_ns.exchange(0) / 1e6);
+#ifdef SHADGT_DIAGNOSTICS
+        LOG_INFO(Render, "DIAG-SGT-380: protections by cause:{}", TakeProtectCauses());
+#endif
         LOG_INFO(Render, "DIAG-190: faults by thread:{}", BusiestFaultThreads());
     }
 
     static bool GuestFaultSignalHandler(void* context, void* fault_address) {
+        ProtectCauseScope cause{ProtectCause::WriteFault}; // DIAG-SGT-380
         const bool timed = FaultCostDiag();
         const auto handler_start =
             timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
