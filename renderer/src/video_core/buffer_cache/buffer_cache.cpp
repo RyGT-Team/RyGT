@@ -2690,6 +2690,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         backing.memory = device_memory;
         backing.offset = 0;
         resident_ranges.Add(backing);
+        arena_resident.store(true, std::memory_order_release); // PERF-SGT-378
 
         LOG_INFO(Render, "Making range start={}, end={} resident", backing.start, backing.end);
 
@@ -4205,6 +4206,7 @@ void BufferCache::ReleaseUnmappedArenaMemory(VAddr address, u64 size) {
     ASSERT_MSG(waited == vk::Result::eSuccess, "Sparse unbind wait failed: {}", vk::to_string(waited));
     device.destroyFence(fence);
     resident_ranges = std::move(retained);
+    arena_resident.store(!resident_ranges.Empty(), std::memory_order_release); // PERF-SGT-378
     u64 freed_bytes = 0;
     for (const auto& range : released) {
         const VAddr start = range.start << block_shift;
