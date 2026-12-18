@@ -44,12 +44,29 @@ bool DeferUnmapEnabled();
 // Finishes the pending unmaps over the range now; call with the GuestAllocations::Mutation held.
 void FlushPendingUnmaps(const void* addr, size_t len);
 bool PendingUnmapContains(std::uintptr_t address);
+// PERF-RT-162: whether the address lies in a kept view of a PRT aperture (mapped for the game only
+// where the allocation registry says so).
+bool KeptViewContains(std::uintptr_t address);
 void NoteBatchMapActivity();
 int DoMapAnon(void** addr, size_t len, int prot, int flags);
 int DoMprotect(const void* addr, size_t len, int prot);
 int DoMunmap(void* addr, size_t len);
 int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment);
 bool GuestProtection(uintptr_t addr, int* prot);
+// PERF-RT-162: whether one PRT aperture the game declared (sceKernelSetPrtAperture), with bounds
+// that are multiples of granule, holds all of [address, address + len). Export.cpp.
+bool PrtApertureContains(std::uintptr_t address, std::size_t len, std::size_t granule);
+
+// RYGT_DIAG_BATCHMAP=1: one stderr line per large burst of batches (its shape and its time), with
+// where the calling thread's time went.
+bool BatchDiagEnabled();
+enum class MapDiagPhase { UnmapNotice, MapNotice, OtherNotice, TransitionWait, RegistryWait, DirectWait, KeptProtect, KeptRecords, Count };
+struct MapDiagTimes {
+    long long ns[static_cast<int>(MapDiagPhase::Count)]{};
+    unsigned calls[static_cast<int>(MapDiagPhase::Count)]{};
+};
+// The calling thread's times since its last take.
+MapDiagTimes TakeMapDiagTimes();
 
 // PERF-GTS-265: tells the renderer once that a run of adjacent fixed direct maps replaces
 // [addr, addr + len), and holds the mapping transition while the run is mapped; DoMapDirect on
