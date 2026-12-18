@@ -9,6 +9,9 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-GT7-275, FIX-GT7-276: experimental setup for verified GT7 CUSA24769 1.73 dumps. Set up
+  applies a local Offline mode profile to the converted executable and requires the MOZA placeholder.
+  The Online play switch still controls how RyGT launches the game. The bundled profile remains for 1.71.
 * FIX-GT7-269: GT7's graphics page sends the selected DLSS frame multiplier and upscaling quality to the renderer.
 * FIX-RT-168: the Graphics page advises against AMD FSR for now. While an FSR upscaler or FSR frame generation is
   chosen, on GT7's page or GT Sport's, a warning line says several players report crashes with it, on NVIDIA
