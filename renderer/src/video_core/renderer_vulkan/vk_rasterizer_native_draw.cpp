@@ -2,6 +2,7 @@
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "shader_recompiler/gt7_map.h"
 #ifdef RYTY_GPU
+#include "ryty_gpu/gt7_menu_layout.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 #endif
@@ -1420,8 +1421,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
         }
         // FIX-SGT-307: the targets above had no picture at all, so this draw is the only one that
-        // will ever fill them — a menu's render-to-texture pass (GT7's Used Cars card photos,
-        // 360x203, drawn once as the screen opens) — and skipping it leaves them empty for every
+        // will ever fill them РІР‚вЂќ a menu's render-to-texture pass (GT7's Used Cars card photos,
+        // 360x203, drawn once as the screen opens) РІР‚вЂќ and skipping it leaves them empty for every
         // later read, which is the flat grey card. Wait for the pipeline and draw it, as the
         // FIX-GT7-130/135 cases do. Out of play the wait has no budget; in play it keeps the
         // frame's (FIX-GT7-109). SHADGT_NATIVE_FRESH_TARGET_WAIT=0: as before.
@@ -1753,9 +1754,20 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         IsDisplayAddress(targets.colors[0]->info.guest_address)) {
         HudLayer& layer = hud_layers[targets.colors[0]->info.guest_address];
         bool gt7_scene_again = false; // FEAT-GT7-204 (F03)
-        if (Gt7WideMenusNow() && layer.composite_frame == frame && !world_hud) {
+        if (layer.composite_frame == frame && !world_hud) {
             const Shader::Info* scene_fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-            gt7_scene_again = scene_fs && g_gt7_scene_shaders.contains(scene_fs->pgm_hash);
+            gt7_scene_again = Gt7WideMenusNow() && scene_fs &&
+                              g_gt7_scene_shaders.contains(scene_fs->pgm_hash);
+#ifdef RYTY_GPU
+            // FIX-GT7-279: Rewards draws UI before its full-size pilot scene.
+            // Match the recorded scene pipeline before using the existing scene-over-HUD path.
+            if (!gt7_scene_again && scene_fs && scene_fs->pgm_hash == 0x48b1d92full &&
+                !RytyRaceRunning() && Gt7MenuLayout::Is16By10(RytyDisplayAspect())) {
+                const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+                gt7_scene_again = vs && vs->pgm_hash == 0xc830abbfull &&
+                                  regs.num_indices == 4 && !regs.blend_control[0].enable;
+            }
+#endif
         }
         if (layer.composite_frame != frame) {
             layer.composite_frame = frame;
