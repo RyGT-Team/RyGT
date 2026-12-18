@@ -3,6 +3,16 @@
 #include "ryty_gpu/native/high_cpu_writeback.h"
 #include "video_core/renderer_vulkan/oneshot_shader.h"
 
+TEST(HighCpuWriteback, Gt7CpuImagesUseSubmissionWriteback) {
+    constexpr std::uint64_t heap = 0xe000000000ULL;
+    EXPECT_FALSE(Native::IsGt7CpuImage(true, heap - 1));
+    EXPECT_TRUE(Native::IsGt7CpuImage(true, heap));
+    EXPECT_TRUE(Native::IsGt7CpuImage(true, 0xe400000000ULL));
+    EXPECT_TRUE(Native::IsGt7CpuImage(true, 0xf000000000ULL));
+    EXPECT_FALSE(Native::IsGt7CpuImage(false, heap));
+    EXPECT_FALSE(Native::IsGt7CpuImage(false, 0xf000000000ULL));
+}
+
 TEST(HighCpuWriteback, HonorsThresholdOverrideAndBudget) {
     using D = Native::HighCpuWriteback;
     constexpr std::uint64_t mb = 1ull << 20;
