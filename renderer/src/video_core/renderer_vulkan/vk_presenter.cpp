@@ -31,6 +31,7 @@
 #include "video_core/renderer_vulkan/vk_ui_hires.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #ifdef RYTY_GPU
+#include "ryty_gpu/gt7_menu_layout.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
 #endif
 #include "video_core/texture_cache/image.h"
@@ -128,6 +129,7 @@ bool CanBlitToSwapchain(const vk::PhysicalDevice physical_device, vk::Format for
 
 #ifdef RYTY_GPU
 float RytyDisplayAspect(); // ryty_game_patch.cpp (GTS-009)
+bool RytyGt7RacePaused();
 bool RytyRaceRunning();     // GAME-006: from the race's countdown to its finish, not while paused
 bool RytyRaceStartSignal(); // GAME-006: a hook reads that state
 #endif
@@ -173,7 +175,16 @@ std::vector<HudPiece> DefaultHudPieces() {
     const auto piece = [](const char* name, float x, float y, float w, float h) {
         return HudPiece{name, {x / 1920.0f, y / 1080.0f, w / 1920.0f, h / 1080.0f}};
     };
-    return {
+    auto lap_time = piece("Lap time", 600, 170, 720, 135);
+#ifdef RYTY_GPU
+    // FIX-GT7-281: A-9 keeps the trophies and best time visible after its title fades.
+    // Keep the complete row and title together, ending before the track map and countdown.
+    const bool gt7_tall = Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect());
+    if (gt7_tall) {
+        lap_time = piece("Lap time", 440, 160, 980, 210);
+    }
+#endif
+    std::vector<HudPiece> pieces{
         // FEAT-SGT-201: Lap takes in the whole POSITION / LAP block and Track map the whole map
         // (1440..1880 wide), so a piece moved on a taller screen isn't split.
         piece("Lap", 10, 20, 410, 115),
@@ -181,7 +192,7 @@ std::vector<HudPiece> DefaultHudPieces() {
         // BEST RECORD, 610..1300 at 180..212) and the BEST and gap flags on both sides of it. Moved
         // to the top edge without that row, the lap time landed on it at 16:10 (the band's 60
         // lines are the distance between the two) and hid "5th", "8th" and half of BEST RECORD.
-        piece("Lap time", 600, 170, 720, 135),
+        lap_time,
         piece("Track map", 1420, 5, 500, 300),
         piece("Position", 1670, 310, 250, 200),
         piece("Race time", 5, 990, 250, 90),
@@ -190,6 +201,15 @@ std::vector<HudPiece> DefaultHudPieces() {
         piece("Dashboard", 235, 700, 1185, 380),
         piece("Course map", 1560, 790, 360, 290),
     };
+#ifdef RYTY_GPU
+    // FIX-GT7-288: the challenge title lifts the player row with the upper strip.
+    // Anchor the complete standings column when the title disappears or GT7 pauses.
+    // FIX-GT7-290: a numeric gap extends to x=361, past the placeholder at x=340.
+    if (gt7_tall) {
+        pieces.push_back(piece("Standings", 20, 150, 350, 540));
+    }
+#endif
+    return pieces;
 }
 
 std::filesystem::path HudLayoutPath() {
@@ -891,6 +911,21 @@ bool Presenter::IsVideoOutSurface(const AmdGpu::ColorBuffer& color_buffer) const
     return std::ranges::find(vo_buffers_addr, color_buffer.Address()) != vo_buffers_addr.cend();
 }
 
+namespace {
+bool UseHdrFrame8Bit() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADGT_HDR_FRAME_8BIT");
+        return env && env[0] == '1';
+    }();
+    return enabled;
+}
+} // namespace
+
+bool Presenter::CanComposeGt7Maps() const {
+    return gt7_map_hdr.load(std::memory_order_acquire) && !UseHdrFrame8Bit() &&
+           pp_pass.HasGt7MapPipeline();
+}
+
 void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     const vk::Device device = instance.GetDevice();
     if (frame->imgui_texture) {
@@ -905,11 +940,7 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
 
     // FIX-GT7-145: 10 bits for a frame shown on an HDR10 output. SHADGT_HDR_FRAME_8BIT=1: the
     // surface's format as before.
-    static const bool hdr_frame_8bit = [] {
-        const char* env = std::getenv("SHADGT_HDR_FRAME_8BIT");
-        return env != nullptr && env[0] == '1';
-    }();
-    const bool hdr_frame = swapchain.GetHDR() && !hdr_frame_8bit;
+    const bool hdr_frame = swapchain.GetHDR() && !UseHdrFrame8Bit();
     const vk::Format format = hdr_frame ? HostPasses::PostProcessingPass::HdrFrameFormat
                                         : swapchain.GetSurfaceFormat().format;
     const vk::ImageCreateInfo image_info = {
@@ -1785,8 +1816,11 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     }
     // GT7-UW: the HUD pieces, as placed with the F7 editor.
     std::vector<HostPasses::PostProcessingPass::HudWidget> hud_widgets;
-    if (display->hud_black && display->hud_white && display->hud_race && // not in menus
-        HudPiecesApart()) {                                               // FIX-SGT-236
+    // FIX-GT7-281: an offline pause keeps the underlying race widgets at their anchors.
+    const bool paused_hud = display->hud_race && Common::IsGt7() &&
+                            Gt7MenuLayout::Is16By10(RytyDisplayAspect()) && RytyGt7RacePaused();
+    if (display->hud_black && display->hud_white && display->hud_race &&
+        (HudPiecesApart() || paused_hud)) {
         auto& layout = HudLayout();
         std::scoped_lock lock{layout.mutex};
         if (!layout.loaded) {
@@ -1806,7 +1840,8 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     pp_pass.Render(pass_cmdbuf, image_view, image_size, *frame, hud_settings, ui_layer_view,
                    dlss_scaled, display->output_view ? display->side_x0 : 0.0f,
                    display->output_view ? display->side_x1 : 1.0f, display->hud_black,
-                   display->hud_white, hud_widgets, content_rect, HudOverlayProbe());
+                   display->hud_white, hud_widgets, content_rect, HudOverlayProbe(),
+                   display->hud_map_coefficients, display->hud_map_rects, paused_hud);
     if (time_passes) {
         g_presenter_times.Mark(pass_cmdbuf, 2);
         g_presenter_times.End();
