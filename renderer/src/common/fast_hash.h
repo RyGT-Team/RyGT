@@ -19,15 +19,26 @@ struct IdentityHash {
     }
 };
 
+/// A 64-bit mix for keys whose low bits repeat (aligned addresses).
+constexpr std::size_t MixAddress(std::uint64_t value) noexcept {
+    value ^= value >> 33;
+    value *= 0xff51afd7ed558ccdull;
+    value ^= value >> 33;
+    return static_cast<std::size_t>(value);
+}
+
 /// For pointers: a 64-bit mix (the low bits of an address repeat with its alignment).
 struct PointerHash {
     template <typename T>
     std::size_t operator()(const T* pointer) const noexcept {
-        std::uint64_t value = reinterpret_cast<std::uintptr_t>(pointer);
-        value ^= value >> 33;
-        value *= 0xff51afd7ed558ccdull;
-        value ^= value >> 33;
-        return static_cast<std::size_t>(value);
+        return MixAddress(reinterpret_cast<std::uintptr_t>(pointer));
+    }
+};
+
+/// For guest addresses held as integers (PERF-SGT-370), mixed like pointers.
+struct AddressHash {
+    std::size_t operator()(std::uint64_t address) const noexcept {
+        return MixAddress(address);
     }
 };
 
