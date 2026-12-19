@@ -3,6 +3,10 @@
 #include <cstdint>
 
 namespace Native {
+constexpr bool IsGt7CpuImage(bool gt7, std::uint64_t address) {
+    return gt7 && address >= 0xe000000000ULL;
+}
+
 enum class HighCpuWriteback { NotNeeded, Existing, Admit, OverLimit, InsufficientBudget };
 
 constexpr HighCpuWriteback ClassifyHighCpuWriteback(
