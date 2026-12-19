@@ -668,6 +668,14 @@ void ImeDialogUi::Draw() {
 
     const auto& ctx = *GetCurrentContext();
     const auto& io = ctx.IO;
+    // FEAT-SGT-339: a key typed on the PC keyboard switches the text field to typing, as a click
+    // on it does; the caret stays where the on-screen keyboard left it.
+    bool typed_into_field = false;
+    if (ImGui::Core::TakeImeTypingRequest() && !native_input_active) {
+        native_input_active = true;
+        state->caret_dirty = true;
+        typed_into_field = true;
+    }
     const bool imgui_typing_mode_active =
         native_input_active || request_input_focus || pending_input_selection_apply;
     const bool ps4_typing_mode_active = !imgui_typing_mode_active;
@@ -782,7 +790,8 @@ void ImeDialogUi::Draw() {
     SetNextWindowDockID(0, ImGuiCond_Always);
     SetNextWindowCollapsed(false);
 
-    if (first_render || !io.NavActive) {
+    // FEAT-SGT-339: the panel window needs focus too, else the text field cannot take the keys.
+    if (first_render || !io.NavActive || typed_into_field || request_input_focus) {
         SetNextWindowFocus();
     }
 
@@ -1821,6 +1830,16 @@ void ImeDialogUi::Draw() {
 
         Dummy({metrics.kb_size.x, metrics.kb_size.y + metrics.padding_bottom});
 
+        // FEAT-SGT-339: typing on the PC keyboard, Enter confirms (Ctrl+Enter on several lines) and Esc cancels.
+        if (native_input_active && !accept_pressed && !cancel_pressed) {
+            const bool enter_key =
+                IsKeyPressed(ImGuiKey_Enter, false) || IsKeyPressed(ImGuiKey_KeypadEnter, false);
+            if (enter_key && (!state->is_multi_line || io.KeyCtrl)) {
+                accept_pressed = true;
+            } else if (IsKeyPressed(ImGuiKey_Escape, false)) {
+                cancel_pressed = true;
+            }
+        }
         if (accept_pressed) {
             LOG_INFO(Lib_ImeDialog, "ImeDialog OK text(len={}): \"{}\"", state->current_text.size(),
                      state->current_text.begin());
@@ -1841,6 +1860,7 @@ bool ImeDialogUi::DrawInputText(const Libraries::Ime::ImePanelMetrics& metrics,
                                 bool pointer_selection_enabled) {
     const ImVec2 input_size = metrics.input_size;
     SetCursorPos(metrics.input_pos_local);
+    const bool activate_input = request_input_focus;
     if (request_input_focus) {
         SetKeyboardFocusHere();
         request_input_focus = false;
@@ -1918,6 +1938,18 @@ bool ImeDialogUi::DrawInputText(const Libraries::Ime::ImePanelMetrics& metrics,
         }
         state->CopyTextToOrbisBuffer(false);
     }
+    // FEAT-SGT-339: the field is drawn NoNav, so SetKeyboardFocusHere never reaches it; activate it
+    // directly (next frame), keeping the caret, as a click on it would.
+    if (activate_input && native_input_active && !IsItemActive()) {
+        ImGuiContext& g = *GImGui;
+        g.NavNextActivateId = GetItemID();
+        g.NavNextActivateFlags = ImGuiActivateFlags_TryToPreserveState;
+    }
+    // FEAT-SGT-339: what was typed before the field took the keyboard, then where keys go.
+    if (native_input_active && IsItemActive()) {
+        ImGui::Core::FeedImeTypedText();
+    }
+    ImGui::Core::NoteImeTextEntry(native_input_active, IsItemActive());
     PopItemFlag();
     PopStyleColor(4);
     const ImRect frame_rect = {GetItemRectMin(), GetItemRectMax()};
@@ -1936,6 +1968,7 @@ bool ImeDialogUi::DrawMultiLineInputText(const Libraries::Ime::ImePanelMetrics& 
                                          bool pointer_selection_enabled) {
     const ImVec2 input_size = metrics.input_size;
     SetCursorPos(metrics.input_pos_local);
+    const bool activate_input = request_input_focus;
     if (request_input_focus) {
         SetKeyboardFocusHere();
         request_input_focus = false;
@@ -2012,6 +2045,18 @@ bool ImeDialogUi::DrawMultiLineInputText(const Libraries::Ime::ImePanelMetrics& 
         }
         state->CopyTextToOrbisBuffer(false);
     }
+    // FEAT-SGT-339: the field is drawn NoNav, so SetKeyboardFocusHere never reaches it; activate it
+    // directly (next frame), keeping the caret, as a click on it would.
+    if (activate_input && native_input_active && !IsItemActive()) {
+        ImGuiContext& g = *GImGui;
+        g.NavNextActivateId = GetItemID();
+        g.NavNextActivateFlags = ImGuiActivateFlags_TryToPreserveState;
+    }
+    // FEAT-SGT-339: what was typed before the field took the keyboard, then where keys go.
+    if (native_input_active && IsItemActive()) {
+        ImGui::Core::FeedImeTypedText();
+    }
+    ImGui::Core::NoteImeTextEntry(native_input_active, IsItemActive());
     PopItemFlag();
     PopStyleColor(4);
     const ImRect frame_rect = {GetItemRectMin(), GetItemRectMax()};
