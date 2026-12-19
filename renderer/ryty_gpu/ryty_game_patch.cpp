@@ -3820,6 +3820,36 @@ void InstallRetailBuild(u8* base) {
     // lea rdi, [rip+0xdd6595] ("VersionBuild") -> lea rdi, [rip+0xdd65a2] ("no-build")
     Apply(base, Patch{0x10c552d, {0x48, 0x8d, 0x3d, 0x95, 0x65, 0xdd, 0x00},
                       {0x48, 0x8d, 0x3d, 0xa2, 0x65, 0xdd, 0x00}, "GTS-012 retail build (VersionBuild)"});
+    // FIX-GT7-300, 1.73: the lookup is inlined in five places, so the value itself ("debug", eboot 0x5cfc750,
+    // 32 bytes before the next field) becomes "release", as 1.71's eboot ships it. Without this
+    // 1.73 shows the in-race "Detailed Settings (Debug Only)" and sky debug menus, the reward
+    // debug toasts and the placeholder text in the Cafe menu books.
+    Apply(base, Patch{0x5d0c750, {0x64, 0x65, 0x62, 0x75, 0x67, 0x00, 0x00, 0x00},
+                      {0x72, 0x65, 0x6c, 0x65, 0x61, 0x73, 0x65, 0x00},
+                      "GTS-012 retail build (1.73 VersionBuild)"});
+}
+
+// FEAT-GT7-301, 1.73 only, opt-in: the game's Settings > Debug tab (add tickets, cars and so on),
+// which 1.71 showed with the patch's former "Debug Settings" group (eboot 0x157b9b0 -> xor eax,
+// eax; ret). The Adhoc bindings IsDebugSettingEnable (eboot 0x252ca0) and IsDebugSettingAvailable
+// (0x267d40) answer true; with the retail build (GTS-012) the in-race debug menus stay hidden.
+// SHADGT_DEBUG_SETTINGS=1: on.
+void InstallDebugSettingsTab(u8* base) {
+    if (const char* env = std::getenv("SHADGT_DEBUG_SETTINGS"); !(env && env[0] == '1')) {
+        return;
+    }
+    // Checked up to the call: push rbp; mov rbp, rsp; push rbx; push rax; mov rbx, rdi;
+    // mov rdi, [rsi]; call <impl>. The first 6 bytes become *out = 1; mov al, 1; ret.
+    const auto patch = [base](u64 rva, std::vector<u8> call, const char* name) {
+        std::vector<u8> original{0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48, 0x89, 0xfb, 0x48, 0x8b, 0x3e};
+        original.insert(original.end(), call.begin(), call.end());
+        std::vector<u8> yes = original;
+        const u8 head[] = {0xc6, 0x07, 0x01, 0xb0, 0x01, 0xc3};
+        std::copy(std::begin(head), std::end(head), yes.begin());
+        Apply(base, Patch{rva, original, yes, name});
+    };
+    patch(0x262ca0, {0xe8, 0x2f, 0xb7, 0x6e, 0x03}, "1.73 Settings debug tab (IsDebugSettingEnable)");
+    patch(0x277d40, {0xe8, 0x7f, 0x7d, 0x68, 0x03}, "1.73 Settings debug tab (IsDebugSettingAvailable)");
 }
 
 // PERF-GT7-113: GT7's file cipher. The game decrypts what it reads (ChaCha20: 20 rounds, a 32-bit
@@ -5413,6 +5443,7 @@ void RytyApplyGamePatches() {
     InstallPhotoCaptureWatch(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FIX-SGT-049
     InstallFileShareDelete();
     InstallRetailBuild(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+    InstallDebugSettingsTab(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallExperimentalSceneViewport(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMenuSnapshotSessionGuard(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallIdleKeyboardClose(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
