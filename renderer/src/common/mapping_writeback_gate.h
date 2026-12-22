@@ -8,6 +8,8 @@
 #include <shared_mutex>
 #include <vector>
 
+#include "common/recycling_pool.h"
+
 namespace Common {
 // BeginUnmap runs before the OS mapping changes. Completion holds a shared gate
 // through the actual write, so BeginUnmap waits for older writers to finish.
@@ -29,7 +31,9 @@ public:
         if (!ProtocolAvailable()) return {};
         std::unique_lock lock{mutex};
         if (!size || address > UINT64_MAX - size) return {};
-        auto token = std::make_shared<State>(State{address, address + size, true});
+        // PERF-SGT-375: from the recycling pool, not the heap (a token for each fence).
+        auto token = std::allocate_shared<State>(RecyclingAllocator<State>{},
+                                                 State{address, address + size, true});
         const auto range = std::lower_bound(unavailable.begin(), unavailable.end(), address,
             [](const auto& item, std::uint64_t value) { return item.second <= value; });
         if (range != unavailable.end() && range->first < address + size) token->valid = false;

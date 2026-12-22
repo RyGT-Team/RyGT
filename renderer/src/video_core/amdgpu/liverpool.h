@@ -22,8 +22,10 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <tsl/robin_map.h>
 #include <tsl/robin_set.h>
 #include "common/fast_hash.h"
+#include "video_core/amdgpu/label_bytes.h"
 #include <vector>
 #include <queue>
 
@@ -468,11 +470,11 @@ private:
     // PERF-031: labels that fence jobs queued to the recorder will write, so a wait on one does
     // not drain the pipe: the recorder waits for it in order instead.
     struct PendingLabel {
-        std::vector<u8> bytes;
+        LabelBytes bytes; ///< PERF-SGT-374: held in place
         u64 job;
     };
     std::mutex pending_labels_mutex;
-    std::unordered_map<VAddr, PendingLabel> pending_labels;
+    tsl::robin_map<VAddr, PendingLabel, Common::AddressHash> pending_labels; ///< PERF-SGT-374: flat
     u64 label_jobs{};
     u64 waits_moved{};
 #ifndef NDEBUG
@@ -537,7 +539,7 @@ private:
     u64 labels_written_while_waiting{};
     static bool WaitTurnsEnabled();
     /// Records a job that writes `value` at `address` (a fence or WRITE_DATA).
-    void RecordLabelWrite(VAddr address, std::vector<u8> value,
+    void RecordLabelWrite(VAddr address, LabelBytes value,
                           Common::UniqueFunction<void>&& work);
     /// Whether a queued job will write a value that satisfies the memory wait.
     bool PendingLabelSatisfies(const PM4CmdWaitRegMem& wait);

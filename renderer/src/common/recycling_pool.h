@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <new>
 #include <vector>
 
@@ -104,6 +105,31 @@ private:
     }
 
     std::array<List, ClassSizes.size()> lists;
+};
+
+/// PERF-SGT-375: a standard allocator over RecyclingPool, for std::allocate_shared: an object
+/// and its control block come from the pool's free lists and go back to them, from any thread.
+template <typename T>
+struct RecyclingAllocator {
+    using value_type = T;
+    RecyclingAllocator() noexcept = default;
+    template <typename U>
+    RecyclingAllocator(const RecyclingAllocator<U>&) noexcept {}
+    T* allocate(std::size_t n) {
+        static_assert(alignof(T) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__,
+                      "the pool's blocks have operator new's alignment");
+        if (n > SIZE_MAX / sizeof(T)) {
+            throw std::bad_array_new_length{};
+        }
+        return static_cast<T*>(RecyclingPool::Allocate(n * sizeof(T)));
+    }
+    void deallocate(T* pointer, std::size_t n) noexcept {
+        RecyclingPool::Free(pointer, n * sizeof(T));
+    }
+    template <typename U>
+    bool operator==(const RecyclingAllocator<U>&) const noexcept {
+        return true;
+    }
 };
 
 } // namespace Common
