@@ -1262,6 +1262,12 @@ bool Instance::CreateDevice() {
                         "FEAT-SGT-082: bindless is off, this GPU lacks {}: descriptor sets are used",
                         lacks);
             Common::RefuseBindless();
+        } else if (const char* setting = std::getenv("SHADGT_BINDLESS");
+                   IsAmdRdna2() && !(setting && *setting)) {
+            // FIX-SGT-493: AMD's RDNA2 driver reports the required features, but the bindless
+            // path gives GT Sport black frames and GT7 a GPU fault on the RX 6600 XT. Settle
+            // the default before choosing device features, shader stores and pipeline layouts.
+            Common::RefuseBindless();
         }
     }
     vk::StructureChain device_chain = {
