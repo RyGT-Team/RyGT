@@ -579,9 +579,23 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
         inner.Next(1);
         buffer_cache.ReleaseUnmappedArenaMemory(addr, size);
     };
+    // PERF-SGT-378: the round trip waits until the command thread gets to it, after the work it
+    // is recording (up to 4 ms a call). GT7 streams track textures by unmapping ~80 ranges in a
+    // row on the job thread its next frame waits for: in a two-lap race, the slowest 60 calls
+    // waited 199 ms in all, at the same places each lap. With no registered image over the range
+    // and no arena memory bound, the GPU thread has nothing to free there (in native mode the
+    // texture cache holds little but the display buffers), so the game thread doesn't wait.
+    // SHADGT_UNMAP_SKIP_EMPTY_SYNC=0 always waits, as before.
+    static const bool skip_empty_sync = [] {
+        const char* env = std::getenv("SHADGT_UNMAP_SKIP_EMPTY_SYNC");
+        return !(env && env[0] == '0');
+    }();
     trace.Next(3);
     if (unmap_on_gpu_thread && !IsGpuThread()) {
-        liverpool->SendCommand<true>(release_unmapped);
+        if (!skip_empty_sync || buffer_cache.HasResidentArenaMemory() ||
+            texture_cache.AnyImageInRegion(addr, size)) {
+            liverpool->SendCommand<true>(release_unmapped);
+        }
     } else {
         release_unmapped();
     }
