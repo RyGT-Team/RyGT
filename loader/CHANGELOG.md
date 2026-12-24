@@ -9,6 +9,99 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-GT7-317: GT7's Race frame rate (Graphics page and RecompLauncher) also offers 90, 120, 144 and 240 fps.
+  Above 60 the race is worked out anew for every picture (`SHADGT_RACE_RATE`), so it needs a fast processor.
+  Experimental, for offline races in GT7 1.71; a line under the setting says so.
+* FEAT-GT7-793: GT7 has a Rig page. It sends the car's data to SimHub (wind, bass shakers, dashboards) and to Simucube
+  Tuner (the ActivePedal's own effects), registers GT7 with SimHub, and switches Qubic Manager (belt tensioners, motion)
+  and Sensit Cockpit (haptic seats) to GT7 when the game starts. Every switch is off at first.
+* FEAT-GT7-850: the Rig page can leave the engine's rumble out of the ActivePedal in GT7.
+* FIX-GT7-851: SimHub's fans work from the first drive: GT7 is registered as soon as its switch is on, not only when the
+  game starts, which was too late for SimHub to see it. Sensit Cockpit gets this PC's address for GT7 when it has none.
+* FIX-RT-169: a Simucube 3 (Simucube Link Hub) is recognised as a wheel, with its force feedback, without setting
+  anything by hand.
+* GFX-GT7-452 to 456: GT7 in VR: signs seen through other cars' windows no longer smear while the cars turn, clear lamp covers show the lamp behind them in the sharp view (the Prius's rear lights were scrambled), opponents' turning rims blur instead of flickering, what a quick glance uncovers no longer starts as streaks, and trees on distant hills throw shadows in their own shape instead of squares (`SHADGT_GT7_FAR_SHADOW`, about 128 MB of video memory a map).
+* FEAT-GT7-450: GT7's wheel page has Smoothing, for the force the renderer now plays without steps.
+* FEAT-GT7-312: GT7 1.73 Set up and Play work through linked folders. An
+  unrecognized gt7save.bin on its own triggers a warning. Migrations still
+  reject links inside the save tree or the backup destination.
+* FEAT-GT7-312: Settings > Game > GT7 saves shows the detected save and its folder.
+  When both versions are present, choose which garage to use or cancel. Show details
+  lists file dates, sizes and media indicators. The conversion dialog explains how to
+  create a fresh 1.73 save.
+* FEAT-GT7-319: Set up accepts GT7 1.71's original executable, as in the European edition (CUSA24767), and that
+  edition with update 1.71. Until now 1.71 needed one CUSA24769 executable that already carried other edits.
+  The bundled Offline mode patch is the same and is made for the original file.
+* FEAT-GT7-315: Set up accepts the European GT7 (CUSA24767) with update 1.73, with the same offline profile as
+  the US edition. Folders, saves and settings keep the CUSA24769 name. Base game and update must be the same
+  edition. The Game page says which edition and update the selected folders hold and which are supported. The
+  home page and GT7 saves show the edition's title ID, and the home page is current after Set up. RecompLauncher
+  accepts the European folders too.
+* FEAT-GT7-312: GT7 1.73 checks the selected executable, offline profile and converted game on Play.
+  Both versions use only patches/CUSA24769.xml. Play refreshes a changed MOZA placeholder.
+  Updating from 5024430d preserves an unchanged stock 1.71 setup. Save conversion,
+  restore and relocation stop if the selected storage changes during confirmation.
+* FEAT-GT7-313: Set up can rebuild a damaged local 1.73 reference index from the verified
+  original. Compatible edited executables still require the same profile and input checks.
+* FEAT-GT7-312: GT7 saves can archive progress, migrate older 1.73 names, convert 1.71 with a fresh
+  1.73 reference, inspect media indicators, select local storage and restore verified backups.
+* Defer online ping until the GT7 window is ready and ignore late callbacks on shutdown.
+  A launcher startup failure now reports the diagnostic file location.
+* FEAT-GT7-275, FIX-GT7-276: experimental setup for verified GT7 CUSA24769 1.73 dumps. Set up
+  applies the matching Offline mode group to the converted executable and requires the MOZA placeholder.
+  The Online play switch still controls how RyGT launches the game.
+* FEAT-SGT-476: GT7's Graphics page has a Shadow distance option (Game default, Longer 2x, Longest 4x). It makes
+  the first, sharpest real-time shadow cascade reach further from the car before the softer ones take over; the
+  game gets it as SHADGT_GT7_SHADOW_RANGE.
+* FEAT-SGT-477: GT7's Graphics page has a Shadow resolution option: Game default (1024), High (2048), Ultra (4096)
+  and Extreme (8192). The game makes its real-time shadow cascades at that size (SHADGT_GT7_SHADOW_MAP_SIZE). While
+  Extreme is selected, an accent line says it is very experimental, may lower the frame rate and uses about 1 GB
+  more video memory.
+* FEAT-GT7-322: GT7's Graphics page has a Spectators option (On, Off). Off loads every track without its crowd,
+  which improves the frame rate a lot on start/finish straights; the game gets it as SHADGT_GT7_NO_SPECTATORS.
+* FIX-GT7-269: GT7's graphics page sends the selected DLSS frame multiplier and upscaling quality to the renderer.
+* FIX-RT-168: the Graphics page advises against AMD FSR for now. While an FSR upscaler or FSR frame generation is
+  chosen, on GT7's page or GT Sport's, a warning line says several players report crashes with it, on NVIDIA
+  cards too, and to leave it off until a fix is out. The settings themselves are unchanged.
+* FIX-RT-166: under RecompLauncher, its crash report quotes the session's logs, not three lines of setup.log
+  (RyGT #321). It quotes the newest .log under `logs`, and `logs\last-session.log` was a link to the game's
+  stdout.log with that file's older time, so setup.log, written after the game ended, came first. last-session.log is
+  now written last, one file with the session's setup.log, stdout.log and stderr.log (the game's crash report) and
+  the exit code at the end; a log over 4 MiB goes in from its end. The whole logs stay in `logs\<serial>`.
+* FIX-RT-157: GT Sport's "Rebuild translated shaders in the background after a renderer update" is off by default,
+  as GT7's is. Checked, the game records each shader it translates for later rebuilds, which costs some time while
+  playing (the renderer no longer records unless asked, FIX-SGT-364). Unchecked, shaders already recorded are still
+  rebuilt after an update. A choice saved before is kept.
+* FEAT-RT-154: the Game page has a Player section: a Player name (3 to 16 letters, digits, - or _), the user name the
+  game gets from its user service (it is player 1's name in the controller ports window too), and a Country / region
+  picker for your flag, player 1's country in user\users.json, which the game gets while signed in online; offline,
+  GT7 shows it too (a game patch in place of its globe). Default keeps the defaults. A GT7 RyGTServer takes the
+  country GT7 sends when it signs in, if it sends one.
+* FIX-RT-153: under Wine the launcher no longer closes when the Controls page opens. To find the default bindings it
+  loaded the renderer (`libs\libSceVideoOut.prx`) and freed it again, and Wine 11 aborts a program that frees the
+  renderer's audio module without having played sound (exit code 3). The launcher now keeps the defaults itself; they
+  are the renderer's, as before, since no renderer had what it looked for.
+* FIX-RT-152: a game's log folder (`logs\<serial>`) no longer fills with empty logs. Under Wine the game writes to the
+  launcher's console, and every start archived an empty `stdout.log` and `stderr.log`; a log a session left empty is
+  now deleted instead, each log keeps its 20 newest archives, and the empty archives older launchers left go at the next
+  start.
+* FIX-RT-147: GT7 Set up no longer refuses a 1.71 game whose param.sfo has the update in APP_VER and 01.00 in VERSION
+  (RyGT #259). Set up and the home page now take the higher of the two.
+* FIX-RT-095: under Proton the launcher's text is no longer in a serif font and the settings button no longer shows an
+  empty box. Proton replaces Segoe UI with Times New Roman and has no Bahnschrift, Consolas or Segoe MDL2 Assets, so the
+  launcher now takes a font only if it is really installed, else Tahoma, and draws the gear itself. Buttons get their
+  spaced capitals again. Windows is unchanged.
+* FEAT-RT-096: the Display page has a Camera section that names the in-game camera menu's key, F4. In GT Sport the
+  menu sets the field of view, height and distance of each view, the chase view's right-stick orbit and presets per
+  car; in GT7 it sets the race view's field of view (FEAT-GT7-258, FEAT-SGT-316).
+* FEAT-GT7-259: in GT7 the Display page's Camera section also names the camera menu's driving cameras: the field of
+  view, height and distance of the cockpit, chase, bumper and bonnet views.
+* FIX-RT-097: under plain Wine (not Proton) the launcher no longer shows boxes between the letters of its spaced
+  capitals ("P□L□A□Y") or in place of its arrows and triangles. Tahoma has none of these characters, and Wine takes a
+  missing character only from the fonts linked to Tahoma, which Proton's prefixes have and a plain Wine prefix does
+  not. Under Wine the launcher now writes a symbol only where a font draws it: capitals without the hair space,
+  "Up" or "X" for an arrow, » and × for → and ✕, and drawn triangles. Windows and Proton are unchanged.
+
 ## 0.4.1 - 2026-12-03
 
 * No launcher changes: released with the rygt-2026-12-03 hotfix (AMD GPU losses, GT7 tyres on NVIDIA 600+ drivers, first Scapes photo).

@@ -98,9 +98,9 @@ namespace RyGT
             // Set by GT7's StartGame every time (from its own settings); the Advanced page would only
             // override them. The ones it sets only when an option is checked (RYGT_MANIFEST_*,
             // RYGT_COMPILE_PACK) stay listed.
-            "RYGT_LOG_DIRECTORY", "RYGT_NATIVE_INPLACE_RANGES", "RYGT_NATIVE_INPLACE_FROM", "SHADGT_FPS_LOCK",
-            "RYGT_DRIVER_CACHE_MAX_MB", "RYGT_DLSSG_FRAMES",
-            "RYGT_UPSCALE_QUALITY", "RYGT_TEXTURE_LOD_BIAS", "RYGT_SYSTEM_LANGUAGE",
+            "RYGT_LOG_DIRECTORY", "RYGT_NATIVE_INPLACE_RANGES", "RYGT_NATIVE_INPLACE_FROM", "SHADGT_FPS_LOCK", "SHADGT_RACE_RATE",
+            "RYGT_DRIVER_CACHE_MAX_MB", "SHADGT_DLSSG_FRAMES",
+            "SHADGT_UPSCALE_QUALITY", "RYGT_TEXTURE_LOD_BIAS", "RYGT_SYSTEM_LANGUAGE",
             // The Graphics page's DLSS "Texture detail" (FEAT-GT7-181) sets these for Reduced and Off.
             "RYGT_DLSS_TEMPORAL_MIP_BIAS", "RYGT_DLSS_TEMPORAL_MIP_EXTRA",
             // PS4 Pro mode on the Graphics page (NEO-GT7, #33) sets or removes these itself; set here they
@@ -474,7 +474,7 @@ namespace RyGT
             {
                 Text = "Save profile", FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
                 ShowInTaskbar = false, StartPosition = FormStartPosition.CenterParent, ClientSize = new Size(380, 128),
-                Font = new Font("Segoe UI", 9f)
+                Font = Dark.Ui(9f)
             })
             {
                 var label = new Label { Text = "Profile name", AutoSize = true, Location = new Point(16, 16) };
@@ -566,6 +566,20 @@ namespace RyGT
         {
             var parts = name.Split('_');
             return parts.Length >= 3 && parts[0].Length > 0 && parts[1].Length > 0 ? parts[0] + "_" + parts[1] : null;
+        }
+
+        /// FEAT-GT7-793: the page's list is a copy; when another page (Rig, Graphics) changed the saved one meanwhile,
+        /// the page is built again from it. Without this its next change would bring the old values back.
+        public static void ShowEnv(TableLayoutPanel page, List<EnvVar> env)
+        {
+            var show = page.Tag as Action<List<EnvVar>>;
+            if (show != null) show(CustomEnvironment.Copy(env));
+        }
+
+        internal static bool Same(List<EnvVar> a, List<EnvVar> b)
+        {
+            Func<EnvVar, string> line = e => (e.Enabled ? "1|" : "0|") + e.Name + "=" + e.Value;
+            return a.Select(line).OrderBy(s => s, StringComparer.Ordinal).SequenceEqual(b.Select(line).OrderBy(s => s, StringComparer.Ordinal));
         }
 
         public static void Build(TableLayoutPanel page, Control title, Color cardFill, string root, List<EnvVar> env, Action<List<EnvVar>> save)
@@ -670,8 +684,8 @@ namespace RyGT
             // in the box clears it too.
             var clearSearch = new Label
             {
-                Text = "\u2715", AutoSize = false, Size = new Size(18, 17), TextAlign = ContentAlignment.MiddleCenter,
-                Font = new Font("Segoe UI Symbol", 8f), ForeColor = Dark.DimText, BackColor = Dark.Field, Tag = "heading",
+                Text = Dark.Or("\u2715", "\u00D7"), AutoSize = false, Size = new Size(18, 17), TextAlign = ContentAlignment.MiddleCenter,
+                Font = new Font(Dark.FamilyOf("Segoe UI Symbol", "Segoe UI"), 8f), ForeColor = Dark.DimText, BackColor = Dark.Field, Tag = "heading",
                 Cursor = Cursors.Hand, Margin = new Padding(4, 0, 0, 0), Visible = false,
                 AccessibleName = "Clear search", AccessibleRole = AccessibleRole.PushButton
             };
@@ -727,7 +741,7 @@ namespace RyGT
             grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "setting", HeaderText = "Setting", FillWeight = 22, AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, SortMode = DataGridViewColumnSortMode.Programmatic });
             grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "default", HeaderText = "When not set", ReadOnly = true, FillWeight = 38, AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, SortMode = DataGridViewColumnSortMode.Programmatic });
             grid.Columns[2].DefaultCellStyle.ForeColor = Dark.DimText;
-            grid.Columns[0].DefaultCellStyle.Font = new Font("Consolas", 9f);
+            grid.Columns[0].DefaultCellStyle.Font = Dark.Mono(9f);
             // The section headers stick out to the left of the groups and switches under them.
             grid.Columns[0].DefaultCellStyle.Padding = new Padding(SwitchIndent, 0, 0, 0);
             grid.Columns[1].DefaultCellStyle.Padding = new Padding(9, 5, 9, 5); // the editor inside the drawn box
@@ -736,7 +750,7 @@ namespace RyGT
             {
                 Padding = new Padding(SectionIndent, 0, 0, 0), // between the section header and its switches
                 BackColor = Dark.Button, SelectionBackColor = Dark.Button, ForeColor = Dark.Text, SelectionForeColor = Dark.Text,
-                Font = new Font("Segoe UI Semibold", 9f)
+                Font = Dark.Semibold(9f)
             };
             var rowSwitch = new Dictionary<DataGridViewRow, RendererSwitch>();
             var headings = new List<KeyValuePair<DataGridViewRow, string>>();
@@ -746,7 +760,7 @@ namespace RyGT
             var sectionStyle = new DataGridViewCellStyle
             {
                 BackColor = Dark.Field, SelectionBackColor = Dark.Field, ForeColor = Color.White, SelectionForeColor = Color.White,
-                Font = new Font("Segoe UI Semibold", 10f, FontStyle.Italic),
+                Font = Dark.Semibold(10f, FontStyle.Italic),
                 Padding = new Padding(1, 0, 0, 0) // not Empty, which would take the column's indent
             };
             // FEAT-GTS-274: switches of a group whose names share their first two words (SHADGT_PARALLEL_*) are
@@ -999,7 +1013,7 @@ namespace RyGT
                     string raw = Convert.ToString(e.Value) ?? "";
                     text = raw.Length == 0 ? "" : s.ChoiceText(raw);
                     var arrow = new Rectangle(box.Right - 18, box.Y, 14, box.Height);
-                    TextRenderer.DrawText(g, "\u25BE", grid.Font, arrow, Dark.DimText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                    Dark.DrawTriangle(g, true, grid.Font, arrow, Dark.DimText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                     textArea.Width -= 16;
                 }
                 if (text.Length == 0)
@@ -1023,7 +1037,7 @@ namespace RyGT
                 var b = e.CellBounds;
                 const TextFormatFlags line = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
                                              TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
-                TextRenderer.DrawText(g, isOpen(family) ? "\u25BE" : "\u25B8", grid.Font, new Rectangle(b.X + SwitchIndent + 3, b.Y, 14, b.Height), Dark.DimText, line);
+                Dark.DrawTriangle(g, isOpen(family), grid.Font, new Rectangle(b.X + SwitchIndent + 3, b.Y, 14, b.Height), Dark.DimText, line);
                 string name = family.Switch != null ? family.Switch.Name : family.Prefix;
                 int x = b.X + SwitchIndent + 19;
                 var nameArea = new Rectangle(x, b.Y, Math.Max(0, b.Right - x - 4), b.Height);
@@ -1206,7 +1220,7 @@ namespace RyGT
 
             // Any other variable: names the table does not list.
             var otherCard = new Card(cardFill) { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(16, 12, 16, 14), Margin = new Padding(0) };
-            otherCard.Controls.Add(new Label { Text = "Other environment variables", AutoSize = true, Font = new Font("Segoe UI Semibold", 11f), Margin = new Padding(0, 0, 0, 8) });
+            otherCard.Controls.Add(new Label { Text = "Other environment variables", AutoSize = true, Font = Dark.Semibold(11f), Margin = new Padding(0, 0, 0, 8) });
             Control otherEditor;
             otherCard.Controls.Add(otherEditor = CustomEnvironment.Editor(others, list =>
             {
@@ -1255,6 +1269,8 @@ namespace RyGT
                 if (grid.IsCurrentCellInEditMode) grid.EndEdit();
                 rebuild(savedEnv, profiles.SelectedItem as string);
             };
+            // FEAT-GT7-793: another page changed the list: for ShowEnv.
+            page.Tag = (Action<List<EnvVar>>)(changed => { if (!Same(changed, savedEnv)) rebuild(changed, profiles.SelectedItem as string); });
 
             // FEAT-GTS-270: Save writes the current switches and other variables (as last saved) to a profile;
             // Load replaces them with a profile's and builds the page again.

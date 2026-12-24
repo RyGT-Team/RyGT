@@ -9,6 +9,7 @@
 #include <xxhash.h>
 
 #include "shader_recompiler/frontend/fetch_shader.h"
+#include "ryty_gpu/ryty_vr_focus.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_depth.h"
 #include "video_core/amdgpu/regs_primitive.h"
@@ -111,7 +112,7 @@ public:
                      std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                      const Shader::Gcn::FetchShaderData* fetch_shader,
                      std::span<const vk::ShaderModule> modules, SerializationSupport& sdata,
-                     bool preloading = false);
+                     bool preloading = false, bool try_whole_binary = false);
     ~GraphicsPipeline();
 
     const Shader::Gcn::FetchShaderData& GetFetchShader() const noexcept {
@@ -204,16 +205,25 @@ public:
     void GetVertexInputs(VertexInputs<Attribute>& attributes, VertexInputs<Binding>& bindings,
                          VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
                          VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0,
-                         u32 step_rate_1) const {
+                         u32 step_rate_1, const AmdGpu::Buffer* raw = nullptr) const {
         GetVertexInputs(attributes, bindings, divisors, guest_buffers, step_rate_0, step_rate_1,
-                        GetStage(Shader::SwStage::Vertex));
+                        GetStage(Shader::SwStage::Vertex), raw);
     }
     /// OPT-011: the same with the vertex stage's info given (a game job thread's copy).
+    /// FEAT-SGT-090: from the V#s ReadRawVertexSharps read (raw), not read again.
     template <typename Attribute, typename Binding>
     void GetVertexInputs(VertexInputs<Attribute>& attributes, VertexInputs<Binding>& bindings,
                          VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
                          VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0,
-                         u32 step_rate_1, const Shader::Info& vs_info) const;
+                         u32 step_rate_1, const Shader::Info& vs_info,
+                         const AmdGpu::Buffer* raw = nullptr) const;
+    /// FEAT-SGT-090: the V#s of the vertex attributes as they are in the game's memory, and how
+    /// many; -1 where they do not lie there in one piece or must not be read here.
+    int ReadRawVertexSharps(std::array<AmdGpu::Buffer, MaxVertexBufferCount>& raw) const;
+    /// FEAT-SGT-090: a number no other pipeline has or had.
+    u32 Serial() const noexcept {
+        return serial;
+    }
 
 private:
     void BuildDescSetLayout(bool preloading);
@@ -245,6 +255,34 @@ private:
     /// PERF-018 / SHD-002: hashes of the stage set layouts' bindings, so a shader library is
     /// shared between pipelines whose sets for its stages are identically defined.
     std::array<u64, Shader::Backend::MaxDescriptorSets> set_layout_hashes{};
+    mutable RytyVr::GlassSet glass; ///< GFX-GT7-452
+    bool joins_eyes = false; ///< PERF-GT7-714
+    std::array<u16, MaxShaderStages> eye_words{};
+    const RytyVr::GlassSet* NotedGlass() const {
+        glass.pipeline_layout = static_cast<VkPipelineLayout>(*pipeline_layout);
+        return glass.layout ? &glass : nullptr;
+    }
+
+public:
+    const RytyVr::GlassSet& Glass() const {
+        return glass;
+    }
+    /// PERF-GT7-714: one command can draw both eyes.
+    bool JoinsEyes() const {
+        return joins_eyes;
+    }
+    bool HasEyeWords() const {
+        return std::ranges::any_of(eye_words, [](u16 words) { return words != 0; });
+    }
+    /// The variants of a shader share their info and differ in how far apart the eyes' words are: noted at each draw.
+    void NoteEyeWords() const {
+        const auto stages = GetStages();
+        for (u32 i = 0; i < eye_words.size() && i < stages.size(); ++i) {
+            if (stages[i] && stages[i]->eye_words != eye_words[i]) const_cast<Shader::Info*>(stages[i])->eye_words = eye_words[i];
+        }
+    }
+
+private:
     /// SHD-002: the layout of sets between stage sets (no bindings).
     vk::UniqueDescriptorSetLayout empty_set_layout;
     u32 num_sets = 0;
@@ -275,6 +313,8 @@ private:
     u32 lds_vertex_bytes{};
     Shader::Gcn::FetchShaderData fetch_shader{};
     bool group_vertex_sharps{};
+    bool single_vertex_sharp{}; ///< FEAT-SGT-090: one attribute, its V# in memory
+    u32 serial{};               ///< FEAT-SGT-090
     ParallelStageSummary parallel_stage_summary;
 };
 

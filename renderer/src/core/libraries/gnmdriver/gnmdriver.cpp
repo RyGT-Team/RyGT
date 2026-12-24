@@ -21,12 +21,15 @@
 #include "core/memory.h"
 #include "core/platform.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "video_core/amdgpu/draw_identity.h" // FEAT-SGT-079 (free80)
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/gt7_car_sign.h"
 #endif
 #include "ryty_gpu/ryty_diag.h"
+#include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_times.h"
 #include "common/path_util.h"
 #include "video_core/renderdoc.h"
 #include <chrono>
@@ -36,6 +39,12 @@
 extern Frontend::WindowSDL* g_window;
 std::unique_ptr<Vulkan::Presenter> presenter;
 std::unique_ptr<AmdGpu::Liverpool> liverpool;
+
+#ifdef RYTY_GPU
+namespace Vulkan {
+void RytyPrepareFrameTick(); // FEAT-SGT-389, ryty_game_patch.cpp
+}
+#endif
 
 namespace Libraries::GnmDriver {
 
@@ -96,7 +105,11 @@ static void ResetSubmissionLock(Platform::InterruptId irq) {
 static void WaitGpuIdle() {
     HLE_TRACE;
     std::unique_lock lock{m_wait_idle};
-    cv_lock.wait(lock, [] { return submission_lock == 0; });
+    if (submission_lock != 0) {
+        RYVR_TIME('W');
+        cv_lock.wait(lock, [] { return submission_lock == 0; });
+        RYVR_TIME('w');
+    }
 }
 
 // Write a special ending NOP packet with N DWs data block
@@ -118,13 +131,52 @@ static inline u32* WriteTrailingNop(u32* cmdbuf) {
 
 // Keep the label attached to this command when the game copies its list or the
 // GPU records it on another thread. Ordinary draws retain the standard trailing NOP.
-static void WriteDrawTrailingNop(u32* cmdbuf) {
+// FEAT-SGT-079 (free78, SHADGT_DRAW_TAG_SEND=1/2/3; off by default): a stand-in identity tag for the draw replay's
+// tag path, made from what this writer sees (no game patch): 1 = the game's call site, 2 = call site and the packet's
+// guest address, 3 = call site, index buffer address and count. Written into the trailing NOP's data_block[1..2]
+// (left unwritten otherwise; [0] stays CarSign's). Costs the game's thread one hash and two stores per draw.
+static int DrawTagSend() {
+    return DrawIdentity::g_form;
+}
+
+// free80 (SHADGT_DRAW_TAG_SEND=4, GT7's default): the engine's identity instead, taken from the slots RyGT's stubs at GT7's draw call
+// sites filled (DrawIdentity); a draw from any other site is untagged (0) and takes the register-key path. The
+// ordinal of repeats is this game thread's own (DrawIdentity::TagOf). Costs one gs read per draw, five more and one
+// write when a stub filled the slots.
+static u64 DrawTag(const void* caller, const u32* packet, u64 index_addr, u32 index_count) {
+    if (DrawTagSend() >= 4) { // free81: 5 without r15, 6 without the ordinal, 7 without both; free100: 8, 9 with r12
+        static thread_local DrawIdentity::Run run;
+        DrawIdentity::Taken taken;
+        return DrawIdentity::Take(taken) ? DrawIdentity::TagOf(taken, reinterpret_cast<u64>(packet), run,
+                                                               DrawTagSend() != 5 && DrawTagSend() != 7,
+                                                               DrawTagSend() != 6 && DrawTagSend() != 7,
+                                                               DrawTagSend() >= 8)
+                                         : 0ull;
+    }
+    u64 h = reinterpret_cast<u64>(caller) * 0x9E3779B97F4A7C15ull;
+    if (DrawTagSend() == 2) h ^= reinterpret_cast<u64>(packet) * 0xC2B2AE3D27D4EB4Full;
+    if (DrawTagSend() == 3) h ^= (index_addr * 0xC2B2AE3D27D4EB4Full) ^ (u64(index_count) * 0x165667B19E3779F9ull);
+    h ^= h >> 29;
+    h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 32;
+    return u32(h) | 1u; // never 0 (0 = no tag)
+}
+
+static void WriteDrawTrailingNop(u32* cmdbuf, u64 tag = 0) {
     WriteTrailingNop<3>(cmdbuf);
 #ifdef RYTY_GPU
     if (Gt7CarSign::recording) {
         cmdbuf[1] = PM4CmdNop::WorldSpaceHudDraw;
     }
 #endif
+    if (tag != 0) {
+        cmdbuf[2] = PM4CmdNop::DrawTagMagic | u32(tag >> 32 & 0xffffu); // free80: 48 bits (PM4CmdNop::DrawTagOf)
+        cmdbuf[3] = u32(tag);
+    } else if (DrawTagSend() != 0) {
+        // free81: an untagged draw clears the word, so the reader does not take a tag an earlier use of this command
+        // buffer memory left there (the game reuses its buffers; WriteTrailingNop writes only data_block[0]).
+        cmdbuf[2] = 0;
+    }
 }
 
 static inline u32* ClearContextState(u32* cmdbuf) {
@@ -487,9 +539,12 @@ s32 PS4_SYSV_ABI sceGnmDrawIndex(u32* cmdbuf, u32 size, u32 index_count, uintptr
         draw_index->index_count = index_count;
         draw_index->draw_initiator = sceKernelIsNeoMode() ? flags & 0xe0000000u : 0;
 
-        WriteDrawTrailingNop(cmdbuf + 6);
+        WriteDrawTrailingNop(cmdbuf + 6, DrawTagSend() ? DrawTag(__builtin_return_address(0), cmdbuf, index_addr,
+                                                                   index_count)
+                                                         : u64{0});
         return ORBIS_OK;
     }
+    if (DrawTagSend() >= 4) DrawIdentity::Drop(); // free80: no draw written, so its identity is not left for the next
     return -1;
 }
 
@@ -501,9 +556,12 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexAuto(u32* cmdbuf, u32 size, u32 index_count, u32
         cmdbuf = WritePacket<PM4ItOpcode::DrawIndexAuto>(
             cmdbuf, PM4ShaderType::ShaderGraphics, index_count,
             sceKernelIsNeoMode() ? flags & 0xe0000000u | 2u : 2u);
-        WriteDrawTrailingNop(cmdbuf);
+        WriteDrawTrailingNop(cmdbuf, DrawTagSend()
+                                         ? DrawTag(__builtin_return_address(0), cmdbuf, 0, index_count)
+                                         : u64{0});
         return ORBIS_OK;
     }
+    if (DrawTagSend() >= 4) DrawIdentity::Drop(); // free80: no draw written, so its identity is not left for the next
     return -1;
 }
 
@@ -511,6 +569,7 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexIndirect(u32* cmdbuf, u32 size, u32 data_offset,
                                          u32 vertex_sgpr_offset, u32 instance_sgpr_offset,
                                          u32 flags) {
     LOG_TRACE(Lib_GnmDriver, "called");
+    if (DrawTagSend() >= 4) DrawIdentity::Drop(); // FEAT-SGT-079 (free80): an untagged draw leaves no identity behind
 
     if (cmdbuf && (size == 9) && (shader_stage < ShaderStages::Max) &&
         (vertex_sgpr_offset < 0x10u) && (instance_sgpr_offset < 0x10u)) {
@@ -538,6 +597,7 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexIndirectCountMulti(u32* cmdbuf, u32 size, u32 da
                                                    u32 vertex_sgpr_offset, u32 instance_sgpr_offset,
                                                    u32 flags) {
     LOG_TRACE(Lib_GnmDriver, "called");
+    if (DrawTagSend() >= 4) DrawIdentity::Drop(); // FEAT-SGT-079 (free80): an untagged draw leaves no identity behind
 
     if ((!sceKernelIsNeoMode() || !UseNeoCompatSequences) && cmdbuf && (size == 16) &&
         (vertex_sgpr_offset < 0x10u) && (instance_sgpr_offset < 0x10u) &&
@@ -574,6 +634,7 @@ int PS4_SYSV_ABI sceGnmDrawIndexIndirectMulti(u32* cmdbuf, u32 size, u32 data_of
                                               u32 shader_stage, u32 vertex_sgpr_offset,
                                               u32 instance_sgpr_offset, u32 flags) {
     LOG_TRACE(Lib_GnmDriver, "called");
+    if (DrawTagSend() >= 4) DrawIdentity::Drop(); // FEAT-SGT-079 (free80): an untagged draw leaves no identity behind
 
     if (cmdbuf && (size == 11) && (vertex_sgpr_offset < 0x10u) && (instance_sgpr_offset < 0x10u) &&
         (shader_stage == ShaderStages::Vs || shader_stage == ShaderStages::Es ||
@@ -616,15 +677,19 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexOffset(u32* cmdbuf, u32 size, u32 index_offset, 
         cmdbuf = WriteBody(cmdbuf, index_count, index_offset, index_count,
                            sceKernelIsNeoMode() ? flags & 0xe0000000u : 0u);
 
-        WriteDrawTrailingNop(cmdbuf);
+        WriteDrawTrailingNop(cmdbuf, DrawTagSend()
+                                         ? DrawTag(__builtin_return_address(0), cmdbuf, index_offset, index_count)
+                                         : u64{0});
         return ORBIS_OK;
     }
+    if (DrawTagSend() >= 4) DrawIdentity::Drop(); // free80: no draw written, so its identity is not left for the next
     return -1;
 }
 
 s32 PS4_SYSV_ABI sceGnmDrawIndirect(u32* cmdbuf, u32 size, u32 data_offset, u32 shader_stage,
                                     u32 vertex_sgpr_offset, u32 instance_sgpr_offset, u32 flags) {
     LOG_TRACE(Lib_GnmDriver, "called");
+    if (DrawTagSend() >= 4) DrawIdentity::Drop(); // FEAT-SGT-079 (free80): an untagged draw leaves no identity behind
 
     if (cmdbuf && (size == 9) && (shader_stage < ShaderStages::Max) &&
         (vertex_sgpr_offset < 0x10u) && (instance_sgpr_offset < 0x10u)) {
@@ -657,6 +722,7 @@ s32 PS4_SYSV_ABI sceGnmDrawIndirectMulti(u32* cmdbuf, u32 size, u32 data_offset,
                                          u32 shader_stage, u32 vertex_sgpr_offset,
                                          u32 instance_sgpr_offset, u32 flags) {
     LOG_TRACE(Lib_GnmDriver, "called");
+    if (DrawTagSend() >= 4) DrawIdentity::Drop(); // FEAT-SGT-079 (free80): an untagged draw leaves no identity behind
 
     if (cmdbuf && size == 11 && shader_stage < ShaderStages::Max && vertex_sgpr_offset < 0x10 &&
         instance_sgpr_offset < 0x10) {
@@ -2284,6 +2350,9 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
     u32 workload, u32 count, u32* dcb_gpu_addrs[], u32* dcb_sizes_in_bytes, u32* ccb_gpu_addrs[],
     u32* ccb_sizes_in_bytes, u32 vo_handle, u32 buf_idx, u32 flip_mode, s64 flip_arg) {
     LOG_DEBUG(Lib_GnmDriver, "called [buf = {}]", buf_idx);
+#ifdef RYTY_GPU
+    Vulkan::RytyPrepareFrameTick(); // FEAT-SGT-389: the game's own thread, each frame
+#endif
 
     if (count != 0) {
         if (!dcb_gpu_addrs) {
@@ -2390,7 +2459,9 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     LOG_DEBUG(Lib_GnmDriver, "called");
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
-    if (!liverpool->IsGpuIdle()) {
+    RYVR_TIME('D', liverpool->IsGpuIdle() ? 0 : 1);
+    // PERF-GT7-395: a stereo frame ends when it is decoded; the next one is not held until it is recorded.
+    if (!liverpool->IsGpuIdle() && !Vulkan::RytyVr::EndsAtDecode()) {
         submission_lock = true;
     }
     liverpool->SubmitDone();

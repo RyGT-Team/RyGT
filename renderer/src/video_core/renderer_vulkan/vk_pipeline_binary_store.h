@@ -26,9 +26,11 @@
 #include "common/logging/log.h"
 #include "common/path_util.h"
 #include "common/singleton.h"
+#include "video_core/renderer_vulkan/shader_work.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_files.h" // FIX-SGT-192
+#include "video_core/renderer_vulkan/shader_capture.h" // FEAT-SGT-324
 
 namespace Vulkan::PipelineBinaryStore {
 
@@ -270,35 +272,16 @@ std::filesystem::path PathOf(vk::Device device, const RawInfo& raw) {
     return folder / (Hex(key.key, key.keySize) + ".bin");
 }
 
-template <class Info>
-vk::ResultValue<vk::Pipeline> Create(const Instance& instance, vk::Device device,
-                                     vk::PipelineCache cache, const Info& info, bool library) {
-    using RawInfo = typename Info::NativeType;
+// PERF-SGT-471: a draw can try a whole binary without committing to a whole compile on a miss.
+template <class RawInfo>
+vk::Pipeline TryLoad(vk::Device device, const RawInfo& raw, const std::filesystem::path& path,
+                     bool library) {
     const auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
-    const RawInfo& raw = info;
-    if (!Usable(instance, library)) {
-        // FIX-SGT-192: without binaries, a driver cache file per pipeline where that is on.
-        if (PipelineCacheFiles::On(instance)) {
-            VkPipeline pipeline = VK_NULL_HANDLE;
-            const VkResult result =
-                PipelineCacheFiles::Create(instance, device, cache, raw, &pipeline);
-            return {vk::Result{result}, vk::Pipeline{pipeline}};
-        }
-        return Plain(device, cache, info);
-    }
-    const auto path = PathOf(device, raw);
-    if (path.empty()) {
-        return Plain(device, cache, info);
-    }
-
-    // A stored pipeline: create it from its binaries.
     std::error_code exists_error;
-    const bool stored_file = std::filesystem::exists(path, exists_error);
+    if (path.empty() || !std::filesystem::exists(path, exists_error)) return {};
     std::vector<Entry> entries;
-    if (stored_file && !Read(path, entries)) {
-        Note(GetStats().unreadable, "stored file unreadable", VK_SUCCESS);
-    }
-    if (stored_file && !entries.empty()) {
+    // A failed read may leave a partially populated index. Never submit those entries.
+    if (Read(path, entries)) {
         std::vector<VkPipelineBinaryKeyKHR> keys;
         std::vector<VkPipelineBinaryDataKHR> datas;
         for (auto& entry : entries) {
@@ -333,20 +316,50 @@ vk::ResultValue<vk::Pipeline> Create(const Instance& instance, vk::Device device
             }
             if (result == VK_SUCCESS) {
                 ++GetStats().loaded;
+                ShaderWork::loaded.fetch_add(1, std::memory_order_relaxed);
                 if (library) ++GetStats().libraries_loaded;
                 Report();
-                return {vk::Result::eSuccess, vk::Pipeline{pipeline}};
+                return vk::Pipeline{pipeline};
             }
         } else {
             Destroy(device, binaries);
         }
-        // Unusable (a driver change the key did not catch): build again and replace it.
+        // The driver rejected this binary. The next whole build can replace it.
         ++GetStats().failed;
         std::error_code error;
         std::filesystem::remove(path, error);
+    } else {
+        Note(GetStats().unreadable, "stored file unreadable", VK_SUCCESS);
+    }
+    return {};
+}
+
+template <class Info>
+vk::ResultValue<vk::Pipeline> Create(const Instance& instance, vk::Device device,
+                                     vk::PipelineCache cache, const Info& info, bool library) {
+    using RawInfo = typename Info::NativeType;
+    const auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
+    const RawInfo& raw = info;
+    if (!Usable(instance, library)) {
+        // FIX-SGT-192: without binaries, a driver cache file per pipeline where that is on.
+        if (PipelineCacheFiles::On(instance)) {
+            VkPipeline pipeline = VK_NULL_HANDLE;
+            const VkResult result =
+                PipelineCacheFiles::Create(instance, device, cache, raw, &pipeline);
+            return {vk::Result{result}, vk::Pipeline{pipeline}};
+        }
+        return Plain(device, cache, info);
+    }
+    const auto path = PathOf(device, raw);
+    if (path.empty()) {
+        return Plain(device, cache, info);
+    }
+    if (auto loaded = TryLoad(device, raw, path, library)) {
+        return {vk::Result::eSuccess, loaded};
     }
 
     // A new pipeline: build it with its data captured, then store its binaries.
+    const ShaderWork::Compiling compiling;
     const VkPipelineCreateFlags2CreateInfoKHR flags2{
         VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR, raw.pNext,
         static_cast<VkPipelineCreateFlags2KHR>(raw.flags) |
@@ -398,6 +411,23 @@ vk::ResultValue<vk::Pipeline> Create(const Instance& instance, vk::Device device
             if (!complete) Note(GetStats().capture_failed, "reading binaries out failed", VK_SUCCESS);
             stored = complete && Write(path, entries);
             if (complete && !stored) Note(GetStats().write_failed, "writing binaries failed", VK_SUCCESS);
+            // FEAT-SGT-324: for the tour step that drew it: failed, or read back at the end.
+            if (complete && !stored) {
+                ShaderCapture::NoteTourFailure();
+            } else if (stored) {
+                const auto digest = [](const std::vector<Entry>& all) {
+                    u64 hash = all.size();
+                    for (const auto& entry : all) {
+                        hash = XXH3_64bits_withSeed(entry.data.data(), entry.data.size(), hash);
+                    }
+                    return hash;
+                };
+                ShaderCapture::NoteTourWrite(path, [path, count = entries.size(),
+                                                    hash = ShaderCapture::TourWriting() ? digest(entries) : 0, digest] {
+                    std::vector<Entry> back;
+                    return Read(path, back) && back.size() == count && digest(back) == hash;
+                });
+            }
         }
     }
     Destroy(device, binaries);
@@ -413,6 +443,14 @@ vk::ResultValue<vk::Pipeline> Create(const Instance& instance, vk::Device device
 }
 
 } // namespace detail
+
+// PERF-SGT-471: the release history is only a hint. Match the driver's key for this draw.
+inline vk::UniquePipeline TryLoadWholeGraphics(const Instance& instance, vk::Device device,
+                                               const vk::GraphicsPipelineCreateInfo& info) {
+    if (!detail::Usable(instance, false)) return {};
+    const VkGraphicsPipelineCreateInfo& raw = info;
+    return vk::UniquePipeline{detail::TryLoad(device, raw, detail::PathOf(device, raw), false), device};
+}
 
 // Creates a graphics pipeline (or pipeline library) through the binary store when the device
 // has VK_KHR_pipeline_binary, else as before.

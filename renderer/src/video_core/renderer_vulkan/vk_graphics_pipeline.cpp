@@ -1,3 +1,4 @@
+#include "video_core/renderer_vulkan/shader_capture.h" // FEAT-SGT-324
 #include "video_core/renderer_vulkan/compile_cpu_batch.h"
 #include "video_core/renderer_vulkan/fragment_descriptor_policy.h"
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
@@ -41,6 +42,8 @@
 #include "video_core/renderer_vulkan/shader_object_cache.h"
 #include "video_core/renderer_vulkan/shader_object_policy.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "common/bindless_switch.h"
+#include "video_core/renderer_vulkan/vk_bindless_heap.h"
 #include "video_core/renderer_vulkan/compiler_worker_budget.h"
 #include "video_core/renderer_vulkan/idle_compile_queue.h"
 #include "video_core/renderer_vulkan/shared_pipeline_policy.h"
@@ -49,6 +52,8 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binary_store.h" // BIN-001
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_focus.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 #ifdef _WIN32
@@ -434,7 +439,10 @@ void GraphicsPipeline::NotePipelineMiss() {
 class PipelineLinkWorkers {
 public:
     static PipelineLinkWorkers& Instance() { static PipelineLinkWorkers workers; return workers; }
-    bool TryPush(IdleCompileQueue::Job job) { return queue.TryPush(std::move(job)); }
+    // FEAT-SGT-324: a link runs for the tour step it was queued in.
+    bool TryPush(IdleCompileQueue::Job job) {
+        return queue.TryPush(ShaderCapture::WithTourStep(std::move(job)));
+    }
 private:
     IdleCompileQueue queue{32, [] {
         Common::SetCurrentThreadName("shadGT:PipelineLink");
@@ -529,8 +537,10 @@ GraphicsPipeline::GraphicsPipeline(
     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
     const Shader::Gcn::FetchShaderData* fetch_shader_, std::span<const vk::ShaderModule> modules,
-    SerializationSupport& sdata, bool preloading)
+    SerializationSupport& sdata, bool preloading, bool try_whole_binary)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_} {
+    static std::atomic<u32> serials{0};
+    serial = serials.fetch_add(1, std::memory_order_relaxed) + 1; // FEAT-SGT-090
     if (infos[u32(Shader::SwStage::TessellationControl)]) {
         const auto& tcs = runtime_infos[u32(Shader::SwStage::TessellationControl)].sw.tcs;
         lds_emulation = tcs.lds_emulation;
@@ -545,6 +555,9 @@ GraphicsPipeline::GraphicsPipeline(
             return !(env && std::string_view(env) == "0");
         }();
         group_vertex_sharps = group && ConsecutiveVertexSharps(fetch_shader);
+        single_vertex_sharp = group && fetch_shader.attributes.size() == 1 &&
+                              fetch_shader.attributes.front().sgpr_base !=
+                                  Shader::IR::NumScalarRegs;
 #endif
     }
 
@@ -554,8 +567,28 @@ GraphicsPipeline::GraphicsPipeline(
     // user data and there are no guest buffers to read: vertex inputs and the tessellation
     // helpers come from the stored serialization data; the runtime infos are the ones stored
     // with each stage's specialization, so the pipeline is the one a draw would build.
+    glass.binding = RytyVr::GlassBindingOf(modules[u32(Shader::SwStage::Fragment)]); // GFX-GT7-452
+    { // PERF-GT7-714
+        bool fits = true;
+        for (u32 i = 0; i < MaxShaderStages && i < modules.size(); ++i) {
+            if (!infos[i]) continue;
+            const u32 words = RytyVr::EyesWordsOf(modules[i]);
+            eye_words[i] = static_cast<u16>(words);
+            const bool vertex = i == u32(Shader::SwStage::Vertex), fragment = i == u32(Shader::SwStage::Fragment);
+            const bool reads = std::ranges::any_of(infos[i]->buffers, [](const auto& one) { return one.buffer_type == Shader::BufferType::Flatbuf; });
+            fits &= vertex ? words != 0 : fragment && (words != 0 || !reads);
+        }
+        fits &= infos[u32(Shader::SwStage::Vertex)] != nullptr;
+        for (const auto& attribute : fetch_shader.attributes) {
+            fits &= attribute.GetStepRate() == Shader::Gcn::VertexAttribute::InstanceIdType::None;
+        }
+        joins_eyes = fits;
+    }
     BuildDescSetLayout(preloading);
     const auto debug_str = GetDebugString();
+    const bool window_places = std::ranges::any_of(runtime_infos, [](const auto& one) { // GFX-GT7-371
+        return one.hw_stage == Shader::HwStage::Vertex && one.hw.vs.clip_disable;
+    });
     BuildWatch watch{debug_str, preloading ? "stored pipeline build" : "pipeline build"};
     const bool tessellated = canonical_stages[u32(Shader::SwStage::TessellationControl)] != nullptr;
 
@@ -604,6 +637,11 @@ GraphicsPipeline::GraphicsPipeline(
     ASSERT_MSG(layout_result == vk::Result::eSuccess,
                "Failed to create graphics pipeline layout: {}", vk::to_string(layout_result));
     pipeline_layout = std::move(layout);
+    // FIX-SGT-494: bind with the same independent-sets flag used to build this pipeline.
+    auto* const heap = BindlessHeap::Get(device);
+    if (heap) {
+        shared_layout = heap->GraphicsLayout(layout_info);
+    }
     SetObjectName(device, *pipeline_layout, "Graphics PipelineLayout {}", debug_str);
 
     VertexInputs<AmdGpu::Buffer> guest_buffers;
@@ -611,6 +649,32 @@ GraphicsPipeline::GraphicsPipeline(
         const auto& vs_info = runtime_infos[u32(Shader::SwStage::Vertex)].sw.vs;
         GetVertexInputs(sdata.vertex_attributes, sdata.vertex_bindings, sdata.divisors,
                         guest_buffers, vs_info.step_rate_0, vs_info.step_rate_1);
+    }
+    if (!instance.IsVertexInputDynamicState()) {
+        // FIX-GCN-001: without vertex input dynamic state (Polaris/GCN drivers) the vertex format
+        // is baked into the pipeline. The pipeline of a skipped draw is built later on a worker
+        // thread, where the V# read again was another draw's or all zero, and the pipeline kept
+        // that format for good (and was stored with it, to be preloaded wrong in the next
+        // session). The key was made at the draw and holds the format the draw really had; a
+        // draw with no format never gets as far as a key. Stored pipelines are healed here too.
+        static std::atomic<u32> corrected{};
+        for (auto& attribute : sdata.vertex_attributes) {
+            const u32 slot = attribute.location;
+            if (slot >= key.vertex_buffer_formats.size() ||
+                key.vertex_buffer_formats[slot] == vk::Format::eUndefined ||
+                key.vertex_buffer_formats[slot] == attribute.format) {
+                continue;
+            }
+            if (const u32 n = ++corrected; n <= 20 || n % 100 == 0) {
+                LOG_WARNING(Render_Vulkan,
+                            "FIX-GCN-001: vertex attribute {} baked as {}, the draw had {} "
+                            "({} corrected so far, {})",
+                            slot, vk::to_string(attribute.format),
+                            vk::to_string(key.vertex_buffer_formats[slot]), n,
+                            preloading ? "stored pipeline" : "new pipeline");
+            }
+            attribute.format = key.vertex_buffer_formats[slot];
+        }
     }
 
     const vk::PipelineVertexInputDivisorStateCreateInfo divisor_state = {
@@ -894,8 +958,20 @@ GraphicsPipeline::GraphicsPipeline(
             LiverpoolToVK::NumSamples(key.depth_samples, instance.GetDepthSampleCounts()),
     };
 
-    const vk::PipelineRenderingCreateInfo pipeline_rendering_ci = {
+    // FEAT-GT7-300: in VR a pass may bring a shading rate attachment, whose rate then counts.
+    const bool takes_rates = instance.IsShadingRateAttachmentOn();
+    const vk::PipelineFragmentShadingRateStateCreateInfoKHR shading_rate = {
         .pNext = instance.IsMixedDepthSamplesSupported() ? &mixed_samples : nullptr,
+        .fragmentSize = {1, 1},
+        .combinerOps = std::array{vk::FragmentShadingRateCombinerOpKHR::eKeep,
+                                  vk::FragmentShadingRateCombinerOpKHR::eReplace},
+    };
+    const vk::PipelineCreateFlags rate_flags =
+        takes_rates ? vk::PipelineCreateFlagBits::eRenderingFragmentShadingRateAttachmentKHR
+                    : vk::PipelineCreateFlags{};
+
+    const vk::PipelineRenderingCreateInfo pipeline_rendering_ci = {
+        .pNext = takes_rates ? static_cast<const void*>(&shading_rate) : shading_rate.pNext,
         .colorAttachmentCount = key.num_color_attachments,
         .pColorAttachmentFormats = color_formats.data(),
         .depthAttachmentFormat = key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid
@@ -1209,11 +1285,33 @@ GraphicsPipeline::GraphicsPipeline(
         ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create graphics pipeline layout: {}",
                    vk::to_string(result));
         pipeline_layout = std::move(independent);
+        if (heap) {
+            shared_layout = heap->GraphicsLayout(layout_ci);
+        }
     }
 
     // Protect both library and whole-pipeline tessellation builds from the optimizer.
     const bool amd_policy = AmdPipelinePolicyEnabled(instance.GetVendorID()); // AMD-320
-    const bool plain_tessellated = tessellated && !amd_policy;
+    // PERF-GT7-750 (SHADGT_TESS_OPTIMIZE=<hull shader>,..|1 = all|0 = none): these are built with the optimizer all the same.
+    // By default GT7's falling rain, whose hull shader works out the light of every drop from the lamps around it.
+    // The rule is from GT Sport's menus, where hundreds of cars' pipelines were built at once (FIX-057).
+    static const std::string tess_optimized = [] {
+        const char* const env = std::getenv("SHADGT_TESS_OPTIMIZE");
+        return std::string{env ? env : Common::IsGt7() ? "11dde19e" : ""};
+    }();
+    bool optimize_tess = tessellated && tess_optimized == "1";
+    for (size_t at = 0; tessellated && !optimize_tess && at < tess_optimized.size();) {
+        const size_t end = std::min(tess_optimized.find(',', at), tess_optimized.size());
+        const auto one = tess_optimized.substr(at, end - at);
+        optimize_tess = one.size() == 8 && debug_str.find("hs_0x00000000" + one) != std::string::npos;
+        at = end + 1;
+    }
+    if (optimize_tess) {
+        static std::atomic<u32> told{};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 40)
+            std::fprintf(stderr, "[tess] with the optimizer: %s\n", debug_str.c_str());
+    }
+    const bool plain_tessellated = tessellated && !amd_policy && !optimize_tess;
 
     // NEO-GT7-016: a colour target with fewer samples than the rasterization (the PS4 Pro mode's
     // checkerboard on NVIDIA's mixed samples) takes its colour from sample 0, as on the console
@@ -1284,8 +1382,9 @@ GraphicsPipeline::GraphicsPipeline(
 
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
         .pNext = &pipeline_rendering_ci,
-        .flags = tessellated && plain_tessellated ? vk::PipelineCreateFlagBits::eDisableOptimization
-                                                  : vk::PipelineCreateFlags{},
+        .flags = rate_flags | (tessellated && plain_tessellated
+                                   ? vk::PipelineCreateFlagBits::eDisableOptimization
+                                   : vk::PipelineCreateFlags{}),
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
         .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
@@ -1301,7 +1400,9 @@ GraphicsPipeline::GraphicsPipeline(
         .layout = *pipeline_layout,
     };
 
-    const auto create_start = std::chrono::steady_clock::now();
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
+    const auto create_start = std::chrono::steady_clock::now(); // the build lines' times
+#endif
     // Stored ordinary pipelines use the same shared stage libraries and fast link as draws.
     // Whole-pipeline prewarm recompiles both stages for every target/blend permutation and
     // does not populate the stage-library cache used when new runtime permutations appear.
@@ -1317,6 +1418,22 @@ GraphicsPipeline::GraphicsPipeline(
     // AMD-322 / SHD-001: whether libraries keep link-time data for a second, optimized link.
     const bool lto_relink = compile_policy.background_optimization;
     if (compile_policy.libraries) {
+        // PERF-SGT-471: whole prewarm left no stage libraries for a released pipeline. Restore
+        // its binary if possible. A miss or driver refusal still takes the usual fast-link path.
+        if (try_whole_binary && amd_policy) {
+            HeavyBuildGate gate{tessellated};
+            pipeline = PipelineBinaryStore::TryLoadWholeGraphics(instance, device, pipeline_info);
+            if (pipeline) {
+                SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+                RytyVr::FocusNotePipeline(*pipeline, debug_str, window_places, NotedGlass());
+#ifdef SHADGT_DIAGNOSTICS
+                const auto elapsed = std::chrono::steady_clock::now() - create_start;
+                LOG_INFO(Render_Vulkan, "PERF-SGT-471: {} restored from whole binary in {:.1f} ms",
+                         debug_str, std::chrono::duration<double, std::milli>(elapsed).count());
+#endif
+                return;
+            }
+        }
         // PERF-017: a pipeline first needed during play is built from four separately compiled
         // libraries and linked without cross-stage optimization, which the driver does in a
         // fraction of a full compile. A worker then links the same libraries with link-time
@@ -1347,7 +1464,8 @@ GraphicsPipeline::GraphicsPipeline(
             for (u32 set = 0; set < num_sets; ++set) {
                 const bool fragment_set = set == Shader::Backend::StageSet(
                                                      u32(Shader::SwStage::Fragment));
-                if (fragment_set == fragment && set_layout_hashes[set] != 0) {
+                // FEAT-SGT-082: in bindless mode both libraries read the heap (set 0).
+                if ((fragment_set == fragment || Common::BindlessOn()) && set_layout_hashes[set] != 0) {
                     sets[set] = set_layouts[set];
                     count = set + 1;
                 }
@@ -1619,7 +1737,9 @@ GraphicsPipeline::GraphicsPipeline(
         library_handles[2] = fragment_library;
         library_link->owned_libraries[0] = vk::UniquePipeline{library_handles[0], device};
         library_link->owned_libraries[1] = vk::UniquePipeline{library_handles[3], device};
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         const auto libraries_done = std::chrono::steady_clock::now();
+#endif
         if (g_pipeline_libraries_only) {
             // FEAT-GTS-470: the stage libraries are in the driver cache now; the link, AMD's
             // costly part, is left to the draw that needs this pipeline, if one ever does.
@@ -1643,10 +1763,12 @@ GraphicsPipeline::GraphicsPipeline(
                    vk::to_string(link_result));
         pipeline = std::move(linked);
         SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+        RytyVr::FocusNotePipeline(*pipeline, debug_str, window_places, NotedGlass());
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         const double library_ms =
             std::chrono::duration<double, std::milli>(libraries_done - create_start).count();
         if (!preloading || library_ms >= 20.0) {
-#if defined(SHADGT_DIAGNOSTICS) && defined(_WIN32)
+#ifdef _WIN32
             LOG_WARNING(
                 Render_Vulkan,
                 "Graphics pipeline {}: libraries {:.1f} ms (pre-raster {}, fragment {}), fast "
@@ -1674,6 +1796,7 @@ GraphicsPipeline::GraphicsPipeline(
                 library_cache.shared_waits.load());
 #endif
         }
+#endif
 
         if (!compile_policy.background_optimization) {
             return; // SHD-001: the fast-linked pipeline is the one drawn with
@@ -1682,7 +1805,7 @@ GraphicsPipeline::GraphicsPipeline(
         library_link->optimized = promise->get_future();
         const auto layout = *pipeline_layout;
         const bool queued = PipelineLinkWorkers::Instance().TryPush(
-            [this, device, layout, library_handles, promise,
+            [this, device, layout, library_handles, promise, rate_flags,
              cache = pipeline_cache, debug_str, tessellated,
              store_instance = &instance](bool stopping) {
             struct Complete {
@@ -1710,7 +1833,7 @@ GraphicsPipeline::GraphicsPipeline(
             };
             const vk::GraphicsPipelineCreateInfo optimized_info = {
                 .pNext = &libraries_info,
-                .flags = vk::PipelineCreateFlagBits::eLinkTimeOptimizationEXT,
+                .flags = vk::PipelineCreateFlagBits::eLinkTimeOptimizationEXT | rate_flags,
                 .layout = layout,
             };
             BuildWatch watch{debug_str, "optimized link"};
@@ -1762,6 +1885,7 @@ GraphicsPipeline::GraphicsPipeline(
         return device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
     }); // FIX-GT7-101
     whole_watch.reset();
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     // PERF-DIAG-013: driver compile time of graphics pipelines created at runtime.
     if (!preloading) {
         LOG_WARNING(Render_Vulkan, "Graphics pipeline {}: driver create {:.1f} ms", debug_str,
@@ -1769,10 +1893,12 @@ GraphicsPipeline::GraphicsPipeline(
                                                               create_start)
                         .count());
     }
+#endif
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+    RytyVr::FocusNotePipeline(*pipeline, debug_str, window_places, NotedGlass());
 }
 
 bool GraphicsPipeline::CreateShaderObjects(
@@ -2356,7 +2482,7 @@ void GraphicsPipeline::GetVertexInputs(
     VertexInputs<Attribute>& attributes, VertexInputs<Binding>& bindings,
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
     VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0, u32 step_rate_1,
-    const Shader::Info& vs_info) const {
+    const Shader::Info& vs_info, const AmdGpu::Buffer* raw) const {
     if (fetch_shader.Empty() || fetch_shader.attributes.empty()) {
         return;
     }
@@ -2366,10 +2492,26 @@ void GraphicsPipeline::GetVertexInputs(
                          undefined_formats, excessive_strides, read, attributes, bindings, divisors,
                          guest_buffers, step_rate_0, step_rate_1, vs_info);
     };
+    if (raw) { // FEAT-SGT-090
+        build([&](const auto& attrib, u32 i) { return attrib.ApplyFetchOverrides(raw[i]); });
+        return;
+    }
     if (group_vertex_sharps && BuildGroupedInputs(fetch_shader, vs_info, build)) {
         return;
     }
     build([&](const auto& attrib, u32) { return attrib.GetSharp(vs_info); });
+}
+
+int GraphicsPipeline::ReadRawVertexSharps(
+    std::array<AmdGpu::Buffer, MaxVertexBufferCount>& raw) const {
+    if (fetch_shader.Empty() || fetch_shader.attributes.empty()) {
+        return 0;
+    }
+    if (!(group_vertex_sharps || single_vertex_sharp) ||
+        !ReadVertexSharpTable(fetch_shader, GetStage(Shader::SwStage::Vertex), raw)) {
+        return -1;
+    }
+    return static_cast<int>(fetch_shader.attributes.size());
 }
 
 // Declare templated GetVertexInputs for necessary types.
@@ -2378,16 +2520,27 @@ template void GraphicsPipeline::GetVertexInputs(
     VertexInputs<vk::VertexInputBindingDescription>& bindings,
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
     VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0, u32 step_rate_1,
-    const Shader::Info& vs_info) const;
+    const Shader::Info& vs_info, const AmdGpu::Buffer* raw) const;
 template void GraphicsPipeline::GetVertexInputs(
     VertexInputs<vk::VertexInputAttributeDescription2EXT>& attributes,
     VertexInputs<vk::VertexInputBindingDescription2EXT>& bindings,
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
     VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0, u32 step_rate_1,
-    const Shader::Info& vs_info) const;
+    const Shader::Info& vs_info, const AmdGpu::Buffer* raw) const;
 
 void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
-    // SHD-002: one set per stage, its bindings numbered from 0.
+    if (BindlessHeap* const heap = BindlessHeap::Get(instance.GetDevice())) {
+        // FEAT-SGT-082: every stage reads the one heap (set 0) and its push table address.
+        push_set = NoPushSet;
+        set_dynamic_buffers = {};
+        set_layout_hashes = {};
+        set_layout_hashes[0] = 0xB1D1E55ull << 8 | 1; // non-zero: both libraries take it
+        desc_layouts = {};
+        set_layouts = {};
+        set_layouts[0] = heap->Layout();
+        num_sets = 1;
+        return;
+    }    // SHD-002: one set per stage, its bindings numbered from 0.
     std::array<boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32>,
                Shader::Backend::MaxDescriptorSets>
         set_bindings;
@@ -2461,6 +2614,10 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
         });
     }
 #endif
+    // FEAT-GT7-300: the second, sharp view exchanges the descriptors of a few shaders.
+    if (const auto* const fragment = canonical_stages[u32(Shader::SwStage::Fragment)]) {
+        cached_fragment = cached_fragment && !RytyVr::FocusPushes(fragment->pgm_hash);
+    }
     push_set = NoPushSet;
     // DIAG-GTS-426: SHADGT_PUSH_DESCRIPTORS=0 gives graphics pipelines no push set (every stage
     // binds allocated sets), to test the push path and to get validation past its push crash.
@@ -2545,6 +2702,11 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
         desc_layouts[set] = std::move(layout);
         set_layouts[set] = *desc_layouts[set];
         num_sets = set + 1;
+        if (glass.binding != ~0u && set == Shader::Backend::StageSet(u32(Shader::SwStage::Fragment))) {
+            glass.set = set;
+            glass.layout = set_layouts[set];
+            glass.bindings.assign(bindings.begin(), bindings.end());
+        }
     }
     // Sets between stage sets: an empty layout.
     for (u32 set = 0; set < num_sets; ++set) {

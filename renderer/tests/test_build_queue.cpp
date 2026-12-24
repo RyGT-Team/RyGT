@@ -5,6 +5,7 @@
 #include <future>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -56,6 +57,40 @@ private:
     std::promise<Popped> promise;
     std::future<Popped> future;
     std::jthread worker;
+};
+
+struct HeavySlots { // FIX-SGT-478
+    BuildQueue& queue;
+    std::vector<Popped> jobs;
+
+    void Fill(BuildQueue::Kind last_kind) {
+        const unsigned limit = Vulkan::CompilerWorkerBudget::HeavyQueueLimit();
+        jobs.reserve(limit);
+        std::promise<void> done;
+        auto ready = done.get_future();
+        std::jthread worker{[&](std::stop_token stop) {
+            for (unsigned i = 0; i < limit; ++i) {
+                queue.Push([] {}, i + 1 == limit ? last_kind : BuildQueue::Kind::Urgent, true);
+                auto job = Pop(queue, stop);
+                if (!job.success) break;
+                jobs.push_back(std::move(job));
+            }
+            done.set_value();
+        }};
+        ASSERT_EQ(ready.wait_for(2s), std::future_status::ready);
+        ASSERT_EQ(jobs.size(), limit);
+        for (const auto& job : jobs) ASSERT_TRUE(job.heavy);
+        ASSERT_EQ(jobs.back().background, last_kind == BuildQueue::Kind::Background);
+    }
+
+    void ReleaseOne() {
+        Finish(queue, jobs.back());
+        jobs.pop_back();
+    }
+
+    ~HeavySlots() {
+        while (!jobs.empty()) ReleaseOne();
+    }
 };
 } // namespace
 
@@ -115,6 +150,37 @@ TEST(BuildQueue, SoonWakesWorkerWhileBackgroundPaused) {
     EXPECT_EQ(queue.BackgroundQueued(), 1u);
 }
 
+// FEAT-SGT-403: boosted, foreground jobs (the preparation tour's builds) run on every boost
+// worker, not only the play's foreground limit; unboosted, the limit holds again.
+TEST(BuildQueue, BoostRaisesForegroundLimit) {
+    BuildQueue queue{2, 1, 4};
+    for (int i = 0; i < 5; ++i) queue.Push([] {}, BuildQueue::Kind::Normal);
+    queue.SetBoost(true);
+    std::vector<Popped> running;
+    for (int i = 0; i < 4; ++i) {
+        running.push_back(Pop(queue));
+        ASSERT_TRUE(running.back().success);
+        ASSERT_FALSE(running.back().background);
+    }
+    {
+        WaitingPop waiting{queue};
+        EXPECT_FALSE(waiting.Ready(50ms)); // 4 of 4 boost workers busy
+        waiting.Stop();
+    }
+    queue.SetBoost(false);
+    Finish(queue, running.back());
+    running.pop_back();
+    {
+        WaitingPop waiting{queue};
+        EXPECT_FALSE(waiting.Ready(50ms)); // 3 running, the play's limit is 2
+        waiting.Stop();
+    }
+    for (auto& result : running) Finish(queue, result);
+    auto last = Pop(queue);
+    ASSERT_TRUE(last.success);
+    Finish(queue, last);
+}
+
 TEST(BuildQueue, SoonWaitsForSharedTotalCapacity) {
     BuildQueue queue{1, 1};
     queue.Push([] {}, BuildQueue::Kind::Background);
@@ -138,15 +204,13 @@ TEST(BuildQueue, SoonWaitsForSharedTotalCapacity) {
 TEST(BuildQueue, HeavyCapacityIsSharedAndReleasedAcrossKinds) {
     for (auto kind : {BuildQueue::Kind::Urgent, BuildQueue::Kind::Soon,
                       BuildQueue::Kind::Normal, BuildQueue::Kind::Background}) {
-        BuildQueue queue{3, 2};
-        queue.Push([] {}, kind, true);
-        auto first = Pop(queue);
-        ASSERT_TRUE(first.success);
-        ASSERT_TRUE(first.heavy);
+        BuildQueue queue{Vulkan::CompilerWorkerBudget::HeavyQueueLimit() + 2, 2};
+        HeavySlots slots{queue, {}};
+        ASSERT_NO_FATAL_FAILURE(slots.Fill(kind));
         queue.Push([] {}, BuildQueue::Kind::Soon, true);
         WaitingPop waiting{queue};
         EXPECT_FALSE(waiting.Ready(50ms));
-        Finish(queue, first);
+        slots.ReleaseOne();
         const bool ready = waiting.Ready();
         EXPECT_TRUE(ready);
         if (ready) {
@@ -160,11 +224,9 @@ TEST(BuildQueue, HeavyCapacityIsSharedAndReleasedAcrossKinds) {
 }
 
 TEST(BuildQueue, BlockedHeavySoonAllowsLighterWorkToRun) {
-    BuildQueue queue{3, 2};
-    queue.Push([] {}, BuildQueue::Kind::Urgent, true);
-    auto heavy = Pop(queue);
-    ASSERT_TRUE(heavy.success);
-    ASSERT_TRUE(heavy.heavy);
+    BuildQueue queue{Vulkan::CompilerWorkerBudget::HeavyQueueLimit() + 2, 2};
+    HeavySlots slots{queue, {}};
+    ASSERT_NO_FATAL_FAILURE(slots.Fill(BuildQueue::Kind::Urgent));
     queue.Push([] {}, BuildQueue::Kind::Soon, true);
     queue.Push([] {}, BuildQueue::Kind::Normal);
     queue.Push([] {}, BuildQueue::Kind::Background);
@@ -173,7 +235,6 @@ TEST(BuildQueue, BlockedHeavySoonAllowsLighterWorkToRun) {
     const bool normal_ready = normal_wait.Ready();
     EXPECT_TRUE(normal_ready);
     if (!normal_ready) {
-        Finish(queue, heavy);
         return;
     }
     auto normal = normal_wait.Get();
@@ -185,7 +246,6 @@ TEST(BuildQueue, BlockedHeavySoonAllowsLighterWorkToRun) {
     EXPECT_TRUE(background_ready);
     if (!background_ready) {
         Finish(queue, normal);
-        Finish(queue, heavy);
         return;
     }
     auto background = background_wait.Get();
@@ -197,7 +257,7 @@ TEST(BuildQueue, BlockedHeavySoonAllowsLighterWorkToRun) {
 
     WaitingPop waiting{queue};
     EXPECT_FALSE(waiting.Ready(50ms));
-    Finish(queue, heavy);
+    slots.ReleaseOne();
     const bool ready = waiting.Ready();
     EXPECT_TRUE(ready);
     if (ready) {
@@ -464,4 +524,43 @@ TEST(BuildQueue, BuildJobsCountQueuedAndRunning) {
     Finish(queue, soon);
     Finish(queue, background);
     EXPECT_EQ(Vulkan::g_build_jobs.load(), before);
+}
+
+// PERF-GT7-806: a stored pipeline's load doesn't wait behind a race's two builds of new ones, and
+// no more than the stored limit run at once.
+TEST(BuildQueue, StoredJobsHaveWorkersOfTheirOwn) {
+    BuildQueue queue{6, 1};
+    queue.SetForegroundLimit(1);
+    queue.SetStoredLimit(2);
+    const auto take = [&](bool& stored) {
+        BuildQueue::Job job;
+        bool background{}, heavy{}, read_ahead{};
+        EXPECT_TRUE(queue.Pop(job, background, {}, &heavy, &read_ahead, &stored));
+        EXPECT_FALSE(background);
+        job();
+    };
+    std::string order;
+    queue.Push([&] { order += 'n'; }, BuildQueue::Kind::Soon);
+    bool stored = true;
+    take(stored);
+    EXPECT_FALSE(stored);
+    queue.Push([&] { order += 'm'; }, BuildQueue::Kind::Urgent);
+    for (int i = 0; i < 3; ++i) queue.Push([&] { order += 's'; }, BuildQueue::Kind::Stored);
+    take(stored);
+    EXPECT_TRUE(stored);
+    take(stored);
+    EXPECT_TRUE(stored);
+    EXPECT_EQ(queue.Pending(), 2u); // the third stored one and the new one wait
+    queue.FinishedStored();
+    take(stored);
+    EXPECT_TRUE(stored);
+    queue.FinishedForeground();
+    take(stored);
+    EXPECT_FALSE(stored);
+    EXPECT_EQ(order, "nsssm");
+    queue.FinishedStored();
+    queue.FinishedStored();
+    EXPECT_FALSE(queue.ForegroundIdle());
+    queue.FinishedForeground();
+    EXPECT_TRUE(queue.ForegroundIdle());
 }

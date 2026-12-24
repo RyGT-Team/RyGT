@@ -339,6 +339,26 @@ set(ALSOFT_BACKEND_NULL ON CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(openal-soft EXCLUDE_FROM_ALL)
+if (MSVC)
+    # FIX-SGT-478
+    set(alc_source "${CMAKE_CURRENT_SOURCE_DIR}/openal-soft/alc/alc.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${alc_source}")
+    file(READ "${alc_source}" alc_code)
+    string(REPLACE "&ContextBase::EffectSlotCluster::operator*"
+                   "[](const auto& cluster) -> auto& { return *cluster; }" alc_patched_code "${alc_code}")
+    # FIX-SGT-479
+    if (alc_patched_code STREQUAL alc_code)
+        message(FATAL_ERROR
+            "OpenAL MSVC workaround could not find &ContextBase::EffectSlotCluster::operator* "
+            "in ${alc_source}. Update or remove the workaround for this openal-soft version.")
+    endif()
+    set(alc_copy "${CMAKE_CURRENT_BINARY_DIR}/openal-soft/alc.cpp")
+    file(CONFIGURE OUTPUT "${alc_copy}" CONTENT "${alc_patched_code}" @ONLY)
+    set_source_files_properties("${alc_source}" TARGET_DIRECTORY OpenAL PROPERTIES HEADER_FILE_ONLY ON)
+    set_source_files_properties("${alc_copy}" TARGET_DIRECTORY OpenAL PROPERTIES
+        INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/openal-soft/alc")
+    target_sources(OpenAL PRIVATE "${alc_copy}")
+endif()
 endif()
 
 # LibreSSL
@@ -394,17 +414,25 @@ set(protobuf_MSVC_STATIC_RUNTIME OFF CACHE BOOL "" FORCE)
 endif()
 add_subdirectory(protobuf EXCLUDE_FROM_ALL)
 
-# ZArchive (.zar archive support)
-if (NOT TARGET ZArchive::zarchive)
-    # zstd (dependency of ZArchive)
+# zstd: ZArchive's, and PERF-SGT-441's compressed shader store (shadgt::zstd)
+if (NOT TARGET libzstd_static)
     set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
     set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
     set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
     set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(ZSTD_LEGACY_SUPPORT OFF CACHE BOOL "" FORCE)
     set(ZSTD_MULTITHREAD_SUPPORT OFF CACHE BOOL "" FORCE)
-    add_subdirectory(zstd/build/cmake)
+    add_subdirectory(zstd/build/cmake EXCLUDE_FROM_ALL)
+endif()
+if (NOT TARGET shadgt::zstd)
+    add_library(shadgt_zstd INTERFACE)
+    target_include_directories(shadgt_zstd INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/zstd/lib)
+    target_link_libraries(shadgt_zstd INTERFACE libzstd_static)
+    add_library(shadgt::zstd ALIAS shadgt_zstd)
+endif()
 
+# ZArchive (.zar archive support)
+if (NOT TARGET ZArchive::zarchive)
     add_library(zarchive STATIC
         zarchive/src/zarchivereader.cpp
         zarchive/src/zarchivewriter.cpp

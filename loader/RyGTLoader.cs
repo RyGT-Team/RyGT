@@ -235,22 +235,233 @@ namespace RyGT
         public static readonly Color DimText = Color.FromArgb(132, 138, 150);
         public const int Radius = 4;
 
-        static readonly bool HasBahnschrift = FontFamily.Families.Any(f => f.Name == "Bahnschrift SemiBold");
+        // FIX-RT-095: the launcher's fonts are Windows ones. Wine and Proton have no Segoe UI, Bahnschrift,
+        // Consolas or Segoe MDL2 Assets, and Proton's prefixes replace Segoe UI with Times New Roman
+        // (HKCU\Software\Wine\Fonts\Replacements): GDI+ lists it, but its text comes out in a serif font.
+        // A family counts only if the font made from it has its name; otherwise the launcher takes
+        // Tahoma, which Wine and Proton always have (Windows too).
+        public const string Fallback = "Tahoma";
+        static readonly Dictionary<string, bool> installed = new Dictionary<string, bool>();
         static readonly Dictionary<float, Font> caps = new Dictionary<float, Font>();
 
-        /// The capitals font of headings and buttons: Bahnschrift SemiBold (Windows 10 and later).
+        /// Whether this font family is installed under its own name (not missing, not replaced by another).
+        public static bool Installed(string family)
+        {
+            lock (installed)
+            {
+                bool found;
+                if (!installed.TryGetValue(family, out found))
+                    using (var font = new Font(family, 9f))
+                        installed[family] = found = IsFamily(font.Name, family);
+                return found;
+            }
+        }
+
+        /// Whether the font GDI+ made (its name) is the family asked for.
+        public static bool IsFamily(string made, string family)
+        {
+            return string.Equals(made, family, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// The first of these families that is installed, or Tahoma.
+        public static string FamilyOf(params string[] families)
+        {
+            foreach (var family in families) if (Installed(family)) return family;
+            return Fallback;
+        }
+
+        /// The launcher's text: Segoe UI, or Tahoma.
+        public static string UiFamily { get { return FamilyOf("Segoe UI"); } }
+
+        /// Text in the launcher's font.
+        public static Font Ui(float size, FontStyle style = FontStyle.Regular)
+        {
+            return new Font(UiFamily, size, style);
+        }
+
+        /// Segoe UI Semibold, or Tahoma in bold.
+        public static Font Semibold(float size, FontStyle style = FontStyle.Regular, GraphicsUnit unit = GraphicsUnit.Point)
+        {
+            return Installed("Segoe UI Semibold") ? new Font("Segoe UI Semibold", size, style, unit)
+                                                  : new Font(Fallback, size, style | FontStyle.Bold, unit);
+        }
+
+        /// The pages' titles: Segoe UI Light, or the launcher's text font.
+        public static Font Light(float size)
+        {
+            return new Font(FamilyOf("Segoe UI Light", "Segoe UI"), size);
+        }
+
+        /// Switch names, paths and codes: Consolas, else Courier New (Proton has it), else the system's monospace font.
+        public static Font Mono(float size, FontStyle style = FontStyle.Regular)
+        {
+            foreach (var family in new[] { "Consolas", "Courier New" })
+                if (Installed(family)) return new Font(family, size, style);
+            return new Font(FontFamily.GenericMonospace, size, style);
+        }
+
+        /// The capitals font of headings and buttons: Bahnschrift SemiBold (Windows 10 and later), or semibold text.
         public static Font Caps(float size)
         {
             Font font;
             if (!caps.TryGetValue(size, out font))
-                caps[size] = font = HasBahnschrift ? new Font("Bahnschrift SemiBold", size) : new Font("Segoe UI Semibold", size);
+                caps[size] = font = Installed("Bahnschrift SemiBold") ? new Font("Bahnschrift SemiBold", size) : Semibold(size);
             return font;
         }
 
-        /// The text with a hair space between its letters (spaced capitals).
+        /// The icon font of the settings button (Windows 10 and later); without it the gear is drawn (PaintGear).
+        public const string Icons = "Segoe MDL2 Assets";
+
+        /// FIX-RT-095: the settings gear where Segoe MDL2 Assets is missing: an outlined wheel of eight
+        /// teeth around a hole, as large as the font's glyph would be at this size.
+        public static void PaintGear(Graphics g, Rectangle area, Color color, float size)
+        {
+            const int teeth = 8;
+            float em = size * g.DpiY / 72f;
+            float tip = em * 0.45f, root = em * 0.34f, hole = em * 0.15f;
+            float cx = area.X + area.Width / 2f, cy = area.Y + area.Height / 2f;
+            // Each tooth: its sides lean in a little, then the gap to the next one touches the root circle.
+            float[] radius = { root, tip, tip, root, root };
+            double[] angle = { -0.24, -0.15, 0.15, 0.24, Math.PI / teeth };
+            var points = new List<PointF>();
+            for (int i = 0; i < teeth; ++i)
+                for (int k = 0; k < radius.Length; ++k)
+                {
+                    double a = i * 2 * Math.PI / teeth + angle[k];
+                    points.Add(new PointF(cx + radius[k] * (float)Math.Cos(a), cy + radius[k] * (float)Math.Sin(a)));
+                }
+            var smoothing = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var pen = new Pen(color, Math.Max(1f, em * 0.07f)) { LineJoin = LineJoin.Round })
+            {
+                g.DrawPolygon(pen, points.ToArray());
+                g.DrawEllipse(pen, cx - hole, cy - hole, hole * 2, hole * 2);
+            }
+            g.SmoothingMode = smoothing;
+        }
+
+        /// The text with a hair space between its letters (spaced capitals), where the fonts draw it.
         public static string Spaced(string text)
         {
-            return string.Join(((char)0x200A).ToString(), text.Select(c => c.ToString()).ToArray());
+            string space = Or("\u200A", "");
+            return space.Length == 0 ? text : string.Join(space, text.Select(c => c.ToString()).ToArray());
+        }
+
+        // FIX-RT-097: Windows draws a character its font lacks with another font. Wine only uses the
+        // fonts linked to that font (FontLink\SystemLink, which gives Tahoma CJK fonts): Proton's
+        // prefixes have them, a plain Wine prefix has none, and there a missing character is a box.
+        // Under Wine the launcher writes a symbol only if its fonts or the fonts linked to them have it.
+        static readonly Dictionary<char, bool> drawn = new Dictionary<char, bool>();
+
+        [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
+        static extern uint GetGlyphIndices(IntPtr dc, string text, int count, [Out] ushort[] glyphs, uint flags);
+
+        [DllImport("gdi32.dll")]
+        static extern IntPtr SelectObject(IntPtr dc, IntPtr gdiObject);
+
+        [DllImport("gdi32.dll")]
+        static extern bool DeleteObject(IntPtr gdiObject);
+
+        const uint MarkMissingGlyphs = 1; // GGI_MARK_NONEXISTING_GLYPHS: a missing character's index is 0xFFFF
+
+        /// The symbol where the launcher's fonts draw all its characters, else the fallback.
+        public static string Or(string symbol, string fallback)
+        {
+            return symbol.All(Draws) ? symbol : fallback;
+        }
+
+        /// The arrow of "Display → Render resolution", or "»".
+        public static string Arrow { get { return Or("\u2192", "\u00BB"); } }
+
+        /// Whether the launcher's text and capitals fonts draw this character (always on Windows).
+        public static bool Draws(char c)
+        {
+            if (!Wine.Detected) return true;
+            lock (drawn)
+            {
+                bool found;
+                if (!drawn.TryGetValue(c, out found))
+                    using (var ui = Ui(9f))
+                        drawn[c] = found = FontDraws(ui, c) && FontDraws(Caps(9f), c);
+                return found;
+            }
+        }
+
+        static bool FontDraws(Font font, char c)
+        {
+            if (HasGlyph(font, c)) return true;
+            foreach (var family in LinkedFamilies(font.Name))
+            {
+                if (!Installed(family)) continue;
+                using (var linked = new Font(family, font.Size, font.Style)) if (HasGlyph(linked, c)) return true;
+            }
+            return false;
+        }
+
+        static bool HasGlyph(Font font, char c)
+        {
+            IntPtr handle = font.ToHfont();
+            try
+            {
+                using (var bitmap = new Bitmap(1, 1))
+                using (var g = Graphics.FromImage(bitmap))
+                {
+                    IntPtr dc = g.GetHdc();
+                    try
+                    {
+                        IntPtr previous = SelectObject(dc, handle);
+                        var glyphs = new ushort[1];
+                        bool found = GetGlyphIndices(dc, c.ToString(), 1, glyphs, MarkMissingGlyphs) == 1 && glyphs[0] != 0xFFFF;
+                        SelectObject(dc, previous);
+                        return found;
+                    }
+                    finally { g.ReleaseHdc(dc); }
+                }
+            }
+            finally { DeleteObject(handle); }
+        }
+
+        /// The families the system links to this one for the characters it lacks (none if it has no link).
+        static IEnumerable<string> LinkedFamilies(string family)
+        {
+            string[] links = null;
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                           @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\FontLink\SystemLink"))
+                    if (key != null) links = key.GetValue(family) as string[];
+            }
+            catch { }
+            return (links ?? new string[0]).Select(LinkedFamily).Where(name => name != null).ToArray();
+        }
+
+        /// The family of a SystemLink entry ("MSGOTHIC.TTC,MS UI Gothic" or "SIMSUN.TTC,SimSun,128,96"),
+        /// or null for one that gives only a file.
+        public static string LinkedFamily(string link)
+        {
+            var parts = (link ?? "").Split(',');
+            return parts.Length > 1 && parts[1].Trim().Length > 0 ? parts[1].Trim() : null;
+        }
+
+        /// The ▾ or ▸ of a list's folding rows: the character where the fonts draw it, else a drawn triangle.
+        public static void DrawTriangle(Graphics g, bool down, Font font, Rectangle area, Color color, TextFormatFlags flags)
+        {
+            string glyph = down ? "\u25BE" : "\u25B8";
+            if (Or(glyph, "").Length > 0)
+            {
+                TextRenderer.DrawText(g, glyph, font, area, color, flags);
+                return;
+            }
+            float size = font.SizeInPoints * g.DpiY / 72f * 0.42f;
+            float cx = (flags & TextFormatFlags.HorizontalCenter) != 0 ? area.X + area.Width / 2f : area.X + size * 0.6f;
+            float cy = area.Y + area.Height / 2f;
+            var points = down
+                ? new[] { new PointF(cx - size / 2, cy - size / 4), new PointF(cx + size / 2, cy - size / 4), new PointF(cx, cy + size / 4) }
+                : new[] { new PointF(cx - size / 4, cy - size / 2), new PointF(cx + size / 4, cy), new PointF(cx - size / 4, cy + size / 2) };
+            var smoothing = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var brush = new SolidBrush(color)) g.FillPolygon(brush, points);
+            g.SmoothingMode = smoothing;
         }
 
         public static void Apply(Control control)
@@ -384,7 +595,7 @@ namespace RyGT
             button.UseVisualStyleBackColor = false;
             button.Cursor = Cursors.Hand;
             if (button.Padding == Padding.Empty) button.Padding = new Padding(18, 7, 18, 7);
-            if (button.Font.Name == "Segoe UI" && !(button.Tag is string && (string)button.Tag == "icon")) button.Font = Caps(9f);
+            if (button.Font.Name == UiFamily && !(button.Tag is string && (string)button.Tag == "icon")) button.Font = Caps(9f);
             bool hover = false, down = false;
             button.MouseEnter += delegate { hover = true; button.Invalidate(); };
             button.MouseLeave += delegate { hover = false; down = false; button.Invalidate(); };
@@ -882,7 +1093,7 @@ namespace RyGT
             Text = text;
             Height = 38;
             Cursor = Cursors.Hand;
-            Font = new Font("Segoe UI", 10.5f);
+            Font = Dark.Ui(10.5f);
             TabStop = true;
         }
 
@@ -958,7 +1169,8 @@ namespace RyGT
         float hot;
         int version;
         bool over, pressing;
-        /// The text is a Segoe MDL2 Assets glyph (the settings button), not a word in capitals.
+        /// The text is a Segoe MDL2 Assets glyph (the settings button's gear), not a word in capitals.
+        /// FIX-RT-095: without that font (Wine, Proton) the gear is drawn.
         public bool Glyph;
         static readonly int sweepStart = Environment.TickCount;
 
@@ -1036,6 +1248,11 @@ namespace RyGT
                     }
                 }
                 using (var pen = new Pen(edge)) g.DrawPath(pen, path);
+            }
+            if (Glyph && !Dark.Installed(Dark.Icons))
+            {
+                Dark.PaintGear(g, ClientRectangle, text, Font.SizeInPoints);
+                return;
             }
             string label = Glyph ? Text : Dark.Spaced(Text.ToUpperInvariant());
             TextRenderer.DrawText(g, label, Font, ClientRectangle, text,
@@ -2050,7 +2267,7 @@ namespace RyGT
             MinimizeBox = false;
             ClientSize = new Size(760, 560);
             MinimumSize = new Size(420, 300);
-            Font = new Font("Segoe UI", 9.5f);
+            Font = Dark.Ui(9.5f);
             Padding = new Padding(12);
             var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Dark.Field };
             var view = new NotesView(release.Changes(), Font) { BackColor = Dark.Field, Location = new Point(0, 0) };
@@ -2234,7 +2451,7 @@ namespace RyGT
             target = state.Last;
             MigrateGt7Serial(); // GAME-004, FEAT-GTS-291: before anything reads either game's settings
             SetAccent(info.Accent, info.AccentHover, info.AccentText);
-            Font = new Font("Segoe UI", 9.5f);
+            Font = Dark.Ui(9.5f);
             ClientSize = new Size(1280, 760);
             MinimumSize = new Size(1040, 640);
             StartPosition = FormStartPosition.CenterScreen;
@@ -2254,7 +2471,7 @@ namespace RyGT
                 if (pagesStale) BuildPages(); // GT7's online play uses its pages' fields
                 if (target == GameKind.GT7) PlayFromSwitch(); else Play();
             };
-            var gear = new GlowButton { Text = ((char)0xE713).ToString(), Glyph = true, Size = new Size(46, 46), Font = new Font("Segoe MDL2 Assets", 13f) };
+            var gear = new GlowButton { Text = ((char)0xE713).ToString(), Glyph = true, Size = new Size(46, 46), Font = new Font(Dark.Icons, 13f) };
             gear.Click += delegate { ShowSettings(lastPage); };
             home = new HomeView(pictures, (GlowButton)play, gear) { Dock = DockStyle.Fill, Title = "GRAN TURISMO" };
             // FEAT-GTS-290: the target game, at the top left of the home view. Changing it fades the
@@ -2315,12 +2532,22 @@ namespace RyGT
             Shown += delegate
             {
                 ActiveControl = play.Enabled ? (Control)play : gear;
+                if (target == GameKind.GT7 && onlineState != null) RefreshOnline();
                 if (target == GameKind.GTSport) BeginInvoke((MethodInvoker)PromptObsoleteSettings); // once the window is up
                 if (RootReady(target) && ReadSetting("Launcher", "check_updates", true)) CheckForUpdate(false); // FEAT-GTS-272
                 // FEAT-RT-078: --play presses Play once the window is up (Shift held: the window as usual).
                 if (autoPlay && (ModifierKeys & Keys.Shift) == 0) BeginInvoke((MethodInvoker)AutoPlay);
             };
-            FormClosing += delegate { CommitPaths(); };
+            FormClosing += delegate (object sender, FormClosingEventArgs e)
+            {
+                if (busy && target == GameKind.GT7 && e.CloseReason == CloseReason.UserClosing && !IsGameRunning())
+                {
+                    e.Cancel = true;
+                    status.Text = "Please wait until the current GT7 operation finishes.";
+                    return;
+                }
+                CommitPaths();
+            };
             // FIX-RT-075: under RecompLauncher the launcher only hides while the game runs, and ends with it.
             FormClosing += delegate (object sender, FormClosingEventArgs e)
             {
@@ -2486,21 +2713,7 @@ namespace RyGT
             home.PlayerLogo = null;
             if (target == GameKind.GT7)
             {
-                // FIX-RT-011: GT7's update, the VERSION in the game's param.sfo (01.71 -> UPDATE 1.71; APP_VER
-                // stays 01.00 in a merged dump), else PS4.
-                string update = null;
-                try
-                {
-                    string sfo = ready ? GameFile("sce_sys\\param.sfo") : null;
-                    string value;
-                    if (sfo != null && GameLayout.ReadSfo(sfo).TryGetValue("VERSION", out value) && value.Trim().Length > 0)
-                        update = value.Trim().TrimStart('0');
-                }
-                catch { }
-                home.Caption = Dark.Spaced("CUSA24769   " + (char)183 + "   " + (update != null ? "UPDATE " + update : "PS4"));
-                string release = ready ? Updater.ReleaseVersion(root) : null;
-                home.Version = "RyGT Launcher " + LauncherVersion.Value + "  " + (char)183 + "  RyGT" + (release == null ? "" : " " + Updater.Display(release)) +
-                               "  " + (char)183 + "  GT7" + (update != null ? " " + update : "") + " " + (char)183 + " CUSA24769";
+                ShowGt7Version(ready);
                 try { home.PlayerLogo = gameIcon ?? Icon.ToBitmap(); } catch { }
             }
             else
@@ -2515,11 +2728,34 @@ namespace RyGT
             home.Invalidate(true);
         }
 
+        /// The home view's caption and version line for GT7. FEAT-GT7-315: also after Set up and on the way back from
+        /// the settings, which can change the edition and update; the online ID beside them stays.
+        void ShowGt7Version(bool ready)
+        {
+            // FIX-RT-011: GT7's update from the game's param.sfo (01.71 -> UPDATE 1.71), else PS4.
+            // FIX-RT-147: the higher of VERSION and APP_VER, as Set up reads it.
+            // FEAT-GT7-315: with the title ID of the edition that is selected.
+            string update, edition = Gt7Edition(ready, out update);
+            home.Caption = Dark.Spaced(edition + "   " + (char)183 + "   " + (update != null ? "UPDATE " + update : "PS4"));
+            string release = ready ? Updater.ReleaseVersion(root) : null;
+            home.Version = "RyGT Launcher " + LauncherVersion.Value + "  " + (char)183 + "  RyGT" + (release == null ? "" : " " + Updater.Display(release)) +
+                           "  " + (char)183 + "  GT7" + (update != null ? " " + update : "") + " " + (char)183 + " " + edition;
+        }
+
+        void RefreshGt7Version()
+        {
+            ShowGt7Version(RootReady(GameKind.GT7));
+            home.PerformLayout();
+            home.Invalidate(true);
+        }
+
         /// Builds the settings pages (and the sidebar's list) for the selected game, replacing the
         /// other game's. A game without its folder yet gets only the Game and About pages.
         void BuildPages()
         {
             refreshSceneChoice = null;
+            refreshSaves = null;
+            importGt7Save = null;
             pagesStale = false;
             if (log != null) logCarry = log.Text;
             pagesHost.SuspendLayout();
@@ -2541,7 +2777,7 @@ namespace RyGT
             SwitchWalker.Game = target;
             CustomEnvironment.ExeName = info.ExeName;
             pageNames = !ready ? new[] { "Game", "About" }
-                      : target == GameKind.GT7 ? new[] { "Game", "Display", "Graphics", "Shaders", "Controls", "Account", "Trophies", "Online", "Advanced", "About" }
+                      : target == GameKind.GT7 ? new[] { "Game", "Display", "Graphics", "Shaders", "Controls", "Rig", "Account", "Trophies", "Online", "Advanced", "About" }
                       : new[] { "Game", "Display", "Graphics", "Shaders", "Controls", "Advanced", "About" };
 
             // The sidebar: the game's logo, or its title as text.
@@ -2575,6 +2811,7 @@ namespace RyGT
             PlaceSidebarItems();
 
             BuildGamePage();
+            if (ready && target == GameKind.GT7) BuildSavePage();
             Action afterRowify = null;
             if (ready)
             {
@@ -2591,6 +2828,7 @@ namespace RyGT
                 else
                     BuildGtsPages(graphicsPage, pro, upscaling, frameGen);
                 BuildShadersPage(shadersPage);
+                if (target == GameKind.GT7) BuildRigPage(); // FEAT-GT7-793
             }
             BuildAboutPage(ready);
             if (ready) BuildAdvancedPage();
@@ -2629,19 +2867,27 @@ namespace RyGT
             open.Click += delegate { OpenFolder(); };
             actions.Controls.Add(setup);
             actions.Controls.Add(open);
+            if (target == GameKind.GT7)
+            {
+                // Allow rollback even before setup or after switching versions.
+                importGt7Save = new Button { Name = "Gt7Saves", Text = "GT7 saves", AutoSize = true, Visible = false, Margin = new Padding(10, 0, 0, 0) };
+                importGt7Save.Click += delegate { ShowSettings(SavePage); };
+                actions.Controls.Add(importGt7Save);
+            }
             gamePage.Controls.Add(actions);
             var gameStatus = new Label { AutoSize = true, MaximumSize = new Size(860, 0), ForeColor = Dark.DimText, Tag = "heading", Margin = new Padding(1, 12, 0, 0), Text = status.Text };
             gamePage.Controls.Add(gameStatus);
             EventHandler follow = delegate { if (!gameStatus.IsDisposed) gameStatus.Text = status.Text; };
             status.TextChanged += follow;
             gameStatus.Disposed += delegate { status.TextChanged -= follow; };
+            AddPlayerSettings(gamePage); // FEAT-RT-154
             var logSection = Section(gamePage, "Set up log");
             var logBox = new Card(Dark.Field) { Dock = DockStyle.Fill, Height = 190, Radius = 3, Edge = Color.Empty, Padding = new Padding(10, 8, 4, 8), Margin = new Padding(0, 6, 0, 0) };
             logBox.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             log = new TextBox
             {
                 Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill, BorderStyle = BorderStyle.None,
-                Font = new Font("Consolas", 8.5f), Margin = new Padding(0)
+                Font = Dark.Mono(8.5f), Margin = new Padding(0)
             };
             logBox.Controls.Add(log);
             logSection.Controls.Add(logBox);
@@ -2668,8 +2914,8 @@ namespace RyGT
             }
             else
             {
-                boxes[1] = AddRow(files, "Base game (CUSA24769)", s.Game);
-                boxes[2] = AddRow(files, "Update 1.71 (if separate)", s.Update); // FIX-RT-034
+                boxes[1] = AddRow(files, "Base game (US or Europe)", s.Game);
+                boxes[2] = AddRow(files, "Update 1.71 or 1.73 (if separate)", s.Update); // FIX-RT-034
                 boxes[3] = AddRow(files, "System modules", s.Modules);
                 boxes[4] = AddRow(files, "Fonts", s.Fonts);
             }
@@ -2678,6 +2924,25 @@ namespace RyGT
                 boxes[i].Enabled = ready;
                 boxes[i].Leave += delegate { CommitPaths(game); };
             }
+            if (game == GameKind.GT7 && ready)
+            {
+                // FEAT-GT7-315: which edition and update the selected folders hold, and what can be selected.
+                var found = Hint("");
+                Action describe = delegate
+                {
+                    bool usable;
+                    found.Text = GameLayout.Describe(boxes[1].Text.Trim(), boxes[2].Text.Trim(), out usable) ?? "Select the folder of your own Gran Turismo 7 dump.";
+                    found.ForeColor = usable ? Dark.DimText : Dark.Text;
+                };
+                boxes[1].TextChanged += delegate { describe(); };
+                boxes[2].TextChanged += delegate { describe(); };
+                describe();
+                files.Controls.Add(found);
+                files.Controls.Add(Hint("Supported: US (CUSA24769) and Europe (CUSA24767), with update 1.73 or 1.71. " +
+                                        "1.73 is recommended if you have it. The launcher recognizes your version from the folders: base game and update " +
+                                        "must be the same edition. Leave the update empty when your dump already includes it. Use a separate RyGT folder for each version, and run Set up after a change."));
+            }
+            if (game == GameKind.GT7) AddSophyFolder(files, ready);
             string former = game == GameKind.GT7 ? state.FormerGt7Root() : null;
             if (!ready)
                 files.Controls.Add(Hint(game == GameKind.GT7
@@ -2688,6 +2953,53 @@ namespace RyGT
             if (former != null)
                 files.Controls.Add(Hint("GT7 used to have its own folder, " + former + ". Its saves and settings are still there: " +
                                         "copy user\\savedata\\CUSA24769 and CUSA24769.RyGT.ini into this folder to keep them."));
+        }
+
+        /// FEAT-GT7-464: GT7's optional Sophy AI folder. It is the Advanced page's SHADGT_GT7_SOPHY_DIR entry
+        /// (one value, shown in both places): with the three files of a PS5 copy of GT7 1.71 in it, Gran Turismo
+        /// Sophy drives the computer cars; empty, the game's own drivers do.
+        const string SophyFolderName = "SHADGT_GT7_SOPHY_DIR";
+        static readonly string[] SophyFiles = { "eboot.bin", @"contents\0\8\PMRUT", @"contents\9\M\6JKA3" };
+
+        static string SophyFolderState(string folder)
+        {
+            if (folder.Length == 0) return "Empty: the game's own drivers race you.";
+            foreach (string file in SophyFiles)
+            {
+                bool there = false;
+                try { there = File.Exists(Path.Combine(folder, file)); } catch { }
+                if (!there) return "Not found in this folder: " + file + ". Sophy stays off.";
+            }
+            return "All three files are there: Sophy drives the computer cars on the tracks it knows.";
+        }
+
+        void AddSophyFolder(TableLayoutPanel files, bool ready)
+        {
+            var settings = SettingsOf(GameKind.GT7);
+            EnvVar saved = settings.Env.Find(e => e.Name == SophyFolderName);
+            var state = Hint("");
+            TextBox box = null;
+            Action commit = delegate
+            {
+                if (box == null || box.IsDisposed) return;
+                string folder = box.Text.Trim();
+                state.Text = SophyFolderState(folder);
+                var s = SettingsOf(GameKind.GT7);
+                EnvVar entry = s.Env.Find(e => e.Name == SophyFolderName);
+                string before = entry != null && entry.Enabled ? entry.Value : "";
+                if (folder == before) return;
+                if (folder.Length == 0) s.Env.Remove(entry);
+                else if (entry != null) { entry.Value = folder; entry.Enabled = true; }
+                else s.Env.Add(new EnvVar { Enabled = true, Name = SophyFolderName, Value = folder });
+                try { s.Save(); } catch { }
+            };
+            box = AddRow(files, "Sophy AI folder (optional)", saved != null && saved.Enabled ? saved.Value : "", commit);
+            box.Enabled = ready;
+            box.Leave += delegate { commit(); };
+            files.Controls.Add(Hint("Gran Turismo Sophy from your own PS5 copy of GT7 1.71: a folder with eboot.bin, " +
+                                    "contents\\0\\8\\PMRUT and contents\\9\\M\\6JKA3 (laid out as in the PS5 game)."));
+            state.Text = SophyFolderState(box.Text.Trim());
+            files.Controls.Add(state);
         }
 
         /// The Game page's paths into each game's settings (saved when they changed).
@@ -2729,14 +3041,14 @@ namespace RyGT
                 shaders = Section(shadersPage, "Compiling");
                 AddOption(shaders, "Precompile shaders on the splash screen", "GPU", "precompile_shaders", true);
                 // FEAT-GTS-445 (from RyGT7's PERF-GT7-111/117; RyGT-Team/rygt7#3): shader pre-translation
-                // (SHADGT_MANIFEST_RECORD / SHADGT_MANIFEST_PRETRANSLATE). FEAT-GTS-285: on unless unchecked
-                // (the renderer's default since shadGT FEAT-GTS-478).
+                // (SHADGT_MANIFEST_RECORD / SHADGT_MANIFEST_PRETRANSLATE). FIX-RT-157: off unless checked, as
+                // GT7's (FEAT-GTS-285 had it on): checked, the renderer also records (FIX-SGT-364).
                 // FIX-RT-028: the "Shader objects (experimental)" and compile pack options (GPU.shader_objects,
                 // GPU.compile_pack; the pack needs shader objects) are gone: shader objects caused rendering
                 // issues and are off on every GPU (shadGT FIX-GT7-147), and a player who had them on kept
                 // running a path nobody tests. GT Sport now always starts with SHADGT_SHADER_OBJECT=0.
                 AddOption(shaders, "Rebuild translated shaders in the background after a renderer update",
-                          "GPU", "shader_pretranslate", true);
+                          "GPU", "shader_pretranslate", false);
             }
             else
             {
@@ -2752,6 +3064,11 @@ namespace RyGT
                 // object sets, and GT7 runs without shader objects.
                 AddOption(shaders, "Precompile shaders on the splash screen", "GPU", "precompile_shaders", false);
                 shaders.Controls.Add(Hint("The splash screen waits until every stored shader is built: up to 15 minutes after a driver or ryGT update."));
+                // FEAT-SGT-400: the preparation tour (SHADGT_PREPARE_SHADERS). On, the launcher sets auto and
+                // the renderer runs it with a new shader store only (FEAT-SGT-322); off sets nothing. Off by
+                // default: with its code in the game, the load of a race hangs now and then.
+                AddOption(shaders, "Prepare shaders with a new shader store (experimental)", "GPU", "prepare_shaders", false);
+                shaders.Controls.Add(Hint("Behind the menus, the game loads every car and track once so dealerships and races compile no shaders later. Pauses during races. A race may hang while it loads."));
             }
             // What the game does while a new shader compiles during play (GPU.compile_mode): GT Sport
             // slows down by default, GT7 keeps going.
@@ -2870,6 +3187,7 @@ namespace RyGT
             var pageGame = target;
             advancedHost.VisibleChanged += delegate
             {
+                if (advancedBuilt && advancedHost.Visible) AdvancedPage.ShowEnv(advancedPage, pageSettings.Env); // FEAT-GT7-793
                 if (advancedBuilt || !advancedHost.Visible) return;
                 advancedBuilt = true;
                 SwitchWalker.Game = pageGame;
@@ -2878,9 +3196,9 @@ namespace RyGT
                 AdvancedPage.Build(advancedPage,
                     PageTitle("Advanced", "Experimental renderer switches for testing and diagnosis. They can break rendering, slow the game " +
                                           "or write large logs; hover a switch for what it does. Saved as you change them; used the next time the game starts."),
-                    Dark.Card, pageRoot, pageSettings.Env, list =>
+                    Dark.Card, pageRoot, CustomEnvironment.Copy(pageSettings.Env), list =>
                     {
-                        pageSettings.Env = list;
+                        pageSettings.Env = CustomEnvironment.Copy(list); // the page keeps its own
                         try { pageSettings.Save(); }
                         catch (Exception e) { MessageBox.Show(this, "Could not save the switches: " + e.Message); }
                     });
@@ -2905,7 +3223,8 @@ namespace RyGT
             if (!pages.ContainsKey(page) || hiddenPages.Contains(page)) page = "Game";
             lastPage = page;
             foreach (var pair in pages) pair.Value.Visible = pair.Key == page;
-            foreach (var pair in pageItems) pair.Value.Active = pair.Key == page;
+            foreach (var pair in pageItems) pair.Value.Active = pair.Key == (page == SavePage ? "Game" : page);
+            if (page == SavePage && refreshSaves != null) refreshSaves();
             // FIX-RT-048: upscaling and the renderer are chosen on the Graphics page; the Display
             // page's preview says what Play accepts with them as they are now.
             if (page == "Display" && refreshSceneChoice != null) refreshSceneChoice();
@@ -3177,15 +3496,21 @@ namespace RyGT
                 Exception failure = null;
                 try { RunSetup(); ok = true; }
                 catch (Exception e) { failure = e; Log("ERROR: " + e.Message); }
-                BeginInvoke(new Action(delegate
+                PostIfAlive(this, new Action(delegate
                 {
                     busy = false;
                     RefreshState();
+                    if (failure is OperationCanceledException) { status.Text = "Cancelled. Save unchanged."; return; }
+                    if (ok && target == game && game == GameKind.GT7) RefreshGt7Version();
                     if (ok) status.Text = "Set up finished. Press Play.";
                     else
                     {
                         status.Text = "Set up failed; see the log.";
-                        if (game == GameKind.GT7) { if (failure is DumpFileException) ShowRedumpHint((DumpFileException)failure); }
+                        if (game == GameKind.GT7)
+                        {
+                            if (failure is DumpFileException) ShowRedumpHint((DumpFileException)failure);
+                            else if (failure is InvalidDataException) MessageBox.Show(this, failure.Message, "GT7 setup stopped");
+                        }
                         else ShowSetupDumpHelp(failure);
                     }
                 }));
@@ -3329,6 +3654,7 @@ namespace RyGT
         public void ShowHome(bool animate = true)
         {
             if (home.Visible) return;
+            if (target == GameKind.GT7) RefreshGt7Version();
             Fade(settingsView, delegate { settingsView.Visible = false; home.Visible = true; }, home, animate);
         }
 
@@ -3407,7 +3733,7 @@ namespace RyGT
         static Control PageTitle(string title, string subtitle)
         {
             var panel = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = new Padding(0, 0, 0, 10) };
-            panel.Controls.Add(new Label { Text = title, AutoSize = true, Font = new Font("Segoe UI Light", 22f), Margin = new Padding(0, 0, 0, 2) });
+            panel.Controls.Add(new Label { Text = title, AutoSize = true, Font = Dark.Light(22f), Margin = new Padding(0, 0, 0, 2) });
             panel.Controls.Add(new Label { Text = subtitle, AutoSize = true, MaximumSize = new Size(900, 0), ForeColor = Dark.DimText, Tag = "heading", Margin = new Padding(2, 0, 0, 0) });
             return panel;
         }
@@ -3979,7 +4305,24 @@ namespace RyGT
                 preset = camera ?? preset;
             }
             ApplyNativeResolution(start, root, game, setting, preset);
+            if (game.Kind == GameKind.GT7) ApplyGt7Country(start, root);
             return count;
+        }
+
+        // FEAT-RT-154: GT7 offline shows the chosen country's flag instead of a globe
+        // (PlayerProfile.Gt7CountryPatch). The default country leaves the game alone.
+        static void ApplyGt7Country(ProcessStartInfo start, string root)
+        {
+            string country = OnlinePlay.PlayerCountry(root);
+            if (country == PlayerProfile.DefaultCountry || !PlayerProfile.KnownCountry(country)) return;
+            if (!App0Layout.FileContains(Path.Combine(root, SwitchWalker.RendererFile), "SHADGT_PATCH\0")) return;
+            if (!RenderResolution.GameHasBytes(root, true, PlayerProfile.Gt7CountryRva, PlayerProfile.Gt7CountryOriginal)) {
+                AppendSetupLog(root, GameInfo.GT7.TitleId, "Country " + country.ToUpperInvariant() + ": this GT7 exe does not match; the flag stays a globe offline.");
+                return;
+            }
+            var env = start.EnvironmentVariables;
+            string patch = PlayerProfile.Gt7CountryPatch(country);
+            env["SHADGT_PATCH"] = String.IsNullOrEmpty(env["SHADGT_PATCH"]) ? patch : env["SHADGT_PATCH"] + "," + patch;
         }
 
         static bool SceneDlssAvailable(string root, Func<string, object> setting, string enabled)
@@ -4197,6 +4540,13 @@ namespace RyGT
         {
             bool gts = target == GameKind.GTSport;
             AddScreenSettings(Section(page, "Screen"));
+            // FEAT-RT-096: the camera is set in the game (the renderer's Camera Manager,
+            // docs/user/CAMERA_MANAGER.md), not here, so the page says where.
+            var cameraHint = Hint(gts
+                ? "Press F4 while playing to open the camera menu: field of view, height and distance for each view, right-stick orbit for the chase view, and presets per car."
+                : "Press F4 while playing to open the camera menu: field of view, height and distance for the cockpit, chase, bumper and bonnet views, and a field of view for every race camera.");
+            cameraHint.Name = "CameraHint";
+            Section(page, "Camera").Controls.Add(cameraHint);
             var hdr = Section(page, "HDR");
             var hdrOutput = AddOption(hdr, "HDR output", "GPU", "hdr_allowed", false);
             hdrOutput.Name = "HdrOutput";
@@ -4460,13 +4810,13 @@ namespace RyGT
                     string preset = RenderResolution.SavedDlssMode(gts, k => saved.ContainsKey(k) ? saved[k] : null);
                     var dlssOutput = plan.Scene ?? RenderResolution.NativeSize(RenderResolution.Auto, output).Value;
                     var input = RenderResolution.DlssScene(dlssOutput, RenderResolution.ResolveDlssMode(preset, dlssOutput));
-                    effective.Text = "Scene " + input.Width + " × " + input.Height + "  →  " +
+                    effective.Text = "Scene " + input.Width + " × " + input.Height + "  " + Dark.Arrow + "  " +
                         (previewFsr ? (preset == "native" ? "FSR 3.1 Native AA " : "FSR 3.1 ") :
                          preset == "native" ? "DLAA " : "DLSS ") + dlssOutput.Width + " × " + dlssOutput.Height +
-                        "  →  " + displayed;
+                        "  " + Dark.Arrow + "  " + displayed;
                 } else
                     effective.Text = (plan.Scene.HasValue ? "Rendered at " + plan.Scene.Value.Width + " × " + plan.Scene.Value.Height
-                                                          : "Game default render resolution") + "  →  " + displayed;
+                                                          : "Game default render resolution") + "  " + Dark.Arrow + "  " + displayed;
                 if (plan.Kind == "stretched")
                     effective.Text += " Old method: the game's 16:9 picture is stretched over the " + place +
                                       (gts ? ", menus kept 16:9 and the race HUD unstretched" : "") +
@@ -4777,6 +5127,7 @@ namespace RyGT
             autoPlay = args.Contains("--play"); // FEAT-RT-078
             var launcher = new LoaderForm(forced, null, false); // FIX-RT-076: --game opens that game
             mainForm = launcher; // FIX-RT-074: GameEnded closes it, hidden or not
+            launcher.Shown += delegate { launcher.AnnounceRig(); }; // FIX-GT7-851
             Application.Run(launcher);
             return sessionExitCode; // FIX-RT-074: 0 unless RecompLauncher's game session ended otherwise
         }
@@ -4895,10 +5246,12 @@ namespace RyGT
         {
             if (Interlocked.Decrement(ref runningGames) < 0) Interlocked.Exchange(ref runningGames, 0); // FIX-RT-075
             if (!Updater.ManagedElsewhere) return;
-            try { LogFiles.ShowLastSession(root, game.TitleId); }
+            string ended = game.Short + " ended with exit code " + exitCode + " (0x" + exitCode.ToString("X8") + ").";
+            AppendSetupLog(root, game.TitleId, ended + " The launcher closes with it for RecompLauncher; this session's logs are in logs\\" +
+                                               LogFiles.LastSessionName + ".");
+            // FIX-RT-166: last, so it is the newest .log under logs\, the one RecompLauncher's report quotes.
+            try { LogFiles.WriteLastSession(root, game.TitleId, LauncherVersion.Banner + " (" + game.Short + ", " + game.TitleId + ")", ended); }
             catch (Exception e) { AppendSetupLog(root, game.TitleId, "Could not write logs\\" + LogFiles.LastSessionName + ": " + e.Message); }
-            AppendSetupLog(root, game.TitleId, game.Short + " ended with exit code " + exitCode + " (0x" + exitCode.ToString("X8") +
-                                               "); the launcher closes with it for RecompLauncher.");
             sessionExitCode = exitCode;
             var main = mainForm;
             if (main == null || !main.IsHandleCreated) return;
@@ -5040,10 +5393,25 @@ namespace RyGT
             var echo = logEcho; // FEAT-RT-079: --recomp-setup prints what Set up does
             if (echo != null) echo(line);
             if (!IsHandleCreated || IsDisposed) return;
-            if (InvokeRequired) { BeginInvoke(new Action<string>(AppendLogText), line); return; }
+            if (InvokeRequired) { PostIfAlive(this, () => AppendLogText(line)); return; }
             AppendLogText(line);
         }
 
+
+        // #357: a worker can complete before Show or while the user closes the window.
+        internal static bool PostIfAlive(Control owner, Action update)
+        {
+            if (!owner.IsHandleCreated || owner.IsDisposed || owner.Disposing) return false;
+            try
+            {
+                owner.BeginInvoke(new Action(delegate
+                {
+                    if (!owner.IsDisposed && !owner.Disposing && owner.IsHandleCreated) update();
+                }));
+                return true;
+            }
+            catch (InvalidOperationException) { return false; } // Handle disappeared during dispatch.
+        }
 
         void AppendLogText(string line)
         {
@@ -5054,7 +5422,7 @@ namespace RyGT
         {
             Log("== " + text);
             if (!IsHandleCreated) return;
-            if (InvokeRequired) { BeginInvoke(new Action<string>(SetStatusText), text); return; }
+            if (InvokeRequired) { PostIfAlive(this, () => SetStatusText(text)); return; }
             SetStatusText(text);
         }
 
@@ -5112,13 +5480,14 @@ namespace RyGT
         }
 
 
-        void Unwrap(string source, string destination, OfflinePatch offline = null)
+        void Unwrap(string source, string destination, OfflinePatch offline = null, bool module173 = false)
         {
             var bytes = File.ReadAllBytes(source);
             byte[] elf;
             try
             {
                 elf = Self.ToElf(bytes, Path.GetFileName(source));
+                if (module173) Gt7Update173.NormalizeModule(elf);
                 // FIX-RT-029: an ELF the converter can't read means the dump is not decrypted (RyGT#87).
                 string problem = Self.HeaderProblem(elf);
                 if (problem != null)
@@ -5192,6 +5561,26 @@ namespace RyGT
                 if (File.Exists(path)) return path;
             }
             return null;
+        }
+
+        /// FEAT-GT7-315: the title ID of the selected GT7 edition, TitleId when nothing says otherwise, and its update or null.
+        string Gt7Edition(bool ready, out string update)
+        {
+            string edition = GameLayout.TitleId;
+            update = null;
+            try
+            {
+                string file = ready ? GameFile("sce_sys\\param.sfo") : null;
+                if (file != null)
+                {
+                    var sfo = GameLayout.ReadSfo(file);
+                    string id, value = GameLayout.UpdateLevel(sfo);
+                    if (sfo.TryGetValue("TITLE_ID", out id) && GameLayout.IsTitle(id)) edition = id;
+                    if (value != null) update = value.TrimStart('0');
+                }
+            }
+            catch { }
+            return edition;
         }
 
 
@@ -5371,6 +5760,38 @@ namespace RyGT
         [STAThread]
         static int Main(string[] args)
         {
+            try { return LaunchWithLock(args); }
+            catch (Exception e)
+            {
+                string report = LauncherVersion.Banner + "  " + DateTime.UtcNow.ToString("u") +
+                    Environment.NewLine + e.GetType().FullName + Environment.NewLine + e.StackTrace;
+                string log = null;
+                foreach (string parent in new[] { AppDomain.CurrentDomain.BaseDirectory,
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) })
+                {
+                    try
+                    {
+                        string folder = Path.Combine(parent, "RyGT-logs");
+                        Directory.CreateDirectory(folder);
+                        string path = Path.Combine(folder, "launcher-error-" + Guid.NewGuid().ToString("N") + ".txt");
+                        File.WriteAllText(path, report);
+                        log = path;
+                        break;
+                    }
+                    catch (Exception) { }
+                }
+                string message = "Launcher error (" + e.GetType().Name + "). " +
+                    "Check the build output and folder permissions." + (log == null ? "" : "\n\nDetails in " + log);
+                if (args.Any(a => a == "--setup" || a == "--recomp-setup" || a == "--allow-firewall" ||
+                    a == "--prepare" || a.StartsWith("--snapshot", StringComparison.Ordinal)))
+                    Console.Error.WriteLine(message);
+                else MessageBox.Show(message, "RyGT Launcher", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 1;
+            }
+        }
+
+        static int LaunchWithLock(string[] args)
+        {
             // Read-only snapshots and the executable preparation helper do not open the launcher.
             bool helper = args.Length > 0 &&
                 (args[0].StartsWith("--snapshot", StringComparison.Ordinal) || args[0] == "--prepare" ||
@@ -5397,7 +5818,7 @@ namespace RyGT
                         "RyGT Launcher", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return 2;
                 }
-                // FEAT-GTS-291: an older launcher (RyGTS.exe, RyGT7.exe) beside this one goes to <name>.old.
+                // FEAT-GTS-291: an older launcher beside this one goes to <name>.old.
                 try { startupNotes.AddRange(OldLaunchers.Retire(AppDomain.CurrentDomain.BaseDirectory, Application.ExecutablePath)); }
                 catch { }
                 // FIX-RT-072: the settings files a package ships as defaults, where the player has none yet.

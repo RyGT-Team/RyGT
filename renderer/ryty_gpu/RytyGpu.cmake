@@ -13,7 +13,7 @@ if (RYGT_PGO_TRAIN)
     if (NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR NOT CMAKE_CXX_FLAGS MATCHES "fprofile-generate")
         message(FATAL_ERROR "RYGT_PGO_TRAIN requires Clang with -fprofile-generate")
     endif()
-    set_property(SOURCE ryty_gpu/ryty_entry.cpp APPEND PROPERTY COMPILE_DEFINITIONS RYGT_PGO_TRAIN=1)
+    set_property(SOURCE ryty_gpu/ryty_entry.cpp ryty_gpu/ryty_vr.cpp APPEND PROPERTY COMPILE_DEFINITIONS RYGT_PGO_TRAIN=1)
 endif()
 
 # PERF-SGT-122: Release builds of the libraries below with ThinLTO and the checked-in profile
@@ -43,6 +43,14 @@ if (RYGT_RELEASE_LTO_PGO AND NOT RYGT_PGO_TRAIN AND NOT rygt_release_diagnostics
             list(APPEND RYGT_LTO_PGO_FLAGS "-fprofile-use=${RYGT_PGO_PROFILE}"
                  "SHELL:-mllvm -static-func-full-module-prefix=false"
                  -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin)
+            # Ninja does not see the profile as an input of the objects: a new profile rebuilt only
+            # changed sources, and ThinLTO refused to link objects from two profiles ("linking
+            # module flags 'ProfileSummary': IDs have conflicting values"). The profile's hash in
+            # every command line rebuilds them all, and CMake reconfigures when the profile changes.
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${RYGT_PGO_PROFILE}")
+            file(SHA256 "${RYGT_PGO_PROFILE}" rygt_pgo_profile_hash)
+            string(SUBSTRING "${rygt_pgo_profile_hash}" 0 16 rygt_pgo_profile_hash)
+            list(APPEND RYGT_LTO_PGO_FLAGS "-DRYGT_PGO_PROFILE_ID=0x${rygt_pgo_profile_hash}")
         else()
             message(WARNING "PERF-SGT-122: ${RYGT_PGO_PROFILE} is missing; ThinLTO without PGO")
         endif()
@@ -76,7 +84,7 @@ set(RYTY_COMMON_LIBRARIES spdlog::spdlog magic_enum::magic_enum fmt::fmt toml11:
     xbyak::xbyak Tracy::TracyClient RenderDoc::API Dear_ImGui gcn half::half Boost::headers
     GPUOpen::VulkanMemoryAllocator sirit Vulkan::Headers xxHash::xxhash Zydis::Zydis SDL3::SDL3
     pugixml::pugixml stb::headers nlohmann_json::nlohmann_json ZLIB::ZLIB PNG::PNG Freetype::Freetype
-    miniz::miniz res::embedded absl::flat_hash_map absl::flat_hash_set)
+    miniz::miniz res::embedded absl::flat_hash_map absl::flat_hash_set shadgt::zstd)
 
 # ryty_add_library(<target> <output name> EXPORT_SOURCES <files registering NIDs> SOURCES <files>
 #                  [HLE_HEADER <header> HLE_REGISTER <RegisterLib> LOG <log file>])
@@ -172,6 +180,19 @@ ryty_add_library(ryty_gpu libSceVideoOut
         ryty_gpu/ryty_fsr3.cpp
         # Intel XeSS-SR through libxess.dll (ryty_xess.h).
         ryty_gpu/ryty_xess.cpp
+        # GT7 in a headset through OpenXR (ryty_vr.h).
+        ryty_gpu/ryty_vr.cpp
+        ryty_gpu/ryty_vr_places.cpp
+        ryty_gpu/ryty_vr_focus.cpp
+        # PERF-GT7-321: and what of it serves a monitor as well.
+        ryty_gpu/gt7_scene.cpp
+        ryty_gpu/ryty_wheel.cpp
+        # FEAT-GT7-464: Gran Turismo Sophy for the PS4 game's computer cars (ryty_sophy.h).
+        ryty_gpu/ryty_sophy.cpp
+        ryty_gpu/ryty_sophy_core.cpp
+        # FEAT-GT7-793: the car's data for SimHub and Simucube Tuner (ryty_rig.h).
+        ryty_gpu/ryty_rig.cpp
+        ryty_gpu/ryty_vr_watch.cpp
         # AMD FSR 3.1 frame generation (ryty_framegen.h).
         ryty_gpu/ryty_framegen.cpp
         # NVIDIA DLSS frame generation through Streamline (ryty_dlssg.h).
@@ -199,6 +220,32 @@ ryty_add_library(ryty_gpu libSceVideoOut
         ryty_gpu/native/native_selftest.cpp
         # NAT-100: native mode (SHADGT_NATIVE=1): draws recorded with native images.
         src/video_core/renderer_vulkan/vk_rasterizer_native.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_images.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_passes.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_writebacks.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_regions.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_one_offs.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_guest_buffers.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_regions.cpp ryty_gpu/native/rhi/rhi_vulkan.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_targets.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_probes.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_async.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_bindings.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_buffer_areas.cpp
+    src/video_core/renderer_vulkan/vk_rasterizer_native_keep.cpp
+        src/video_core/renderer_vulkan/vk_bindless_heap.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_vertices.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_sync.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_second_queue.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_draw.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_temporal.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_prepared.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_dispatch.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_memory.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_eviction.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_present.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_reports.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_internal.h
         src/core/cpu_patches.cpp
         src/core/loader/dwarf.cpp
 )
@@ -216,6 +263,43 @@ endif()
 # RYTY_DIAG: this library holds the stutter diagnostics (ryty_diag.h), when the build has them.
 target_compile_definitions(ryty_gpu PRIVATE RYTY_HAS_CPU_PATCHES=1
     $<${SHADGT_DIAGNOSTICS_ON}:RYTY_DIAG=1>)
+
+# FEAT-GT7-300: VR needs Khronos's OpenXR SDK (its static loader); without it the switch does nothing.
+set(RYGT_OPENXR_SDK "" CACHE PATH "The OpenXR-SDK source folder, for GT7 in a headset")
+if (RYGT_OPENXR_SDK)
+    set(DYNAMIC_LOADER OFF CACHE BOOL "" FORCE)
+    set(BUILD_WITH_SYSTEM_JSONCPP OFF CACHE BOOL "" FORCE)
+    set(BUILD_API_LAYERS OFF CACHE BOOL "" FORCE)
+    set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${RYGT_OPENXR_SDK}" openxr EXCLUDE_FROM_ALL)
+    target_link_libraries(ryty_gpu PRIVATE openxr_loader)
+    target_compile_definitions(ryty_gpu PRIVATE RYGT_OPENXR)
+    option(RYGT_VR_DEV "Test switches and picture dumps for GT7 in a headset" OFF)
+    if (RYGT_VR_DEV)
+        set_property(SOURCE ryty_gpu/ryty_vr.cpp ryty_gpu/ryty_vr_focus.cpp ryty_gpu/ryty_vr_watch.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_vertices.cpp src/video_core/renderer_vulkan/vk_shader_util.cpp src/video_core/renderer_vulkan/vk_pipeline_cache_prewarm.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_fences.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_dispatch.cpp
+            src/video_core/amdgpu/draw_pipe.cpp src/video_core/amdgpu/liverpool.cpp src/core/libraries/gnmdriver/gnmdriver.cpp
+            src/core/libraries/videoout/driver.cpp src/core/libraries/videoout/video_out.cpp
+            ryty_gpu/native/rhi/rhi_vulkan.cpp
+            src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+            src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_passes.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_bindings.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_images.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_draw.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_ahead.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_memory.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_sync.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_writebacks.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_fences.cpp
+            src/video_core/renderer_vulkan/vk_async_compute.cpp src/video_core/buffer_cache/direct_memory.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_guest_buffers.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_regions.cpp ryty_gpu/native/rhi/rhi_vulkan.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_async.cpp APPEND PROPERTY COMPILE_DEFINITIONS RYGT_VR_DEV)
+    endif()
+endif()
 
 # Discord Rich Presence is linked into the renderer library only.
 if (ENABLE_DISCORD_RPC)
@@ -319,7 +403,7 @@ foreach(target IN ITEMS ryty_ngs2 ryty_ajm ryty_audio3d ryty_zlib ryty_discmap r
     target_sources(${target} PRIVATE ryty_gpu/ryty_hle_overlay_stub.cpp)
 endforeach()
 
-target_link_libraries(ryty_gpu PRIVATE bcrypt windowscodecs ole32 shell32 mfplat mfreadwrite mfuuid mmdevapi) # GTS-010, GTS-015
+target_link_libraries(ryty_gpu PRIVATE bcrypt windowscodecs ole32 shell32 mfplat mfreadwrite mfuuid mmdevapi ws2_32) # GTS-010, GTS-015
 
 # FEAT-GTS-436: ryty-feel-test, the launcher's Test buttons for HD rumble and the adaptive triggers
 # (shipped in tools\). It plays one effect through the same headers the renderer uses.

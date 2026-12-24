@@ -31,6 +31,7 @@
 #include "video_core/renderer_vulkan/vk_ui_hires.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #ifdef RYTY_GPU
+#include "ryty_gpu/gt7_menu_layout.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
 #endif
 #include "video_core/texture_cache/image.h"
@@ -65,9 +66,14 @@
 #include "ryty_gpu/ryty_upscale.h"
 #include "ryty_gpu/ryty_diag.h"
 #include "ryty_gpu/ryty_fsr3.h"
+#include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_upscaler_status.h"
 
 namespace Vulkan {
+
+#ifdef RYTY_GPU
+bool RytyGtsInRace();
+#endif
 
 bool CanBlitToSwapchain(const vk::PhysicalDevice physical_device, vk::Format format) {
     const vk::FormatProperties props{physical_device.getFormatProperties(format)};
@@ -124,6 +130,7 @@ bool CanBlitToSwapchain(const vk::PhysicalDevice physical_device, vk::Format for
 
 #ifdef RYTY_GPU
 float RytyDisplayAspect(); // ryty_game_patch.cpp (GTS-009)
+bool RytyGt7RacePaused();
 bool RytyRaceRunning();     // GAME-006: from the race's countdown to its finish, not while paused
 bool RytyRaceStartSignal(); // GAME-006: a hook reads that state
 #endif
@@ -169,7 +176,16 @@ std::vector<HudPiece> DefaultHudPieces() {
     const auto piece = [](const char* name, float x, float y, float w, float h) {
         return HudPiece{name, {x / 1920.0f, y / 1080.0f, w / 1920.0f, h / 1080.0f}};
     };
-    return {
+    auto lap_time = piece("Lap time", 600, 170, 720, 135);
+#ifdef RYTY_GPU
+    // FIX-GT7-281: A-9 keeps the trophies and best time visible after its title fades.
+    // Keep the complete row and title together, ending before the track map and countdown.
+    const bool gt7_tall = Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect());
+    if (gt7_tall) {
+        lap_time = piece("Lap time", 440, 160, 980, 210);
+    }
+#endif
+    std::vector<HudPiece> pieces{
         // FEAT-SGT-201: Lap takes in the whole POSITION / LAP block and Track map the whole map
         // (1440..1880 wide), so a piece moved on a taller screen isn't split.
         piece("Lap", 10, 20, 410, 115),
@@ -177,7 +193,7 @@ std::vector<HudPiece> DefaultHudPieces() {
         // BEST RECORD, 610..1300 at 180..212) and the BEST and gap flags on both sides of it. Moved
         // to the top edge without that row, the lap time landed on it at 16:10 (the band's 60
         // lines are the distance between the two) and hid "5th", "8th" and half of BEST RECORD.
-        piece("Lap time", 600, 170, 720, 135),
+        lap_time,
         piece("Track map", 1420, 5, 500, 300),
         piece("Position", 1670, 310, 250, 200),
         piece("Race time", 5, 990, 250, 90),
@@ -186,6 +202,16 @@ std::vector<HudPiece> DefaultHudPieces() {
         piece("Dashboard", 235, 700, 1185, 380),
         piece("Course map", 1560, 790, 360, 290),
     };
+#ifdef RYTY_GPU
+    // FIX-GT7-288: the challenge title lifts the player row with the upper strip.
+    // Anchor the complete standings column when the title disappears or GT7 pauses.
+    // FIX-GT7-290: a numeric gap extends to x=361, past the placeholder at x=340.
+    if (gt7_tall) {
+        // FIX-GT7-308: the separator below third place reaches the left screen edge.
+        pieces.push_back(piece("Standings", 0, 150, 370, 540));
+    }
+#endif
+    return pieces;
 }
 
 std::filesystem::path HudLayoutPath() {
@@ -342,15 +368,15 @@ static void DrawHudEditor(ImVec2 origin, ImVec2 size) {
         draw->AddTriangleFilled(ImVec2{p1.x, p1.y - handle}, p1, ImVec2{p1.x - handle, p1.y},
                                 colour);
         ImGui::PushID(static_cast<int>(i));
+        // FIX-GT7-285: the corner must get the click before the overlapping move hitbox.
+        ImGui::SetCursorScreenPos(ImVec2{p1.x - handle, p1.y - handle});
+        ImGui::InvisibleButton("size", ImVec2{handle, handle});
+        const bool sizing = ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left);
         // Moving.
         ImGui::SetCursorScreenPos(p0);
         ImGui::InvisibleButton("move", ImVec2{std::max(p1.x - p0.x, 4.0f),
                                               std::max(p1.y - p0.y, 4.0f)});
         const bool moving = ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left);
-        // Resizing (the corner), keeping the piece's shape when it is placed.
-        ImGui::SetCursorScreenPos(ImVec2{p1.x - handle, p1.y - handle});
-        ImGui::InvisibleButton("size", ImVec2{handle, handle});
-        const bool sizing = ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left);
         if (moving || sizing) {
             const float dx = io.MouseDelta.x / size.x;
             const float dy = io.MouseDelta.y / size.y;
@@ -411,6 +437,11 @@ static void DrawHudEditor(ImVec2 origin, ImVec2 size) {
         }
     }
     ImGui::End();
+    // FIX-GT7-283: the game can hide the system cursor while the HUD editor needs it.
+    // The camera and controller overlays have already set their own cursor request this frame.
+    if (Common::IsGt7() && layout.editing) {
+        ImGui::GetIO().MouseDrawCursor = true;
+    }
 }
 
 static vk::Rect2D FitImage(s32 frame_width, s32 frame_height, s32 swapchain_width,
@@ -804,7 +835,7 @@ static void SavePendingScreenshot(const ScreenshotReadback& readback) {
 Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_)
     : window{window_}, liverpool{liverpool_},
       instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled(),
-               EmulatorSettings.IsVkCrashDiagnosticEnabled()},
+               EmulatorSettings.IsVkCrashDiagnosticEnabled(), EmulatorSettings.GetDeviceUuid()},
       draw_scheduler{instance}, present_scheduler{instance}, flip_scheduler{instance},
       swapchain{instance, window}, runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)},
@@ -887,6 +918,23 @@ bool Presenter::IsVideoOutSurface(const AmdGpu::ColorBuffer& color_buffer) const
     return std::ranges::find(vo_buffers_addr, color_buffer.Address()) != vo_buffers_addr.cend();
 }
 
+namespace {
+bool UseHdrFrame8Bit() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADGT_HDR_FRAME_8BIT");
+        return env && env[0] == '1';
+    }();
+    return enabled;
+}
+} // namespace
+
+bool SwapchainOffersHdr10(); // vk_swapchain.cpp
+
+bool Presenter::CanComposeGt7Maps() const {
+    return game_hdr.load(std::memory_order_acquire) && SwapchainOffersHdr10() &&
+           !UseHdrFrame8Bit() && pp_pass.HasGt7MapPipeline();
+}
+
 void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     const vk::Device device = instance.GetDevice();
     if (frame->imgui_texture) {
@@ -901,11 +949,7 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
 
     // FIX-GT7-145: 10 bits for a frame shown on an HDR10 output. SHADGT_HDR_FRAME_8BIT=1: the
     // surface's format as before.
-    static const bool hdr_frame_8bit = [] {
-        const char* env = std::getenv("SHADGT_HDR_FRAME_8BIT");
-        return env != nullptr && env[0] == '1';
-    }();
-    const bool hdr_frame = swapchain.GetHDR() && !hdr_frame_8bit;
+    const bool hdr_frame = swapchain.GetHDR() && !UseHdrFrame8Bit();
     const vk::Format format = hdr_frame ? HostPasses::PostProcessingPass::HdrFrameFormat
                                         : swapchain.GetSurfaceFormat().format;
     const vk::ImageCreateInfo image_info = {
@@ -996,7 +1040,8 @@ Frame* Presenter::PrepareLastFrame() {
     while (true) {
         vk::Result result;
         {
-            const DeviceWaitWatch watched{"wait for the last frame", true}; // FIX-SGT-292
+            const DeviceWaitWatch watched{"wait for the last frame",
+                                          WatchedWork::Submitted}; // FIX-SGT-292
             result = instance.GetDevice().waitForFences(frame->present_done, false,
                                                         std::numeric_limits<u64>::max());
         }
@@ -1249,6 +1294,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     pp_settings.srgb_input =
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
 #ifdef RYTY_GPU
+    pp_settings.hdr = game_hdr.load(std::memory_order_acquire);
     pp_pass.Render(pass_cmdbuf, image_view, image_size, *frame, pp_settings, ui_layer_view,
                    dlss_scaled, side_x0, side_x1);
 #else
@@ -1276,13 +1322,16 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 }
 
 #ifdef RYTY_GPU
-void Presenter::PrepareHudlessReference(Frame& frame, vk::CommandBuffer cmd, vk::Format input_format) {
+void Presenter::PrepareHudlessReference(Frame& frame, vk::CommandBuffer cmd, vk::Format input_format,
+                                       vk::ImageView scene_view, vk::Extent2D scene_size) {
     auto& snapshot = frame.framegen_scene;
-    if (!snapshot.inputs.valid || !snapshot.hudless_scene_valid) return;
+    if (!snapshot.inputs.valid || (!snapshot.hudless_scene_valid && !scene_view)) return;
     const int timing = RytyFrameGen::BeginGpuTiming(cmd, snapshot.inputs.sequence, 1);
-    const auto output_format = swapchain.GetSurfaceFormat().format;
+    const auto output_format = swapchain.IsHybridHDR()
+        ? vk::Format::eA2B10G10R10UnormPack32
+        : swapchain.GetSurfaceFormat().format;
     const vk::Extent2D output_size{frame.width, frame.height};
-    if (!snapshot.hudless_scene_view) {
+    if (!scene_view && !snapshot.hudless_scene_view) {
         snapshot.hudless_scene_view = Check<"create FG HUD-less input view">(
             instance.GetDevice().createImageViewUnique({.image = snapshot.hudless_scene,
                 .viewType = vk::ImageViewType::e2D, .format = input_format,
@@ -1294,7 +1343,9 @@ void Presenter::PrepareHudlessReference(Frame& frame, vk::CommandBuffer cmd, vk:
         snapshot.hudless_output.Create({.imageType = vk::ImageType::e2D, .format = output_format,
             .extent = {frame.width, frame.height, 1}, .mipLevels = 1, .arrayLayers = 1,
             .samples = vk::SampleCountFlagBits::e1,
-            .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled});
+            .usage = vk::ImageUsageFlagBits::eColorAttachment |
+                     vk::ImageUsageFlagBits::eSampled |
+                     vk::ImageUsageFlagBits::eTransferSrc});
         snapshot.hudless_output_view = Check<"create FG HUD-less output view">(
             instance.GetDevice().createImageViewUnique({.image = snapshot.hudless_output,
                 .viewType = vk::ImageViewType::e2D, .format = output_format,
@@ -1322,7 +1373,11 @@ void Presenter::PrepareHudlessReference(Frame& frame, vk::CommandBuffer cmd, vk:
     hudless.image = snapshot.hudless_output; hudless.image_view = *snapshot.hudless_output_view;
     hudless.image_view_format = snapshot.hudless_output_format;
     hudless.is_hdr = frame.is_hdr;
-    pp_pass.Render(cmd, *snapshot.hudless_scene_view, snapshot.hudless_scene_size,
+    if (!scene_view) {
+        scene_view = *snapshot.hudless_scene_view;
+        scene_size = snapshot.hudless_scene_size;
+    }
+    pp_pass.Render(cmd, scene_view, scene_size,
                    hudless, pp_settings, {}, false);
     auto after = before;
     after.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
@@ -1426,6 +1481,38 @@ struct PresenterTimes {
 PresenterTimes g_presenter_times;
 } // namespace
 
+vk::CommandBuffer Presenter::BeginMonitorList() {
+    const vk::Device device = instance.GetDevice();
+    if (!monitor_pool) {
+        monitor_pool = Check<"monitor list pool">(device.createCommandPoolUnique({
+            .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+            .queueFamilyIndex = instance.GetGraphicsQueueFamilyIndex(),
+        }));
+    }
+    MonitorList* list = nullptr;
+    for (auto& one : monitor_lists) {
+        if (draw_scheduler.IsFree(one.tick)) {
+            list = &one;
+            break;
+        }
+    }
+    if (!list) {
+        const auto made = Check<"monitor list">(device.allocateCommandBuffers({
+            .commandPool = *monitor_pool,
+            .level = vk::CommandBufferLevel::eSecondary,
+            .commandBufferCount = 1,
+        }));
+        list = &monitor_lists.emplace_back(MonitorList{made[0], 0});
+    }
+    list->tick = draw_scheduler.CurrentTick();
+    const vk::CommandBufferInheritanceInfo inheritance{};
+    Check(list->commands.begin({
+        .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
+        .pInheritanceInfo = &inheritance,
+    }));
+    return list->commands;
+}
+
 Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
                                      const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                      VAddr cpu_address) {
@@ -1437,12 +1524,20 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Bt2020Pq);
     const auto display = native.FindDisplay(desc.info, view_format, {frame->width, frame->height});
     const auto scene_sequence = g_prepared_frames.load(std::memory_order_relaxed);
-    if (display && !display->upscaler.empty() && scene_sequence)
+    if (display && !display->upscaler.empty() && scene_sequence) {
         rasterizer->GetTemporalDlss().CopyFrameGenerationInputs(scene_sequence - 1,
                                                                frame->framegen_scene, true);
+    } else if (swapchain.IsHybridHDR() && RytyGtsInRace() &&
+               display && scene_sequence && (RytyFrameGen::Requested() || IsHybridDlssGActive()) &&
+               !rasterizer->GetTemporalDlss().Enabled()) {
+        rasterizer->GetTemporalDlss().CopyFrameGenerationInputs(
+            scene_sequence - 1, frame->framegen_scene, false);
+    }
     if (!display) {
         return PrepareBlankFrame(false, frame);
     }
+    RytyVr::RecordFrame(native, draw_scheduler, display->image, display->width, display->height,
+                        display->picture_format, view_format); // FEAT-GT7-300
     const vk::ImageSubresourceRange single{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
         .baseMipLevel = 0,
@@ -1600,7 +1695,16 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     vk::Extent2D image_size{display->width, display->height};
     expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
     vk::ImageView image_view = display->view;
-    const vk::CommandBuffer pass_cmdbuf = draw_scheduler.DirectCommandBuffer();
+    // PERF-GT7-388: in VR these passes only make the monitor's picture. They go into a list of their own, which
+    // the command thread runs in its place: waiting for that thread here took 4 % of the recorder's time. The
+    // monitor's picture is not scaled up by DLSS or FSR 3 then.
+    // PERF-GT7-321: without a headset too, where the passes below neither scale the picture up with DLSS or FSR 3 nor make
+    // frames: those want the frame's own list.
+    const bool larger = frame->width > image_size.width || frame->height > image_size.height || RytyUpscale::NativeAA();
+    const bool plain = Common::IsGt7() && !RytyVr::Requested() && !EmulatorSettings.IsDlssEnabled() &&
+                       !(EmulatorSettings.IsFsr3Enabled() && larger) && !RytyFrameGen::Requested() && !IsHybridDlssGActive();
+    const bool own_list = (RytyVr::InStereo() || plain) && !UiHires::Enabled();
+    const vk::CommandBuffer pass_cmdbuf = own_list ? BeginMonitorList() : draw_scheduler.DirectCommandBuffer();
     bool scaled = false;
     bool dlss_scaled = false;
     vk::ImageView ui_layer_view{};
@@ -1690,7 +1794,7 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     DlssTiming dlss_timing{instance, draw_scheduler};
     // GT Sport: `scaled` is its in-frame reconstruction (GtsDlssPass), already at the output size.
     if (const auto dlss_view =
-            scaled ? image_view
+            scaled || own_list ? image_view
                    : dlss_pass.Render(pass_cmdbuf, display->image, image_view, view_format,
                                       image_size, upscale_target,
                                       display->temporal ? &*display->temporal : nullptr, &dlss_timing);
@@ -1701,7 +1805,7 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
         upscaler = "DLSS";
     }
     // FEAT-SGT-198: a frame FSR rebuilt in the frame is not upscaled again here.
-    if (!scaled && fsr_settings.enable && !guest_dlss) {
+    if (!scaled && !own_list && fsr_settings.enable && !guest_dlss) {
         const float sharpness =
             fsr_settings.use_rcas ? 1.0f - fsr_settings.rcas_attenuation / 2.0f : -1.0f;
         if (const auto fsr3_view =
@@ -1736,7 +1840,21 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     }
     pp_settings.srgb_input =
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
-    PrepareHudlessReference(*frame, pass_cmdbuf, view_format);
+
+    // FIX-GT7-303: only a registered PQ target can supply separate map planes.
+    // A queued Flip can change the published mode after these draws. Keep the
+    // recorded input for both passes so sdr_input cannot suppress the maps.
+    pp_settings.hdr = display->hud_map_coefficients[0] || game_hdr.load(std::memory_order_acquire);
+    if (swapchain.IsHybridHDR() && (RytyFrameGen::Requested() || IsHybridDlssGActive()) &&
+        frame->framegen_scene.inputs.valid &&
+        !frame->framegen_scene.hudless_scene_valid &&
+        display->hud_black && display->hud_white &&
+        !display->output_view && !ui_layer_view) {
+        PrepareHudlessReference(*frame, pass_cmdbuf, view_format,
+                                 image_view, image_size);
+    } else {
+        PrepareHudlessReference(*frame, pass_cmdbuf, view_format);
+    }
     // GT7-UW: the HUD at 16:9, centred over the stretched picture.
     auto hud_settings = pp_settings;
     if (display->hud_black && display->hud_white && frame->width > 0) {
@@ -1756,8 +1874,11 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     }
     // GT7-UW: the HUD pieces, as placed with the F7 editor.
     std::vector<HostPasses::PostProcessingPass::HudWidget> hud_widgets;
-    if (display->hud_black && display->hud_white && display->hud_race && // not in menus
-        HudPiecesApart()) {                                               // FIX-SGT-236
+    // FIX-GT7-281: an offline pause keeps the underlying race widgets at their anchors.
+    const bool paused_hud = display->hud_race && Common::IsGt7() &&
+                            Gt7MenuLayout::Is16By10(RytyDisplayAspect()) && RytyGt7RacePaused();
+    if (display->hud_black && display->hud_white && display->hud_race &&
+        (HudPiecesApart() || paused_hud)) {
         auto& layout = HudLayout();
         std::scoped_lock lock{layout.mutex};
         if (!layout.loaded) {
@@ -1777,7 +1898,8 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     pp_pass.Render(pass_cmdbuf, image_view, image_size, *frame, hud_settings, ui_layer_view,
                    dlss_scaled, display->output_view ? display->side_x0 : 0.0f,
                    display->output_view ? display->side_x1 : 1.0f, display->hud_black,
-                   display->hud_white, hud_widgets, content_rect, HudOverlayProbe());
+                   display->hud_white, hud_widgets, content_rect, HudOverlayProbe(),
+                   display->hud_map_coefficients, display->hud_map_rects, paused_hud);
     if (time_passes) {
         g_presenter_times.Mark(pass_cmdbuf, 2);
         g_presenter_times.End();
@@ -1797,6 +1919,10 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
         .imageMemoryBarrierCount = 1,
         .pImageMemoryBarriers = &back,
     });
+    if (own_list) {
+        Check(pass_cmdbuf.end());
+        draw_scheduler.CommandBuffer().executeCommands(pass_cmdbuf);
+    }
     DebugState.game_resolution = {image_size.width, image_size.height};
     DebugState.output_resolution = {frame->width, frame->height};
     if (pending_screenshot) { // DIAG-164 (release), FIX-228 (debug)
@@ -1811,6 +1937,7 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     frame->ready_scheduler = &draw_scheduler;
     SubmitInfo info{};
     frame->ready_tick = draw_scheduler.Flush(info);
+    RytyVr::FrameSubmitted(draw_scheduler, frame->ready_tick); // FEAT-GT7-300
     native.NoteTemporalRead(*display, frame->ready_tick);
     return frame;
 }
@@ -1979,6 +2106,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
     };
 
 #ifdef RYTY_GPU
+    if (!RytyVr::MonitorPictureDue()) {
+        free_frame();
+        return;
+    }
     if (swapchain.FrameGenStartDue()) {
         // FIX-102: frame generation's swapchain takes over the graphics queue, so nothing may be
         // submitted to it or running on it while it is made.
@@ -2187,7 +2318,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{0.0f});
             ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
             ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f)); // PERF-GT7-704: see NewFrame
             ImGui::SetNextWindowDockID(dockId, ImGuiCond_Once);
             if (ImGui::Begin("Display##game_display", nullptr, ImGuiWindowFlags_NoNav)) {
                 auto game_texture = frame->imgui_texture;
@@ -2213,6 +2344,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
                 ImVec2 contentArea = ImGui::GetContentRegionAvail();
                 SetExpectedGameSize((s32)contentArea.x, (s32)contentArea.y);
 
+#ifdef RYTY_GPU
+                // GFX-GT7-433: both eyes side by side, which the game squeezes into its 16:9: in their own shape.
+                if (const float shape = RytyVr::MonitorAspect();
+                    shape > 0.0f && game_texture == frame->imgui_texture) {
+                    game_width = static_cast<decltype(game_width)>(float(game_height) * shape + 0.5f);
+                }
+#endif
                 const bool stretch =
                     StretchToWindow() && game_texture == frame->imgui_texture; // not the splash
                 const auto imgRect =
@@ -2250,7 +2388,11 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
             ImGui::PopStyleVar(3);
             ImGui::PopStyleColor();
         }
-        ImGui::Core::Render(cmdbuf, swapchain_image_view, swapchain.GetExtent());
+        {
+            const CmdBuf marked{cmdbuf};
+            const CommandMark mark{marked, "window frame", std::source_location::current(), {}};
+            ImGui::Core::Render(cmdbuf, swapchain_image_view, swapchain.GetExtent());
+        }
 
         // Not of a minimized window (a 0x0 swapchain: a 0-byte readback buffer stopped the game).
         const bool recorder_frame =
@@ -2303,9 +2445,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
                                                     : vk::ImageLayout::eColorAttachmentOptimal;
         const vk::ImageMemoryBarrier post_barrier{
             .srcAccessMask = post_src_access_mask,
-            .dstAccessMask = vk::AccessFlagBits::eNone,
+            .dstAccessMask = swapchain.IsHybridHDR()
+                ? vk::AccessFlagBits::eTransferRead
+                : vk::AccessFlagBits::eNone,
             .oldLayout = post_old_layout,
-            .newLayout = vk::ImageLayout::ePresentSrcKHR,
+            .newLayout = swapchain.IsHybridHDR()
+                ? vk::ImageLayout::eTransferSrcOptimal
+                : vk::ImageLayout::ePresentSrcKHR,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = swapchain_image,
@@ -2325,8 +2471,162 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
                                 !Libraries::SystemService::IsSplashVisible());
 #endif
 #ifdef RYTY_GPU
+        auto& snapshot = frame->framegen_scene;
+        auto fg_inputs = snapshot.inputs;
+
+        if (swapchain.IsHybridHDR() && (RytyFrameGen::Requested() || IsHybridDlssGActive()) &&
+            fg_inputs.valid && fg_inputs.hudless) {
+
+            const auto target = swapchain.GetExtent();
+            const auto source = fg_inputs.hudless_size;
+            const auto rect = framegen_picture;
+
+            const bool valid_rect =
+                source.width && source.height &&
+                rect.offset.x >= 0 && rect.offset.y >= 0 &&
+                rect.extent.width && rect.extent.height &&
+                u64(rect.offset.x) + rect.extent.width <= target.width &&
+                u64(rect.offset.y) + rect.extent.height <= target.height;
+
+            if (!valid_rect) {
+                fg_inputs.hudless = vk::Image{};
+                fg_inputs.hudless_view = vk::ImageView{};
+            } else if (source != target ||
+                       rect.extent != target ||
+                       rect.offset.x != 0 || rect.offset.y != 0) {
+
+                if (snapshot.hybrid_hudless_size != target ||
+                    snapshot.hybrid_hudless_format != fg_inputs.hudless_format) {
+
+                    snapshot.hybrid_hudless_view.reset();
+                    snapshot.hybrid_hudless = VideoCore::UniqueImage{
+                        instance.GetDevice(), instance.GetAllocator()};
+
+                    snapshot.hybrid_hudless.Create({
+                        .imageType = vk::ImageType::e2D,
+                        .format = fg_inputs.hudless_format,
+                        .extent = {target.width, target.height, 1},
+                        .mipLevels = 1,
+                        .arrayLayers = 1,
+                        .samples = vk::SampleCountFlagBits::e1,
+                        .usage = vk::ImageUsageFlagBits::eTransferSrc |
+                                 vk::ImageUsageFlagBits::eTransferDst |
+                                 vk::ImageUsageFlagBits::eSampled});
+
+                    snapshot.hybrid_hudless_view = Check<"create hybrid FG HUD-less view">(
+                        instance.GetDevice().createImageViewUnique({
+                            .image = snapshot.hybrid_hudless,
+                            .viewType = vk::ImageViewType::e2D,
+                            .format = fg_inputs.hudless_format,
+                            .subresourceRange = {
+                                vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}}));
+
+                    snapshot.hybrid_hudless_size = target;
+                    snapshot.hybrid_hudless_format = fg_inputs.hudless_format;
+                }
+
+                const vk::ImageSubresourceRange range{
+                    vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+
+                const vk::ImageSubresourceLayers layers{
+                    vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+
+                const auto barrier = [&](vk::Image image,
+                                         vk::ImageLayout old_layout,
+                                         vk::ImageLayout new_layout,
+                                         vk::AccessFlags src_access,
+                                         vk::AccessFlags dst_access) {
+                    const vk::ImageMemoryBarrier b{
+                        .srcAccessMask = src_access,
+                        .dstAccessMask = dst_access,
+                        .oldLayout = old_layout,
+                        .newLayout = new_layout,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .image = image,
+                        .subresourceRange = range};
+
+                    cmdbuf.pipelineBarrier(
+                        vk::PipelineStageFlagBits::eAllCommands,
+                        vk::PipelineStageFlagBits::eAllCommands,
+                        {}, {}, {}, b);
+                };
+
+                const vk::Image dst = snapshot.hybrid_hudless;
+
+                barrier(fg_inputs.hudless,
+                    vk::ImageLayout::eShaderReadOnlyOptimal,
+                    vk::ImageLayout::eTransferSrcOptimal,
+                    vk::AccessFlagBits::eMemoryWrite |
+                    vk::AccessFlagBits::eShaderRead,
+                    vk::AccessFlagBits::eTransferRead);
+
+                barrier(dst,
+                    vk::ImageLayout::eUndefined,
+                    vk::ImageLayout::eTransferDstOptimal,
+                    {}, vk::AccessFlagBits::eTransferWrite);
+
+                cmdbuf.clearColorImage(dst,
+                    vk::ImageLayout::eTransferDstOptimal,
+                    vk::ClearColorValue{std::array<float, 4>{0, 0, 0, 1}},
+                    range);
+
+                barrier(dst,
+                    vk::ImageLayout::eTransferDstOptimal,
+                    vk::ImageLayout::eTransferDstOptimal,
+                    vk::AccessFlagBits::eTransferWrite,
+                    vk::AccessFlagBits::eTransferWrite);
+
+                if (source == rect.extent) {
+                    const vk::ImageCopy copy{
+                        .srcSubresource = layers,
+                        .srcOffset = {0, 0, 0},
+                        .dstSubresource = layers,
+                        .dstOffset = {rect.offset.x, rect.offset.y, 0},
+                        .extent = {source.width, source.height, 1}};
+
+                    cmdbuf.copyImage(
+                        fg_inputs.hudless, vk::ImageLayout::eTransferSrcOptimal,
+                        dst, vk::ImageLayout::eTransferDstOptimal, copy);
+                } else {
+                    const vk::ImageBlit blit{
+                        .srcSubresource = layers,
+                        .srcOffsets = std::array<vk::Offset3D, 2>{
+                            vk::Offset3D{0, 0, 0},
+                            vk::Offset3D{s32(source.width), s32(source.height), 1}},
+                        .dstSubresource = layers,
+                        .dstOffsets = std::array<vk::Offset3D, 2>{
+                            vk::Offset3D{rect.offset.x, rect.offset.y, 0},
+                            vk::Offset3D{
+                                rect.offset.x + s32(rect.extent.width),
+                                rect.offset.y + s32(rect.extent.height), 1}}};
+
+                    cmdbuf.blitImage(
+                        fg_inputs.hudless, vk::ImageLayout::eTransferSrcOptimal,
+                        dst, vk::ImageLayout::eTransferDstOptimal,
+                        blit, vk::Filter::eNearest);
+                }
+
+                barrier(fg_inputs.hudless,
+                    vk::ImageLayout::eTransferSrcOptimal,
+                    vk::ImageLayout::eShaderReadOnlyOptimal,
+                    vk::AccessFlagBits::eTransferRead,
+                    vk::AccessFlagBits::eShaderRead);
+
+                barrier(dst,
+                    vk::ImageLayout::eTransferDstOptimal,
+                    vk::ImageLayout::eShaderReadOnlyOptimal,
+                    vk::AccessFlagBits::eTransferWrite,
+                    vk::AccessFlagBits::eShaderRead);
+
+                fg_inputs.hudless = dst;
+                fg_inputs.hudless_view = snapshot.hybrid_hudless_view.get();
+                fg_inputs.hudless_size = target;
+            }
+        }
+
         swapchain.PrepareFrameGeneration(cmdbuf,
-            frame->framegen_scene.inputs.valid ? &frame->framegen_scene.inputs : nullptr,
+            fg_inputs.valid ? &fg_inputs : nullptr,
             is_game_frame && !is_reusing_frame && !Libraries::SystemService::IsSplashVisible(),
             framegen_picture);
 #else
@@ -2380,11 +2680,26 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
     }
     steps.Lap(3);
     SubmitInfo info{};
-    info.AddWait(swapchain.GetImageAcquiredSemaphore());
+    if (!swapchain.IsHybridHDR()) {
+        info.AddWait(swapchain.GetImageAcquiredSemaphore());
+    }
     info.AddWait(frame->ready_semaphore, frame->ready_tick);
-    info.AddSignal(swapchain.GetPresentReadySemaphore());
-    info.AddSignal(frame->present_done);
-    scheduler.Flush(info);
+    if (!swapchain.IsHybridHDR()) {
+        info.AddSignal(swapchain.GetPresentReadySemaphore());
+    }
+    const bool hybrid = swapchain.IsHybridHDR();
+
+    if (!hybrid) {
+        info.AddSignal(frame->present_done);
+    }
+
+    const u64 present_tick = scheduler.Flush(info);
+
+    bool ready = true;
+    if (hybrid) {
+        scheduler.WaitSubmitted(present_tick);
+        ready = swapchain.WaitForHybridPresent(); // FIX-SGT-472
+    }
     steps.Lap(4);
 
     // Present to swapchain.
@@ -2400,7 +2715,18 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
             trace->lock_acquired = Common::FrameQueueTrace::Now(trace->ticket);
 #endif
         steps.Lap(5);
-        const bool presented = swapchain.Present(anti_lag_frame);
+        const bool presented = ready && swapchain.Present(anti_lag_frame);
+
+        if (hybrid) {
+            const vk::SubmitInfo completion{};
+
+            const auto result = instance.GetGraphicsQueue().submit(
+                completion, frame->present_done);
+
+            ASSERT_MSG(result == vk::Result::eSuccess,
+                "Hybrid frame completion failed: {}",
+                vk::to_string(result));
+        }
 #ifndef NDEBUG
         if (trace) {
             trace->swapchain_return = Common::FrameQueueTrace::Now(trace->ticket);
@@ -2469,7 +2795,8 @@ Frame* Presenter::GetRenderFrame() {
     vk::Result result{};
 
     const auto wait = [&]() {
-        const DeviceWaitWatch watched{"wait for a free frame", true}; // FIX-SGT-292
+        const DeviceWaitWatch watched{"wait for a free frame",
+                                      WatchedWork::Submitted}; // FIX-SGT-292
         result = device.waitForFences(frame->present_done, false, std::numeric_limits<u64>::max());
         return result;
     };

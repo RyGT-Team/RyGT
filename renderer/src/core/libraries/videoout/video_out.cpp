@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <optional>
@@ -23,6 +24,7 @@
 #include "ryty_gpu/ryty_hdr_ui.h"
 #endif
 #include "ryty_gpu/ryty_diag.h"
+#include "ryty_gpu/ryty_vr_times.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #ifdef RYTY_GPU
 #include "common/ryty_param_sfo.h"
@@ -31,6 +33,12 @@
 #endif
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
+
+#ifdef RYTY_GPU
+namespace Vulkan {
+void RytyPrepareFrameTick(); // FEAT-SGT-389, ryty_game_patch.cpp
+}
+#endif
 
 namespace Libraries::VideoOut {
 
@@ -51,7 +59,9 @@ static bool GameSupportsHdr() {
             // tried on it.
             const auto path = mounted ? Common::RytyParamSfoPath()
                                       : game_info.GetGameFolder() / "sce_sys" / "param.sfo";
-            if (param_sfo.Open(path) && param_sfo.GetString("TITLE_ID") == "CUSA24769") {
+            const auto title_id = param_sfo.Open(path) ? param_sfo.GetString("TITLE_ID") : std::nullopt;
+            // FEAT-GT7-315: the European edition too.
+            if (title_id == "CUSA24769" || title_id == "CUSA24767") {
                 if (const auto attributes = param_sfo.GetInteger("ATTRIBUTE")) {
                     Common::PSFAttributes game_attributes{};
                     game_attributes.raw = static_cast<u32>(*attributes);
@@ -142,6 +152,10 @@ s32 PS4_SYSV_ABI sceVideoOutAddVblankEvent(Kernel::OrbisKernelEqueue eq, s32 han
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
 
+    std::scoped_lock lock{port->vblank_mutex};
+    if (!port->is_open) {
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
+    }
     auto equeue = Kernel::GetEqueue(eq);
     if (equeue == nullptr) {
         return ORBIS_VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
@@ -155,9 +169,13 @@ s32 PS4_SYSV_ABI sceVideoOutAddVblankEvent(Kernel::OrbisKernelEqueue eq, s32 han
     event.event.fflags = 0;
     event.event.data = 0;
     event.data = port;
-    equeue->AddEvent(event);
-
-    port->vblank_events.push_back(eq);
+    // FIX-GT7-271: update the kernel event and its subscription as one operation.
+    if (!equeue->AddEvent(event)) {
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
+    }
+    if (std::ranges::find(port->vblank_events, eq) == port->vblank_events.end()) {
+        port->vblank_events.push_back(eq);
+    }
     return ORBIS_OK;
 }
 
@@ -167,12 +185,17 @@ s32 PS4_SYSV_ABI sceVideoOutDeleteVblankEvent(Kernel::OrbisKernelEqueue eq, s32 
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
 
+    std::scoped_lock lock{port->vblank_mutex};
+    if (!port->is_open) {
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
+    }
     auto equeue = Kernel::GetEqueue(eq);
     if (equeue == nullptr) {
         return ORBIS_VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
     }
-    equeue->RemoveEvent(handle, Kernel::OrbisKernelEvent::Filter::VideoOut);
-    port->vblank_events.erase(find(port->vblank_events.begin(), port->vblank_events.end(), eq));
+    equeue->RemoveEvent(static_cast<u64>(OrbisVideoOutInternalEventId::Vblank),
+                        Kernel::OrbisKernelEvent::Filter::VideoOut);
+    std::erase(port->vblank_events, eq);
     return ORBIS_OK;
 }
 
@@ -221,6 +244,9 @@ s32 PS4_SYSV_ABI sceVideoOutIsFlipPending(s32 handle) {
 }
 
 s32 PS4_SYSV_ABI sceVideoOutSubmitFlip(s32 handle, s32 bufferIndex, s32 flipMode, s64 flipArg) {
+#ifdef RYTY_GPU
+    Vulkan::RytyPrepareFrameTick(); // FEAT-SGT-389: the game's own thread, each frame
+#endif
     auto* port = driver->GetPort(handle);
     if (!port) {
         LOG_ERROR(Lib_VideoOut, "Invalid handle = {}", handle);
@@ -352,7 +378,7 @@ s32 PS4_SYSV_ABI sceVideoOutGetVblankStatus(int handle, SceVideoOutVblankStatus*
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
 
-    std::unique_lock lock{port->vo_mutex};
+    std::unique_lock lock{port->vblank_mutex};
     *status = port->vblank_status;
     return ORBIS_OK;
 }
@@ -427,6 +453,7 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, voi
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
     const u64 anti_lag_frame = driver->AntiLagInput();
+    RYVR_TIME('E', buf_id);
     // DIAG-GT7-007: the game asks for a flip at the end of the command buffers it submits next.
     RyDiag::Timeline('E', RyDiag::Seconds(std::chrono::steady_clock::now()), 0.0, 0.0, 0.0, buf_id);
 
@@ -488,10 +515,12 @@ s32 PS4_SYSV_ABI sceVideoOutWaitVblank(s32 handle) {
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
 
-    std::unique_lock lock{port->vo_mutex};
+    std::unique_lock lock{port->vblank_mutex};
     const auto prev_counter = port->vblank_status.count;
-    port->vblank_cv.wait(lock, [&]() { return prev_counter != port->vblank_status.count; });
-    return ORBIS_OK;
+    port->vblank_cv.wait(lock, [&] {
+        return !port->is_open || prev_counter != port->vblank_status.count;
+    });
+    return port->is_open ? ORBIS_OK : ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
 }
 
 s32 PS4_SYSV_ABI sceVideoOutColorSettingsSetGamma(SceVideoOutColorSettings* settings, float gamma) {

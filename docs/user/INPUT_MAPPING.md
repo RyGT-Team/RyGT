@@ -34,7 +34,7 @@ An invalid line reports the file and line number and stops input initialization.
 
 ## Racing wheels and pedals
 
-Racing wheels (Logitech G25/G27/G29/G920/G923/G PRO, Moza, Fanatec, Thrustmaster (T150, T248, T300, TX, TS-XW, T-GT, T818 and the like; not its gamepads or flight sticks) and any device SDL reports as a wheel) and other joysticks that SDL does not map as game controllers are read by libScePad on their own thread, whichever window or renderer is in use.
+Racing wheels (Logitech G25/G27/G29/G920/G923/G PRO, Moza, Fanatec, PXN VD4, Thrustmaster (T150, T248, T300, TX, TS-XW, T-GT, T818 and the like; not its gamepads or flight sticks) and any device SDL reports as a wheel) and other joysticks that SDL does not map as game controllers are read by libScePad on their own thread, whichever window or renderer is in use.
 
 The wheel is reported to the game as a native steering wheel: `scePadOpenExt` opens it, `scePadReadExt`/`scePadReadStateExt` read it, and `scePadDeviceClassParseData` reports its position, throttle, brake and clutch through the steering-wheel device class. By default it presents itself as a Fanatec direct-drive base (`0eb7:0e05`), which GT Sport drives through its Fanatec SDK; it can present itself as a Logitech G29 (`046d:c24f`) instead, which GT Sport drives through its `logiWheel.prx`. The wheel's mapped buttons also reach player 1's ordinary pad, so menus can be used with it.
 
@@ -118,6 +118,7 @@ Optional, beside the game executable, with `Key = Value` lines:
 | `FfbInvert` | 0 | 1 reverses the direction of constant forces. |
 | `FfbDamping` | 10 | Damping against the wheel's speed, in percent (0-100), added to the constant force; raise it if the wheel oscillates on straights or when parked. |
 | `FfbDetail` | 0 | Extra force for quick changes such as kerbs and bumps, in percent (0-200); the steady force is unchanged. |
+| `FfbSmoothing` | 50 | GT7 only: joins the steps in the game's force, in percent (0-100). 50 runs to each new force over one step of the game, about a hundredth of a second; 0 plays the forces as they come. |
 | `PadIsWheel` | 0 | 1 makes player 1's pad report itself as the steering wheel too. Leave it at 0: with it on, GT Sport sends no driving forces through logiWheel and ignores the wheel in a race. |
 
 ### Force feedback

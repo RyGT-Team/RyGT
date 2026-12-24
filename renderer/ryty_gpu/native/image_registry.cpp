@@ -1,3 +1,4 @@
+#include "common/read_once.h"
 #include "ryty_gpu/native/ordered_timing.h"
 #include <cstdio>
 namespace Vulkan {
@@ -18,6 +19,8 @@ bool RytyWideScene(); // WIDE-001 (ryty_game_patch.cpp)
 #include <cstring>
 
 #include "common/diagnostics.h"
+#include "common/game_title.h"
+#include "common/lean_switch.h"
 #include "common/logging/log.h"
 #include "core/guest_hash.h"
 #include "core/memory.h"
@@ -547,6 +550,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
     auto entry = std::make_unique<ImageEntry>();
     entry->info = info;
     entry->from_cpu = !render_target;
+    entry->large_layers = info.resources.layers >= 16 && info.guest_size > (4ull << 20); // FEAT-SGT-087
     entry->made_frame = frame; // FIX-157
     if (image_factory) {
         MadeImage made = image_factory(info, render_target);
@@ -576,6 +580,10 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
         return nullptr;
     }
     entry->last_use.store(frame, std::memory_order_relaxed);
+    // FEAT-SGT-087: records of the picture that had this number before are all older than this.
+    entry->id.value = PictureIds::Take();
+    PictureIds::touched[entry->id.value].store(generation.load(std::memory_order_acquire) + 1,
+                                               std::memory_order_release);
     ImageEntry* result;
     bool remembered = false;
     // A CPU invalidation must see either the journal entry or the fully indexed target.
@@ -632,6 +640,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
             for (auto it = first; it != last; ++it) {
                 const ImageEntry& old = *it->second;
                 if (!old.image || SameLayout(old.info, info) ||
+                    (render_target && !old.from_cpu && old.info.props.is_depth != info.props.is_depth && MapTwin(old.info) && MapTwin(info)) ||
                     (!old.from_cpu && !render_target &&
                      !old.reused.load(std::memory_order_relaxed))) {
                     continue;
@@ -748,12 +757,63 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
     return result;
 }
 
+// FEAT-SGT-087
+u64 ImageRegistry::NoteTouched() {
+    std::scoped_lock noting{note_mutex};
+    std::vector<Change> fresh;
+    u64 upto = 0;
+    bool all = false;
+    {
+        std::scoped_lock lock{changes_mutex};
+        upto = generation.load(std::memory_order_relaxed);
+        const u64 since = noted_generation.load(std::memory_order_relaxed);
+        const u64 kept = std::min<u64>(change_count, changes.size());
+        u64 i = 0;
+        for (; i < kept; ++i) {
+            const Change& change = changes[(change_count - 1 - i) % changes.size()];
+            if (change.generation <= since) break;
+            fresh.push_back(change);
+        }
+        all = i == kept && change_count > kept; // the log no longer reaches back that far
+    }
+    const auto touch = [](u32 id, u64 at) {
+        auto& touched = PictureIds::touched[id];
+        u64 was = touched.load(std::memory_order_relaxed);
+        while (was < at && !touched.compare_exchange_weak(was, at, std::memory_order_acq_rel)) {
+        }
+    };
+    if (all) {
+        for (u32 id = 1; id < PictureIds::Max; ++id) touch(id, upto);
+    } else {
+        // No lock of the registry is held here. A picture still indexed can't have been marked
+        // dropped: RetireTaken takes it out of the index first.
+        for (const Change& change : fresh) {
+            ForEachOverlapping(change.begin, change.end, [&](ImageEntry& entry) {
+                touch(entry.id.value, change.generation);
+            });
+        }
+    }
+    noted_generation.store(upto, std::memory_order_release);
+    return upto;
+}
+
 void ImageRegistry::NoteChanges(std::span<const std::pair<VAddr, VAddr>> ranges, u8 kind) {
     std::scoped_lock lock{changes_mutex};
     const u64 next = generation.load(std::memory_order_relaxed) + 1;
     for (const auto& [begin, end] : ranges) {
         changes[change_count++ % changes.size()] = {next, begin, end, kind};
+        // FEAT-SGT-084: stamped before the generation is published (UntouchedRange); a range
+        // of 4 GB or more stamps every slot.
+        const u64 first = begin >> StampShift, last = (std::max(end, begin + 1) - 1) >> StampShift;
+        if (last - first >= stamps.size()) {
+            for (auto& stamp : stamps) stamp.store(next, std::memory_order_release);
+        } else {
+            for (u64 g = first; g <= last; ++g) {
+                stamps[StampSlot(g)].store(next, std::memory_order_release);
+            }
+        }
     }
+    MemoCountNow(kind == 2 ? MemoMovePicEvicted : kind == 3 ? MemoMovePicReused : MemoMovePicMade);
     generation.fetch_add(1, std::memory_order_acq_rel);
 }
 
@@ -1059,6 +1119,7 @@ void ImageRegistry::IndexEntry(ImageEntry& entry) {
     std::unique_lock lock{granule_mutex};
     for (u64 g = base >> GranuleBits; g <= (base + span - 1) >> GranuleBits; ++g) {
         granules[g].push_back(&entry);
+        if (g < MarkedGranules) granule_marks[g >> 6] |= u64{1} << (g & 63); // PERF-SGT-475
     }
 }
 
@@ -1070,13 +1131,14 @@ void ImageRegistry::UnindexEntry(ImageEntry& entry) {
         if (it == granules.end()) {
             continue;
         }
-        auto& list = it->second;
+        auto& list = it.value();
         if (const auto at = std::ranges::find(list, &entry); at != list.end()) {
             *at = list.back();
             list.pop_back();
         }
         if (list.empty()) {
             granules.erase(it);
+            if (g < MarkedGranules) granule_marks[g >> 6] &= ~(u64{1} << (g & 63)); // PERF-SGT-475
         }
     }
 }
@@ -1281,7 +1343,7 @@ void ImageRegistry::ForEachOverlapping(VAddr begin, VAddr end,
         }
     };
     std::shared_lock lock{granule_mutex};
-    if (last - first >= granules.size()) {
+    if (last - first >= std::max(granules.size(), granules.bucket_count() / 8)) { // PERF-GT7-721: the walk sees every place
         for (const auto& [g, list] : granules) {
             if (g >= first && g <= last) {
                 visit(g, list);
@@ -1289,7 +1351,11 @@ void ImageRegistry::ForEachOverlapping(VAddr begin, VAddr end,
         }
         return;
     }
+    const bool marked = Common::LeanOn(); // PERF-SGT-475
     for (u64 g = first; g <= last; ++g) {
+        if (marked && g < MarkedGranules && !((granule_marks[g >> 6] >> (g & 63)) & 1)) {
+            continue;
+        }
         if (const auto it = granules.find(g); it != granules.end()) {
             visit(g, it->second);
         }
@@ -1355,14 +1421,15 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
     // shard whenever something went (1.8%). With fewer shards a frame the scan goes round
     // the table over several frames; a frame's budget is still filled whenever the shards
     // it visits hold that many idle pictures.
-    static const u32 scan_shards = [] {
+    static const u32 set_shards = [] {
         const char* env = std::getenv("SHADGT_EVICT_SCAN_SHARDS");
-        // PERF-GTS-407: 8 shards a frame unless set.
-        const u32 value = env && *env ? u32(std::strtoul(env, nullptr, 10)) : 8;
-        return std::clamp<u32>(value, 1, NumShards);
+        return env && *env ? std::clamp<u32>(u32(std::strtoul(env, nullptr, 10)), 1, NumShards) : 0u;
     }();
+    // PERF-GTS-407: 8 shards a frame unless set; PERF-GT7-767: 4. PERF-SGT-474: 2. GT7's replay drops one picture a
+    // frame, and each shard is still looked at every 32 frames, for pictures idle for 120.
+    const u32 scan_shards = set_shards != 0 ? set_shards : Common::LeanOn() ? 2u : 4u;
     const u32 visits = bounded ? scan_shards : NumShards;
-    if (bounded) eviction_shard_cursor = (first + visits) % NumShards;
+    if (bounded) eviction_shard_cursor = (first + visits + (first + visits >= NumShards ? 1 : 0)) % NumShards; // others together each round
     for (u32 i = 0; i < visits; ++i) {
         Shard& shard = shards[(first + i) % NumShards];
         std::shared_lock lock{shard.mutex};
@@ -1379,6 +1446,9 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
             gone.insert(entry);
         }
     }
+    // PERF-SGT-474: more may be left in these shards than a frame lets go: they come next again, or a
+    // busy one (all pictures of an address share a shard) could fill faster than it is emptied.
+    if (bounded && gone.size() >= max_retired && Common::LeanOn()) eviction_shard_cursor = first;
     if (gone.empty()) {
         return 0;
     }
@@ -1400,6 +1470,15 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
         }
     }
     return RetireTaken(taken, on_evict);
+}
+
+bool ImageRegistry::MapTwin(const VideoCore::ImageInfo& info) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_KEPT_MAP_TWINS");
+        return Common::IsGt7() && !(env && env[0] == '0');
+    }();
+    return on && info.num_bits == 16 && info.num_samples == 1 && info.size.width >= 4096 && info.size.width == info.size.height &&
+           info.resources.levels == 1 && info.resources.layers == 1;
 }
 
 u32 ImageRegistry::EvictSuperseded(u64 frame, const std::function<void(ImageEntry&)>& on_evict) {
@@ -1473,6 +1552,10 @@ u32 ImageRegistry::RetireTaken(std::vector<std::unique_ptr<ImageEntry>>& taken,
         for (const auto& entry : taken) {
             UnindexEntry(*entry);
         }
+    }
+    // FEAT-SGT-087: before the generation moves on: no record reads them from then on.
+    for (const auto& entry : taken) {
+        PictureIds::touched[entry->id.value].store(~u64{0}, std::memory_order_release);
     }
     // Pending receipts without a submitted stream retire with their entry. Submitted
     // receipts remain owned by the scheduler until the graphics tick completes.
@@ -1713,18 +1796,20 @@ bool ImageRegistry::MemoryUnchanged(const ImageEntry& entry) {
 }
 
 static bool LayerSamplesEnabled() {
-    static const bool enabled = [] {
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_LAYER_SAMPLES");
         return !(env && env[0] == '0');
-    }();
+    });
     return enabled;
 }
 
 static bool LayerWholeHashEnabled() {
-    static const bool enabled = [] {
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_LAYER_HASH");
         return !(env && env[0] == '0');
-    }();
+    });
     return enabled;
 }
 
@@ -1768,10 +1853,11 @@ private:
 };
 
 bool LayerHashAsyncEnabled() {
-    static const bool enabled = [] {
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_LAYER_HASH_ASYNC");
         return !(env && env[0] == '0');
-    }();
+    });
     return enabled;
 }
 } // namespace
@@ -1786,7 +1872,13 @@ bool ImageRegistry::LayersRewritten(ImageEntry& entry, u64 frame) {
         size % layers != 0 || entry.gpu_backing_written.load(std::memory_order_acquire) ||
         !memory_clamp) return false;
     // PERF-GTS-452: a change the background check found since the last look.
-    if (shared.changed.exchange(false, std::memory_order_acq_rel)) {
+    // PERF-GT7-722 (SHADGT_LAYER_LOOK=0: off): it is almost never set, and this runs for every such texture bound.
+    static const bool look_first = [] {
+        const char* const env = std::getenv("SHADGT_LAYER_LOOK");
+        return !(env && env[0] == '0');
+    }();
+    if ((!look_first || shared.changed.load(std::memory_order_acquire)) &&
+        shared.changed.exchange(false, std::memory_order_acq_rel)) {
         MarkStale(entry, Stale::CpuWrite);
         return true;
     }
@@ -2211,10 +2303,11 @@ Rhi::Buffer* ImageRegistry::AcquireUploadGatherScratch(Rhi::CommandList& list, u
 // then lit up in a random colour with a glare over the whole picture, in most launches. Such
 // textures upload as zeros. SHADGT_NATIVE_SANITIZE_TINY=0: as memory holds them.
 static bool ImplausibleTinyFloatTexture(const ImageEntry& entry) {
-    static const bool enabled = [] {
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_SANITIZE_TINY");
         return !(env && env[0] == '0');
-    }();
+    });
     const auto& info = entry.info;
     if (!enabled || !entry.from_cpu || info.size.width > 4 || info.size.height > 4 ||
         info.resources.levels != 1 || info.resources.layers != 1 || info.props.is_depth ||
@@ -2364,6 +2457,16 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
                                   std::memory_order_relaxed);
         const VideoCore::ImageInfo& info = entry->info;
         const u64 size = info.guest_size;
+        if (size >= (4ull << 20)) { // DIAG-GT7-754
+            static const bool told = std::getenv("SHADGT_DIAG_GPU_FRAME") != nullptr;
+            if (told) {
+                std::fprintf(stderr, "[up] frame %llu: %llx %ux%ux%u %u bits %llu KB, %s%s, uploaded %u times before\n",
+                             (unsigned long long)upload_frame_now.load(std::memory_order_relaxed), (unsigned long long)info.guest_address,
+                             info.size.width, info.size.height, u32(info.resources.layers), u32(info.num_bits), (unsigned long long)(size >> 10),
+                             entry->from_cpu ? "texture" : "target", entry->force_upload.load() ? ", forced" : "",
+                             u32(entry->total_uploads.load(std::memory_order_relaxed)));
+            }
+        }
 #ifndef NDEBUG
         GpuCheckpoints::Record(reinterpret_cast<VkCommandBuffer>(list.NativeHandle()),
                                3, entry->last_use.load(std::memory_order_relaxed),
@@ -2765,7 +2868,8 @@ bool ImageRegistry::BeginDownloads(DownloadBatch& batch, u64 bytes, u64 alignmen
     return batch.scratch != nullptr;
 }
 
-void ImageRegistry::FinishDownloads(Rhi::CommandList& list, DownloadBatch& batch) {
+void ImageRegistry::FinishDownloads(Rhi::CommandList& list, DownloadBatch& batch,
+                                    bool closing_barrier) {
     if (batch.tilings.empty()) {
         if (batch.copied) {
             list.Barrier(Rhi::ScopeTransfer, Rhi::ScopeTransfer);
@@ -2796,7 +2900,7 @@ void ImageRegistry::FinishDownloads(Rhi::CommandList& list, DownloadBatch& batch
         list.CopyBuffer(batch.scratch.get(), tiling.tiled_offset, tiling.out, tiling.out_offset,
                         tiling.size);
     }
-    list.Barrier(Rhi::ScopeTransfer, Rhi::ScopeTransfer | Rhi::ScopeHost);
+    if (closing_barrier) list.Barrier(Rhi::ScopeTransfer, Rhi::ScopeTransfer | Rhi::ScopeHost);
     batch.tilings.clear(); // the device frees the temporary buffers after the GPU used them
     batch.copied = false;
 }

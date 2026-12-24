@@ -150,6 +150,46 @@ namespace RyGT
             Check(Anim.Mix(red, blue, 0) == Color.FromArgb(red.ToArgb()) && Anim.Mix(red, blue, 1).ToArgb() == blue.ToArgb(), "The fade ends on the colours");
         }
 
+        // FIX-RT-095: Proton replaces Segoe UI with Times New Roman and lacks Bahnschrift, Consolas and the icon font;
+        // the launcher takes only a family that GDI+ really makes, else Tahoma.
+        static void FontChecks()
+        {
+            Check(!Dark.IsFamily("Times New Roman", "Segoe UI") && Dark.IsFamily("Segoe UI", "segoe ui"), "A font made from another family is not the one asked for");
+            Check(Dark.Installed(Dark.Fallback), "Tahoma is installed");
+            Check(!Dark.Installed("RyGT No Such Font") && Dark.FamilyOf("RyGT No Such Font") == Dark.Fallback, "A missing family falls back to Tahoma");
+            using (var ui = Dark.Ui(9f)) Check(ui.Name == Dark.UiFamily && Dark.Installed(ui.Name), "The text font is an installed family");
+            using (var semibold = Dark.Semibold(9f))
+                Check(Dark.Installed("Segoe UI Semibold") ? semibold.Name == "Segoe UI Semibold" : semibold.Bold && semibold.Name == Dark.Fallback,
+                      "Semibold text, or Tahoma in bold");
+            Check(Dark.Installed(Dark.Caps(9f).Name), "The capitals font is an installed family");
+            using (var mono = Dark.Mono(9f))
+                Check(Dark.Installed(mono.Name) || mono.Name == FontFamily.GenericMonospace.Name, "The monospace font is an installed family");
+            using (var bitmap = new Bitmap(46, 46))
+            using (var g = Graphics.FromImage(bitmap))
+            {
+                Dark.PaintGear(g, new Rectangle(0, 0, 46, 46), Color.White, 13f);
+                int lit = 0;
+                for (int y = 0; y < 46; ++y) for (int x = 0; x < 46; ++x) if (bitmap.GetPixel(x, y).A > 0) lit++;
+                Check(lit > 60 && bitmap.GetPixel(23, 23).A == 0 && bitmap.GetPixel(2, 2).A == 0, "The drawn gear is a ring with a hole, inside the button");
+            }
+            // FIX-RT-097: under plain Wine Tahoma and its linked fonts lack the hair space, the arrows and the triangles.
+            Check(Dark.LinkedFamily("MSGOTHIC.TTC,MS UI Gothic") == "MS UI Gothic" && Dark.LinkedFamily("SIMSUN.TTC,SimSun,128,96") == "SimSun" &&
+                  Dark.LinkedFamily("SEGUISYM.TTF") == null && Dark.LinkedFamily(null) == null, "A SystemLink entry gives its family");
+            Check(Dark.Draws('A') && Dark.Or("A", "b") == "A", "The fonts draw letters");
+            Check(Dark.Spaced("AB") == (Dark.Draws('\u200A') ? "A\u200AB" : "AB"), "Spaced capitals have a hair space only where it is drawn");
+            Check(Dark.Or("\u2192", "\u00BB") == Dark.Arrow && (Wine.Detected || Dark.Arrow == "\u2192"), "Windows keeps its arrow");
+            using (var bitmap = new Bitmap(14, 18))
+            using (var g = Graphics.FromImage(bitmap))
+            using (var font = Dark.Ui(9f))
+            {
+                Dark.DrawTriangle(g, true, font, new Rectangle(0, 0, 14, 18), Color.White,
+                                  System.Windows.Forms.TextFormatFlags.HorizontalCenter | System.Windows.Forms.TextFormatFlags.VerticalCenter);
+                int lit = 0;
+                for (int y = 0; y < 18; ++y) for (int x = 0; x < 14; ++x) if (bitmap.GetPixel(x, y).A > 0) lit++;
+                Check(lit > 4 && lit < 14 * 18 / 2, "A folding row's triangle is drawn");
+            }
+        }
+
         static List<string> Pages(LoaderForm form)
         {
             var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
@@ -161,6 +201,10 @@ namespace RyGT
         {
             var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
                 .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form);
+            // FEAT-RT-154: both games' Game page has the Player section.
+            Check(pages["Game"].Controls.Find("PlayerName", true).Length == 1 &&
+                  ((System.Windows.Forms.ComboBox)pages["Game"].Controls.Find("PlayerCountry", true).Single()).Items.Count > 200,
+                  "The Game page has the player name and country");
             var display = pages["Display"];
             var scene = (System.Windows.Forms.ComboBox)display.Controls.Find("SceneResolution", true).Single();
             var output = (System.Windows.Forms.ComboBox)display.Controls.Find("OutputResolution", true).Single();
@@ -180,6 +224,10 @@ namespace RyGT
                 return start;
             };
             bool sport = game.Kind == GameKind.GTSport;
+            // FEAT-RT-096: the page names the key of the in-game camera menu, whose settings are not here.
+            var cameraHint = display.Controls.Find("CameraHint", true).Single();
+            Check(cameraHint.Text.Contains("F4") && cameraHint.Text.Contains("field of view") &&
+                  cameraHint.Text.Contains("presets per car") == sport, "The Display page names the camera menu's key for " + game.TitleId);
             // FIX-RT-050: the same two rows for both games; a wider shape is rendered natively by default.
             var widePicture = (System.Windows.Forms.ComboBox)display.Controls.Find("WidePicture", true).Single();
             Check(shape.Enabled && shape.SelectedIndex == 0 && shape.Items.Count == 6 &&
@@ -224,7 +272,7 @@ namespace RyGT
                   (!sport || (matched.Contains("\"wide_scene\":true") && matched.Contains("\"wide_scene_alloc\":true") &&
                               matched.Contains("\"wide_scene_height\":1080"))),
                   "Match the window is saved as a native shape for " + game.TitleId);
-            Check(shapePreview.Text.Contains("Rendered at 2576 × 1080  →  Window 3440 × 1440") && !shapePreview.Text.Contains("Old method"),
+            Check(shapePreview.Text.Contains("Rendered at 2576 × 1080  " + Dark.Arrow + "  Window 3440 × 1440") && !shapePreview.Text.Contains("Old method"),
                   "Native: the scene takes the window's shape at the game's height, " + game.TitleId);
             // FIX-RT-052: the Render resolution line says the size really rendered, not "Game default".
             Check((string)scene.SelectedItem == "2576 x 1080" && scene.Items.Contains("3440 x 1440") &&
@@ -264,7 +312,7 @@ namespace RyGT
                       "Play reads GT Sport's native shape back from the shape, not as a render resolution");
             }
             scene.SelectedItem = "3440 x 1440";
-            Check(shapePreview.Text.Contains("Rendered at 3440 × 1440  →  Window 3440 × 1440") &&
+            Check(shapePreview.Text.Contains("Rendered at 3440 × 1440  " + Dark.Arrow + "  Window 3440 × 1440") &&
                   File.ReadAllText(game.ConfigPath(root)).Contains("\"native_resolution\":\"2560x1440\"") &&
                   (!sport || File.ReadAllText(game.ConfigPath(root)).Contains("\"wide_scene_height\":1440")),
                   "Native: the render resolution gives the height, " + game.TitleId);
@@ -359,7 +407,7 @@ namespace RyGT
                         var tallPicture = (System.Windows.Forms.ComboBox)tallForm.Controls.Find("WidePicture", true).Single();
                         var tallPreview = tallForm.Controls.Find("ScenePreview", true).Single();
                         Check((string)tallScene.SelectedItem == "1920 x 1200" && tallPicture.SelectedIndex == 0 &&
-                              tallPreview.Text.Contains("Rendered at 1920 × 1200  →  Window 1920 × 1200") && !tallPreview.Text.Contains("16:9 picture"),
+                              tallPreview.Text.Contains("Rendered at 1920 × 1200  " + Dark.Arrow + "  Window 1920 × 1200") && !tallPreview.Text.Contains("16:9 picture"),
                               "Native on a 16:10 window is a 1920 x 1200 scene in GT7");
                         tallPicture.SelectedIndex = 1;
                         Check((string)tallScene.SelectedItem == "Game default" && tallPreview.Text.Contains("from the 16:9 picture"),
@@ -380,16 +428,16 @@ namespace RyGT
             var preview = display.Controls.Find("ScenePreview", true).Single();
             var screen = (System.Windows.Forms.ComboBox)display.Controls.Find("DisplayMode", true).Single();
             output.SelectedItem = "1280 x 720";
-            Check(preview.Text.Contains("Rendered at 2560 × 1440  →  Window 1280 × 720"), "Window size and render resolution are distinct");
+            Check(preview.Text.Contains("Rendered at 2560 × 1440  " + Dark.Arrow + "  Window 1280 × 720"), "Window size and render resolution are distinct");
             screen.SelectedIndex = 1;
             Check(!output.Enabled && preview.Text.Contains("Display " + output.Text.Replace(" x ", " × ")), "Borderless shows the effective display resolution");
             screen.SelectedIndex = 0;
             Check(output.Enabled && (string)output.SelectedItem == "1280 x 720", "Window size is restored after borderless");
             output.SelectedItem = "2560 x 1080";
             scene.SelectedItem = "Auto (fit to window size)";
-            Check(preview.Text.Contains("Rendered at 2560 × 1080  →  Window 2560 × 1080"), "Auto fits the entire 21:9 window");
+            Check(preview.Text.Contains("Rendered at 2560 × 1080  " + Dark.Arrow + "  Window 2560 × 1080"), "Auto fits the entire 21:9 window");
             output.SelectedItem = "5120 x 1440";
-            Check(preview.Text.Contains("Rendered at 5120 × 1440  →  Window 5120 × 1440"), "Auto follows a change to a 32:9 window");
+            Check(preview.Text.Contains("Rendered at 5120 × 1440  " + Dark.Arrow + "  Window 5120 × 1440"), "Auto follows a change to a 32:9 window");
             string automatic = File.ReadAllText(game.ConfigPath(root));
             Check(automatic.Contains("\"native_resolution\":\"auto\"") &&
                   (game.Kind != GameKind.GTSport || automatic.Contains("\"wide_scene_height\":1440")),
@@ -449,7 +497,7 @@ namespace RyGT
             Check((string)scene.SelectedItem == "5120 x 1440" && preview.Text.Contains("Rendered at 5120 × 1440"), "32:9 at 1440p");
             scene.SelectedIndex = 0;
             Check((string)scene.SelectedItem == "3840 x 1080" &&
-                  preview.Text.Contains("Rendered at 3840 × 1080  →  Window 5120 × 1440"), "32:9 at 1080p in a larger window");
+                  preview.Text.Contains("Rendered at 3840 × 1080  " + Dark.Arrow + "  Window 5120 × 1440"), "32:9 at 1080p in a larger window");
             var stored = File.ReadAllText(game.ConfigPath(root));
             Check(stored.Contains("\"native_resolution\":\"game\"") && (!gts || stored.Contains("\"wide_scene_height\":1080")),
                   "The wide scene reaches the game profile");
@@ -524,6 +572,20 @@ namespace RyGT
 
         static void FormChecks(string root)
         {
+            var callback = new System.Windows.Forms.Control();
+            bool posted = false;
+            Action mark = delegate { posted = true; };
+            Check(!LoaderForm.PostIfAlive(callback, mark), "Callback queued before a handle existed");
+            callback.CreateControl();
+            Check(LoaderForm.PostIfAlive(callback, mark), "Callback missed a live control");
+            System.Windows.Forms.Application.DoEvents();
+            Check(posted, "Posted update never reached the UI");
+            posted = false;
+            Check(LoaderForm.PostIfAlive(callback, mark), "Could not queue a final callback");
+            callback.Dispose();
+            System.Windows.Forms.Application.DoEvents();
+            Check(!posted, "Callback ran after the control was disposed");
+            Check(!LoaderForm.PostIfAlive(callback, mark), "Callback queued after disposal");
             string gts = Folder(root, "form-gts"), gt7 = Folder(root, "form-gt7");
             foreach (var install in new[] { gts, gt7 }) {
                 string dlss = Folder(install, "dlss");
@@ -663,10 +725,13 @@ namespace RyGT
                       "Without RecompLauncher a game's end changes nothing");
                 Environment.SetEnvironmentVariable("RECOMPLAUNCHER", "1");
                 LoaderForm.GameEnded(ended, GameInfo.GT7, unchecked((int)0xC0000005));
+                string endedLast = Path.Combine(ended, "logs", LogFiles.LastSessionName), endedSetup = Path.Combine(ended, "logs", GameInfo.GT7.TitleId, "setup.log");
                 Check(LoaderForm.sessionExitCode == unchecked((int)0xC0000005) &&
-                      File.ReadAllText(Path.Combine(ended, "logs", LogFiles.LastSessionName)) == "crashed session" &&
-                      File.ReadAllText(Path.Combine(ended, "logs", GameInfo.GT7.TitleId, "setup.log")).Contains("exit code -1073741819 (0xC0000005)"),
-                      "Under RecompLauncher the launcher ends with the game's code, its log on top and the code in setup.log");
+                      File.ReadAllText(endedLast).Contains("crashed session") &&
+                      File.ReadAllText(endedLast).TrimEnd().EndsWith("exit code -1073741819 (0xC0000005).") &&
+                      File.ReadAllText(endedSetup).Contains("exit code -1073741819 (0xC0000005)") &&
+                      File.GetLastWriteTimeUtc(endedLast) >= File.GetLastWriteTimeUtc(endedSetup),
+                      "Under RecompLauncher the launcher ends with the game's code, the session's logs newest on top and the code in setup.log");
             }
             finally { Environment.SetEnvironmentVariable("RECOMPLAUNCHER", before); LoaderForm.sessionExitCode = 0; }
             // FEAT-RT-079: this PC's Vulkan devices by name in recomplauncher.json's device settings.
@@ -1299,6 +1364,43 @@ namespace RyGT
             Check(CustomEnvironment.Describe(new List<EnvVar>()) == null, "No line without custom variables");
         }
 
+        /// FEAT-GT7-317: GT7's race frame rates: the Graphics page's list and what it saves, what the renderer gets
+        /// for each, and RecompLauncher's list (recomplauncher.json), which has to offer the same.
+        static void RaceFrameRateChecks(string root, string recompLauncher)
+        {
+            foreach (object saved in new object[] { null, "120", true, 0, 45, 100, 1000, 120.0 })
+                Check(LoaderForm.OfferedRaceFrameRate(saved) == 30, "A race frame rate that is not offered counts as 30: " + saved);
+            string folder = Folder(root, "race-frame-rate"), config = GameInfo.GT7.ConfigPath(folder);
+            Put(Path.Combine(folder, "GT7.exe"), "MZ");
+            Put(config, "{\"GPU\":{\"race_fps_lock\":120}}");
+            using (var form = new LoaderForm(GameKind.GT7, folder))
+            {
+                var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
+                    .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form);
+                var list = (System.Windows.Forms.ComboBox)pages["Graphics"].Controls.Find("RaceFrameRate", true).Single();
+                Check(list.Items.Cast<string>().SequenceEqual(new[] { "30 fps (steady)", "60 fps", "90 fps", "120 fps", "144 fps", "240 fps" }),
+                      "The race frame rates offered");
+                Check((string)list.SelectedItem == "120 fps", "The saved race frame rate is selected");
+                for (int i = 0; i < list.Items.Count; ++i)
+                {
+                    int rate = LoaderForm.RaceFrameRates[i];
+                    list.SelectedIndex = i;
+                    Check(File.ReadAllText(config).Contains("\"race_fps_lock\":" + rate), list.SelectedItem + " is saved as " + rate);
+                    Check(LoaderForm.OfferedRaceFrameRate(rate) == rate, "A saved " + rate + " is kept");
+                    var environment = new System.Collections.Specialized.StringDictionary();
+                    LoaderForm.SetRaceFrameRate(environment, rate);
+                    Check(environment["SHADGT_FPS_LOCK"] == (rate == 30 ? "30" : "60") && environment["SHADGT_RACE_RATE"] == (rate > 60 ? rate : 60).ToString(),
+                          rate + " fps: the lock and the race's steps");
+                }
+            }
+            if (recompLauncher == null) return;
+            var settings = (object[])((Dictionary<string, object>)new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = int.MaxValue }
+                .DeserializeObject(File.ReadAllText(recompLauncher)))["settings"];
+            var choices = (object[])settings.Cast<Dictionary<string, object>>().Single(setting => (string)setting["id"] == "gt7_race_fps")["choices"];
+            Check(choices.Select(choice => (string)((Dictionary<string, object>)((Dictionary<string, object>)choice)["set"])["GPU/race_fps_lock"])
+                  .SequenceEqual(LoaderForm.RaceFrameRates.Select(rate => rate.ToString())), "RecompLauncher offers the same race frame rates");
+        }
+
         /// The Controls page's feel sliders (FEAT-RT-062), by key.
         static Dictionary<string, Slider> FeelSliders(LoaderForm form)
         {
@@ -1374,6 +1476,133 @@ namespace RyGT
         // FEAT-RT-056: the wheel UI writes H-shifter gears as joystick lines with an optional
         // device suffix; the runtime reads those exact lines.
         // FIX-RT-067: a config-only Handbrake line and an external edit survive both save paths.
+        static List<string> GridNames(System.Windows.Forms.Control of)
+        {
+            var names = new List<string>();
+            var grid = of as System.Windows.Forms.DataGridView;
+            if (grid != null)
+                foreach (System.Windows.Forms.DataGridViewRow row in grid.Rows)
+                    foreach (System.Windows.Forms.DataGridViewCell cell in row.Cells) names.Add(Convert.ToString(cell.Value));
+            foreach (System.Windows.Forms.Control child in of.Controls) names.AddRange(GridNames(child));
+            return names;
+        }
+
+        static void RigChecks(string root) // FEAT-GT7-793
+        {
+            string data = Folder(root, "rig-appdata"), game = Folder(root, "rig game");
+            string link = RigPrograms.SimHubLink(data);
+            Check(RigPrograms.RegisterSimHub(game, data, false) == null && !File.Exists(link), "SimHub: nothing is written while it is off");
+            Check(RigPrograms.RegisterSimHub(game, data, true) != null, "SimHub: registered");
+            string definition = File.ReadAllText(link);
+            Check(Path.IsPathRooted(definition) && definition.StartsWith(game) && File.Exists(definition), "SimHub's link holds the definition's path, nothing else");
+            string text = File.ReadAllText(definition);
+            Check(text.Contains(RigPrograms.SimHubId) && text.Contains("\"DefaultUDPPort\": 33760") && text.Contains("\"ProcessName\": \"Gran Turismo 7\""),
+                  "The definition names the game, its port and its process");
+            // FIX-GT7-851: SimHub reads both while it runs, so what is right already is not written again.
+            var old = new DateTime(2020, 1, 1);
+            File.SetLastWriteTime(link, old);
+            File.SetLastWriteTime(definition, old);
+            Check(RigPrograms.RegisterSimHub(game, data, true).Contains("already") && File.GetLastWriteTime(link) == old && File.GetLastWriteTime(definition) == old,
+                  "SimHub: registered once more, nothing is written");
+            File.WriteAllText(definition, "old");
+            Check(!RigPrograms.RegisterSimHub(game, data, true).Contains("already") && File.ReadAllText(definition) == text, "SimHub: an older definition is replaced");
+            Check(RigPrograms.RegisterSimHub(game, data, false) != null && !File.Exists(link), "SimHub: taken out again");
+
+            var env = new List<EnvVar> { new EnvVar { Name = RigPrograms.Pedal, Value = "1" }, new EnvVar { Name = RigPrograms.SimHub, Value = "1", Enabled = false }, new EnvVar { Name = RigPrograms.Qubic, Value = "0" } };
+            Check(RigPrograms.On(env, RigPrograms.Pedal) && !RigPrograms.On(env, RigPrograms.SimHub) && !RigPrograms.On(env, RigPrograms.Qubic) && !RigPrograms.On(env, RigPrograms.Sensit),
+                  "A rig switch is on only with a value, enabled");
+
+            var other = CustomEnvironment.Copy(env);
+            other.Reverse();
+            Check(AdvancedPage.Same(env, other), "The Advanced page stays as it is while the list says the same");
+            other[0].Enabled = !other[0].Enabled;
+            Check(!AdvancedPage.Same(env, other), "The Advanced page reads the list again when the Rig page changed it");
+
+            // The page itself: what another page switched off is gone from it, and does not come back with its next change.
+            using (var form = new System.Windows.Forms.Form())
+            using (var page = new System.Windows.Forms.TableLayoutPanel { Dock = System.Windows.Forms.DockStyle.Fill })
+            {
+                form.Controls.Add(page);
+                var both = new List<EnvVar> { new EnvVar { Enabled = true, Name = RigPrograms.Qubic, Value = "1" }, new EnvVar { Enabled = true, Name = "RYGT_KEPT", Value = "2" } };
+                AdvancedPage.Build(page, new System.Windows.Forms.Label(), System.Drawing.Color.Black, game, both, delegate { });
+                Check(GridNames(page).Contains(RigPrograms.Qubic) && GridNames(page).Contains("RYGT_KEPT"), "The Advanced page shows a rig switch");
+                AdvancedPage.ShowEnv(page, new List<EnvVar> { both[1] });
+                Check(!GridNames(page).Contains(RigPrograms.Qubic) && GridNames(page).Contains("RYGT_KEPT"), "Shown again after the Rig page switched it off, it is gone there too");
+            }
+
+            // Cockpit's one button for both ways: it answers with what it became.
+            bool active = false, done;
+            int presses = 0;
+            Func<string> press = delegate { presses++; active = !active; return "<button hx-post=\"/games/gt7/force-active\">" + (active ? "Stop Forcing Active" : "Force Active") + "</button>"; };
+            RigPrograms.SwitchCockpit(true, press, out done);
+            Check(done && active && presses == 1, "Cockpit is switched on");
+            RigPrograms.SwitchCockpit(true, press, out done);
+            Check(done && active && presses == 3, "Cockpit already on stays on");
+            RigPrograms.SwitchCockpit(false, press, out done);
+            Check(done && !active && presses == 4, "Cockpit is let go");
+            presses = 0;
+            RigPrograms.SwitchCockpit(true, delegate { presses++; return "404"; }, out done);
+            Check(!done && presses == 1, "An unknown answer is not pressed again");
+
+            // FIX-GT7-851: Cockpit without an address for GT7 does not reach it. The field as Cockpit 2.1.1 writes it.
+            string ip = "", asked = null;
+            int sent = 0;
+            Func<string, string> cockpit = delegate (string f)
+            {
+                if (f != null) { sent++; asked = f; ip = f.Substring(3); }
+                return "<input type=\"text\" class=\"x\" name=\"port\" value=\"33740\"/><input type=\"text\" name=\"ip\" id=\"ip\" value=\"" + ip + "\"\n placeholder=\"192.168.1.50\" hx-post=\"/settings/games/gt7/device-ip\" />";
+            };
+            Check(RigPrograms.PointCockpitHere(cockpit).Contains("is now") && sent == 1 && asked == "ip=127.0.0.1", "Cockpit's empty device IP becomes this PC");
+            Check(RigPrograms.PointCockpitHere(cockpit) == null && sent == 1, "This PC already: nothing is sent");
+            ip = "192.168.1.50";
+            Check(RigPrograms.PointCockpitHere(cockpit).Contains(ip) && sent == 1 && ip == "192.168.1.50", "A console's address stays");
+            ip = "";
+            Check(RigPrograms.PointCockpitHere(delegate (string f) { return cockpit(null); }).Contains("did not take"), "An address that was not taken is said");
+            Check(RigPrograms.PointCockpitHere(delegate (string f) { if (f != null) sent += 100; return "<html>404</html>"; }).Contains("not understood") && sent == 1, "An unknown page gets nothing sent");
+
+            // The request itself, to a stand-in on a port of its own.
+            var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            listener.Start();
+            string got = null;
+            var server = new System.Threading.Thread(delegate ()
+            {
+                using (var client = listener.AcceptTcpClient())
+                using (var stream = client.GetStream())
+                {
+                    var buffer = new byte[4096];
+                    got = "";
+                    while (!got.EndsWith("ip=127.0.0.1")) { int n = stream.Read(buffer, 0, buffer.Length); if (n <= 0) break; got += System.Text.Encoding.ASCII.GetString(buffer, 0, n);
+                        if (got.Contains("100-continue") && got.EndsWith("\r\n\r\n")) { var go = System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n"); stream.Write(go, 0, go.Length); } }
+                    var answer = System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    stream.Write(answer, 0, answer.Length);
+                }
+            });
+            server.IsBackground = true;
+            server.Start();
+            string reply = RigPrograms.AskCockpit("http://127.0.0.1:" + ((System.Net.IPEndPoint)listener.LocalEndpoint).Port + "/settings/games/gt7/device-ip", "ip=127.0.0.1");
+            server.Join(3000);
+            listener.Stop();
+            Check(reply == "ok" && got.StartsWith("POST /settings/games/gt7/device-ip ") && got.Contains("application/x-www-form-urlencoded") && got.Contains("HX-Request: true") && got.EndsWith("ip=127.0.0.1"),
+                  "Cockpit gets the address as its own page sends it");
+        }
+
+        static void SimucubeChecks(string root) // FIX-RT-169, FEAT-GT7-450
+        {
+            var start = new System.Diagnostics.ProcessStartInfo("x.exe") { UseShellExecute = false };
+            start.EnvironmentVariables.Remove(Wheel.WheelVariable);
+            Wheel.NameSimucube(start);
+            Wheel.NameSimucube(start);
+            Check(start.EnvironmentVariables[Wheel.WheelVariable] == "0x16d0/0x0d66", "The Simucube Link Hub is named to SDL, once");
+            start.EnvironmentVariables[Wheel.WheelVariable] = "0x1234/0x5678";
+            Wheel.NameSimucube(start);
+            Check(start.EnvironmentVariables[Wheel.WheelVariable] == "0x1234/0x5678,0x16d0/0x0d66", "A player's own list of wheels is kept");
+            var folder = Path.Combine(root, "wheel-smoothing");
+            Directory.CreateDirectory(folder);
+            Check(new Wheel(folder, GameInfo.GT7).Smoothing == 50, "Smoothing starts at half");
+            new Wheel(folder, GameInfo.GT7) { Smoothing = 40 }.Save();
+            Check(new Wheel(folder, GameInfo.GT7).Smoothing == 40, "Smoothing is saved and read back");
+        }
+
         static void WheelBindingChecks(string root)
         {
             var folder = Path.Combine(root, "wheel-bindings");
@@ -1456,6 +1685,32 @@ namespace RyGT
         [System.Runtime.InteropServices.DllImport("ntdll.dll")]
         static extern int NtQueryInformationProcess(IntPtr process, int infoClass, ref ProcessBasicInformation info, int size, out int length);
 
+        /// FEAT-RT-154: the Player section's name rule, the name list and player 1's country in user\users.json.
+        static void PlayerProfileChecks(string root)
+        {
+            Check(PlayerProfile.ValidName("Ryty_Racer-1"), "A name of letters, digits, - and _ is valid");
+            Check(!PlayerProfile.ValidName("ab"), "A name under 3 characters is refused");
+            Check(!PlayerProfile.ValidName("abcdefghijklmnopq"), "A name over 16 characters is refused");
+            Check(!PlayerProfile.ValidName("Two words"), "A name with a space is refused");
+            Check(PlayerProfile.WithFirstName("Player 1,Player 2", "Ryty") == "Ryty,Player 2", "The name replaces player 1's only");
+            Check(PlayerProfile.WithFirstName("", "Ryty") == "Ryty,", "A name list is made when there is none");
+            Check(PlayerProfile.WithFirstName("Ryty,Second", "") == ",Second", "An empty name sets player 1 back to default");
+            string folder = Path.Combine(root, "player-profile");
+            Directory.CreateDirectory(folder);
+            Check(OnlinePlay.PlayerCountry(folder) == "us", "Without user\\users.json the country is us");
+            OnlinePlay.SetPlayerCountry(folder, "JP");
+            Check(OnlinePlay.PlayerCountry(folder) == "jp", "The country is saved lowercase for player 1");
+            string users = File.ReadAllText(Path.Combine(folder, "user", "users.json"));
+            Check(users.Contains("\"np_country\":\"jp\"") && users.Contains("\"np_country\":\"us\""), "Only player 1's country changes");
+            bool refused = false;
+            try { OnlinePlay.SetPlayerCountry(folder, "zz"); } catch (ArgumentException) { refused = true; }
+            Check(refused && OnlinePlay.PlayerCountry(folder) == "jp", "An unknown code is refused");
+            Check(PlayerProfile.Gt7CountryPatch("ca") == "3956750:" + PlayerProfile.Gt7CountryOriginal +
+                  ":41c707434100" + "00e97afdffff0f1f840000000000", "GT7's offline country fallback writes CA");
+            Check(PlayerProfile.Gt7CountryPatch("ca").Split(':')[2].Length == PlayerProfile.Gt7CountryOriginal.Length,
+                  "The country patch is as long as the bytes it replaces");
+        }
+
         static int Main(string[] args)
         {
             // FIX-RT-084: the detached-start check starts this exe again with this variable.
@@ -1468,7 +1723,10 @@ namespace RyGT
                 SettingsChecks(root);
                 WheelSettingsChecks(root);
                 WheelBindingChecks(root);
+                SimucubeChecks(root);
+                RigChecks(root);
                 AccentChecks();
+                FontChecks();
                 FormChecks(root);
                 OldLauncherChecks(root);
                 SerialChecks(root);
@@ -1478,6 +1736,8 @@ namespace RyGT
                 SharedControlsChecks(root);
                 DumpChecks(root);
                 CustomEnvironmentLogChecks();
+                RaceFrameRateChecks(root, args.Length > 0 ? args[0] : null);
+                PlayerProfileChecks(root);
             }
             catch (Exception e) { Console.Error.WriteLine("FAIL: " + e); return 1; }
             finally { try { Directory.Delete(root, true); } catch { } }
