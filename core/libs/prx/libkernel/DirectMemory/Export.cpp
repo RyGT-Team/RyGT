@@ -293,8 +293,9 @@ int APS5_VABI sceKernelVirtualQuery(const void* addr, int flags, VirtualQueryInf
  // region around the address is the honest extent; unmapped memory is an error, as on the PS5.
  #ifdef _WIN32
  MEMORY_BASIC_INFORMATION host{};
- // PERF-GT7-092: unmapped for the game, even while its native views wait for the worker.
- if (PendingUnmapContains(address)) return SCE_KERNEL_ERROR_EACCES;
+ // PERF-GT7-092: unmapped for the game, even while its native views wait for the worker,
+ // or stay for the next map (PERF-RT-162).
+ if (PendingUnmapContains(address) || KeptViewContains(address)) return SCE_KERNEL_ERROR_EACCES;
  if (VirtualQuery(addr, &host, sizeof(host)) == 0 || host.State != MEM_COMMIT) return SCE_KERNEL_ERROR_EACCES;
  info->start = reinterpret_cast<uintptr_t>(host.BaseAddress);
  info->end = info->start + host.RegionSize;
@@ -435,6 +436,17 @@ int APS5_VABI sceKernelBatchMap(KernelBatchMapEntry* entries, int num_entries, i
 
 }
 
+bool PrtApertureContains(std::uintptr_t address, std::size_t len, std::size_t granule) {
+ if (len == 0 || granule == 0) return false;
+ std::lock_guard lock(g_prtLock);
+ for (const auto& aperture : g_prtApertures) {
+  const auto base = reinterpret_cast<std::uintptr_t>(aperture.address);
+  if (aperture.length == 0 || base % granule != 0 || aperture.length % granule != 0) continue;
+  if (address >= base && len <= aperture.length && address - base <= aperture.length - len) return true;
+ }
+ return false;
+}
+
 namespace {
 
 constexpr int BatchOpMapDirect = 0;
@@ -459,15 +471,6 @@ int BatchMergeMode() {
         return chosen;
     }();
     return mode;
-}
-
-// RYGT_DIAG_BATCHMAP=1: one stderr line per large batch (its shape and its time).
-bool BatchDiagEnabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("RYGT_DIAG_BATCHMAP");
-        return value && value[0] == '1';
-    }();
-    return enabled;
 }
 
 // End of the run starting at first: consecutive fixed maps with contiguous addresses and the same
@@ -528,6 +531,7 @@ struct BatchBurst {
     int whole = 0;
     int fallback = 0;
     BatchShape shape;
+    MapDiagTimes times;
 };
 thread_local BatchBurst g_batchBurst;
 
@@ -539,6 +543,13 @@ void FlushBatchBurst(BatchBurst& burst, long long frequency, int mode) {
             std::fprintf(stderr, "[batchmap] burst: %d calls, %d entries over %.2f ms (%.2f ms in the calls), merge %d | %d maps, %d in %d contiguous runs (%d physical groups) | %d unmaps, %d in %d runs | %d other | %d runs taken whole, %d part by part\n",
                 burst.calls, burst.entries, span, burst.ms, mode, burst.shape.maps, burst.shape.mapRunParts, burst.shape.mapRuns, burst.shape.physGroups,
                 burst.shape.unmaps, burst.shape.unmapRunParts, burst.shape.unmapRuns, burst.shape.others, burst.whole, burst.fallback);
+            const auto part = [&](MapDiagPhase phase) { return static_cast<double>(burst.times.ns[static_cast<int>(phase)]) / 1e6; };
+            const auto count = [&](MapDiagPhase phase) { return burst.times.calls[static_cast<int>(phase)]; };
+            std::fprintf(stderr, "[batchmap] burst parts: renderer notices unmap %.2f ms (%u), map %.2f ms (%u), other %.2f ms (%u) | waits: transition %.2f ms, registry %.2f ms (%u), direct lock %.2f ms (%u) | kept views: protections %.2f ms (%u), records %.2f ms\n",
+                part(MapDiagPhase::UnmapNotice), count(MapDiagPhase::UnmapNotice), part(MapDiagPhase::MapNotice), count(MapDiagPhase::MapNotice),
+                part(MapDiagPhase::OtherNotice), count(MapDiagPhase::OtherNotice), part(MapDiagPhase::TransitionWait),
+                part(MapDiagPhase::RegistryWait), count(MapDiagPhase::RegistryWait), part(MapDiagPhase::DirectWait), count(MapDiagPhase::DirectWait),
+                part(MapDiagPhase::KeptProtect), count(MapDiagPhase::KeptProtect), part(MapDiagPhase::KeptRecords));
         }
     }
     burst = BatchBurst{};
@@ -594,6 +605,7 @@ int APS5_VABI sceKernelBatchMap2(KernelBatchMapEntry* entries, int num_entries, 
  long long started = 0;
  if (diag) {
   shape = MeasureBatch(entries, num_entries, flags);
+  TakeMapDiagTimes(); // what this thread did outside a batch is not the burst's
   started = BatchNowNs();
  }
  int mergedRuns = 0;
@@ -697,6 +709,11 @@ int APS5_VABI sceKernelBatchMap2(KernelBatchMapEntry* entries, int num_entries, 
   burst.last = finished;
   burst.whole += mergedRuns;
   burst.fallback += fallbackRuns;
+  const MapDiagTimes times = TakeMapDiagTimes();
+  for (int phase = 0; phase < static_cast<int>(MapDiagPhase::Count); ++phase) {
+   burst.times.ns[phase] += times.ns[phase];
+   burst.times.calls[phase] += times.calls[phase];
+  }
   burst.shape.maps += shape.maps;
   burst.shape.unmaps += shape.unmaps;
   burst.shape.others += shape.others;
