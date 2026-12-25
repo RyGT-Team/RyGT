@@ -3,6 +3,7 @@
   "format": 1,
   "name": "RyGT",
   "repo": "RyGT-Team/RyGT",
+  "handles_discord_presence": true,
   "start": {"program": ["RyGTLauncher.exe"]},
   "inputs": [
     {
