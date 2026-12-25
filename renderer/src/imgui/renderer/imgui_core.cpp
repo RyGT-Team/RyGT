@@ -5,7 +5,11 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <mutex>
+#include <string>
 #include <SDL3/SDL_events.h>
+#include <SDL3/SDL_keyboard.h>
+#include <SDL3/SDL_timer.h>
 #include <imgui.h>
 
 #include "common/path_util.h"
@@ -59,6 +63,113 @@ void ReleaseGamepadInputCapture() {
 
 bool IsGamepadInputCaptured() {
     return force_gamepad_input_capture_count.load(std::memory_order_relaxed) > 0;
+}
+
+// FEAT-SGT-339: PC keyboard typing in the on-screen keyboard (see imgui_core.h).
+namespace {
+std::atomic<std::uint64_t> ime_text_entry_seen_ms{0}; // last frame a text field was drawn
+std::atomic<bool> ime_typing{false};                  // the field takes the keyboard
+std::atomic<bool> ime_field_active{false};            // its ImGui widget is active
+std::atomic<bool> ime_typing_requested{false};
+std::mutex ime_typed_mutex;
+std::string ime_typed_text; // UTF-8 typed before the widget was active
+
+bool ImeTextEntryShown() {
+    // The field is drawn every frame while the dialog is open; a quarter of a second without it
+    // means it closed (or the game stopped drawing), and keys go back to the bindings.
+    return SDL_GetTicks() - ime_text_entry_seen_ms.load(std::memory_order_relaxed) < 250;
+}
+
+bool IsHotkey(SDL_Keycode key) {
+    return (key >= SDLK_F1 && key <= SDLK_F12) || (key >= SDLK_F13 && key <= SDLK_F24);
+}
+
+// The character a key types, or 0 for keys that don't type (arrows, keypad, Enter, with Ctrl or
+// Alt alone held). AltGr (Ctrl and Alt together on Windows) types.
+char32_t TypedCharacter(const SDL_KeyboardEvent& key) {
+    const bool ctrl = (key.mod & SDL_KMOD_CTRL) != 0;
+    const bool alt = (key.mod & SDL_KMOD_ALT) != 0;
+    if ((key.mod & SDL_KMOD_GUI) != 0 || ctrl != alt) {
+        return 0;
+    }
+    const SDL_Keycode code = SDL_GetKeyFromScancode(key.scancode, key.mod, false);
+    if ((code & SDLK_SCANCODE_MASK) != 0 || code < 0x20 || code == 0x7f ||
+        (code >= 0x80 && code < 0xa0) || code > 0x10ffff) {
+        return 0;
+    }
+    return static_cast<char32_t>(code);
+}
+
+void AppendUtf8(std::string& text, char32_t c) {
+    if (c < 0x80) {
+        text += static_cast<char>(c);
+    } else if (c < 0x800) {
+        text += static_cast<char>(0xc0 | (c >> 6));
+        text += static_cast<char>(0x80 | (c & 0x3f));
+    } else if (c < 0x10000) {
+        text += static_cast<char>(0xe0 | (c >> 12));
+        text += static_cast<char>(0x80 | ((c >> 6) & 0x3f));
+        text += static_cast<char>(0x80 | (c & 0x3f));
+    } else {
+        text += static_cast<char>(0xf0 | (c >> 18));
+        text += static_cast<char>(0x80 | ((c >> 12) & 0x3f));
+        text += static_cast<char>(0x80 | ((c >> 6) & 0x3f));
+        text += static_cast<char>(0x80 | (c & 0x3f));
+    }
+}
+
+// True when the event belongs to the text field and must not reach the pad bindings.
+bool TakeImeKey(const SDL_Event& event) {
+    if (!ImeTextEntryShown()) {
+        return false;
+    }
+    if (event.type == SDL_EVENT_TEXT_INPUT) {
+        return true; // only the text field uses text
+    }
+    if (IsHotkey(event.key.key)) {
+        return false;
+    }
+    if (ime_field_active.load(std::memory_order_relaxed)) {
+        return true; // ImGui's text field has the keyboard: letters, Backspace, arrows, Enter
+    }
+    if (const char32_t c = TypedCharacter(event.key); c != 0) {
+        // Not typing yet, or the widget is not active yet: keep the character for it.
+        {
+            std::scoped_lock lock{ime_typed_mutex};
+            if (ime_typed_text.size() < 256) {
+                AppendUtf8(ime_typed_text, c);
+            }
+        }
+        ime_typing_requested.store(true, std::memory_order_relaxed);
+        return true;
+    }
+    return ime_typing.load(std::memory_order_relaxed);
+}
+} // namespace
+
+void NoteImeTextEntry(bool typing, bool active) {
+    ime_typing.store(typing, std::memory_order_relaxed);
+    ime_field_active.store(typing && active, std::memory_order_relaxed);
+    ime_text_entry_seen_ms.store(SDL_GetTicks(), std::memory_order_relaxed);
+    if (!typing && !ime_typing_requested.load(std::memory_order_relaxed)) {
+        std::scoped_lock lock{ime_typed_mutex};
+        ime_typed_text.clear(); // the gamepad took over: nothing left to hand back
+    }
+}
+
+bool TakeImeTypingRequest() {
+    return ime_typing_requested.exchange(false, std::memory_order_relaxed);
+}
+
+void FeedImeTypedText() {
+    std::string text;
+    {
+        std::scoped_lock lock{ime_typed_mutex};
+        text.swap(ime_typed_text);
+    }
+    if (!text.empty()) {
+        GetIO().AddInputCharactersUTF8(text.c_str());
+    }
 }
 
 void Initialize(const ::Vulkan::Instance& instance, const Frontend::WindowSDL& window,
@@ -190,6 +301,9 @@ bool ProcessEvent(SDL_Event* event) {
     }
     case SDL_EVENT_TEXT_INPUT:
     case SDL_EVENT_KEY_DOWN: {
+        if (TakeImeKey(*event)) {
+            return true; // FEAT-SGT-339: typed into the on-screen keyboard's text field
+        }
         if (IsGamepadInputCaptured()) {
             // Keep keyboard events flowing through the regular input-binding path while IME/OSK
             // captures gamepad input, so keyboard equivalents of pad buttons still update the
