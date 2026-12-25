@@ -23,6 +23,7 @@
 #include <fmt/format.h>
 
 #include "common/logging/log.h"
+#include "ryty_gpu/prepare_tour.h"
 #include "video_core/cache_storage.h"
 #include "common/read_capture.h"
 #include "common/thread.h"
@@ -303,6 +304,7 @@ std::mutex g_decision_mutex;
 std::optional<std::pair<bool, bool>> g_decision; // allowed, fresh
 std::function<void(bool, bool)> g_on_decided;
 std::filesystem::path g_tour_state; // a pending store's state file, once Start found or wrote it
+std::atomic<bool> g_tour_pending{false};
 TourResumePoint g_tour_progress; // FEAT-SGT-324, under g_decision_mutex
 std::mutex g_store_check_mutex;
 std::function<TourStore()> g_store_check;
@@ -322,43 +324,57 @@ std::string ReadTourState(const std::filesystem::path& path) {
 }
 
 bool WriteTourState(const std::filesystem::path& path, const char* state) {
-    std::FILE* f = _wfopen(path.c_str(), L"wb");
+    auto aside = path;
+    aside += L".part";
+    std::FILE* f = _wfopen(aside.c_str(), L"wb");
     if (!f) return false;
     const bool ok = std::fputs(state, f) >= 0;
-    return std::fclose(f) == 0 && ok;
+    const bool closed = std::fclose(f) == 0;
+    if (!ok || !closed) {
+        std::error_code ec;
+        std::filesystem::remove(aside, ec);
+        return false;
+    }
+    if (!MoveFileExW(aside.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::error_code ec;
+        std::filesystem::remove(aside, ec);
+        return false;
+    }
+    return true;
 }
 
 // Under no lock: reads the store's folder. Returns allowed, fresh.
 std::pair<bool, bool> DecideTour(const std::filesystem::path& store_dir) {
-    if (Mode() == TourMode::On) return {true, false};
-    if (Mode() == TourMode::Off || store_dir.empty()) return {false, false};
+    const TourMode mode = Mode();
+    if (mode == TourMode::Off) return {false, false};
+    if (store_dir.empty()) return {mode == TourMode::On, false};
     const auto state_path = store_dir / TourStateFile;
-    const std::string state = ReadTourState(state_path);
-    if (state == "done") {
-        LOG_INFO(Render_Vulkan, "FEAT-SGT-322: this shader store's preparation has run: no tour");
-        return {false, false};
-    }
-    if (state.starts_with("pending")) {
+    const auto parsed = PrepareTour::ParseStoreState(ReadTourState(state_path));
+    if (parsed.kind == PrepareTour::StoreStateKind::Pending) {
         g_tour_state = state_path;
-        // FEAT-SGT-324: "pending <upto> of <steps> missed <step> <step>..."
-        const char* text = state.c_str() + 7;
-        char* after = nullptr;
-        g_tour_progress.upto = static_cast<u32>(std::strtoul(text, &after, 10));
-        if (const char* of = std::strstr(after, " of ")) {
-            g_tour_progress.steps = static_cast<u32>(std::strtoul(of + 4, &after, 10));
-        }
-        if (const char* missed = std::strstr(after, "missed")) {
-            text = missed + 6;
-            for (;;) {
-                const unsigned long step = std::strtoul(text, &after, 10);
-                if (after == text) break;
-                g_tour_progress.missed.push_back(static_cast<u32>(step));
-                text = after;
+        g_tour_pending.store(true, std::memory_order_relaxed);
+        g_tour_progress = {parsed.upto, parsed.steps, parsed.missed};
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-322: this shader store's preparation hasn't run whole ({} of {} steps, {} missed): "
+                    "the tour runs in the menus",
+                    parsed.upto, parsed.steps, parsed.missed.size());
+        return {true, false};
+    }
+    if (mode == TourMode::On) {
+        g_tour_state = state_path;
+        if (parsed.kind != PrepareTour::StoreStateKind::Done) {
+            if (WriteTourState(state_path, "pending")) {
+                g_tour_pending.store(true, std::memory_order_relaxed);
+            } else {
+                LOG_WARNING(Render_Vulkan, "FEAT-SGT-322: can't write {}: progress won't be saved",
+                            state_path.string());
             }
         }
-        LOG_WARNING(Render_Vulkan, "FEAT-SGT-322: this shader store's preparation hasn't run whole: the tour "
-                                   "runs in the menus");
         return {true, false};
+    }
+    if (parsed.kind == PrepareTour::StoreStateKind::Done) {
+        LOG_INFO(Render_Vulkan, "FEAT-SGT-322: this shader store's preparation has run: no tour");
+        return {false, false};
     }
     // PERF-SGT-443: the store's pipelines are in its pack; files are what an earlier build left.
     size_t pipelines = Storage::DataBase::Instance().CountBlobs(Storage::BlobType::PipelineKey, "g_");
@@ -381,6 +397,7 @@ std::pair<bool, bool> DecideTour(const std::filesystem::path& store_dir) {
         return {false, false};
     }
     g_tour_state = state_path;
+    g_tour_pending.store(true, std::memory_order_relaxed);
     LOG_WARNING(Render_Vulkan, "FEAT-SGT-322: a fresh shader store ({} pipelines): the tour runs in the menus",
                 pipelines);
     return {true, true};
@@ -408,12 +425,17 @@ void OnTourDecided(std::function<void(bool, bool)> decided) {
 
 void NoteTourDone() {
     std::scoped_lock lock{g_decision_mutex};
+    g_tour_pending.store(false, std::memory_order_relaxed);
     if (g_tour_state.empty()) return;
     if (WriteTourState(g_tour_state, "done")) {
         LOG_WARNING(Render_Vulkan, "FEAT-SGT-322: the preparation has run: {} says done", g_tour_state.string());
     }
     g_tour_state.clear();
     g_tour_progress = {};
+}
+
+bool TourPending() {
+    return g_tour_pending.load(std::memory_order_relaxed);
 }
 
 TourResumePoint TourResume() {
@@ -428,11 +450,8 @@ void NoteTourProgress(u32 upto, u32 steps, const std::vector<u32>& missed) {
         return;
     }
     g_tour_progress = {upto, steps, missed};
-    std::string text = fmt::format("pending {} of {}", upto, steps);
-    if (!missed.empty()) {
-        text += " missed";
-        for (const u32 step : missed) text += fmt::format(" {}", step);
-    }
+    g_tour_pending.store(true, std::memory_order_relaxed);
+    const std::string text = PrepareTour::FormatPendingState(upto, steps, missed);
     WriteTourState(g_tour_state, text.c_str());
 }
 
@@ -594,6 +613,9 @@ void OnTourDecided(std::function<void(bool, bool)> decided) {
     if (decided) decided(false, false);
 }
 void NoteTourDone() {}
+bool TourPending() {
+    return false;
+}
 TourResumePoint TourResume() {
     return {};
 }

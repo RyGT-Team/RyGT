@@ -1578,6 +1578,9 @@ bool IsHookedLoad(std::string_view line) {
 }
 constexpr const char* kPrepareBeginCommand = "rygt_tour_begin"; // not scene commands: the host's marks
 constexpr const char* kPrepareEndCommand = "rygt_tour_end";
+// FEAT-SGT-330: marks a pass's scene-state group (courses mirror, showroom stage) so PlanSteps keeps
+// it when resuming and AdoptQueueLocked / ClearTourForRaceLocked replay it across scenes and races.
+constexpr const char* kPrepareStateMark = "clearEntity rygtstate";
 
 enum class PreparePart : u8 { Cars, Extras, Courses, Showroom, All };
 
@@ -1881,7 +1884,9 @@ void MakePrepareShowroom(AdhocCode& code, const PrepareFrame& f) {
     // FEAT-SGT-385: Brand Central's stage, set up as the game sets it up before its car loads (its
     // scene commands, 2026-12-07). In the tour's plain scene the showroom pass made no new shaders
     // and Brand Central then made about 850. Its schedules (camera timelines) are left out; the
-    // switches go back after the pass.
+    // switches go back after the pass. Marked with kPrepareStateMark so AdoptQueueLocked and
+    // ClearTourForRaceLocked restore the showroom stage across scene switches and races.
+    PrepareCommand(code, f.sf, kPrepareStateMark);
     for (const char* stage : kPrepareStageCommands) {
         PrepareCommand(code, f.sf, stage);
     }
@@ -1931,6 +1936,10 @@ void MakePrepareShowroom(AdhocCode& code, const PrepareFrame& f) {
     for (const size_t jump : done) {
         code.Land(jump, code.Here());
     }
+    // Start a separate zero-load group before undoing the showroom stage so PlanSteps keeps the
+    // undo commands even when the final showroom car already passed on an earlier run.
+    PrepareCommand(code, f.sf, "clearEntity rygt0");
+    PrepareCommand(code, f.sf, "clearEntity rygt1");
     for (const char* stage : kPrepareStageUndo) {
         PrepareCommand(code, f.sf, stage);
     }
@@ -2123,7 +2132,6 @@ bool PrepareMirror() {
 // its AI cars' lamps: see PrepareLoadCar). Nor weather: rain ("enableWeatherSystemStub 1",
 // "setWeatherStubPrecipitation 1.0") broke a race the same way though the menus' values were set back
 // before it, and a wet race made the dry one's keys.
-constexpr const char* kPrepareStateMark = "clearEntity rygtstate";
 
 void PrepareLayouts(AdhocCode& code, const PrepareFrame& f);
 
@@ -5996,8 +6004,8 @@ void InstallPrepareTour(u8* base) {
     Vulkan::ShaderCapture::OnTourDecided([](bool allowed, bool fresh) {
         std::scoped_lock lock{g_prepare.mutex};
         // FEAT-SGT-324: a pending store's tour runs again, the steps it didn't pass (PlanSteps),
-        // whatever markers an earlier run left.
-        if (fresh || (allowed && PrepareAuto())) {
+        // whatever markers an earlier run left (for forced SHADGT_PREPARE_SHADERS=1 one-run tours too).
+        if (fresh || (allowed && (PrepareAuto() || (g_prepare_one_run && Vulkan::ShaderCapture::TourPending())))) {
             ForgetPrepareMarkers();
             g_prepare.reward_done.reset();
         }

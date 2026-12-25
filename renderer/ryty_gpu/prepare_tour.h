@@ -4,9 +4,12 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 // FEAT-SGT-127: when one slice of the preparation tour is over, and whether it ran whole. The menu
 // script queues a slice's loads at once; the scene then runs them one after the other, and the load
@@ -112,6 +115,76 @@ inline End HowItEnds(bool whole, bool cut, bool stopped_before) {
         return End::Done;
     }
     return cut || !stopped_before ? End::Again : End::GiveUp;
+}
+
+/// Persisted state of `rygt-prepare.txt` in the shader store (FEAT-SGT-322 / FEAT-SGT-324).
+enum class StoreStateKind { Missing, Pending, Done };
+
+struct StoreState {
+    StoreStateKind kind = StoreStateKind::Missing;
+    std::uint32_t upto = 0;
+    std::uint32_t steps = 0;
+    std::vector<std::uint32_t> missed;
+};
+
+inline StoreState ParseStoreState(std::string_view text) {
+    while (!text.empty() &&
+           (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' || text.back() == '\n')) {
+        text.remove_suffix(1);
+    }
+    if (text == "done") {
+        StoreState done;
+        done.kind = StoreStateKind::Done;
+        return done;
+    }
+    if (!text.starts_with("pending") || (text.size() > 7 && text[7] != ' ' && text[7] != '\t')) {
+        return StoreState{};
+    }
+    StoreState out;
+    out.kind = StoreStateKind::Pending;
+    const auto parse_u32 = [](std::string_view& s, std::uint32_t& value) -> bool {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
+            s.remove_prefix(1);
+        }
+        const char* const first = s.data();
+        const char* const last = first + s.size();
+        std::uint32_t parsed = 0;
+        const auto [ptr, ec] = std::from_chars(first, last, parsed);
+        if (ec != std::errc{} || ptr == first) {
+            return false;
+        }
+        value = parsed;
+        s.remove_prefix(static_cast<size_t>(ptr - first));
+        return true;
+    };
+    std::string_view rest = text.substr(7);
+    if (parse_u32(rest, out.upto)) {
+        if (const size_t of = rest.find(" of "); of != std::string_view::npos) {
+            rest.remove_prefix(of + 4);
+            parse_u32(rest, out.steps);
+        }
+        if (const size_t missed = rest.find("missed"); missed != std::string_view::npos) {
+            rest.remove_prefix(missed + 6);
+            std::uint32_t step = 0;
+            while (parse_u32(rest, step)) {
+                out.missed.push_back(step);
+            }
+        }
+    }
+    return out;
+}
+
+inline std::string FormatPendingState(std::uint32_t upto, std::uint32_t steps,
+                                      const std::vector<std::uint32_t>& missed = {}) {
+    std::string text = "pending " + std::to_string(upto) + " of " + std::to_string(steps);
+    if (!missed.empty()) {
+        text += " missed";
+        for (const std::uint32_t step : missed) {
+            text += ' ';
+            text += std::to_string(step);
+        }
+    }
+    return text;
 }
 
 } // namespace PrepareTour
