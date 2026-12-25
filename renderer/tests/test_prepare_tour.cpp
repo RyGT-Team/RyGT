@@ -117,4 +117,40 @@ TEST(PrepareTourEnd, StoppedShortTwiceIsLeft) {
     EXPECT_EQ(PrepareTour::HowItEnds(false, false, true), End::GiveUp);
 }
 
+TEST(PrepareTourStoreState, ParsesMissingAndDone) {
+    EXPECT_EQ(PrepareTour::ParseStoreState("").kind, PrepareTour::StoreStateKind::Missing);
+    EXPECT_EQ(PrepareTour::ParseStoreState("   \r\n").kind, PrepareTour::StoreStateKind::Missing);
+    EXPECT_EQ(PrepareTour::ParseStoreState("pendingx 10 of 20").kind, PrepareTour::StoreStateKind::Missing);
+    EXPECT_EQ(PrepareTour::ParseStoreState("done").kind, PrepareTour::StoreStateKind::Done);
+    EXPECT_EQ(PrepareTour::ParseStoreState("done\r\n").kind, PrepareTour::StoreStateKind::Done);
+}
+
+TEST(PrepareTourStoreState, ParsesPendingBareAndWithProgress) {
+    const auto bare = PrepareTour::ParseStoreState("pending");
+    EXPECT_EQ(bare.kind, PrepareTour::StoreStateKind::Pending);
+    EXPECT_EQ(bare.upto, 0u);
+    EXPECT_EQ(bare.steps, 0u);
+    EXPECT_TRUE(bare.missed.empty());
+
+    const auto progress = PrepareTour::ParseStoreState("pending 846 of 1462\n");
+    EXPECT_EQ(progress.kind, PrepareTour::StoreStateKind::Pending);
+    EXPECT_EQ(progress.upto, 846u);
+    EXPECT_EQ(progress.steps, 1462u);
+    EXPECT_TRUE(progress.missed.empty());
+}
+
+TEST(PrepareTourStoreState, RoundTripsPendingWithMissedSteps) {
+    const std::vector<std::uint32_t> missed{12u, 45u, 900u};
+    const std::string formatted = PrepareTour::FormatPendingState(1164u, 1462u, missed);
+    EXPECT_EQ(formatted, "pending 1164 of 1462 missed 12 45 900");
+
+    const auto parsed = PrepareTour::ParseStoreState(formatted + "\r\n");
+    EXPECT_EQ(parsed.kind, PrepareTour::StoreStateKind::Pending);
+    EXPECT_EQ(parsed.upto, 1164u);
+    EXPECT_EQ(parsed.steps, 1462u);
+    EXPECT_EQ(parsed.missed, missed);
+
+    EXPECT_EQ(PrepareTour::FormatPendingState(500u, 1462u), "pending 500 of 1462");
+}
+
 } // namespace
