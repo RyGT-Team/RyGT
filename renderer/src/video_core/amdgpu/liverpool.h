@@ -173,6 +173,11 @@ public:
         return num_submits == 0 && num_tasks == 0 && !submit_done;
     }
     std::string ReplayWhatStands();
+    /// All a queue was handed is decoded: its command buffers may be written over.
+    bool ReplayQueueIdle(u32 queue) {
+        std::scoped_lock lock{mapped_queues[queue].m_access};
+        return mapped_queues[queue].submits.empty();
+    }
     /// What a picture's packets find of the ones before: each(place, bytes), always in the same order. Only while idle.
     template <typename Each>
     void ReplayState(Each&& each) {

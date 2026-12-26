@@ -7,7 +7,7 @@
 //   ryty-replay selftest <folder> [--loops n] [--plant loop] [--hold-b] [--window]
 //   ryty-replay record <folder> [--once]              waits beside the game and saves its memory when Ctrl+F9 records a picture
 //   ryty-replay study <folder> --recording <picture>  plays a recorded picture: one recorder twice, then three
-//   ryty-replay recordtest <folder> [--die]           the same with the self-test's picture, recorded from a run of its own
+//   ryty-replay recordtest <folder> [--die] [--mb n]  the same with the self-test's picture, recorded from a run of its own
 //
 // The self-test's picture is made here, word by word: the graphics queue and a compute queue wait for each other, a label tells
 // the end, the display's colour changes. It has no draws, so it says nothing about several recorders yet: it proves the program,
@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -32,6 +33,7 @@
 #include <ranges>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -70,6 +72,7 @@ struct Options {
     bool window = false;
     bool once = false;
     bool die = false;
+    u32 mb = 0; ///< more memory for the self-test's run, in many small mappings as the game has them
     bool ask = false;     ///< the self-test's run asks to be recorded
     u32 skip = 2;         ///< loops of a recording that are not compared: the first ones find other states than the later
     u32 limit_ms = 60000; ///< for a loop of a recording: the first builds its pipelines
@@ -156,6 +159,8 @@ struct Guest {
     int (*set_registers)(const std::uint8_t*, u64){};
     void (*set_queue)(u32, u32){};
     int (*ask)(){};
+    int (*queue_idle)(u32){};
+    int(GUEST* labels)(s32, u64*){};
     int(GUEST* allocate)(s64, s64, size_t, size_t, int, s64*){};
     int(GUEST* map)(void**, size_t, int, int, s64, size_t){};
     s32(GUEST* register_buffers)(s32, s32, void* const*, s32, const BufferAttribute*){};
@@ -181,6 +186,8 @@ Guest Start(const Options& options) {
     find(gpu, "RytyReplaySetRegisters", guest.set_registers);
     find(gpu, "RytyReplaySetQueue", guest.set_queue);
     find(gpu, "RytyReplayAsk", guest.ask);
+    find(gpu, "RytyReplayQueueIdle", guest.queue_idle);
+    find(gpu, "OcQybQejHEY", guest.labels);
     find(kernel, "rTXw65xmLIA", guest.allocate);
     find(kernel, "L-Q3LEjIbgA", guest.map);
     find(gpu, "w3BY+tAEiQY", guest.register_buffers);
@@ -212,6 +219,16 @@ int Child(const Options& options) {
     void* at = reinterpret_cast<void*>(kMemory);
     if (guest.map(&at, kMemorySize, kAll, kFixed, place, 0) != 0 || at != reinterpret_cast<void*>(kMemory)) Fail("sceKernelMapDirectMemory");
     std::memset(at, 0, kMemorySize);
+    u64 noise = 88172645463325252;
+    for (u64 more = 0; more < u64{options.mb} << 20; more += 256 << 10) { // no two pages alike, a hole after each mapping
+        s64 where = -1;
+        void* to = reinterpret_cast<void*>(0x1100000000 + more * 2);
+        if (guest.allocate(0, s64{13824} << 20, 256 << 10, 0, kWriteCombined, &where) != 0 || guest.map(&to, 256 << 10, kAll, kFixed, where, 0) != 0) Fail("more memory");
+        for (u64* word = static_cast<u64*>(to); word < static_cast<u64*>(to) + (32 << 10); ++word) {
+            noise ^= noise << 13, noise ^= noise >> 7, noise ^= noise << 17;
+            *word = noise;
+        }
+    }
 
     Say("registering the display's buffers");
     std::array<void*, kBuffers> buffers;
@@ -311,6 +328,7 @@ int Run(const Options& options, const std::vector<std::pair<std::wstring, std::w
     if (second && options.plant != ~0u) line += L" --plant " + std::to_wstring(options.plant);
     if (options.hold_b) line += L" --hold-b";
     if (options.ask) line += L" --ask";
+    if (options.mb && !play) line += L" --mb " + std::to_wstring(options.mb);
     if (play) line += L" --recording \"" + options.recording.wstring() + L"\" --skip " + std::to_wstring(options.skip);
     STARTUPINFOW start{.cb = sizeof(start)};
     PROCESS_INFORMATION process{};
@@ -416,10 +434,8 @@ int RecordTest(Options options) {
         if (!before.contains(entry.path())) made = entry.path();
     }
     if (options.die) {
-        const bool cut_off = !made.empty() && !std::filesystem::exists(made / "memory.idx");
+        const bool cut_off = made.empty(); // nothing half done is left
         std::printf("%s\n", code == 0 && cut_off ? "the run went on without its helper" : "NOT as it should be");
-        std::error_code gone;
-        if (!made.empty()) std::filesystem::remove_all(made, gone);
         return code == 0 && cut_off ? Equal : Failed;
     }
     if (code != 0 || made.empty() || !std::filesystem::exists(made / "memory.idx")) {
@@ -471,6 +487,8 @@ int wmain(int count, wchar_t** arguments) {
             options.window = true;
         } else if (name == L"--once") {
             options.once = true;
+        } else if (name == L"--mb" && more) {
+            options.mb = u32(_wtoi(arguments[++i]));
         } else if (name == L"--die") {
             options.die = true;
         } else if (name == L"--ask") {

@@ -44,6 +44,11 @@ bool AllZero(const std::uint8_t* at, u64 size) {
     return at[0] == 0 && std::memcmp(at, at + 1, size - 1) == 0;
 }
 
+/// The window the runtime leaves to the graphics driver (RYTY_INTEROP_BASE): nothing of the game's lies there, and some of it reads
+/// at a tenth of the speed of memory.
+constexpr u64 kDrivers = 0x8000000000, kDriversEnd = 0x9000000000;
+constexpr u32 kFiles = 4; ///< memory-0.bin and so on, each written by a thread of its own
+
 bool SaveMemory(RytyReplay::Share& share) {
     const std::filesystem::path folder = share.folder;
     ULARGE_INTEGER room{};
@@ -51,28 +56,52 @@ bool SaveMemory(RytyReplay::Share& share) {
         std::printf("less than 20 GB free there: not saved\n");
         return false;
     }
-    // Everything this needs is there before the game stands still.
-    constexpr u64 kPiece = 16 << 20;
-    const std::unique_ptr<std::uint8_t[]> piece{new std::uint8_t[kPiece]};
-    std::string index;
-    index.reserve(64 << 20);
-    const HANDLE file = CreateFileW((folder / "memory.bin").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    constexpr u64 kPiece = 4 << 20;
+    struct Writer {
+        HANDLE file = INVALID_HANDLE_VALUE;
+        std::uint8_t* piece{};
+        std::string index;
+        u64 written{}, lost{};
+    };
+    std::array<Writer, kFiles> writers;
     const HANDLE process = OpenProcess(PROCESS_ALL_ACCESS, FALSE, share.process);
-    if (file == INVALID_HANDLE_VALUE || !process) {
-        std::printf("the file or the process cannot be opened (%lu)\n", GetLastError());
-        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    bool ready = process != nullptr;
+    for (u32 i = 0; i < kFiles; ++i) {
+        auto& writer = writers[i];
+        // Past Windows' cache: beside the game there is no room for it.
+        writer.file = CreateFileW((folder / ("memory-" + std::to_string(i) + ".bin")).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_NO_BUFFERING, nullptr);
+        writer.piece = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kPiece, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        writer.index.reserve(4 << 20);
+        ready &= writer.file != INVALID_HANDLE_VALUE && writer.piece != nullptr;
+    }
+    const auto close = [&] {
+        for (auto& writer : writers) {
+            if (writer.file != INVALID_HANDLE_VALUE) CloseHandle(writer.file);
+            if (writer.piece) VirtualFree(writer.piece, 0, MEM_RELEASE);
+        }
         if (process) CloseHandle(process);
+    };
+    std::uint32_t asked = RytyReplay::Asked;
+    if (!ready || !share.state.compare_exchange_strong(asked, RytyReplay::Copying)) {
+        std::printf(ready ? "the game did not wait\n" : "the files or the process cannot be opened\n");
+        close();
         return false;
     }
-    std::uint32_t asked = RytyReplay::Asked;
-    if (!share.state.compare_exchange_strong(asked, RytyReplay::Copying)) {
-        CloseHandle(file), CloseHandle(process);
-        return false; // it did not wait for us
-    }
+    struct Piece {
+        u64 begin, size;
+    };
+    struct Closed {
+        u64 begin, size;
+        DWORD old;
+    };
+    std::vector<Piece> pieces;
+    std::vector<Closed> closed;
+    pieces.reserve(1 << 17), closed.reserve(1 << 16);
+    std::string index;
+    index.reserve(8 << 20);
+    u64 committed = 0, slow = 0;
+    std::atomic<bool> good = true;
     const u64 from = GetTickCount64();
-    u64 written = 0, committed = 0, lost = 0;
-    bool good = true;
-    std::array<char, 96> line;
     {
         Stop stop{process};
         if (!stop.Holds()) {
@@ -84,6 +113,7 @@ bool SaveMemory(RytyReplay::Share& share) {
             Sleep(1000);
             End(Failed);
         }
+        std::array<char, 96> line;
         const auto range = [&](u64 begin, u64 end) {
             for (u64 at = begin; good && at < end;) {
                 MEMORY_BASIC_INFORMATION info{};
@@ -91,54 +121,67 @@ bool SaveMemory(RytyReplay::Share& share) {
                 const u64 first = std::max(at, u64(info.BaseAddress)), last = std::min(end, u64(info.BaseAddress) + info.RegionSize);
                 at = last;
                 if (info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) != 0) continue;
+                if ((info.Protect & (PAGE_WRITECOMBINE | PAGE_NOCACHE)) != 0) { // a driver's
+                    slow += last - first;
+                    continue;
+                }
                 committed += last - first;
                 index.append(line.data(), size_t(std::snprintf(line.data(), line.size(), "m %llx %llx %lx %lx\n", first, last - first, info.Protect, info.Type)));
                 // Pages the renderer watches are closed. The game stands still: nobody sees them open.
-                DWORD old = 0;
-                const bool closed = (info.Protect & 0xff) == PAGE_NOACCESS || (info.Protect & 0xff) == PAGE_EXECUTE;
-                const bool opened = closed && VirtualProtectEx(process, reinterpret_cast<void*>(first), last - first, PAGE_READONLY, &old);
-                for (u64 part = first; good && part < last; part += kPiece) {
-                    const u64 size = std::min(kPiece, last - part);
-                    SIZE_T got = 0;
-                    if (!ReadProcessMemory(process, reinterpret_cast<void*>(part), piece.get(), size, &got) || got != size) {
-                        lost += size;
-                        continue;
-                    }
-                    for (u64 block = 0; block < size;) {
-                        const auto zero = [&](u64 b) { return AllZero(piece.get() + b, std::min(kBlock, size - b)); };
-                        if (zero(block)) {
-                            block += kBlock;
-                            continue;
-                        }
-                        u64 stop_at = block + kBlock;
-                        while (stop_at < size && !zero(stop_at)) stop_at += kBlock;
-                        const u64 bytes = std::min(stop_at, size) - block;
-                        DWORD done = 0;
-                        good = WriteFile(file, piece.get() + block, DWORD(bytes), &done, nullptr) && done == bytes;
-                        index.append(line.data(), size_t(std::snprintf(line.data(), line.size(), "d %llx %llx %llx\n", part + block, bytes, written)));
-                        written += bytes;
-                        block = stop_at;
-                    }
-                    // The game must not stand longer than its own waits last.
-                    if (GetTickCount64() - from > 25000) {
-                        std::printf("not through after 25 s: given up\n");
-                        good = false;
-                    }
+                if ((info.Protect & 0xff) == PAGE_NOACCESS || (info.Protect & 0xff) == PAGE_EXECUTE) {
+                    DWORD old = 0;
+                    if (VirtualProtectEx(process, reinterpret_cast<void*>(first), last - first, PAGE_READONLY, &old)) closed.push_back({first, last - first, old});
                 }
-                if (opened) VirtualProtectEx(process, reinterpret_cast<void*>(first), last - first, old, &old);
+                for (u64 part = first; part < last; part += kPiece) pieces.push_back({part, std::min(kPiece, last - part)});
             }
         };
         range(kImage, kImage + kImageSize);
-        range(kArena, kArenaEnd);
+        range(kArena, kDrivers);
+        range(kDriversEnd, kArenaEnd);
+        std::atomic<size_t> next{0};
+        const auto work = [&](u32 number) {
+            auto& writer = writers[number];
+            std::array<char, 96> text;
+            for (size_t i = 0; good && (i = next.fetch_add(1)) < pieces.size();) {
+                const auto [begin, size] = pieces[i];
+                SIZE_T got = 0;
+                if (!ReadProcessMemory(process, reinterpret_cast<void*>(begin), writer.piece, size, &got) || got != size) {
+                    writer.lost += size;
+                    continue;
+                }
+                const auto zero = [&](u64 block) { return AllZero(writer.piece + block, std::min(kBlock, size - block)); };
+                for (u64 block = 0; block < size;) {
+                    if (zero(block)) {
+                        block += kBlock;
+                        continue;
+                    }
+                    u64 behind = block + kBlock;
+                    while (behind < size && !zero(behind)) behind += kBlock;
+                    const u64 bytes = std::min(behind, size) - block;
+                    DWORD done = 0;
+                    if (!WriteFile(writer.file, writer.piece + block, DWORD(bytes), &done, nullptr) || done != bytes) good = false;
+                    writer.index.append(text.data(), size_t(std::snprintf(text.data(), text.size(), "d %llx %llx %llx %x\n", begin + block, bytes, writer.written, number)));
+                    writer.written += bytes;
+                    block = behind;
+                }
+                // The game must not stand longer than its own waits last.
+                if (GetTickCount64() - from > 25000 && good.exchange(false)) std::printf("not through after 25 s: given up\n");
+            }
+        };
+        {
+            std::vector<std::jthread> threads;
+            for (u32 i = 0; i < kFiles; ++i) threads.emplace_back(work, i);
+        }
+        for (auto& [begin, size, old] : closed) VirtualProtectEx(process, reinterpret_cast<void*>(begin), size, old, &old);
     }
     const u64 stood = GetTickCount64() - from;
-    CloseHandle(file);
-    CloseHandle(process);
+    u64 written = 0, lost = 0;
+    for (const auto& writer : writers) index += writer.index, written += writer.written, lost += writer.lost;
+    close();
     std::ofstream{folder / "memory.idx", std::ios::binary} << index;
-    if (!good) DeleteFileW((folder / "memory.bin").c_str());
     share.bytes = written;
-    std::printf("%s: %llu MB committed, %llu MB written, %llu KB could not be read; the game stood for %.1f s\n", good ? "saved" : "NOT saved",
-                committed >> 20, written >> 20, lost >> 10, double(stood) / 1000);
+    std::printf("%s: %llu MB committed, %llu MB written, %llu KB could not be read, %llu MB of a driver's left out; the game stood for %.1f s\n",
+                good ? "saved" : "NOT saved", committed >> 20, written >> 20, lost >> 10, slow >> 20, double(stood) / 1000);
     std::fflush(stdout);
     return good;
 }
@@ -178,6 +221,7 @@ std::vector<Mapped> LoadMemory(const Guest& guest, const std::filesystem::path& 
     std::vector<Mapped> wanted;
     struct Bytes {
         u64 to, size, from;
+        u32 file;
     };
     std::vector<Bytes> bytes;
     std::string kind;
@@ -195,8 +239,9 @@ std::vector<Mapped> LoadMemory(const Guest& guest, const std::filesystem::path& 
                 wanted.push_back({begin, end});
             }
         } else {
-            index >> a >> b >> c;
-            bytes.push_back({a, b, c});
+            u32 number = 0;
+            index >> a >> b >> c >> number;
+            bytes.push_back({a, b, c, number});
         }
     }
     if (wanted.empty()) Fail("no memory.idx in " + folder.string());
@@ -215,28 +260,37 @@ std::vector<Mapped> LoadMemory(const Guest& guest, const std::filesystem::path& 
         total += size;
     }
     if (!VirtualAlloc(reinterpret_cast<void*>(kImage), kImageSize, MEM_COMMIT, PAGE_READWRITE)) Fail("no memory for the game's program");
-    const HANDLE file = CreateFileW((folder / "memory.bin").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (file == INVALID_HANDLE_VALUE) Fail("no memory.bin");
     const auto there = [&](u64 at, u64 size) {
         if (at >= kImage && at + size <= kImage + kImageSize) return true;
         const auto it = std::ranges::upper_bound(mapped, at, {}, &Mapped::begin);
         return it != mapped.begin() && at + size <= std::prev(it)->end;
     };
-    u64 left_out = 0;
-    for (const auto& [to, size, from] : bytes) {
-        if (!there(to, size)) {
-            left_out += size;
-            continue;
-        }
-        LARGE_INTEGER place{.QuadPart = LONGLONG(from)};
-        DWORD done = 0;
-        if (!SetFilePointerEx(file, place, nullptr, FILE_BEGIN) || !ReadFile(file, reinterpret_cast<void*>(to), DWORD(size), &done, nullptr) || done != size) {
-            Fail("memory.bin ends early");
+    std::atomic<u64> left_out = 0;
+    {
+        std::vector<std::jthread> threads;
+        for (u32 number = 0; number < kFiles; ++number) {
+            threads.emplace_back([&, number] {
+                const HANDLE file = CreateFileW((folder / ("memory-" + std::to_string(number) + ".bin")).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                                OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                if (file == INVALID_HANDLE_VALUE) Fail("a file of the memory is missing");
+                for (const auto& [to, size, from, of] : bytes) {
+                    if (of != number) continue;
+                    if (!there(to, size)) {
+                        left_out += size;
+                        continue;
+                    }
+                    const LARGE_INTEGER place{.QuadPart = LONGLONG(from)};
+                    DWORD done = 0;
+                    if (!SetFilePointerEx(file, place, nullptr, FILE_BEGIN) || !ReadFile(file, reinterpret_cast<void*>(to), DWORD(size), &done, nullptr) || done != size) {
+                        Fail("the memory's files end early");
+                    }
+                }
+                CloseHandle(file);
+            });
         }
     }
-    CloseHandle(file);
     std::printf("memory: %llu MB in %zu pieces; %llu MB could not be mapped, %llu MB of bytes left out\n", total >> 20, mapped.size(), missing >> 20,
-                left_out >> 20);
+                left_out.load() >> 20);
     return mapped;
 }
 
@@ -284,7 +338,7 @@ int Play(const Options& options) {
         if (Kind(event.kind) != Kind::CommandBuffer) continue;
         const auto commands = Recorded::As<RytyReplay::Commands>(body);
         const u64 end = commands.address + u64{commands.words} * 4;
-        if ((commands.flags & RytyReplay::NotTheGames) != 0 || commands.words == 0) continue;
+        if ((commands.flags & (RytyReplay::NotTheGames | RytyReplay::Held)) != 0 || commands.words == 0) continue;
         if (std::ranges::any_of(rewinds, [&](u64 at) { return at >= commands.address && at < end; })) continue;
         ++compared;
         if (guest.hash(commands.address, end - commands.address) != commands.hash && ++changed <= 5) {
@@ -292,7 +346,18 @@ int Play(const Options& options) {
         }
     }
     std::printf("%u of %u command buffers are not as they were decoded; %u waits for flips' labels\n", changed, compared, foreign);
-    if (foreign) Fail("a queue waits for a flip's label: not played yet");
+    // A flip's label lies in the renderer's own memory, elsewhere in each run: the packet is told where it is in this one.
+    u64 labels_then = 0, labels_now = 0;
+    guest.labels(guest.handle, &labels_now);
+    for (const auto& [event, body] : recorded.events) {
+        if (Kind(event.kind) == Kind::Display) labels_then = Recorded::As<RytyReplay::DisplayState>(body).labels;
+        if (Kind(event.kind) != Kind::Wait) continue;
+        const auto wait = Recorded::As<RytyReplay::WaitPacket>(body);
+        if (wait.memory != 2) continue;
+        if (wait.address < labels_then || wait.address >= labels_then + 16 * 8 || !guest.set_state) Fail("a queue waits for a word that is neither the game's nor a flip's");
+        const u64 address = labels_now + (wait.address - labels_then);
+        Word(wait.packet + 8) = u32(address) | (Word(wait.packet + 8) & 3), Word(wait.packet + 12) = u32(address >> 32);
+    }
 
     // The state the picture begins with.
     struct Queue {
@@ -355,6 +420,54 @@ int Play(const Options& options) {
     }
     std::printf("%zu compute queues, %zu display groups, signals %#x, %u pictures a second at most\n", queues.size(), groups.size(), signals.bits, signals.refreshes);
 
+    // GT7 writes the memory of a compute queue's command buffers again within a picture. Each gets its words back just before it
+    // is handed in, and only once the queue that read the ones before is through with them.
+    struct Held {
+        u64 address;
+        u32 queue, words;
+        const std::uint8_t* data;
+    };
+    std::map<std::pair<u32, u64>, std::vector<Held>> held; ///< by queue and address, in the order they were decoded
+    for (const auto& [event, body] : recorded.events) {
+        if (Kind(event.kind) != Kind::CommandBuffer) continue;
+        const auto commands = Recorded::As<RytyReplay::Commands>(body);
+        if ((commands.flags & RytyReplay::Held) != 0) {
+            held[{event.queue, commands.address}].push_back({commands.address, event.queue, commands.words, body + sizeof(commands)});
+        }
+    }
+    std::map<std::pair<u32, u64>, size_t> used;
+    std::vector<Held> read; ///< in this loop
+    u64 waited_for = 0;
+    const auto give_words = [&](u32 queue, const u32* words, u32 count) {
+        for (u32 at = 0; at < count;) {
+            const u32 header = words[at], kind = header >> 30;
+            const u32 size = kind == 3 ? ((header >> 16 & 0x3fff) + 2) : kind == 0 ? ((header >> 16 & 0x3fff) + 2) : 1;
+            if (kind == 3 && (header >> 8 & 0xff) == 0x3f && at + 3 < count) {
+                const u64 address = words[at + 1] | u64{words[at + 2] & 0xffff} << 32;
+                const auto it = held.find({queue, address});
+                size_t& number = used[{queue, address}];
+                if (it != held.end() && number < it->second.size()) {
+                    const Held& now = it->second[number++];
+                    auto* const to = reinterpret_cast<void*>(address);
+                    if (std::memcmp(to, now.data, u64{now.words} * 4) != 0) {
+                        for (const Held& before : read) {
+                            if (before.address >= address + u64{now.words} * 4 || address >= before.address + u64{before.words} * 4) continue;
+                            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+                            while (!guest.queue_idle(before.queue)) {
+                                if (std::chrono::steady_clock::now() > limit) Fail("queue " + std::to_string(before.queue) + " does not finish with commands that are written over");
+                                YieldProcessor();
+                                ++waited_for;
+                            }
+                        }
+                        std::memcpy(to, now.data, u64{now.words} * 4);
+                    }
+                    read.push_back(now);
+                }
+            }
+            at += size;
+        }
+    };
+
     std::ofstream result{options.result};
     if (!result) Fail("cannot write " + options.result.string());
     Say("playing");
@@ -370,6 +483,7 @@ int Play(const Options& options) {
             Word(state.read_pointer) = state.read_value;
             guest.set_queue(number, state.next);
         }
+        used.clear(), read.clear();
         const auto from = std::chrono::steady_clock::now();
         for (const auto& [event, body] : recorded.events) {
             switch (Kind(event.kind)) {
@@ -394,6 +508,7 @@ int Play(const Options& options) {
                 for (u32 i = 0; i < head.words; ++i) {
                     reinterpret_cast<u32*>(queue->state.ring)[(head.from + i) % queue->state.ring_words] = words[i];
                 }
+                give_words(event.queue, words, head.words);
                 guest.ding_dong(event.queue, head.to);
                 break;
             }

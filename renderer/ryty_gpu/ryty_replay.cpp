@@ -128,6 +128,10 @@ __declspec(dllexport) void RytyReplaySetQueue(u32 queue, u32 next) {
     Libraries::GnmDriver::ReplaySetQueue(queue, next);
 }
 
+__declspec(dllexport) int RytyReplayQueueIdle(u32 queue) {
+    return liverpool && liverpool->ReplayQueueIdle(queue) ? 1 : 0;
+}
+
 /// As Ctrl+F9 in the game. 1: a picture will be recorded.
 __declspec(dllexport) int RytyReplayAsk() {
     return Vulkan::ReplayRecord::Ask() ? 1 : 0;

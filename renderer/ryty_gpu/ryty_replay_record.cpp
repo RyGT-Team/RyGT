@@ -17,6 +17,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -302,7 +303,7 @@ std::string Examine() {
             Piece piece{.commands = {}, .rewind = File::Kind(event.kind) == File::Kind::Rewind};
             as(piece.commands, body);
             if (piece.rewind) rewinds.push_back(piece.commands.address);
-            if ((piece.commands.flags & File::NotTheGames) == 0 && piece.commands.words != 0) pieces.push_back(piece);
+            if ((piece.commands.flags & (File::NotTheGames | File::Held)) == 0 && piece.commands.words != 0) pieces.push_back(piece);
             break;
         }
         default:
@@ -418,7 +419,11 @@ void Save() {
     const auto folder = Root() / name.data();
     std::filesystem::create_directories(folder);
 
-    const bool memory = save_memory && save_memory(folder); // first: the game's other threads go on writing
+    if (!save_memory || !save_memory(folder)) { // first: the game's other threads go on writing
+        std::error_code gone;
+        std::filesystem::remove_all(folder, gone); // (made a moment ago)
+        throw std::runtime_error{"its memory could not be saved"};
+    }
     const std::string found = Examine();
     LOG_WARNING(Render, "DIAG-SGT-522: {}", found);
     WriteFile(folder / "check.txt", found);
@@ -429,8 +434,7 @@ void Save() {
     WriteFile(folder / "settings.json", Common::RytyReadGameConfig());
     WriteFile(folder / "info.txt", fmt::format("format {}\ncommit {}\nserial {}\nneo {}\n", File::kVersion, Common::g_scm_rev,
                                                Common::CurrentGameSerial(), Libraries::Kernel::sceKernelIsNeoMode()));
-    LOG_WARNING(Render, "DIAG-SGT-522: the picture is recorded in {}{}", Narrow(folder.wstring()),
-                memory ? "" : save_memory ? "; its MEMORY could not be saved" : "; the journal only");
+    LOG_WARNING(Render, "DIAG-SGT-522: the picture is recorded in {}", Narrow(folder.wstring()));
 }
 
 /// sceGnmSubmitDone of the recorded picture. True: whatever became of it, everything handed in is done.
@@ -583,10 +587,15 @@ void CommandBuffer(u32 queue, const u32* words, u64 count, bool nested, bool con
     if (!g_on.load(std::memory_order_acquire)) return;
     const auto address = reinterpret_cast<VAddr>(words);
     const bool games = count != 0 && Core::RytyMemory::IsGuestReadable(address, count * 4);
-    Put(File::Kind::CommandBuffer, queue,
-        File::Commands{.address = address, .hash = games ? Core::RytyMemory::HashGuestMemory(address, count * 4) : 0, .words = u32(count),
-                       .flags = (nested ? u32(File::Nested) : 0) | (constants ? u32(File::Constants) : 0) |
-                                (games ? 0 : u32(File::NotTheGames))});
+    const bool held = games && nested && queue != 0;
+    const File::Commands commands{.address = address, .hash = games ? Core::RytyMemory::HashGuestMemory(address, count * 4) : 0, .words = u32(count),
+                                  .flags = (nested ? u32(File::Nested) : 0) | (constants ? u32(File::Constants) : 0) |
+                                           (games ? 0 : u32(File::NotTheGames)) | (held ? u32(File::Held) : 0)};
+    std::scoped_lock lock{g_mutex};
+    if (u8* const to = Take(File::Kind::CommandBuffer, queue, sizeof(commands) + (held ? count * 4 : 0))) {
+        std::memcpy(to, &commands, sizeof(commands));
+        if (held) Read(address, to + sizeof(commands), count * 4);
+    }
 }
 
 void Rewind(u32 queue, const u32* packet, u64 count, bool waited) noexcept {
@@ -601,7 +610,8 @@ void Wait(u32 queue, const AmdGpu::PM4CmdWaitRegMem& wait) noexcept {
     if (!g_on.load(std::memory_order_acquire)) return;
     const bool memory = wait.mem_space.Value() == AmdGpu::PM4CmdWaitRegMem::MemSpace::Memory;
     File::WaitPacket packet{.address = memory ? reinterpret_cast<u64>(wait.Address<u32*>()) : wait.Reg(), .reference = wait.ref,
-                            .mask = wait.mask, .function = u32(wait.function.Value()), .memory = memory, .seen = 0, .reserved = 0};
+                            .mask = wait.mask, .function = u32(wait.function.Value()), .memory = memory, .seen = 0, .reserved = 0,
+                            .packet = reinterpret_cast<u64>(&wait)};
     if (memory) {
         if (Core::RytyMemory::IsGuestReadable(packet.address, 4)) {
             Read(packet.address, &packet.seen, 4);

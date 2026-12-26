@@ -12,7 +12,7 @@
 
 namespace RytyReplay {
 
-constexpr std::uint32_t kVersion = 1;
+constexpr std::uint32_t kVersion = 2;
 constexpr char kName[8] = "RYTYPIC";
 
 struct Head {
@@ -37,7 +37,7 @@ enum class Kind : std::uint32_t {
     SubmitDone = 13,    ///< no body; the last one of the game's calls
     Flip = 14,          ///< FlipCall, by the CPU
     Label = 15,         ///< LabelWrite, then `bytes` of the new value, then `before_bytes` of what was there
-    CommandBuffer = 16, ///< Commands: the decoder enters it
+    CommandBuffer = 16, ///< Commands: the decoder enters it; with Held its words behind it
     Rewind = 17,        ///< Commands: a REWIND is passed; from its packet to the buffer's end
     Wait = 18,          ///< WaitPacket: a WAIT_REG_MEM is met
     Decoded = 19,       ///< no body: a submission of this queue is decoded
@@ -106,6 +106,7 @@ enum CommandFlag : std::uint32_t {
     Constants = 2,
     NotTheGames = 4, ///< the renderer's own start packets: the replay's sceGnmSubmitCommandBuffers sends them itself
     Waited = 8,      ///< a REWIND that was not valid yet
+    Held = 16,       ///< a compute queue's: GT7 uses their memory again within a picture, so the words are kept
 };
 struct Commands {
     std::uint64_t address, hash; ///< XXH3 of the words
@@ -116,6 +117,7 @@ struct WaitPacket {
     std::uint32_t reference, mask, function, memory;
     std::uint32_t seen; ///< the word when the packet was met
     std::uint32_t reserved;
+    std::uint64_t packet; ///< where it lies: a replay puts its own flip label's address there
 };
 
 constexpr std::uint64_t Padded(std::uint64_t bytes) {
