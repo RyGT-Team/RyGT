@@ -133,6 +133,9 @@ private:
 
 /// Puts the hooks into GT7's submit loop (updates 1.71 and 1.73), if the race rate's are in. Before the game runs.
 void Install(u8* exe_base);
+#ifdef RYGT_REPLAY
+void ReplayNext(bool ahead); ///< DIAG-SGT-522, ryty_replay.cpp
+#endif
 } // namespace Vulkan::Gt7LateFrames
 namespace Vulkan::Gt7ExposureLog {
 void Install(u8* exe_base); ///< DIAG-SGT-521, gt7_exposure_log.cpp

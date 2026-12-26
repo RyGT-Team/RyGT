@@ -11193,6 +11193,11 @@ void RytyGt7SetPlayerCar(s32 code) {
     g_gt7_player_car = code;
 }
 
+#ifdef RYGT_REPLAY
+void RytyReplaySetSignals(bool in_race, bool running, bool on_track, bool idle_demo) { // DIAG-SGT-522
+    g_in_race = in_race, g_race_running = running, g_gt7_race_on_track = on_track, g_idle_demo = idle_demo;
+}
+#endif
 
 bool RytyRaceRunning() {
     return g_race_running.load(std::memory_order_relaxed);

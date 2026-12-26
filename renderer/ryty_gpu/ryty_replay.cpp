@@ -1,0 +1,105 @@
+// SPDX-FileCopyrightText: Copyright 2026 RyGT Team
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// DIAG-SGT-522: what ryty-replay.exe (ryty_gpu/tools/replay.cpp) asks of the renderer. It plays work for the renderer without the
+// game, so that one recorder and several can be compared. Built only with the CMake option RYGT_REPLAY; no package has it.
+
+#include <algorithm>
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <thread>
+
+#include "common/logging/log.h"
+#include "core/guest_hash.h"
+#include "ryty_gpu/gt7_late_frames.h"
+#include "video_core/amdgpu/liverpool.h"
+#include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/renderer_vulkan/vk_rasterizer_native.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
+
+extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
+
+namespace Core::RytyMemory {
+void SetReplayImage(VAddr base, u64 size); // ryty_core_shims.cpp
+}
+
+namespace Vulkan {
+
+void RytyReplaySetSignals(bool in_race, bool running, bool on_track, bool idle_demo); // ryty_game_patch.cpp
+
+/// The recorder's: what waits to go back to the game's memory goes now, small pictures included. Then the card finishes.
+void NativeRenderer::ReplayDrain() {
+    {
+        std::scoped_lock lock{mutex};
+        for (auto* const entry : frame_writebacks) {
+            if (std::ranges::find(writebacks, entry) == writebacks.end()) writebacks.push_back(entry);
+        }
+        frame_writebacks.clear();
+        if (!writebacks.empty()) {
+            Begin();
+            GlobalBarrier();
+        }
+    }
+    r.scheduler.Finish();
+    if (Semaphore* const lanes = r.scheduler.lanes_timeline.load(std::memory_order_acquire)) {
+        lanes->Wait(lanes->CurrentTick() - 1);
+    }
+}
+
+} // namespace Vulkan
+
+namespace {
+
+template <typename Condition>
+bool WaitUntil(std::chrono::steady_clock::time_point end, Condition&& condition) {
+    while (!condition()) {
+        if (std::chrono::steady_clock::now() > end) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds{50});
+    }
+    return true;
+}
+
+} // namespace
+
+extern "C" {
+
+__declspec(dllexport) int RytyReplayVersion() {
+    return 1;
+}
+
+/// Where the game's own image would lie. Before the first other call into the renderer.
+__declspec(dllexport) void RytyReplaySetImage(u64 base, u64 size) {
+    Core::RytyMemory::SetReplayImage(base, size);
+}
+
+/// What only the game's patched code tells, before each picture. Without it the renderer takes the ways of the menus.
+__declspec(dllexport) void RytyReplaySetState(int in_race, int running, int on_track, int ahead) {
+    Vulkan::RytyReplaySetSignals(in_race != 0, running != 0, on_track != 0, false);
+    Vulkan::Gt7LateFrames::ReplayNext(ahead != 0);
+}
+
+/// Until everything handed in is decoded, recorded and done on the card, and is back in memory. 0, or what is not done in time.
+__declspec(dllexport) int RytyReplayDrain(u32 limit_ms) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds{limit_ms};
+    if (!liverpool) return 1;
+    if (!WaitUntil(end, [] { return liverpool->IsGpuIdle(); })) {
+        LOG_ERROR(Render, "DIAG-SGT-522: the command thread is not through");
+        return 2;
+    }
+    auto* const rasterizer = liverpool->GetRasterizer();
+    if (!rasterizer || !rasterizer->Native()) return 3;
+    liverpool->SendCommand<true>([rasterizer] { rasterizer->Native()->ReplayDrain(); });
+    if (!WaitUntil(end, [rasterizer] { return !rasterizer->DeferredFencesPending(); })) {
+        LOG_ERROR(Render, "DIAG-SGT-522: labels are not written");
+        return 4;
+    }
+    return 0;
+}
+
+/// Of the game's memory, also where the renderer has closed pages.
+__declspec(dllexport) u64 RytyReplayHashMemory(u64 address, u64 size) {
+    return Core::RytyMemory::HashGuestMemory(address, size);
+}
+
+} // extern "C"

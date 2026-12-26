@@ -412,6 +412,17 @@ endforeach()
 
 target_link_libraries(ryty_gpu PRIVATE bcrypt windowscodecs ole32 shell32 mfplat mfreadwrite mfuuid mmdevapi ws2_32) # GTS-010, GTS-015
 
+# DIAG-SGT-522: ryty-replay plays work for the renderer without the game and compares one recorder with several.
+option(RYGT_REPLAY "Build ryty-replay and what it needs in the renderer (never for a package)" OFF)
+if (RYGT_REPLAY)
+    target_sources(ryty_gpu PRIVATE ryty_gpu/ryty_replay.cpp)
+    target_compile_definitions(ryty_gpu PRIVATE RYGT_REPLAY)
+    add_executable(ryty_replay ryty_gpu/tools/replay.cpp)
+    set_target_properties(ryty_replay PROPERTIES OUTPUT_NAME ryty-replay)
+    # (away from where the game's image and memory lie)
+    target_link_options(ryty_replay PRIVATE /BASE:0x700000000000 /DYNAMICBASE:NO /HIGHENTROPYVA:NO)
+endif()
+
 # FEAT-GTS-436: ryty-feel-test, the launcher's Test buttons for HD rumble and the adaptive triggers
 # (shipped in tools\). It plays one effect through the same headers the renderer uses.
 add_executable(ryty_feel_test ryty_gpu/tools/feel_test.cpp)

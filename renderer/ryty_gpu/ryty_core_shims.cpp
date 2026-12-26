@@ -539,12 +539,21 @@ std::pair<u64, u64> GuestArena() { // FEAT-SGT-117
     return {Arena.start, Arena.end};
 }
 
+#ifdef RYGT_REPLAY
+static GuestRange replay_image{}; // DIAG-SGT-522: the program that plays is not the game
+void SetReplayImage(VAddr base, u64 size) {
+    replay_image = {base, base + size};
+}
+#endif
 
 static std::optional<GuestRange> GuestRangeOf(VAddr address) {
     if (address >= Arena.start && address < Arena.end) {
         return Arena;
     }
     static const GuestRange image = [] {
+#ifdef RYGT_REPLAY
+        if (replay_image.start != 0) return replay_image;
+#endif
         const auto base = reinterpret_cast<VAddr>(GetModuleHandleW(nullptr));
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);

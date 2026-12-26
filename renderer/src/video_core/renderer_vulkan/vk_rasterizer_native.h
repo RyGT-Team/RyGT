@@ -2310,6 +2310,11 @@ private:
     /// NAT-112: small render targets drawn into are written back to guest memory (GT Sport's
     /// CPU reads its brightness chain there for auto exposure).
     void FlushWritebacks();
+#ifdef RYGT_REPLAY
+public:
+    void ReplayDrain(); ///< DIAG-SGT-522, ryty_replay.cpp
+private:
+#endif
     /// FIX-156 (diagnosis): reads back the pictures at SHADGT_NATIVE_WATCH_TEXTURE now and then.
     void ProbeWatchedPictures();
     /// FIX-157 (diagnosis): a T# at a watched address and the picture it resolved to.
