@@ -60,7 +60,7 @@ struct SectionSlot;
 /// PERF-SGT-516: what ended a section.
 enum class SectionCut : u32 {
     None, OtherJob, Dispatch, Command, Drain, Fault, SubmitEnd, NotPlain, Quads, Clear, WorldHud,
-    Targets, BadTarget, NoPipeline, Pipeline, Attachments, Full, Turn, Count
+    Targets, BadTarget, NoPipeline, Pipeline, Attachments, Full, Turn, Behind, Count
 };
 
 struct Liverpool {
@@ -678,6 +678,11 @@ private:
     void RecordWithSections(Common::UniqueFunction<void>&& draw, bool compute, bool direct_draw, const IndirectSgprs* indirect);
     [[gnu::noinline]] void PushBehind(Common::UniqueFunction<void>&& work);
     [[gnu::noinline]] void DrainBehind();
+    [[gnu::noinline]] void PushCommand(Common::UniqueFunction<void>&& work);
+    bool TooMuchBehind() const noexcept;
+    [[gnu::noinline]] u64 JobsWithinReach() const noexcept;
+    struct AloneWait;
+    void WaitForMore(AloneWait& wait);
     [[gnu::noinline]] void CutSection() noexcept; ///< a job of the graphics queue comes next (nothing for another queue's)
     /// The command thread is about to wait, or to do something the recorder must be through for.
     [[gnu::noinline]] void EndSection(SectionCut why) noexcept;

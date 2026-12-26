@@ -190,7 +190,7 @@ void NativeRenderer::WritebacksBefore(DrawBindings& b) {
     }
     for (const auto& [address, size] : b.gpu_writes) {
         if (Region* region = RegionOver(address, size)) {
-            RefreshRegionAfterSide(*region, address, size);
+            DrawRefreshAfterSide(*region, address, size); // (PERF-SGT-516)
         }
     }
 }

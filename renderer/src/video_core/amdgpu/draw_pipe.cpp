@@ -204,6 +204,10 @@ void DrawPipe::RunReturned() {
     }
 }
 
+void DrawPipe::TellFull() noexcept {
+    if (full_hook) full_hook();
+}
+
 void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) {
     RunReturned(); // PERF-GT7-722: no lock of the pipe is held here
     static const unsigned slow_ns = Common::SlowSetting("SHADGT_SLOW_DECODER"); // DIAG-GT7-322
@@ -252,6 +256,7 @@ void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) 
     if (queue.size() >= max_pending) {
         RYVR_TIME('o', pushed);
         ++stats.push_waits;
+        TellFull(); // PERF-SGT-516
         done_cv.wait(lk, [this] { return queue.size() < max_pending; });
     }
     queue.push_back(std::move(work));

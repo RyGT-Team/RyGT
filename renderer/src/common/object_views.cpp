@@ -43,7 +43,14 @@ void Unmap(const Window& view) {
 
 } // namespace
 
+/// Wine wakes the sleepers of a lock by its address. One lock is seen at several here: nobody would wake a helper.
+static bool UnderWine() {
+    const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    return kernel && GetProcAddress(kernel, "wine_get_unix_file_name");
+}
+
 void* ObjectViews::Make(std::size_t size) noexcept {
+    if (UnderWine()) return nullptr;
     size = (size + Page - 1) / Page * Page;
     const HANDLE memory = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT,
                                              static_cast<DWORD>(std::uint64_t{size} >> 32), static_cast<DWORD>(size), nullptr);

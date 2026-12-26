@@ -706,7 +706,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
             }
         }
         if (region) {
-            RefreshRegionAfterSide(*region, address, size);
+            DrawRefreshAfterSide(*region, address, size); // (PERF-SGT-516)
             NATIVE_DIAGNOSTIC(++stats.region_binds);
             Ctx().memo_kind = MemoKind::Region; // OPT-003
             Ctx().memo_region = region;

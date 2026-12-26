@@ -790,7 +790,7 @@ Native::ImageRegistry::UploadSource NativeRenderer::UploadSourceOf(const Native:
         region && address >= region->begin && address + size <= region->end &&
         (address - region->begin) % r.instance.StorageMinAlignment() == 0) {
         trace.Next(1);
-        RefreshRegionAfterSide(*region, address, size);
+        DrawRefreshAfterSide(*region, address, size); // (PERF-SGT-516)
         // RefreshRegion may record transfer writes after FlushUploads' initial barrier.
         // The upload or untiling dispatch must read those refreshed bytes (FIX-196).
         // SHADGT_NATIVE_UPLOAD_BARRIER=0: no barrier, as before FIX-196 (diagnosis only:
@@ -955,7 +955,7 @@ Native::ImageRegistry::UploadSource NativeRenderer::UploadSourceOf(const Native:
                 const VAddr begin = std::max(address, region.begin);
                 const VAddr end = std::min(address + size, region.end);
                 if (begin < end) {
-                    RefreshRegionAfterSide(region, begin, end - begin);
+                    DrawRefreshAfterSide(region, begin, end - begin); // (PERF-SGT-516)
                 }
             }
             list.Barrier(Native::Rhi::ScopeDraw | Native::Rhi::ScopeCompute |

@@ -665,6 +665,10 @@ void Liverpool::PushBehind(Common::UniqueFunction<void>&& work) {
     CutSection();
     draw_pipe->Push(std::move(work));
 }
+void Liverpool::PushCommand(Common::UniqueFunction<void>&& work) {
+    EndSection(SectionCut::Command); // whichever queue is being decoded: a thread of the game may wait for it
+    draw_pipe->Push(std::move(work));
+}
 void Liverpool::DrainBehind() {
     EndSection(SectionCut::Drain); // the drain waits for it
     draw_pipe->Drain();
@@ -2277,7 +2281,7 @@ void Liverpool::ProcessCommands() {
             // barrier for the buffer stage all the same).
             if (draw_pipe) {
                 frames_decoded += frame_end; // PERF-SGT-484: a flip
-                PushBehind(std::move(callback)); // (PERF-SGT-516)
+                PushCommand(std::move(callback)); // (PERF-SGT-516)
             } else {
                 callback();
             }

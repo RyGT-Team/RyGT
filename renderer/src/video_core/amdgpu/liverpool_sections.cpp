@@ -88,7 +88,7 @@ using Extents = std::array<CbDbExtent, NUM_COLOR_BUFFERS>;
 static constexpr std::array<const char*, size_t(SectionCut::Count)> CutNames{
     "",          "another job", "a dispatch",       "a command",    "a drain",  "a fault",     "the submission's end",
     "a special draw", "quads",  "a clear",          "world HUD",    "targets",  "such targets", "no pipeline",
-    "such a pipeline", "attachments", "full",       "the turn"};
+    "such a pipeline", "attachments", "full",       "the turn",  "too many jobs behind"};
 
 struct SectionSlot {
     DrawnSection section;
@@ -105,15 +105,21 @@ struct Liverpool::Sections {
     static constexpr u32 LongRun = 32;  ///< so many in a row: it is a long pass
     static constexpr u32 WorthIt = 48;  ///< or it had so many the last time
     static constexpr u32 Stop = u32{1} << 31;
+    static constexpr u64 MostBehind = 256; ///< jobs of other queues behind an open section: the pipe must never fill up with them
 
     enum class State : u32 { NotStarted, Running, Refused } state{};
     u32 recorders{};
     bool in_turns{}, log{};
+    /// SHADGT_RECORDERS_TEST: 1 no section is shared, 2 the compute queues' jobs end it, 4 none is opened.
+    u32 test{};
+    enum First : u32 { Opened, Lane, Alone, Shared, Closed };
+    std::atomic<u32> firsts{}; ///< those the log knows of
 
     // The command thread's own.
     std::array<std::unique_ptr<SectionSlot>, Slots> slots;
     u32 next_slot{};
     SectionSlot* open{};
+    u64 jobs_at_open{}; ///< pushed into the pipe when it was opened
     std::array<SectionSlot*, Slots> used{}; ///< in the order they were opened, for taking draws back
     u64 used_from{}, used_to{};
     Marks since;                 ///< written since the last section was opened
@@ -160,6 +166,13 @@ static constexpr u32 TargetBlocks = [] {
     for (u32 b = 0; b < 32; ++b) bits |= u32(GroupMasks.of[b][RegVersions::Targets] != 0) << b;
     return bits;
 }();
+
+/// With SHADGT_RECORDERS_LOG: which of the new ways ran, once each. A lost device says nothing of it.
+#define TELL_FIRST(what, text)                                                                                       \
+    if (s.log && (s.firsts.load(std::memory_order_relaxed) >> Sections::what & 1) == 0 &&                            \
+        (s.firsts.fetch_or(1u << Sections::what) >> Sections::what & 1) == 0) {                                      \
+        LOG_WARNING(Render, "PERF-SGT-516: the first {}", text);                                                     \
+    }
 
 static void Add(std::atomic<u64>& counter, u64 more) { // one writer
     counter.store(counter.load(std::memory_order_relaxed) + more, std::memory_order_relaxed);
@@ -247,9 +260,12 @@ void Liverpool::RecordWithSections(Common::UniqueFunction<void>&& draw, bool com
     if (compute) {
         if (curr_qid <= 0) {
             EndSection(SectionCut::Dispatch);
+        } else if (TooMuchBehind() || (s.test & 2) != 0) {
+            EndSection(SectionCut::Behind);
         } else if (s.open) {
             ChooseCullLane();
             if (!InFastLane()) {
+                TELL_FIRST(Lane, "job of a compute queue behind an open section");
                 PushLaneDispatch(std::move(draw), direct_draw);
                 return;
             }
@@ -271,7 +287,7 @@ void Liverpool::RecordWithSections(Common::UniqueFunction<void>&& draw, bool com
     staged_index_offset.reset();
     decode_draw_packet = nullptr;
     s.keep.Before(draw_pipe->PushedJobs() + s.pushed, s.lead, [&] {
-        return draw_pipe->JobsLeft() + (s.pushed - s.recorded.load(std::memory_order_acquire));
+        return JobsWithinReach();
     });
     SectionDraw job;
     job.delta = delta_recycler.Take();
@@ -345,8 +361,26 @@ void Liverpool::RecordWithSections(Common::UniqueFunction<void>&& draw, bool com
     ReportDrawPipe();
 }
 
+/// The graphics queue may stand still in the middle of a pass while the compute queues hand over their jobs. The main recorder
+/// is in the section and takes none of them.
+bool Liverpool::TooMuchBehind() const noexcept {
+    return sections->open && draw_pipe->PushedJobs() - sections->jobs_at_open >= Sections::MostBehind;
+}
+
+/// What the recorders have to do and can get at: not what stands behind an open section.
+u64 Liverpool::JobsWithinReach() const noexcept {
+    const auto& s = *sections;
+    const u64 until = s.open ? s.jobs_at_open : draw_pipe->PushedJobs(), done = draw_pipe->FinishedJobs();
+    return (done < until ? until - done : 0) + (s.pushed - s.recorded.load(std::memory_order_acquire));
+}
+
 void Liverpool::CutSection() noexcept {
-    if (sections && curr_qid <= 0) EndSection(SectionCut::OtherJob);
+    if (!sections) return;
+    if (curr_qid <= 0) {
+        EndSection(SectionCut::OtherJob);
+    } else if (TooMuchBehind()) {
+        EndSection(SectionCut::Behind);
+    }
 }
 
 void Liverpool::EndSection(SectionCut why) noexcept {
@@ -368,6 +402,8 @@ void Liverpool::EndSectionAtFault() noexcept {
 
 bool Liverpool::OpenSection() {
     auto& s = *sections;
+    if ((s.test & 4) != 0) return false;
+    TELL_FIRST(Opened, "section opened by the command thread");
     SectionSlot& slot = *s.slots[s.next_slot % Sections::Slots];
     if (!slot.section.Idle()) { // never waited for: these draws go the ordinary way
         ++s.no_slot;
@@ -386,9 +422,10 @@ bool Liverpool::OpenSection() {
     slot.in_use = true;
     slot.section.Open(s.recorders - 1);
     s.used[s.used_to++ % Sections::Slots] = &slot;
-    s.open = &slot;
     ++s.opened;
     draw_pipe->Push([this, &slot] { RunSection(slot); });
+    s.jobs_at_open = draw_pipe->PushedJobs();
+    s.open = &slot; // (not before: that Push may wait for room, which comes, as nobody is in this section yet)
     return true;
 }
 
@@ -563,6 +600,29 @@ static Vulkan::NativeRenderer::SectionReplay ReplayOf(DrawnSection& section) {
             .wait_before = [](void* at, u32 number) { static_cast<DrawnSection*>(at)->WaitBefore(number); }};
 }
 
+/// The main recorder, waiting for the next draws of a section it records alone.
+struct Liverpool::AloneWait {
+    std::chrono::steady_clock::time_point since{}; ///< the first look that found nothing
+    bool handed{};
+};
+/// As the pipe does when it has run dry: a held label may be the very thing the game waits for, and the command thread may be
+/// waiting for a compile. Not at once: a submission breaks the pass, and mostly the next draws are just being decoded.
+void Liverpool::WaitForMore(AloneWait& wait) {
+    using namespace std::chrono_literals;
+    draw_pipe->BetweenDraws();
+    const auto now = std::chrono::steady_clock::now();
+    if (wait.since == std::chrono::steady_clock::time_point{}) wait.since = now;
+    if (now - wait.since > 150us && !std::exchange(wait.handed, true)) {
+        rasterizer->FlushDeferredFences();
+        Vulkan::CommandRing::PublishThread();
+    }
+    if (now - wait.since > 2ms) {
+        std::this_thread::sleep_for(100us); // the compiler may want the core
+    } else {
+        std::this_thread::yield();
+    }
+}
+
 void Liverpool::RunSection(SectionSlot& slot) { // the main recorder: one job of the pipe
     using Way = DrawnSection::Way;
     auto& s = *sections;
@@ -573,7 +633,12 @@ void Liverpool::RunSection(SectionSlot& slot) { // the main recorder: one job of
         s.native_report = native.SectionReport(1.0);
         s.report_due.store(2, std::memory_order_release);
     }
-    const bool shared = !section.EndedWithin(1) && native.OpenSection(ReplayOf(section)); // false: nothing is open
+    const bool shared = (s.test & 1) == 0 && !section.EndedWithin(1) && native.OpenSection(ReplayOf(section)); // false: nothing is open
+    if (shared) {
+        TELL_FIRST(Shared, "section shared by the recorders");
+    } else {
+        TELL_FIRST(Alone, "section the main recorder records alone");
+    }
     section.Begin(shared ? Way::Shared : Way::Alone);
     const u32 number = s.begun.load(std::memory_order_relaxed); // only this thread counts it up
     s.begun_slots[number % Sections::Slots].store(&slot, std::memory_order_relaxed);
@@ -601,15 +666,15 @@ void Liverpool::RunSection(SectionSlot& slot) { // the main recorder: one job of
         u32 all = 0;
         for (u32 i = 0; i < chunks; ++i) all += section.DrawsOf(i);
         native.CloseSection(all - draws);
+        TELL_FIRST(Closed, "shared section handed over");
         if (s.log) Add(mine.sections, 1);
     } else {
         Add(mine.alone, 1);
     }
     bool rest = false;
-    while (auto* const chunk = section.TakeAlone([&] {
-        draw_pipe->BetweenDraws();
-        std::this_thread::yield();
-    })) {
+    AloneWait wait;
+    while (auto* const chunk = section.TakeAlone([&] { WaitForMore(wait); })) {
+        wait = {};
         if (shared && !std::exchange(rest, true)) Add(mine.cut, 1);
         const u32 count = chunk->count;
         ForEachDraw(*chunk, [&](SectionDraw& job) {
@@ -688,11 +753,18 @@ void Liverpool::MakeSections() {
     const u32 asked = Common::RecordersAsked();
     if (asked < 2) return;
     sections = new Sections;
+    // Never wait for the main recorder while it waits in a section for more.
+    draw_pipe->SetFullHook([this] { EndSection(SectionCut::Behind); });
+    // Nor stand still for a compile with a section open: what stands behind it would wait as well. (This is the command thread.)
+    Common::GuestClock::SetBeforeCompile(
+        [](void* with) noexcept { static_cast<Liverpool*>(with)->EndSection(SectionCut::NoPipeline); }, this);
     sections->recorders = std::min(asked, Vulkan::MaxRecorders);
     const char* const env = std::getenv("SHADGT_RECORDERS");
     sections->in_turns = env && std::strchr(env, ',') != nullptr;
     const char* const log = std::getenv("SHADGT_RECORDERS_LOG");
     sections->log = log && log[0] == '1';
+    const char* const test = std::getenv("SHADGT_RECORDERS_TEST");
+    sections->test = test ? u32(std::strtoul(test, nullptr, 10)) : 0;
     if (const char* const lead_env = std::getenv("SHADGT_DRAW_PIPE_LEAD"); lead_env && *lead_env) {
         sections->lead = lead.most[0] == 0 ? 1u << 20 : std::max(lead.most[0], 64u);
     }

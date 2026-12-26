@@ -353,7 +353,7 @@ void NativeRenderer::RefreshRegionAfterSide(Region& region, VAddr address, u64 s
             RefreshAfterSide({first, last});
         }
     }
-    DrawRefreshRegion(region, address, size); // (PERF-SGT-516)
+    RefreshRegion(region, address, size);
 }
 
 void NativeRenderer::WritebacksAfterSide(DrawBindings& b) {

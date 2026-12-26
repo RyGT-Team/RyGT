@@ -755,7 +755,10 @@ private:
         void* section = nullptr;
         void (*wait_before)(void*, u32) = nullptr;
         std::mutex lock;
-        Stream prologue; ///< what the draws turn out to need: runs before all of them. Opened by its first entry
+        /// Odd while somebody (with the lock) changes what regions note as dirty. Whoever saw the same even number before and
+        /// after looking there needs no lock.
+        alignas(64) std::atomic<u32> region_changes{};
+        alignas(64) Stream prologue; ///< what the draws turn out to need: runs before all of them. Opened by its first entry
         /// As the main recorder had them when the section was opened: it goes on writing its own.
         struct Begun;
         std::unique_ptr<Begun> begun;
@@ -788,13 +791,14 @@ private:
         };
         std::array<Twin, 16> twins{};
         std::array<u32, size_t(SectionCause::Count)> entries{}, alones{};
-        u32 looked = 0;   ///< took the lock and found nothing to do
+        std::array<u32, size_t(SectionCause::Count)> looked{}; ///< took the lock and found nothing to do
+        u32 changing = 0; ///< RefreshHeldRegion within itself
         u32 reopened = 0; ///< chunks that had to open the pass again
     };
     class PrologueEntry;
     Stream& SectionBegin();
     [[gnu::noinline]] Stream& BeginAside();
-    [[gnu::noinline]] void DrawRefreshRegion(Region& region, VAddr address, u64 size);
+    [[gnu::noinline]] void DrawRefreshAfterSide(Region& region, VAddr address, u64 size);
     [[gnu::noinline]] void NoteMirrorUse(Mirror& mirror) noexcept;
     [[gnu::noinline]] void DrawPrepareImages(std::span<const Native::ImageEntry* const> sampled = {},
                                              std::span<const Native::ImageEntry* const> stored = {});
@@ -818,10 +822,12 @@ private:
     bool SectionRefreshMirror(Mirror& mirror);
     void SectionRefreshRegion(Region& region, VAddr address, u64 size);
     void RefreshHeldRegion(Region& region, VAddr address, u64 size);
+    class RegionChange;
     std::optional<std::pair<vk::Buffer, u64>> SectionGather(VAddr address, u64 size);
     std::optional<std::pair<vk::Buffer, u64>> SectionReadOver(VAddr address, u64 size);
     void SectionPrepareImages(std::span<const Native::ImageEntry* const> sampled,
                               std::span<const Native::ImageEntry* const> stored);
+    void SectionUploadsFirst(PrologueEntry& open);
     void SectionApplyRewrite(Native::ImageEntry& entry);
     void SectionRefreshSources(Native::ImageEntry& texture);
     void SectionSyncTwin(Native::ImageEntry& entry);

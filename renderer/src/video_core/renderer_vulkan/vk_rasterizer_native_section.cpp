@@ -71,6 +71,7 @@ const char* NativeRenderer::WhyNoSections() const {
     if (RetainedDrawsOn() || Native::KeepPixelOn()) return "kept draws";
     if (!OneDepthView()) return "SHADGT_ONE_DEPTH_VIEW=0";
     if (frame_copy) return "SHADGT_GT7_FRAME_COPY";
+    if (const char* const env = std::getenv("SHADGT_UNMAP_HANDOFF"); env && env[0] == '1') return "SHADGT_UNMAP_HANDOFF";
     if (UiHires::Enabled()) return "SHADGT_UI_HIRES"; // sampling a display draws it anew
     if (binder) return "a binder thread";
     if (GpuMarkers::On() || Native::GpuCheckpoints::Requested()) return "GPU markers";
@@ -170,7 +171,7 @@ void NativeRenderer::DropRecorderViews() {
 
 static constexpr std::array<const char*, 13> RefusalNames{
     "", "a lane", "no kept pass", "a clear", "feedback", "writes under way", "a display or HUD target",
-    "an occlusion query", "a watch", "moved at the start", "a level", "a second queue's write", "the picture DLSS gets"};
+    "an occlusion query", "a watch", "moved at the start", "a level", "", "the picture DLSS gets"};
 
 u32 NativeRenderer::SectionRefusal() const {
     const RecordContext& c = Ctx();
@@ -179,7 +180,6 @@ u32 NativeRenderer::SectionRefusal() const {
     const TargetsMemo& m = c.targets_memo;
     const auto* const versions = r.liverpool->DrawRegVersions();
     if (in_async || c.side.open) return 1;
-    if (!second.writes.Empty()) return 11;
     if (!s.list || s.wrapped_list || s.cmd.Ring() != r.scheduler.CommandThreadRing() || s.hud || !s.rendering || !versions ||
         kept.registers == 0 || kept.registers != versions->at[AmdGpu::RegVersions::Targets] || kept.frame != frame ||
         kept.list != s.serial || kept.pass != s.pass_serial || kept.written != image_epoch || !m.valid || kept.memo != m.serial ||
@@ -208,7 +208,9 @@ u32 NativeRenderer::SectionRefusal() const {
 
 bool NativeRenderer::OpenSection(const SectionReplay& replay) {
     mutex.lock(); // for all recorders, until CloseSection: the game's threads and what they unmap wait
-    if (!second.writes.Empty()) SideDone(second.last); // it may be long done
+    // Lists of the second queue may still write (it is asked whether they are done; an open one refuses the section). What a draw
+    // copies from there waits for them with the whole submission: RefreshHeldRegion, and the other copies in the prologue.
+    if (!second.writes.Empty()) SideDone(second.last);
     if (const u32 why = SectionRefusal(); why != 0) {
         ++sections_refused[why];
         mutex.unlock();
@@ -218,14 +220,16 @@ bool NativeRenderer::OpenSection(const SectionReplay& replay) {
     Stream& s = c.stream;
     const RenderState state = s.render;
     const Stream::KeptPass kept = s.kept_pass;
-    Splice(); // the pass so far
-    // Everything the first draws would do on their way, while nobody else looks.
-    DropDuePerFrameRegions();
-    SortRegionWrites(); // the CPU's writes up to here; later ones wait for the end
+    // Everything the first draws would do on their way, while nobody else looks. New pictures and what waits for its upload
+    // still go into the list of the pass so far: the prologue, which may use them, runs before the section's own list.
+    EndRendering();
     std::ignore = DepthStandIn(false, true);
     std::ignore = DepthStandIn(true, true);
-    Begin(); // the section's list, with a full barrier, and the mirrors that wait
     PrepareImages();
+    Splice(); // the pass so far
+    DropDuePerFrameRegions();
+    SortRegionWrites(); // the CPU's writes up to here; later ones wait for the end
+    Begin(); // the section's list, with a full barrier, and the mirrors that wait
     if (s.buffers_written) GlobalBarrier(); // the copies into those mirrors: the section's draws do not ask
     if (image_epoch != kept.written || Ctx().targets_memo.generation !=
                                            registry->Generation() + unmap_generation.load(std::memory_order_relaxed)) {
@@ -346,6 +350,8 @@ void NativeRenderer::BeginChunk(u32 number) {
         s.pipelines.Invalidate();
         s.so_known = false;
         s.vertex_state_known = false;
+        s.index_buffer = vk::Buffer{}; // (a draw without indices would use up the flag, and the next one trust these)
+        s.vertex_buffers.clear();
         ForgetBindings(s);
         s.bind->binding_commands.Invalidate(); // the heap's set, too
     }
@@ -475,15 +481,15 @@ void NativeRenderer::CloseSection(u32 draws) {
 std::string NativeRenderer::SectionReport(double pictures) {
     static constexpr std::array<const char*, size_t(SectionCause::Count)> names{
         "mirror", "region", "over a region", "gather", "upload", "rewrite", "twin", "sources", "targets", "noted", "no pipeline"};
-    std::array<u32, size_t(SectionCause::Count)> entries{}, alones{};
-    u32 looked = 0, reopened = 0;
+    std::array<u32, size_t(SectionCause::Count)> entries{}, alones{}, looked{};
+    u32 reopened = 0;
     for (u32 k = 0; k < recorder_count; ++k) { // (between two sections: only this thread is here)
         SectionPart& part = recorder_views[k]->section_part;
         for (size_t i = 0; i < entries.size(); ++i) {
             entries[i] += std::exchange(part.entries[i], 0u);
             alones[i] += std::exchange(part.alones[i], 0u);
+            looked[i] += std::exchange(part.looked[i], 0u);
         }
-        looked += std::exchange(part.looked, 0u);
         reopened += std::exchange(part.reopened, 0u);
     }
     std::string text = fmt::format("opened {:.1f}, with a prologue {:.1f}; prologue entries", std::exchange(sections_opened, 0) / pictures,
@@ -495,8 +501,11 @@ std::string NativeRenderer::SectionReport(double pictures) {
     for (size_t i = 0; i < alones.size(); ++i) {
         if (alones[i]) text += fmt::format(" {} {:.2f}", names[i], alones[i] / pictures);
     }
-    text += fmt::format("; looked for nothing {:.1f}, passes opened again {:.2f}; not shared because of", looked / pictures,
-                        reopened / pictures);
+    text += "; took the lock for nothing";
+    for (size_t i = 0; i < looked.size(); ++i) {
+        if (looked[i]) text += fmt::format(" {} {:.2f}", names[i], looked[i] / pictures);
+    }
+    text += fmt::format("; passes opened again {:.2f}; not shared because of", reopened / pictures);
     for (size_t i = 1; i < sections_refused.size(); ++i) {
         if (const u64 count = std::exchange(sections_refused[i], 0)) text += fmt::format(" {} {:.2f},", RefusalNames[i], count / pictures);
     }
@@ -525,7 +534,7 @@ public:
         n.Ctx().stream_now = std::exchange(own, nullptr);
         n.image_epoch = epoch; // no target of the section was written: its pass is still kept
         const bool any = part.book->prologue_ring.Recorded() != from;
-        ++(any ? part.entries[size_t(cause)] : part.looked);
+        ++(any ? part.entries : part.looked)[size_t(cause)];
     }
     ~PrologueEntry() {
         Back();
@@ -605,9 +614,11 @@ bool NativeRenderer::SectionDrew(const Native::ImageEntry* entry) const {
 }
 
 // What a draw calls: a function of its own with the question in it, so that those they stand for keep their speed profile.
-void NativeRenderer::DrawRefreshRegion(Region& region, VAddr address, u64 size) {
-    if (Ctx().section && !section_part.inside) [[unlikely]] return SectionRefreshRegion(region, address, size);
-    RefreshRegion(region, address, size);
+void NativeRenderer::DrawRefreshAfterSide(Region& region, VAddr address, u64 size) {
+    if (Ctx().section) [[unlikely]] {
+        return section_part.inside ? RefreshHeldRegion(region, address, size) : SectionRefreshRegion(region, address, size);
+    }
+    RefreshRegionAfterSide(region, address, size);
 }
 
 void NativeRenderer::NoteMirrorUse(Mirror& mirror) noexcept {
@@ -739,9 +750,25 @@ bool NativeRenderer::SectionRefreshMirror(Mirror& mirror) {
     return RefreshMirror(mirror);
 }
 
+class NativeRenderer::RegionChange {
+public:
+    explicit RegionChange(SectionPart& part_) : part{part_} {
+        if (part.changing++ == 0) part.book->region_changes.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~RegionChange() {
+        if (--part.changing == 0) part.book->region_changes.fetch_add(1, std::memory_order_acq_rel);
+    }
+    RegionChange(const RegionChange&) = delete;
+    RegionChange& operator=(const RegionChange&) = delete;
+
+private:
+    SectionPart& part;
+};
+
 /// RefreshRegion under the book's lock. Others ask Region::HeldOver without it, so held_downloads must not grow here: it does
 /// when a take splits a range. With no room left (KeepRoomInHeld) the whole range is taken instead.
 void NativeRenderer::RefreshHeldRegion(Region& region, VAddr address, u64 size) {
+    const RegionChange change{section_part};
     if (const auto& held = region.held_downloads; !held.empty() && held.size() == held.capacity()) {
         const VAddr begin = Common::AlignDown(std::max(address, region.begin), 4096);
         const VAddr end = Common::AlignUp(std::min(region.end, address + size), 4096);
@@ -753,24 +780,57 @@ void NativeRenderer::RefreshHeldRegion(Region& region, VAddr address, u64 size) 
             }
         }
     }
+    const VAddr first = Common::AlignDown(std::max(address, region.begin), 4096), last = std::min(region.end, address + size);
+    boost::container::small_vector<VAddr, 64> pages;
+    std::ranges::copy_if(region.dirty_pages, std::back_inserter(pages), [&](VAddr page) { return page >= first && page < last; });
+    std::ranges::sort(pages);
+    if (!second.writes.Empty() && !pages.empty()) RefreshAfterSide({pages.data(), pages.size()}); // as RefreshRegionAfterSide
     RefreshRegion(region, address, size);
+    if (!has_pending_region_writes.load(std::memory_order_acquire)) return;
+    // The CPU wrote one of these pages since the section began: that is filed after it, and then the page is dirty again though
+    // the copy of it from before the write went with this refresh. The next one compares with what the region got here; without
+    // that it would copy the whole page over what the card wrote. (The page is watched again: a later write leaves its own copy
+    // before it opens the page.)
+    for (const VAddr page : pages) {
+        auto copy = std::make_unique<std::array<u8, 4096>>();
+        if (!Core::RytyMemory::GuardedCopy(copy->data(), reinterpret_cast<const void*>(page), 4096)) continue;
+        std::scoped_lock pending{region_dirty_mutex};
+        if (std::ranges::none_of(pending_region_writes, [&](const auto& write) { return write.first <= page && page < write.second; })) continue;
+        if (auto& slot = page_snapshots[page]; !slot) {
+            slot = std::move(copy);
+            ++snapshots_taken;
+        }
+    }
 }
 
 void NativeRenderer::SectionRefreshRegion(Region& region, VAddr address, u64 size) {
     if (size == 0 || (region.dirty_pages.empty() && region.held_downloads.empty())) return;
-    PrologueEntry entry{*this};
     const VAddr begin = Common::AlignDown(std::max(address, region.begin), 4096), end = std::min(region.end, address + size);
-    const auto& dirty = region.dirty_pages;
-    bool due;
-    if (region.dirty_sorted) {
+    auto& dirty = region.dirty_pages;
+    const auto due = [&] {
         const auto at = std::ranges::lower_bound(dirty, begin);
-        due = at != dirty.end() && *at < end;
-    } else {
-        due = std::ranges::any_of(dirty, [&](VAddr page) { return page >= begin && page < end; });
-    }
-    if (!due) { // at most a held picture: nothing to copy; the main recorder takes it at the end
+        return at != dirty.end() && *at < end;
+    };
+    const auto held = [&] { // at most a held picture: nothing to copy; the main recorder takes it at the end
         if (region.HeldOver(address, size)) section_part.held_wishes.push_back({&region, address, size});
-        ++section_part.looked;
+    };
+    // Mostly other pages of the region are dirty. In a section they only ever become fewer, in place.
+    auto& changes = section_part.book->region_changes;
+    if (const u32 seen = changes.load(std::memory_order_acquire); (seen & 1) == 0 && region.dirty_sorted) {
+        const bool found = due();
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (!found && changes.load(std::memory_order_relaxed) == seen) return held();
+    }
+    PrologueEntry entry{*this};
+    if (!region.dirty_sorted) { // once: the others then see it without the lock
+        const RegionChange change{section_part};
+        std::ranges::sort(dirty);
+        dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
+        region.dirty_sorted = true;
+    }
+    if (!due()) {
+        held();
+        ++section_part.looked[size_t(SectionCause::Region)];
         return;
     }
     entry.Switch(SectionCause::Region);
@@ -849,6 +909,15 @@ void NativeRenderer::SectionPrepareImages(std::span<const Native::ImageEntry* co
     PrepareImages(sampled, stored); // asks again itself
 }
 
+/// A draw that goes on alone, in its own list: what waits for its upload, and the pages that takes from regions, must not land
+/// there. Later entries of the prologue would find it done, and they run before it.
+void NativeRenderer::SectionUploadsFirst(PrologueEntry& open) {
+    open.Switch(SectionCause::Upload);
+    Begin();
+    PrepareImages();
+    open.Back();
+}
+
 void NativeRenderer::SectionApplyRewrite(Native::ImageEntry& entry) {
     for (;;) {
         {
@@ -859,6 +928,8 @@ void NativeRenderer::SectionApplyRewrite(Native::ImageEntry& entry) {
                 if (!drawn) {
                     open.Switch(SectionCause::Rewrite);
                     Begin();
+                } else {
+                    SectionUploadsFirst(open);
                 }
                 ApplyRewrite(entry, false);
                 const Native::ImageEntry* const self = &entry;
@@ -887,10 +958,7 @@ void NativeRenderer::SectionRefreshSources(Native::ImageEntry& texture) {
                 return;
             }
             if (section_part.alone) {
-                open.Switch(SectionCause::Upload); // what else waits for its upload must not land in the middle
-                Begin();
-                PrepareImages();
-                open.Back();
+                SectionUploadsFirst(open);
                 CheckAndRefreshSources(texture); // in this chunk's own list, at its place
                 texture.sources_dirty.store(true, std::memory_order_relaxed); // the section goes on drawing into them
                 section_part.book->drawn.push_back(&texture);
@@ -925,6 +993,8 @@ void NativeRenderer::SectionSyncTwin(Native::ImageEntry& entry) {
                 if (!drawn) {
                     open.Switch(SectionCause::Twin);
                     Begin();
+                } else {
+                    SectionUploadsFirst(open);
                 }
                 SyncDepthTwin(entry);
                 if (drawn) section_part.book->drawn.push_back(&entry);
@@ -944,6 +1014,7 @@ bool NativeRenderer::SectionTargets(const AmdGpu::Regs& regs, const GraphicsPipe
     bool same = false;
     {
         PrologueEntry open{*this}; // (last use, metadata)
+        ++section_part.looked[size_t(SectionCause::Targets)];
         m.generation = registry->Generation() + unmap_generation.load(std::memory_order_relaxed);
         if (TargetsFromMemo(regs, pipeline, out)) {
             const auto& db = out.state.depth_stencil_attachment;
