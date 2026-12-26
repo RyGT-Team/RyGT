@@ -327,6 +327,16 @@ int Play(const Options& options) {
     const Guest guest = Start(options);
     const auto mapped = LoadMemory(guest, options.recording);
 
+    // Memory as it was before the picture: labels from the last write to the first. (Some lie inside command buffers.)
+    const auto labels_back = [&] {
+        for (const auto& [event, body] : std::views::reverse(recorded.events)) {
+            if (Kind(event.kind) != Kind::Label) continue;
+            const auto label = Recorded::As<RytyReplay::LabelWrite>(body);
+            if (label.before_bytes) std::memcpy(reinterpret_cast<void*>(label.address), body + sizeof(label) + label.bytes, label.before_bytes);
+        }
+    };
+    labels_back();
+
     // What was decoded has to be there.
     u32 compared = 0, changed = 0, foreign = 0;
     std::vector<u64> rewinds;
@@ -438,7 +448,8 @@ int Play(const Options& options) {
     std::map<std::pair<u32, u64>, size_t> used;
     std::vector<Held> read; ///< in this loop
     u64 waited_for = 0;
-    const auto give_words = [&](u32 queue, const u32* words, u32 count) {
+    // In the order they are decoded: a buffer, then what it calls, which has its own.
+    const auto give_words = [&](auto&& self, u32 queue, const u32* words, u32 count) -> void {
         for (u32 at = 0; at < count;) {
             const u32 header = words[at], kind = header >> 30;
             const u32 size = kind == 3 ? ((header >> 16 & 0x3fff) + 2) : kind == 0 ? ((header >> 16 & 0x3fff) + 2) : 1;
@@ -462,6 +473,7 @@ int Play(const Options& options) {
                         std::memcpy(to, now.data, u64{now.words} * 4);
                     }
                     read.push_back(now);
+                    self(self, queue, reinterpret_cast<const u32*>(now.data), now.words);
                 }
             }
             at += size;
@@ -473,12 +485,7 @@ int Play(const Options& options) {
     Say("playing");
     std::vector<double> times;
     for (u32 loop = 0; loop < options.loops; ++loop) {
-        // Memory as it was before the picture: labels from the last write to the first, the rings' words.
-        for (const auto& [event, body] : std::views::reverse(recorded.events)) {
-            if (Kind(event.kind) != Kind::Label) continue;
-            const auto label = Recorded::As<RytyReplay::LabelWrite>(body);
-            if (label.before_bytes) std::memcpy(reinterpret_cast<void*>(label.address), body + sizeof(label) + label.bytes, label.before_bytes);
-        }
+        labels_back();
         for (const auto& [state, number] : queues) {
             Word(state.read_pointer) = state.read_value;
             guest.set_queue(number, state.next);
@@ -508,7 +515,7 @@ int Play(const Options& options) {
                 for (u32 i = 0; i < head.words; ++i) {
                     reinterpret_cast<u32*>(queue->state.ring)[(head.from + i) % queue->state.ring_words] = words[i];
                 }
-                give_words(event.queue, words, head.words);
+                give_words(give_words, event.queue, words, head.words);
                 guest.ding_dong(event.queue, head.to);
                 break;
             }
@@ -522,6 +529,7 @@ int Play(const Options& options) {
             std::printf("HANGS in loop %u (drain says %d)\n", loop, left);
             End(Hangs);
         }
+        std::printf("loop %u done\n", loop), std::fflush(stdout);
         times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count());
         if (loop < options.skip) continue;
         for (const auto& [begin, end] : mapped) {

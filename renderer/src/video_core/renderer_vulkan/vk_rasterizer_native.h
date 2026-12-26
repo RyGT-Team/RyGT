@@ -2313,6 +2313,7 @@ private:
 #ifdef RYGT_REPLAY
 public:
     void ReplayDrain(); ///< DIAG-SGT-522, ryty_replay.cpp
+    static bool ReplayLeavesOut(u64 program); ///< asked for with ryty-replay --without
 private:
 #endif
     /// FIX-156 (diagnosis): reads back the pictures at SHADGT_NATIVE_WATCH_TEXTURE now and then.

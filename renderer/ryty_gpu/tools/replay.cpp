@@ -77,6 +77,7 @@ struct Options {
     u32 skip = 2;         ///< loops of a recording that are not compared: the first ones find other states than the later
     u32 limit_ms = 60000; ///< for a loop of a recording: the first builds its pipelines
     std::filesystem::path recording;
+    std::wstring without; ///< compute programs left out in every run, in hex
     std::filesystem::path result; ///< of a child
 };
 
@@ -321,6 +322,7 @@ int Run(const Options& options, const std::vector<std::pair<std::wstring, std::w
         for (const auto& [name, value] : *list) SetEnvironmentVariableW(name.c_str(), value.c_str());
     }
     SetEnvironmentVariableW(L"RYTY_REPLAY_WINDOW", options.window ? L"1" : L"0");
+    SetEnvironmentVariableW(L"RYTY_REPLAY_LEAVE_OUT", options.without.empty() ? nullptr : options.without.c_str());
     std::array<wchar_t, 32768> self{};
     GetModuleFileNameW(nullptr, self.data(), DWORD(self.size()));
     std::wstring line = L"\"" + std::wstring{self.data()} + (play ? L"\" play \"" : L"\" child \"") + options.root.wstring() + L"\" --loops " + std::to_wstring(options.loops) +
@@ -329,7 +331,7 @@ int Run(const Options& options, const std::vector<std::pair<std::wstring, std::w
     if (options.hold_b) line += L" --hold-b";
     if (options.ask) line += L" --ask";
     if (options.mb && !play) line += L" --mb " + std::to_wstring(options.mb);
-    if (play) line += L" --recording \"" + options.recording.wstring() + L"\" --skip " + std::to_wstring(options.skip);
+    if (play) line += L" --recording \"" + options.recording.wstring() + L"\" --skip " + std::to_wstring(options.skip) + L" --limit " + std::to_wstring(options.limit_ms / 1000);
     STARTUPINFOW start{.cb = sizeof(start)};
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, options.root.c_str(), &start, &process)) Fail("cannot start a run");
@@ -495,6 +497,10 @@ int wmain(int count, wchar_t** arguments) {
             options.ask = true;
         } else if (name == L"--recording" && more) {
             options.recording = std::filesystem::absolute(arguments[++i]);
+        } else if (name == L"--limit" && more) {
+            options.limit_ms = u32(_wtoi(arguments[++i])) * 1000;
+        } else if (name == L"--without" && more) {
+            options.without = arguments[++i];
         } else if (name == L"--skip" && more) {
             options.skip = u32(_wtoi(arguments[++i]));
         } else if (name == L"--hold-b") {

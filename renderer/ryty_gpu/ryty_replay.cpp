@@ -6,10 +6,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "common/logging/log.h"
 #include "core/guest_hash.h"
@@ -52,6 +54,23 @@ void NativeRenderer::ReplayDrain() {
     }
 }
 
+/// Programs that would run for ever on what a recording does not hold (what the card made in the pictures before).
+bool NativeRenderer::ReplayLeavesOut(u64 program) {
+    static const std::vector<u64> programs = [] {
+        std::vector<u64> list;
+        const char* const env = std::getenv("RYTY_REPLAY_LEAVE_OUT");
+        for (const char* at = env ? env : ""; *at;) {
+            char* end = nullptr;
+            const u64 value = std::strtoull(at, &end, 16);
+            if (end == at) break;
+            list.push_back(value);
+            at = *end == ',' ? end + 1 : "";
+        }
+        return list;
+    }();
+    return !programs.empty() && std::ranges::find(programs, program) != programs.end();
+}
+
 } // namespace Vulkan
 
 namespace {
@@ -89,7 +108,7 @@ __declspec(dllexport) int RytyReplayDrain(u32 limit_ms) {
     const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds{limit_ms};
     if (!liverpool) return 1;
     if (!WaitUntil(end, [] { return liverpool->IsGpuIdle(); })) {
-        LOG_ERROR(Render, "DIAG-SGT-522: the command thread is not through");
+        LOG_ERROR(Render, "DIAG-SGT-522: the command thread is not through: {}", liverpool->ReplayWhatStands());
         return 2;
     }
     auto* const rasterizer = liverpool->GetRasterizer();

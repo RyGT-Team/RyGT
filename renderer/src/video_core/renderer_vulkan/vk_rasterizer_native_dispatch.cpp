@@ -1043,6 +1043,9 @@ void NativeRenderer::DispatchDirect() {
             pipeline->GetStage(Shader::SwStage::Compute).pgm_hash,
             reinterpret_cast<std::uintptr_t>(pipeline), 0);
 #endif
+#ifdef RYGT_REPLAY
+    if (ReplayLeavesOut(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash)) return; // DIAG-SGT-522
+#endif
     const auto& regs = r.liverpool->DrawRegs();
 #ifdef RYGT_VR_DEV
     if (RytyVr::Ab::QueueHidden(AmdGpu::t_guest_queue)) return; // DIAG-GT7-847
