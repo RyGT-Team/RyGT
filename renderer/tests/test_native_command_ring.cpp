@@ -43,6 +43,29 @@ TEST(NativeCommandRing, ReplaysInOrderWithCopiedPayloadAndLateSlot) {
     EXPECT_EQ(observed, (std::vector<uintptr_t>{0x1234, 3, 5, 8}));
 }
 
+/// PERF-SGT-516
+TEST(NativeCommandRing, PartsGoRoundWithinTheLap) {
+    Vulkan::CommandRing ring{Vulkan::CommandRing::Publication::AtJobEnd, 4096};
+    Vulkan::Scheduler scheduler;
+    vk::CommandBuffer slot{};
+    Vulkan::CmdBuf cmd{&ring, &slot};
+    u32 next = 0, seen = 0;
+    for (u32 part = 0; part < 2000; ++part) {
+        const u64 from = ring.Recorded();
+        EXPECT_LT(from & (Vulkan::CommandRing::Capacity - 1), 4096u);
+        for (u32 i = 0; i < 9; ++i) cmd.Invoke([&seen, n = next++](vk::CommandBuffer) { EXPECT_EQ(seen++, n); });
+        const u64 to = ring.FinishPart();
+        EXPECT_EQ(ring.Published(), to);
+        for (u64 at = from; at < to;) {
+            auto* header = ring.At(at);
+            if (header->exec) header->exec(scheduler, reinterpret_cast<u8*>(header) + header->fn_offset);
+            at += header->size;
+        }
+        ring.SetReplayed(to);
+    }
+    EXPECT_EQ(seen, next);
+}
+
 TEST(NativeCommandRing, ComparisonAndIdleRespectExplicitOffAndExclusions) {
     using Vulkan::NativeRingWindow;
     EXPECT_FALSE(NativeRingWindow(false, true, true, 1));

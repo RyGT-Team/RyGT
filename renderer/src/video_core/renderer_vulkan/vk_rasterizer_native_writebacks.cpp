@@ -733,6 +733,7 @@ void NativeRenderer::FlushWritebacks() {
                     const VAddr from = std::max(address, region.begin);
                     const VAddr to = std::min(address + size, region.end);
                     if (hold) {
+                        KeepRoomInHeld(region); // PERF-SGT-516
                         Native::AddPageDownloadRange(region.held_downloads, from, to);
                         continue;
                     }
@@ -800,9 +801,8 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> sa
     if (in_async) {
         return; // FEAT-GT7-300: it uses no pictures; the graphics list prepares them
     }
-    const bool init = device->PendingImageInit();
+    const bool init = device->PendingImageInit() & !Ctx().inits_aside; // (PERF-SGT-516)
     trace.Next(1);
-    registry->SetUploadFrame(frame); // PERF-GTS-384
     // PERF-SGT-467
     const auto stale = [&](const Native::ImageEntry* entry) {
         return entry && entry->from_cpu && registry->UploadDue(*entry);

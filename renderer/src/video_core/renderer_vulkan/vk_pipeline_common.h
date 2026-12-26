@@ -26,7 +26,7 @@ namespace Vulkan {
 /// FEAT-SGT-022 step 2: how many recorder threads keep their own draw stages in a pipeline, and
 /// the slot this thread installs and reads them in. 0 on the one recorder today and on every
 /// thread that records nothing (those read what slot 0 holds, as they read `stages` before).
-inline constexpr u32 MaxRecorders = 2;
+inline constexpr u32 MaxRecorders = 4;
 inline constinit thread_local u32 t_recorder_slot = 0;
 
 /// FIX-GT7-101: a pipeline (or library) the driver failed to create is created again after a

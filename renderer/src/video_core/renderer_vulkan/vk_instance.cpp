@@ -2379,8 +2379,9 @@ void Instance::LogDeviceFault() const {
         });
     LOG_CRITICAL(Render_Vulkan, "DIAG-GT7-460: the largest draws the card was not done with, above; {} could be read, {} not (all 0 or "
                                 "0xffffffff: the reset cleared them)", read, CardWrites::g_not_read);
-    for (u64 back = 0; back < 24 && back < CardWrites::g_draw_count; ++back) {
-        const auto& draw = CardWrites::g_draws[(CardWrites::g_draw_count - 1 - back) % CardWrites::g_draws.size()];
+    for (const auto& ring : CardWrites::g_rings) // (PERF-SGT-516: each recorder's)
+    for (u64 back = 0; back < 24 && back < ring.count; ++back) {
+        const auto& draw = ring.draws[(ring.count - 1 - back) % ring.draws.size()];
         LOG_CRITICAL(Render_Vulkan, "DIAG-GT7-458:   draw -{}: frame {}, vs {:#x}, arguments {:#x}", back, draw.frame,
                      draw.vertex_program, draw.arguments);
     }

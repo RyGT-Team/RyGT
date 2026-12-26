@@ -92,6 +92,15 @@ public:
         return parallel_stage_summary;
     }
 
+    /// PERF-SGT-516: what the command thread asks before it puts a draw into a section.
+    struct SectionFacts {
+        u32 mrt_mask{};
+        bool allowed{}; ///< writes nothing but its targets, and the renderer has no rules of its own for it
+    };
+    const SectionFacts& GetSectionFacts() const noexcept {
+        return section_facts;
+    }
+
     struct SerializationSupport {
         VertexInputs<vk::VertexInputAttributeDescription> vertex_attributes{};
         VertexInputs<vk::VertexInputBindingDescription> vertex_bindings{};
@@ -243,6 +252,7 @@ public:
     /// PERF-019: a pipeline built on a worker from copies of the shader infos points at the
     /// cached infos once it is used.
     void SetStageInfos(std::span<const Shader::Info*, MaxShaderStages> infos);
+    void NoteSectionFacts() noexcept; ///< PERF-SGT-516: after it
 
 private:
     /// PERF-017: stage libraries of a runtime pipeline and the optimized link built from them.
@@ -321,6 +331,7 @@ private:
     bool single_vertex_sharp{}; ///< FEAT-SGT-090: one attribute, its V# in memory
     u32 serial{};               ///< FEAT-SGT-090
     ParallelStageSummary parallel_stage_summary;
+    SectionFacts section_facts;
 };
 
 struct ClipDistanceShaderKey {

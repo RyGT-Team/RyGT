@@ -56,6 +56,18 @@ public:
         Owner(const Owner&) = delete;
         Owner& operator=(const Owner&) = delete;
     };
+    /// PERF-SGT-516: for a thread that only takes mutexes nobody else has (a helper's view of the renderer).
+    class Private {
+    public:
+        Private() noexcept {
+            is_owner = On();
+        }
+        ~Private() {
+            is_owner = false;
+        }
+        Private(const Private&) = delete;
+        Private& operator=(const Private&) = delete;
+    };
 
     void lock() {
         if (is_owner) {

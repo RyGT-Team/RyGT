@@ -430,6 +430,17 @@ public:
     void Wait(u64 tick, std::source_location loc = std::source_location::current());
 
     /// Attempts to execute operations whose tick the GPU has caught up with.
+    /// PERF-SGT-516: the callbacks change what the recorders of a section read: none runs until it is over.
+    void PausePendingOperations() {
+        std::unique_lock lk(pending_ops_mutex);
+        pending_paused = true;
+        has_pending_ops.store(false, std::memory_order_release);
+    }
+    void ResumePendingOperations() {
+        std::unique_lock lk(pending_ops_mutex);
+        pending_paused = false;
+        has_pending_ops.store(!pending_ops.empty(), std::memory_order_release);
+    }
     void PopPendingOperations();
 
     /// Starts a new rendering scope with provided state.
@@ -614,7 +625,7 @@ public:
     void DeferOperation(Common::UniqueFunction<void>&& func) {
         std::unique_lock lk(pending_ops_mutex);
         pending_ops.emplace(std::move(func), CurrentTick());
-        has_pending_ops.store(true, std::memory_order_release); // PERF-SGT-469
+        if (!pending_paused) has_pending_ops.store(true, std::memory_order_release); // PERF-SGT-469
     }
 
     /// FIX-SGT-275: operations still waiting for the GPU (logged with pipeline retirement).
@@ -750,6 +761,7 @@ private:
     std::queue<PendingOp> pending_ops;
     // PERF-SGT-469
     std::atomic<bool> has_pending_ops{false};
+    bool pending_paused = false; ///< under pending_ops_mutex (PERF-SGT-516)
     std::recursive_mutex pending_ops_mutex;
     std::queue<PendingOp> priority_pending_ops;
     std::mutex priority_pending_ops_mutex;

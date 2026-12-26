@@ -51,6 +51,17 @@ public:
         return dirty[word];
     }
 
+    /// PERF-SGT-516: adds these marks to `other`'s and keeps them.
+    void OrInto(RegsDelta& other) const {
+        for (size_t word = 0; word < dirty.size(); ++word) {
+            other.dirty[word] |= dirty[word];
+        }
+    }
+    /// PERF-SGT-516: Collect for one of several readers: the marks stay for the others.
+    void CollectKept(std::span<const u32, NumDwords> regs, std::vector<u32>& out) const {
+        RegsDelta{*this}.Collect(regs, out);
+    }
+
     /// Appends runs of written blocks of `regs` to `out` and clears the marks.
     void Collect(std::span<const u32, NumDwords> regs, std::vector<u32>& out) {
         for (u32 word = 0; word < dirty.size(); ++word) {

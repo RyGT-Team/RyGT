@@ -42,7 +42,8 @@ void NativeRenderer::NotePerFrameRange(VAddr address, u64 size) {
     // its end shows how far it goes now.
     const auto [begin, listed_end] = PerFrameListed();
     const VAddr end = PerFrameEnd();
-    const VAddr range_end = address + size;
+    // (PERF-SGT-516: in a section nothing is past it. It must not move under the others' answers; see DrawBufferLookup.)
+    const VAddr range_end = (address + size) & ~section_end;
     if (begin == 0 || address < begin || range_end <= end) {
         return;
     }
@@ -147,7 +148,7 @@ void NativeRenderer::NotePerFrameRegion(const Region& region) {
 
 void NativeRenderer::DropDuePerFrameRegions() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::PerFrameDrops}; // DIAG-SGT-023
-    if (!per_frame_drop_due) {
+    if (!DropsDue()) { // (PERF-SGT-516: after a section)
         return;
     }
     per_frame_drop_due = false;
@@ -496,7 +497,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
                 NATIVE_DIAGNOSTIC(++stats.region_binds);
             } else if (memo_m) {
                 NATIVE_DIAGNOSTIC(++stats.mirror_binds);
-                memo_m->used_frame = frame;
+                NoteMirrorUse(*memo_m); // PERF-SGT-516
             }
             Ctx().last_bound = memo.BoundAs();
             if (RytyVr::InPlaceWatch::g_on && Ctx().last_bound == Bound::InPlace) RytyVr::InPlaceWatch::Note(address, size, 2); // DIAG-GT7-762
@@ -527,7 +528,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     g_mirror_miss = 0;
     if (write && RytyVr::InPlaceWatch::g_on) RytyVr::InPlaceWatch::Written(address, size); // DIAG-GT7-762
     if (RytyVr::InPlaceWatch::g_on) RytyVr::InPlaceWatch::g_bound = {g_bind_hash, address, size, GpuWroteLately(frame, address, size)};
-    const auto result = GuestBufferLookup(address, size, write, mirror, copy_small);
+    const auto result = DrawBufferLookup(address, size, write, mirror, copy_small); // (PERF-SGT-516)
     if (result && BindSplitDiagOn() && Ctx().last_bound != Bound::Mirror &&
         !(Ctx().last_bound == Bound::InPlace && g_inplace_diag_snapshot)) { // DIAG-SGT-003
         NoteBindSplit(address, size,
@@ -697,7 +698,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
     if (Region* region = RegionOver(address, size)) {
         NotePerFrameRegion(*region); // FIX-GT7-122: dropped before the next work binds
         if (address < region->begin || address + size > region->end) {
-            region = MakeRegion(address, size, write);
+            region = DrawMakeRegion(address, size, write); // (PERF-SGT-516)
             if (!region && RegionOver(address, size)) {
                 // The failed merge left GPU-authoritative bytes in an overlapping region.
                 // A direct guest-memory fallback would observe or overwrite stale data.
@@ -750,7 +751,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
         return SnapshotRange(address, size);
     }
     if (mirror && !write) {
-        if (const auto mirrored = MirrorBuffer(address, size)) {
+        if (const auto mirrored = DrawMirrorBuffer(address, size)) { // (PERF-SGT-516)
             Ctx().last_bound = Bound::Mirror; // NAT-150
             return mirrored;
         }
@@ -781,7 +782,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
         }
     }
     if (!write) {
-        if (const auto gathered = GatherOnGpu(address, size)) {
+        if (const auto gathered = DrawGather(address, size)) { // (PERF-SGT-516)
             return gathered;
         }
     }

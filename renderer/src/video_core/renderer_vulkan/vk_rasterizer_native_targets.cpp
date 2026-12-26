@@ -569,7 +569,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
         if (found) return true;
         Ctx().pass_kept = false;
     }
-    if (memo && TargetsFromMemo(regs, pipeline, out)) return true;
+    if (memo && DrawTargetsFromMemo(regs, pipeline, out)) return true; // (PERF-SGT-516)
     const u64 generation = registry->Generation() + unmap_generation.load(std::memory_order_relaxed);
     bool htile_meta = false;
     const auto& key = pipeline.GetGraphicsKey();

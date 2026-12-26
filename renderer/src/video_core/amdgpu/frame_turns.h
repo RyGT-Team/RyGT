@@ -4,6 +4,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <optional>
 #include <utility>
 
@@ -64,6 +65,76 @@ private:
     u32 arm{};
     Clock::time_point at{}, since{};
     Arms arms_{};
+};
+
+/// PERF-SGT-516: how sure the difference between two arms is. Each turn of arm 1 is compared with the turn of arm 0 right
+/// before it, so what changes slowly along a lap drops out. Only whole turns count, and none with a hitch in it: those are
+/// counted by arm instead. One thread.
+class TurnPairs {
+public:
+    using Clock = FrameTurns::Clock;
+    static constexpr double Hitch = 50.0; ///< ms
+
+    struct Result {
+        u64 pairs{};
+        double difference{};          ///< ms a frame, arm 1 less arm 0
+        double error{};               ///< its standard error
+        std::array<u64, 2> hitches{}; ///< turns with one, by arm
+    };
+
+    explicit TurnPairs(u64 turn_) : turn{turn_} {}
+
+    /// The frame with this number begins.
+    void Begin(u64 frame, Clock::time_point now) {
+        if (frame == last + 1 && last % turn >= FrameTurns::Settle) {
+            const double took = std::chrono::duration<double, std::milli>(now - at).count();
+            ms += took;
+            ++frames;
+            hitch |= took > Hitch;
+        }
+        if (frame / turn != last / turn) {
+            EndTurn(static_cast<u32>(last / turn % 2));
+        }
+        last = frame;
+        at = now;
+    }
+    /// Since the last time.
+    Result Take() {
+        const Result taken{pairs, mean, pairs > 1 ? std::sqrt(squares / double(pairs - 1) / double(pairs)) : 0.0, hitches};
+        pairs = 0;
+        mean = squares = 0;
+        hitches = {};
+        return taken;
+    }
+
+private:
+    void EndTurn(u32 arm) {
+        hitches[arm] += hitch;
+        std::optional<double> now;
+        if (!hitch && frames == turn - FrameTurns::Settle) {
+            now = ms / double(frames);
+        }
+        if (arm == 1 && before && now) {
+            const double value = *now - *before, off = value - mean;
+            mean += off / double(++pairs);
+            squares += off * (value - mean);
+        }
+        before = arm == 0 ? now : std::nullopt;
+        ms = 0;
+        frames = 0;
+        hitch = false;
+    }
+
+    u64 turn;
+    u64 last{~u64{0} - 1};
+    Clock::time_point at{};
+    double ms{};
+    u64 frames{};
+    bool hitch{};
+    std::optional<double> before; ///< the mean of the turn of arm 0 that just ended
+    u64 pairs{};
+    double mean{}, squares{};
+    std::array<u64, 2> hitches{};
 };
 
 } // namespace AmdGpu

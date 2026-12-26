@@ -154,7 +154,7 @@ bool Rasterizer::JoinNext(u32 index_offset) { // PERF-GT7-837
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset, bool world_hud) {
     RENDERER_TRACE;
-    if (auto& draws = Common::GetWorkCounters().draws; Common::RecorderMutex::On()) {
+    if (auto& draws = *draw_counter; Common::RecorderMutex::On()) { // (PERF-SGT-516)
         // PERF-GT7-722: one thread draws at a time; a locked count would wait for the last draw's stores.
         draws.store(draws.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     } else {
@@ -693,7 +693,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
                               u16 instance_sgpr_offset) {
     RENDERER_TRACE;
-    ++Common::GetWorkCounters().draws;
+    ++*draw_counter; // (PERF-SGT-516)
 #ifdef RYTY_GPU
     if (native) {
         // NAT-161: GT Sport has no indirect draws; GT7 draws its GPU-driven vegetation and

@@ -305,6 +305,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         region.gpu_pages->merge(*old.gpu_pages);
         region.dirty_sorted = false;
     }
+    KeepRoomInHeld(region); // PERF-SGT-516
     s.buffers_written = true;
     // CPU writes to it from now on are copied in before its next use.
     WatchPages(begin, end - begin);
@@ -422,7 +423,8 @@ void NativeRenderer::SortRegionWrites() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::SortRegionWrites}; // DIAG-SGT-023
     if (region_being_made.second != 0) return; // FIX-GT7-794: they wait until it is in the map
     // PERF-SGT-469
-    if (!has_pending_region_writes.load(std::memory_order_acquire) ||
+    // PERF-SGT-516: in a section the main recorder files them afterwards
+    if (!(has_pending_region_writes.load(std::memory_order_acquire) & !Ctx().section) ||
         !has_pending_region_writes.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
@@ -673,7 +675,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
         return std::nullopt;
     }
     if (mirror) {
-        if (!RefreshMirror(*mirror)) {
+        if (!DrawRefreshMirror(*mirror)) { // (PERF-SGT-516)
             g_mirror_miss = 2;
             return std::nullopt;
         }

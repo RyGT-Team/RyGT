@@ -463,9 +463,9 @@ public:
     }
     const u64* NativeHandleSlot() const override {
         static_assert(sizeof(vk::CommandBuffer) == sizeof(u64));
-        return ring ? reinterpret_cast<const u64*>(&cmd) : nullptr;
+        return ring ? reinterpret_cast<const u64*>(at) : nullptr;
     }
-    Vulkan::CmdBuf C() const { return ring ? Vulkan::CmdBuf{ring, &cmd} : Vulkan::CmdBuf{cmd}; }
+    Vulkan::CmdBuf C() const { return ring ? Vulkan::CmdBuf{ring, at} : Vulkan::CmdBuf{cmd}; }
     void BeginHere();
 
     /// Whether the GPU is done with the list (its retire fence reached the value).
@@ -485,6 +485,7 @@ public:
     vk::DescriptorPool descriptor_pool{}; // descriptor sets of layouts too big to push
     /// PERF-GT7-018: the ring a deferred list's commands go into (AcquireDeferredCommandList).
     Vulkan::CommandRing* ring = nullptr;
+    const vk::CommandBuffer* at = &cmd; ///< its own, or that of the list it was lent for (PERF-SGT-516)
     const VulkanPipeline* graphics = nullptr;
     const VulkanPipeline* compute = nullptr;
     vk::PipelineBindPoint last_bind = vk::PipelineBindPoint::eGraphics;
@@ -565,6 +566,7 @@ public:
     std::unique_ptr<Fence> ImportFence(u64 native_handle) override;
     CommandList* AcquireCommandList(CommandListLevel level) override;
     CommandList* AcquireDeferredCommandList(void* command_ring, bool compute) override;
+    std::unique_ptr<CommandList> LendCommandList(const CommandList* of, void* command_ring) override;
     std::unique_ptr<CommandList> WrapCommandBuffer(u64 native_cmdbuf) override;
     void ReleaseUnsubmitted(CommandList* list) override;
     void MarkExecuted(CommandList* list, FenceValue retire) override;
@@ -2058,6 +2060,15 @@ CommandList* VulkanDevice::AcquireDeferredCommandList(void* command_ring, bool c
 std::unique_ptr<CommandList> VulkanDevice::WrapCommandBuffer(u64 native_cmdbuf) {
     vk::CommandBuffer cmdbuf{reinterpret_cast<VkCommandBuffer>(native_cmdbuf)};
     return std::make_unique<VulkanCommandList>(*this, nullptr, cmdbuf, CommandListLevel::Primary);
+}
+
+std::unique_ptr<CommandList> VulkanDevice::LendCommandList(const CommandList* of, void* command_ring) {
+    const auto* const from = static_cast<const VulkanCommandList*>(of);
+    if (!from || !from->ring) return nullptr;
+    auto lent = std::make_unique<VulkanCommandList>(*this, nullptr, vk::CommandBuffer{}, CommandListLevel::Secondary);
+    lent->ring = static_cast<Vulkan::CommandRing*>(command_ring);
+    lent->at = from->at;
+    return lent;
 }
 
 void VulkanDevice::ReleaseUnsubmitted(CommandList* list) {

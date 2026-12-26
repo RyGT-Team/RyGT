@@ -1594,7 +1594,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
         }
         RingHold(const RingHold&) = delete;
         RingHold& operator=(const RingHold&) = delete;
-    } ring_hold{r.scheduler.CommandThreadRing()};
+    } ring_hold{s.cmd.Ring()}; // PERF-SGT-516
     binding_prepared = nullptr;
     PushBindings(*pipeline, vk::PipelineBindPoint::eGraphics, b);
     if (last.moved_viewports) {
@@ -1989,7 +1989,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             if (Native::ImageEntry* entry = registry->Find(desc.info, true, frame)) {
                 Stream& s = Begin();
                 ApplyRewrite(*entry); // NAT-122
-                PrepareImages();
+                DrawPrepareImages();
                 GlobalBarrier();
                 const vk::ImageSubresourceRange range{
                     .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -3616,7 +3616,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     {
         PhaseClock clock{stats.phase_ns[6]};
         // (FEAT-SGT-094: a kept stage's pictures are quiet.)
-        PrepareImages(std::span<const Native::ImageEntry* const>{b.sampled}.subspan(
+        DrawPrepareImages(std::span<const Native::ImageEntry* const>{b.sampled}.subspan(
                           b.pixel.kept ? b.pixel.sampled : 0),
                       b.stored); // PERF-SGT-467
     }
@@ -3740,7 +3740,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         vi = &vertex_index;
         WritebacksAfterSide(b);
         if (b.failed) return;
-        PrepareImages();
+        DrawPrepareImages();
     }
     targets.state.smooth = PrepareSmoothMirror(targets, *pipeline); // FEAT-SGT-511
     // GFX-GT7-428: the glass of a car's mirror shows a picture 1024 texels wide: at the edge of the view, one shader
@@ -3937,7 +3937,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         // Earlier parallel nodes must be submitted before this pre-draw copy.
         Splice();
         Begin();
-        PrepareImages();
+        DrawPrepareImages();
         GlobalBarrier();
         Native::ReserveAdditional(s.writeback_plan_leases, 1);
         s.writeback_plan_leases.push_back(depth_snapshot);
@@ -4301,7 +4301,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
         RingHold(const RingHold&) = delete;
         RingHold& operator=(const RingHold&) = delete;
-    } ring_hold{publish_once ? r.scheduler.CommandThreadRing() : nullptr};
+    } ring_hold{publish_once ? s.cmd.Ring() : nullptr}; // PERF-SGT-516: the ring this draw goes into
     auto* parallel=FindParallelRuntime(this);
     const auto partition_mode=parallel && parallel->applied_mode.Enabled()?1u:0u;
     RecordPartitionEndGuard end_partition_guard{parallel?&parallel->record_partition[partition_mode][4]:nullptr};

@@ -55,6 +55,13 @@ namespace AmdGpu {
 
 class DrawPipe;
 struct PM4CmdWaitRegMem;
+struct SectionDraw; // PERF-SGT-516 (liverpool_sections.cpp)
+struct SectionSlot;
+/// PERF-SGT-516: what ended a section.
+enum class SectionCut : u32 {
+    None, OtherJob, Dispatch, Command, Drain, Fault, SubmitEnd, NotPlain, Quads, Clear, WorldHud,
+    Targets, BadTarget, NoPipeline, Pipeline, Attachments, Full, Turn, Count
+};
 
 struct Liverpool {
     static constexpr u32 GfxQueueId = 0u;
@@ -665,6 +672,36 @@ private:
         u16 vertex;
         u16 instance;
     };
+    /// PERF-SGT-516: what the packets call: RecordDraw, or with several recorders the way through the sections.
+    [[gnu::noinline]] void RecordJob(Common::UniqueFunction<void>&& draw, bool compute, bool direct_draw = false,
+                                     const IndirectSgprs* indirect = nullptr);
+    void RecordWithSections(Common::UniqueFunction<void>&& draw, bool compute, bool direct_draw, const IndirectSgprs* indirect);
+    [[gnu::noinline]] void PushBehind(Common::UniqueFunction<void>&& work);
+    [[gnu::noinline]] void DrainBehind();
+    [[gnu::noinline]] void CutSection() noexcept; ///< a job of the graphics queue comes next (nothing for another queue's)
+    /// The command thread is about to wait, or to do something the recorder must be through for.
+    [[gnu::noinline]] void EndSection(SectionCut why) noexcept;
+    // (Conditions in here and not where they are called: a new branch there costs that function its speed profile.)
+    [[gnu::noinline]] void EndSectionOfSubmit() noexcept;
+    [[gnu::noinline]] void EndSectionAtFault() noexcept;
+    void MakeSections();
+    void StartSections();
+    void StopSections() noexcept;
+    void SectionFrame();
+    SectionCut CutByRegisters(bool direct_draw);
+    void NoteMarks();
+    void PayMain();
+    bool OpenSection();
+    void PushLaneDispatch(Common::UniqueFunction<void>&& draw, bool direct_draw);
+    void PushOrdinary(SectionDraw&& job);
+    void GiveBack(SectionDraw& job);
+    void TakeBackDraws(u32 most);
+    void RunSection(SectionSlot& slot);
+    void HelpWithSections(u32 who);
+    void RunSectionDraw(SectionDraw& job, RecorderState& state, Vulkan::Rasterizer& view, bool in_section);
+    void RecordSectionChunk(SectionSlot& slot, void* taken, RecorderState& state, Vulkan::Rasterizer& view, u32 who);
+    static void SetExtents(RecorderState& state, const std::array<CbDbExtent, NUM_COLOR_BUFFERS>& cb, CbDbExtent db);
+    [[gnu::noinline]] bool IsSectionHelper(std::thread::id id) const noexcept;
     void RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bool direct_draw = false,
                     const IndirectSgprs* indirect = nullptr);
     /// MT-005: set by the indexed direct draw packets for the next RecordDraw (its index offset).
@@ -824,6 +861,14 @@ private:
     u32 gpu_tid;
 #endif
     s32 curr_qid{-1};
+    struct Sections;
+    Sections* sections{}; ///< PERF-SGT-516 (SHADGT_RECORDERS): null with one recorder
+    /// Of a helper: how far its own view of the renderer, which the draws it runs go to, is from `rasterizer`. Added, not
+    /// asked for: a branch would cost the packets' functions their speed profile.
+    static inline constinit thread_local std::ptrdiff_t recording_view = 0;
+    Vulkan::Rasterizer* Recording() const {
+        return reinterpret_cast<Vulkan::Rasterizer*>(reinterpret_cast<std::uintptr_t>(rasterizer) + recording_view);
+    }
 };
 
 } // namespace AmdGpu

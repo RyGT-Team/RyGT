@@ -210,6 +210,14 @@ public:
     }
     /// Recorder thread, at a point where no job is half done: runs the queued urgent work.
     void RunUrgent();
+    /// PERF-SGT-516 (recorder thread): between two draws of a section it records alone, what Run does between two jobs.
+    void BetweenDraws() {
+        RunUrgent();
+        RunFast();
+    }
+    bool HasUrgent() const noexcept {
+        return has_urgent.load(std::memory_order_acquire);
+    }
 
     /// Command thread: runs the queued urgent work if it owns the caches after a drain.
     void RunUrgentIfExclusive();

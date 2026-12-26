@@ -563,6 +563,9 @@ public:
     }
     /// Wraps an externally managed command buffer (e.g. from the scheduler's primary session).
     virtual std::unique_ptr<CommandList> WrapCommandBuffer(u64 native_cmdbuf) { return nullptr; }
+    /// PERF-SGT-516: another object for the list `of` (from AcquireDeferredCommandList): what is recorded through it goes into
+    /// `command_ring`, for the same command buffer. Its Begin and End do nothing. It may go before the ring is replayed.
+    virtual std::unique_ptr<CommandList> LendCommandList(const CommandList* of, void* command_ring) { return nullptr; }
     virtual void ReleaseUnsubmitted(CommandList* list) = 0;
     /// A list run by someone else's submission (a secondary list) goes back to its pool once
     /// `retire` is reached.

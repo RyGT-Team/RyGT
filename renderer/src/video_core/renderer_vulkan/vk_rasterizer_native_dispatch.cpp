@@ -514,6 +514,7 @@ void NativeRenderer::RefreshCleared(Native::ImageEntry& entry, bool skipped) {
 bool NativeRenderer::ApplyRewrite(Native::ImageEntry& entry, bool copied_next) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::ApplyRewrite}; // DIAG-SGT-023
     registry->QueueUploadForUse(entry);
+    RewriteInSection(entry); // PERF-SGT-516
     using Rewrite = Native::ImageEntry::Rewrite;
     if (entry.rewrite == Rewrite::None && !entry.stencil_clear_pending) {
         return false;
@@ -963,7 +964,7 @@ void NativeRenderer::CheckCubeJob(const ComputePipeline& pipeline, const AmdGpu:
         waiting.push_back(std::move(check));
         return;
     }
-    PrepareImages();
+    DrawPrepareImages();
     GlobalBarrier();
     for (const auto* small : b.stored) {
         s.cmd.clearColorImage(vk::Image{Handle<VkImage_T>(small->image->NativeHandle())}, vk::ImageLayout::eGeneral, vk::ClearColorValue{},
@@ -1192,7 +1193,7 @@ void NativeRenderer::DispatchDirect() {
         ++g_dispatch_work[3];
     }
 #endif
-    if (!side.taken) PrepareImages(); // (PERF-SGT-496: no pictures in a job of the second queue)
+    if (!side.taken) DrawPrepareImages(); // (PERF-SGT-496: no pictures in a job of the second queue)
     for (unsigned attempt = 0; attempt < 4 && ((b.region_writeback && !RegionPlanValid(*b.region_writeback)) ||
                                                (b.joins_writeback && bound_regions != regions_taken_in)); ++attempt) {
         b.Clear();
@@ -1203,7 +1204,7 @@ void NativeRenderer::DispatchDirect() {
         WritebacksAfterSide(b);
         if (b.failed) return;
         ReadFillShader(pipeline->GetStage(Shader::SwStage::Compute), b);
-        if (!side.taken) PrepareImages();
+        if (!side.taken) DrawPrepareImages();
     }
     if (b.region_writeback) ValidateRegionPlan(*b.region_writeback);
     const u64 program = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
@@ -1448,7 +1449,7 @@ void NativeRenderer::DispatchDirect() {
             if (b.failed) { NATIVE_DIAGNOSTIC(++stats.skipped); return; }
             WritebacksAfterSide(b);
             if (b.failed) { NATIVE_DIAGNOSTIC(++stats.skipped); return; }
-            PrepareImages();
+            DrawPrepareImages();
             GlobalBarrier();
             const auto rebound=b.buffers.empty()?vk::DescriptorBufferInfo{}:b.buffers[0];
             // Only replace when the entire original logical descriptor was copied.
@@ -1854,7 +1855,7 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     }
     WritebacksAfterSide(b);
     if (b.failed) return;
-    if (!side.taken) PrepareImages();
+    if (!side.taken) DrawPrepareImages();
     for (unsigned attempt = 0; b.region_writeback && !RegionPlanValid(*b.region_writeback) && attempt < 4; ++attempt) {
         b.Clear();
         b.push = UserData(regs);
@@ -1862,7 +1863,7 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         if (b.failed) return;
         WritebacksAfterSide(b);
         if (b.failed) return;
-        if (!side.taken) PrepareImages();
+        if (!side.taken) DrawPrepareImages();
     }
     if (b.region_writeback) ValidateRegionPlan(*b.region_writeback);
     side.Enter();
@@ -2009,7 +2010,7 @@ void NativeRenderer::ResolveDraw(const AmdGpu::Regs& regs) {
             dump_entries.push_back(dst);
         }
     }
-    PrepareImages();
+    DrawPrepareImages();
     GlobalBarrier();
     const auto layers = std::min(src_desc.view_info.range.extent.layers,
                                  dst_desc.view_info.range.extent.layers);

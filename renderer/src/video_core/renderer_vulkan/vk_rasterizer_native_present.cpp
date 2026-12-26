@@ -78,6 +78,7 @@ void NativeRenderer::Splice(std::source_location where) {
         ASSERT_MSG(drained,"parallel node preflight or submission epoch failed");
         }
     }
+    SplicePrologue(s); // PERF-SGT-516
     if (!wrapped) {
         r.scheduler.CommandBuffer().executeCommands(s.cmd);
     }
@@ -237,7 +238,7 @@ void NativeRenderer::CopyDisplayCrop(const Native::ImageEntry& source, Native::I
                                      vk::Extent2D visible) {
     registry->QueueUploadForUse(*const_cast<Native::ImageEntry*>(&source));
     Stream& s = Begin();
-    PrepareImages();
+    DrawPrepareImages();
     GlobalBarrier();
     const vk::ImageCopy region{
         .srcSubresource{.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
@@ -370,6 +371,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
         center_wide_menu |= title;
     }
     ++frame;
+    registry->SetUploadFrame(frame); // PERF-GTS-384, PERF-SGT-516: once a picture; every draw stored it
     BufferOrderFrame(); // PERF-SGT-120
     VertexRecordsFrame(); // FEAT-SGT-090
     BufferAreasFrame(); // FEAT-SGT-091
@@ -498,7 +500,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     // A display buffer nothing drew into yet starts in the general layout too.
     if (device->PendingImageInit() || registry->HasPendingUploads()) {
         Begin();
-        PrepareImages();
+        DrawPrepareImages();
     }
     if (corner_of) { // NEO-GT7-006 (GT7 only: source is entry there)
         Begin();

@@ -391,7 +391,7 @@ bool NativeRenderer::BeginNativeFsr(const GraphicsPipeline& pipeline, Targets& t
         if (result != vk::Result::eSuccess) return false;
         scratch->view = std::move(view);
         fsr_composition = std::move(scratch);
-        PrepareImages();
+        DrawPrepareImages();
     }
     // Substitute only the descriptor that reads the TAA result in this composition draw.
     // Leave unusual or ambiguous views to the game.
@@ -539,7 +539,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
         }
     }
     registry->SetImageFactory([this](const VideoCore::ImageInfo& info, bool render_target) {
-        return MakeImage(info, render_target);
+        return ViewOf(t_recorder_slot).MakeImage(info, render_target);
     });
     registry->SetBackingValidator([this](VAddr address, u64 size) {
         return HasImageBacking(address, size);
@@ -557,282 +557,9 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
         trace.Next(2);
         return Native::ReadablePrefix(reinterpret_cast<const void*>(address), mapped);
     });
-    registry->SetUploadSource([this](const Native::ImageEntry& entry,
-                                     Native::Rhi::CommandList& list) {
-        Native::UploadPhaseTrace<10> trace{t_timed || entry.info.guest_size >= 4_MB,
-            "image-gpu-source-detail",
-            {"region-lookup", "region-refresh", "wrap-region", "import-guest", "find-import",
-             "gather-allocate", "gather-copies", "refresh-overlaps", "copy-overlaps", "cpu-stage-policy"}};
-        // NAT-107: textures are uploaded from guest memory as the GPU sees it, in GPU order.
-        Native::ImageRegistry::UploadSource source;
-        auto* direct = r.buffer_cache.GetDirectMemory();
-        const VAddr address = entry.info.guest_address;
-        const u64 size = entry.info.guest_size;
-        const auto cpu_source = [&]() {
-            Native::ImageRegistry::UploadSource staged;
-            if (size == 0 || size > 64_MB) return staged;
-            Native::UploadPhaseTrace<8> detail{size >= 4_MB,"cpu-texture-source",
-                {"allocate", "mapping", "readable-prefix", "zero-tail", "guarded-copy",
-                 "sparse-copy", "wrap-buffer", "local-stage"}};
-            detail.Next(0,address,size);
-            // FIX-SGT-140 (RyGT #103): with device memory gone (an 8 GB card, a track change
-            // while shaders compile) this stopped the renderer (NAT-100). Without upload memory
-            // the registry's own CPU copy is tried, and when that fails too the texture keeps
-            // what it has until its next upload.
-            const auto [buffer, offset, destination] =
-                Allocate(size, r.instance.StorageMinAlignment(), nullptr, true);
-            if (!destination) {
-                static std::atomic<u32> logged{};
-                if (OutOfMemoryLogDue(logged)) {
-                    LOG_WARNING(Render_Vulkan,
-                                "FIX-SGT-140: texture {:#x}+{:#x} not staged: upload memory ran out",
-                                address, size);
-                }
-                return staged;
-            }
-            detail.Next(1);
-            u64 readable = 0;
-            if (r.memory->IsValidMapping(address)) {
-                const u64 mapped = r.memory->ClampRangeSize(address, size);
-                detail.Next(2);
-                readable = Native::ReadablePrefix(reinterpret_cast<const void*>(address), mapped);
-            }
-            detail.Next(3);
-            if (readable < size) std::memset(destination + readable, 0, size - readable);
-            detail.Next(4);
-            if (readable && !Core::RytyMemory::GuardedCopy(destination,
-                    reinterpret_cast<const void*>(address), readable)) {
-                detail.Next(5);
-                r.memory->CopySparseMemory(address, destination, readable);
-            }
-            detail.Next(6);
-            auto wrapped = device->WrapBuffer(reinterpret_cast<u64>(static_cast<VkBuffer>(buffer)),
-                                               Ctx().stream.chunks.back().buffer->Size());
-            staged.buffer = wrapped.get();
-            staged.offset = offset;
-            staged.kind = 4;
-            staged.keep.push_back(std::move(wrapped));
-            detail.Next(7);
-            return Native::LocalTiledSource(*registry,list,std::move(staged),size,
-                                            entry.info.props.is_tiled,r.instance.GetVendorID());
-        };
-        trace.Next(0, address, size);
-        if (!direct || size == 0) {
-            return source;
-        }
-        AfterSide(address, address + size, SecondQueue::Picture); // PERF-SGT-496
-        // PERF-SGT-284: GT7's occlusion grid from its video-memory copy.
-        if (const auto* grid = GridUploadSource(address, size, frame)) {
-            list.Barrier(Native::Rhi::ScopeAll,
-                         Native::Rhi::ScopeTransfer | Native::Rhi::ScopeCompute);
-            auto wrapped = device->WrapBuffer(grid->NativeHandle(), grid->Size());
-            source.buffer = wrapped.get();
-            source.offset = 0;
-            source.kind = 1;
-            source.guest_writes_tracked = true;
-            source.keep.push_back(std::move(wrapped));
-            return source;
-        }
-        // NAT-146: the GPU's bytes there are in a region (shader-written memory lives in video
-        // memory): the upload reads the region.
-        Region* overlap = RegionOver(address, size);
-        if (Region* region = overlap;
-            region && address >= region->begin && address + size <= region->end &&
-            (address - region->begin) % r.instance.StorageMinAlignment() == 0) {
-            trace.Next(1);
-            RefreshRegionAfterSide(*region, address, size);
-            // RefreshRegion may record transfer writes after FlushUploads' initial barrier.
-            // The upload or untiling dispatch must read those refreshed bytes (FIX-196).
-            // SHADGT_NATIVE_UPLOAD_BARRIER=0: no barrier, as before FIX-196 (diagnosis only:
-            // textures the CPU writes in a region can upload stale).
-            static const bool upload_barrier = [] {
-                const char* env = std::getenv("SHADGT_NATIVE_UPLOAD_BARRIER");
-                return !(env && env[0] == '0');
-            }();
-            if (upload_barrier) {
-                list.Barrier(Native::Rhi::ScopeTransfer,
-                             Native::Rhi::ScopeTransfer | Native::Rhi::ScopeCompute);
-            }
-            trace.Next(2);
-            auto wrapped = device->WrapBuffer(region->buffer->NativeHandle(), region->buffer->Size());
-            source.buffer = wrapped.get();
-            source.offset = address - region->begin;
-            source.kind = 1;
-            // MakeRegion watches the complete range before any target is initialized from it.
-            source.guest_writes_tracked = true;
-            source.keep.push_back(std::move(wrapped));
-            return source;
-        }
-        // PERF-GT7-130 (SHADGT_UPLOAD_COPY_KB=0 off; default 1024): GT7 streams a track's textures
-        // into 64 KB mappings, and each mapping was imported as a view of its own for this one
-        // upload: ~0.13 ms a view in the driver, 250 to 720 views in one frame while driving
-        // (frames of 50 to 150 ms), and as many releases when the game unmaps them. A texture
-        // not imported yet whose memory starts in a mapping of at most that size is copied
-        // into upload memory instead (a few microseconds per 64 KB) and uploaded from there.
-        // The copy is taken now, not when the GPU gets there; GPU-written memory is in a
-        // region and was handled above.
-        if (size <= 64_MB) {
-            if (InSmallUnimportedMapping(*direct, address, size)) {
-                auto copy = device->CreateBuffer({.size = size,
-                                                  .usage = Native::Rhi::BufferUsageStorage |
-                                                           Native::Rhi::BufferUsageTransferSrc |
-                                                           Native::Rhi::BufferUsageTransferDst,
-                                                  .memory = Native::Rhi::MemoryKind::Upload,
-                                                  .name = "native upload copy",
-                                                  // PERF-GTS-362: each copy was a new
-                                                  // dedicated allocation and its own free;
-                                                  // meeting another thread's in the driver,
-                                                  // either took ~100 ms and held the frame.
-                                                  .recycle = true});
-                if (copy && copy->Mapped() &&
-                    Core::RytyMemory::GuardedCopy(copy->Mapped(),
-                                                  reinterpret_cast<const void*>(address), size)) {
-                    static u64 copies = 0, copied_bytes = 0;
-                    static auto since = std::chrono::steady_clock::now();
-                    ++copies;
-                    copied_bytes += size;
-                    if (const auto now = std::chrono::steady_clock::now();
-                        now - since >= std::chrono::seconds{10}) {
-                        LOG_INFO(Render_Vulkan,
-                                 "PERF-GT7-130 (10 s): {} textures uploaded from a copy ({} KB)",
-                                 copies, copied_bytes >> 10);
-                        copies = copied_bytes = 0;
-                        since = now;
-                    }
-                    source.buffer = copy.get();
-                    source.offset = 0;
-                    source.kind = 5;
-                    source.keep.push_back(std::move(copy));
-                    return source;
-                }
-            }
-        }
-        // Many large streamed textures span over a thousand 16 KiB host views.
-        // Repeated import attempts cost 17-35 ms even after the first upload.
-        // A never-GPU-written CPU texture can use RecordUploads' guarded staging
-        // copy instead. Existing imports and every authoritative GPU source keep
-        // the original path, including partial region overlays.
-        // AMD-PERF-003: AMD too (it was gated to the NVIDIA card it was tested on); AMD's
-        // driver pays the same per-view import cost. SHADGT_AMD_TEXTURE_STAGING=0 turns it off.
-        static const bool amd_staging = [] {
-            const char* env = std::getenv("SHADGT_AMD_TEXTURE_STAGING");
-            return !(env && env[0] == '0');
-        }();
-        const u32 vendor = r.instance.GetVendorID();
-        if (entry.from_cpu && size > 4_MB && size <= 64_MB &&
-            !entry.gpu_backing_written.load(std::memory_order_acquire) && !overlap &&
-            (vendor == 0x10de || (vendor == 0x1002 && amd_staging))) {
-            trace.Next(9);
-            Native::UploadPhaseTrace<5> policy_trace{true,"cpu-staging-eligibility",
-                {"sources-lock", "gpu-history", "find-import", "readable-check", "cpu-source"}};
-            policy_trace.Next(0,address,size);
-            bool has_sources;
-            {
-                std::scoped_lock lock{const_cast<Native::ImageEntry&>(entry).sources_mutex};
-                has_sources = !entry.sources.empty();
-            }
-            policy_trace.Next(1);
-            const bool gpu_written = entry.write_version.load(std::memory_order_relaxed) != 0 ||
-                                     entry.foreign_clock.load(std::memory_order_relaxed) != 0 ||
-                                     entry.rewrite_clock != 0;
-            policy_trace.Next(2);
-            const bool single_import=direct->FindBuffer(address,size).has_value();
-            policy_trace.Next(3);
-            const bool cpu_readable=Native::Readable(reinterpret_cast<const void*>(address),size);
-            if (Native::PreferCpuTextureStaging(size, true, true, true, gpu_written,
-                    has_sources, false, single_import,cpu_readable)) {
-                policy_trace.Next(4);
-                static std::atomic<u64> staged{};
-                const u64 count = ++staged;
-                if (count <= 8 || count % 128 == 0) {
-                    LOG_INFO(Render_Vulkan,
-                             "UPLOAD-STAGING: CPU-only texture {:#x}+{:#x} avoids host import ({} total)",
-                             address, size, count);
-                }
-                return cpu_source();
-            }
-        }
-        trace.Next(3);
-        if (!direct->EnsureImported(address, size)) {
-            return cpu_source();
-        }
-        trace.Next(4);
-        if (const auto found = direct->FindBuffer(address, size);
-            !overlap && found && found->second % r.instance.StorageMinAlignment() == 0) {
-            auto wrapped = device->WrapBuffer(
-                reinterpret_cast<u64>(static_cast<VkBuffer>(found->first->Handle())),
-                found->first->SizeBytes());
-            source.buffer = wrapped.get();
-            source.offset = found->second;
-            source.kind = 2;
-            source.keep.push_back(std::move(wrapped));
-            return Native::LocalTiledSource(*registry,list,std::move(source),size,
-                                            entry.info.props.is_tiled,r.instance.GetVendorID());
-        }
-        trace.Next(5);
-        std::unique_ptr<Native::Rhi::Buffer> temporary_gather;
-        auto* gathered = registry->AcquireUploadGatherScratch(list, size);
-        if (!gathered) {
-            temporary_gather = device->CreateBuffer({.size = size,
-                                              .usage = Native::Rhi::BufferUsageStorage |
-                                                       Native::Rhi::BufferUsageTransferSrc |
-                                                       Native::Rhi::BufferUsageTransferDst,
-                                              .memory = Native::Rhi::MemoryKind::DeviceLocal,
-                                              .name = "native upload gather"});
-            gathered = temporary_gather.get();
-        }
-        if (!gathered) {
-            return source;
-        }
-        const CmdBuf cmd = CmdOf(list);
-        const vk::Buffer dst{Handle<VkBuffer_T>(gathered->NativeHandle())};
-        trace.Next(6);
-        const bool all = direct->ForEachPart(
-            address, size, [&](const VideoCore::Buffer& view, u64 view_offset, u64 offset, u64 bytes) {
-                cmd.copyBuffer(view.Handle(), dst,
-                               vk::BufferCopy{.srcOffset = view_offset, .dstOffset = offset,
-                                              .size = bytes});
-            });
-        if (all) {
-            if (overlap) {
-                trace.Next(7);
-                // The texture can straddle several GPU-written regions and imported guest
-                // memory. Keep guest bytes in the gaps, but use the GPU's current bytes for
-                // every overlap. Reading the whole range from the import loses those writes.
-                for (auto it = FirstRegion(address); // PERF-SGT-031: the regions over it
-                     it != regions.end() && it->second.begin < address + size; ++it) {
-                    Region& region = it->second;
-                    const VAddr begin = std::max(address, region.begin);
-                    const VAddr end = std::min(address + size, region.end);
-                    if (begin < end) {
-                        RefreshRegionAfterSide(region, begin, end - begin);
-                    }
-                }
-                list.Barrier(Native::Rhi::ScopeDraw | Native::Rhi::ScopeCompute |
-                                 Native::Rhi::ScopeTransfer,
-                             Native::Rhi::ScopeTransfer);
-                trace.Next(8);
-                for (auto it = FirstRegion(address); // PERF-SGT-031
-                     it != regions.end() && it->second.begin < address + size; ++it) {
-                    Region& region = it->second;
-                    const VAddr begin = std::max(address, region.begin);
-                    const VAddr end = std::min(address + size, region.end);
-                    if (begin < end) {
-                        cmd.copyBuffer(
-                            vk::Buffer{Handle<VkBuffer_T>(region.buffer->NativeHandle())}, dst,
-                            vk::BufferCopy{.srcOffset = begin - region.begin,
-                                           .dstOffset = begin - address,
-                                           .size = end - begin});
-                    }
-                }
-            }
-            list.Barrier(Native::Rhi::ScopeTransfer,
-                         Native::Rhi::ScopeCompute | Native::Rhi::ScopeTransfer);
-            source.buffer = gathered;
-            source.kind = 3;
-        }
-        if (temporary_gather) source.keep.push_back(std::move(temporary_gather));
-        return source;
+    // PERF-SGT-516: these two may record, or keep something for the recorder that asks: on its own view.
+    registry->SetUploadSource([this](const Native::ImageEntry& entry, Native::Rhi::CommandList& list) {
+        return ViewOf(t_recorder_slot).UploadSourceOf(entry, list);
     });
     {
         // FIX-203: FIX-194's write-back of the words a draw or dispatch changed.
@@ -981,6 +708,283 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     }
 }
 
+Native::ImageRegistry::UploadSource NativeRenderer::UploadSourceOf(const Native::ImageEntry& entry, Native::Rhi::CommandList& list) {
+    Native::UploadPhaseTrace<10> trace{t_timed || entry.info.guest_size >= 4_MB,
+        "image-gpu-source-detail",
+        {"region-lookup", "region-refresh", "wrap-region", "import-guest", "find-import",
+         "gather-allocate", "gather-copies", "refresh-overlaps", "copy-overlaps", "cpu-stage-policy"}};
+    // NAT-107: textures are uploaded from guest memory as the GPU sees it, in GPU order.
+    Native::ImageRegistry::UploadSource source;
+    auto* direct = r.buffer_cache.GetDirectMemory();
+    const VAddr address = entry.info.guest_address;
+    const u64 size = entry.info.guest_size;
+    const auto cpu_source = [&]() {
+        Native::ImageRegistry::UploadSource staged;
+        if (size == 0 || size > 64_MB) return staged;
+        Native::UploadPhaseTrace<8> detail{size >= 4_MB,"cpu-texture-source",
+            {"allocate", "mapping", "readable-prefix", "zero-tail", "guarded-copy",
+             "sparse-copy", "wrap-buffer", "local-stage"}};
+        detail.Next(0,address,size);
+        // FIX-SGT-140 (RyGT #103): with device memory gone (an 8 GB card, a track change
+        // while shaders compile) this stopped the renderer (NAT-100). Without upload memory
+        // the registry's own CPU copy is tried, and when that fails too the texture keeps
+        // what it has until its next upload.
+        const auto [buffer, offset, destination] =
+            Allocate(size, r.instance.StorageMinAlignment(), nullptr, true);
+        if (!destination) {
+            static std::atomic<u32> logged{};
+            if (OutOfMemoryLogDue(logged)) {
+                LOG_WARNING(Render_Vulkan,
+                            "FIX-SGT-140: texture {:#x}+{:#x} not staged: upload memory ran out",
+                            address, size);
+            }
+            return staged;
+        }
+        detail.Next(1);
+        u64 readable = 0;
+        if (r.memory->IsValidMapping(address)) {
+            const u64 mapped = r.memory->ClampRangeSize(address, size);
+            detail.Next(2);
+            readable = Native::ReadablePrefix(reinterpret_cast<const void*>(address), mapped);
+        }
+        detail.Next(3);
+        if (readable < size) std::memset(destination + readable, 0, size - readable);
+        detail.Next(4);
+        if (readable && !Core::RytyMemory::GuardedCopy(destination,
+                reinterpret_cast<const void*>(address), readable)) {
+            detail.Next(5);
+            r.memory->CopySparseMemory(address, destination, readable);
+        }
+        detail.Next(6);
+        auto wrapped = device->WrapBuffer(reinterpret_cast<u64>(static_cast<VkBuffer>(buffer)),
+                                           Ctx().stream.chunks.back().buffer->Size());
+        staged.buffer = wrapped.get();
+        staged.offset = offset;
+        staged.kind = 4;
+        staged.keep.push_back(std::move(wrapped));
+        detail.Next(7);
+        return Native::LocalTiledSource(*registry,list,std::move(staged),size,
+                                        entry.info.props.is_tiled,r.instance.GetVendorID());
+    };
+    trace.Next(0, address, size);
+    if (!direct || size == 0) {
+        return source;
+    }
+    AfterSide(address, address + size, SecondQueue::Picture); // PERF-SGT-496
+    // PERF-SGT-284: GT7's occlusion grid from its video-memory copy.
+    if (const auto* grid = GridUploadSource(address, size, frame)) {
+        list.Barrier(Native::Rhi::ScopeAll,
+                     Native::Rhi::ScopeTransfer | Native::Rhi::ScopeCompute);
+        auto wrapped = device->WrapBuffer(grid->NativeHandle(), grid->Size());
+        source.buffer = wrapped.get();
+        source.offset = 0;
+        source.kind = 1;
+        source.guest_writes_tracked = true;
+        source.keep.push_back(std::move(wrapped));
+        return source;
+    }
+    // NAT-146: the GPU's bytes there are in a region (shader-written memory lives in video
+    // memory): the upload reads the region.
+    Region* overlap = RegionOver(address, size);
+    if (Region* region = overlap;
+        region && address >= region->begin && address + size <= region->end &&
+        (address - region->begin) % r.instance.StorageMinAlignment() == 0) {
+        trace.Next(1);
+        RefreshRegionAfterSide(*region, address, size);
+        // RefreshRegion may record transfer writes after FlushUploads' initial barrier.
+        // The upload or untiling dispatch must read those refreshed bytes (FIX-196).
+        // SHADGT_NATIVE_UPLOAD_BARRIER=0: no barrier, as before FIX-196 (diagnosis only:
+        // textures the CPU writes in a region can upload stale).
+        static const bool upload_barrier = [] {
+            const char* env = std::getenv("SHADGT_NATIVE_UPLOAD_BARRIER");
+            return !(env && env[0] == '0');
+        }();
+        if (upload_barrier) {
+            list.Barrier(Native::Rhi::ScopeTransfer,
+                         Native::Rhi::ScopeTransfer | Native::Rhi::ScopeCompute);
+        }
+        trace.Next(2);
+        auto wrapped = device->WrapBuffer(region->buffer->NativeHandle(), region->buffer->Size());
+        source.buffer = wrapped.get();
+        source.offset = address - region->begin;
+        source.kind = 1;
+        // MakeRegion watches the complete range before any target is initialized from it.
+        source.guest_writes_tracked = true;
+        source.keep.push_back(std::move(wrapped));
+        return source;
+    }
+    // PERF-GT7-130 (SHADGT_UPLOAD_COPY_KB=0 off; default 1024): GT7 streams a track's textures
+    // into 64 KB mappings, and each mapping was imported as a view of its own for this one
+    // upload: ~0.13 ms a view in the driver, 250 to 720 views in one frame while driving
+    // (frames of 50 to 150 ms), and as many releases when the game unmaps them. A texture
+    // not imported yet whose memory starts in a mapping of at most that size is copied
+    // into upload memory instead (a few microseconds per 64 KB) and uploaded from there.
+    // The copy is taken now, not when the GPU gets there; GPU-written memory is in a
+    // region and was handled above.
+    if (size <= 64_MB) {
+        if (InSmallUnimportedMapping(*direct, address, size)) {
+            auto copy = device->CreateBuffer({.size = size,
+                                              .usage = Native::Rhi::BufferUsageStorage |
+                                                       Native::Rhi::BufferUsageTransferSrc |
+                                                       Native::Rhi::BufferUsageTransferDst,
+                                              .memory = Native::Rhi::MemoryKind::Upload,
+                                              .name = "native upload copy",
+                                              // PERF-GTS-362: each copy was a new
+                                              // dedicated allocation and its own free;
+                                              // meeting another thread's in the driver,
+                                              // either took ~100 ms and held the frame.
+                                              .recycle = true});
+            if (copy && copy->Mapped() &&
+                Core::RytyMemory::GuardedCopy(copy->Mapped(),
+                                              reinterpret_cast<const void*>(address), size)) {
+                static u64 copies = 0, copied_bytes = 0;
+                static auto since = std::chrono::steady_clock::now();
+                ++copies;
+                copied_bytes += size;
+                if (const auto now = std::chrono::steady_clock::now();
+                    now - since >= std::chrono::seconds{10}) {
+                    LOG_INFO(Render_Vulkan,
+                             "PERF-GT7-130 (10 s): {} textures uploaded from a copy ({} KB)",
+                             copies, copied_bytes >> 10);
+                    copies = copied_bytes = 0;
+                    since = now;
+                }
+                source.buffer = copy.get();
+                source.offset = 0;
+                source.kind = 5;
+                source.keep.push_back(std::move(copy));
+                return source;
+            }
+        }
+    }
+    // Many large streamed textures span over a thousand 16 KiB host views.
+    // Repeated import attempts cost 17-35 ms even after the first upload.
+    // A never-GPU-written CPU texture can use RecordUploads' guarded staging
+    // copy instead. Existing imports and every authoritative GPU source keep
+    // the original path, including partial region overlays.
+    // AMD-PERF-003: AMD too (it was gated to the NVIDIA card it was tested on); AMD's
+    // driver pays the same per-view import cost. SHADGT_AMD_TEXTURE_STAGING=0 turns it off.
+    static const bool amd_staging = [] {
+        const char* env = std::getenv("SHADGT_AMD_TEXTURE_STAGING");
+        return !(env && env[0] == '0');
+    }();
+    const u32 vendor = r.instance.GetVendorID();
+    if (entry.from_cpu && size > 4_MB && size <= 64_MB &&
+        !entry.gpu_backing_written.load(std::memory_order_acquire) && !overlap &&
+        (vendor == 0x10de || (vendor == 0x1002 && amd_staging))) {
+        trace.Next(9);
+        Native::UploadPhaseTrace<5> policy_trace{true,"cpu-staging-eligibility",
+            {"sources-lock", "gpu-history", "find-import", "readable-check", "cpu-source"}};
+        policy_trace.Next(0,address,size);
+        bool has_sources;
+        {
+            std::scoped_lock lock{const_cast<Native::ImageEntry&>(entry).sources_mutex};
+            has_sources = !entry.sources.empty();
+        }
+        policy_trace.Next(1);
+        const bool gpu_written = entry.write_version.load(std::memory_order_relaxed) != 0 ||
+                                 entry.foreign_clock.load(std::memory_order_relaxed) != 0 ||
+                                 entry.rewrite_clock != 0;
+        policy_trace.Next(2);
+        const bool single_import=direct->FindBuffer(address,size).has_value();
+        policy_trace.Next(3);
+        const bool cpu_readable=Native::Readable(reinterpret_cast<const void*>(address),size);
+        if (Native::PreferCpuTextureStaging(size, true, true, true, gpu_written,
+                has_sources, false, single_import,cpu_readable)) {
+            policy_trace.Next(4);
+            static std::atomic<u64> staged{};
+            const u64 count = ++staged;
+            if (count <= 8 || count % 128 == 0) {
+                LOG_INFO(Render_Vulkan,
+                         "UPLOAD-STAGING: CPU-only texture {:#x}+{:#x} avoids host import ({} total)",
+                         address, size, count);
+            }
+            return cpu_source();
+        }
+    }
+    trace.Next(3);
+    if (!direct->EnsureImported(address, size)) {
+        return cpu_source();
+    }
+    trace.Next(4);
+    if (const auto found = direct->FindBuffer(address, size);
+        !overlap && found && found->second % r.instance.StorageMinAlignment() == 0) {
+        auto wrapped = device->WrapBuffer(
+            reinterpret_cast<u64>(static_cast<VkBuffer>(found->first->Handle())),
+            found->first->SizeBytes());
+        source.buffer = wrapped.get();
+        source.offset = found->second;
+        source.kind = 2;
+        source.keep.push_back(std::move(wrapped));
+        return Native::LocalTiledSource(*registry,list,std::move(source),size,
+                                        entry.info.props.is_tiled,r.instance.GetVendorID());
+    }
+    trace.Next(5);
+    std::unique_ptr<Native::Rhi::Buffer> temporary_gather;
+    auto* gathered = registry->AcquireUploadGatherScratch(list, size);
+    if (!gathered) {
+        temporary_gather = device->CreateBuffer({.size = size,
+                                          .usage = Native::Rhi::BufferUsageStorage |
+                                                   Native::Rhi::BufferUsageTransferSrc |
+                                                   Native::Rhi::BufferUsageTransferDst,
+                                          .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                                          .name = "native upload gather"});
+        gathered = temporary_gather.get();
+    }
+    if (!gathered) {
+        return source;
+    }
+    const CmdBuf cmd = CmdOf(list);
+    const vk::Buffer dst{Handle<VkBuffer_T>(gathered->NativeHandle())};
+    trace.Next(6);
+    const bool all = direct->ForEachPart(
+        address, size, [&](const VideoCore::Buffer& view, u64 view_offset, u64 offset, u64 bytes) {
+            cmd.copyBuffer(view.Handle(), dst,
+                           vk::BufferCopy{.srcOffset = view_offset, .dstOffset = offset,
+                                          .size = bytes});
+        });
+    if (all) {
+        if (overlap) {
+            trace.Next(7);
+            // The texture can straddle several GPU-written regions and imported guest
+            // memory. Keep guest bytes in the gaps, but use the GPU's current bytes for
+            // every overlap. Reading the whole range from the import loses those writes.
+            for (auto it = FirstRegion(address); // PERF-SGT-031: the regions over it
+                 it != regions.end() && it->second.begin < address + size; ++it) {
+                Region& region = it->second;
+                const VAddr begin = std::max(address, region.begin);
+                const VAddr end = std::min(address + size, region.end);
+                if (begin < end) {
+                    RefreshRegionAfterSide(region, begin, end - begin);
+                }
+            }
+            list.Barrier(Native::Rhi::ScopeDraw | Native::Rhi::ScopeCompute |
+                             Native::Rhi::ScopeTransfer,
+                         Native::Rhi::ScopeTransfer);
+            trace.Next(8);
+            for (auto it = FirstRegion(address); // PERF-SGT-031
+                 it != regions.end() && it->second.begin < address + size; ++it) {
+                Region& region = it->second;
+                const VAddr begin = std::max(address, region.begin);
+                const VAddr end = std::min(address + size, region.end);
+                if (begin < end) {
+                    cmd.copyBuffer(
+                        vk::Buffer{Handle<VkBuffer_T>(region.buffer->NativeHandle())}, dst,
+                        vk::BufferCopy{.srcOffset = begin - region.begin,
+                                       .dstOffset = begin - address,
+                                       .size = end - begin});
+                }
+            }
+        }
+        list.Barrier(Native::Rhi::ScopeTransfer,
+                     Native::Rhi::ScopeCompute | Native::Rhi::ScopeTransfer);
+        source.buffer = gathered;
+        source.kind = 3;
+    }
+    if (temporary_gather) source.keep.push_back(std::move(temporary_gather));
+    return source;
+}
+
 NativeRenderer::~NativeRenderer() {
     r.scheduler.lanes_timeline.store(nullptr, std::memory_order_release); // PERF-GT7-852
     if (binder) { // FEAT-SGT-022: every job made before anything its jobs use goes
@@ -1043,6 +1047,7 @@ NativeRenderer::~NativeRenderer() {
     r.scheduler.SetSubmittedCallback({}); // PERF-SGT-496: (the last list went out with what was finished above)
     ClearTemporalPictures();
     retired_pipeline_owners.ClearAfterGpuIdle();
+    DropRecorderViews(); // PERF-SGT-516: the helpers have ended
     Ctx().stream.writeback_plan_leases.clear();
     retired_writeback_plans.ClearAfterGpuIdle();
     if (auto* direct = r.buffer_cache.GetDirectMemory()) {

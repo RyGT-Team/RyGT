@@ -482,6 +482,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                 // PERF-038: built in the background before the draw needed it; no miss.
                 pending_builds.erase(pending);
                 stored->pipeline->SetStageInfos(S().infos);
+                stored->pipeline->NoteSectionFacts();
                 sdata = stored->sdata;
                 it.value() = std::move(stored->pipeline);
 #ifndef NDEBUG
@@ -699,6 +700,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                         why.empty() ? " ready within the quick wait" : why);
 #endif
             build->pipeline->SetStageInfos(S().infos);
+            build->pipeline->NoteSectionFacts();
             sdata = build->sdata;
             it.value() = std::move(build->pipeline);
         }
