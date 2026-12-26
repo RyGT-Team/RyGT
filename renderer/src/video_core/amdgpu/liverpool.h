@@ -698,6 +698,7 @@ private:
     void StartSections();
     void StopSections() noexcept;
     void SectionFrame();
+    void NextTest(std::chrono::steady_clock::time_point now);
     std::array<u64, 10> WaitsOf(); ///< as ThreadLoads::Waits
     void NoteLook(u64 ticks) noexcept;
     u64 polled{};              ///< ticks of the command thread's looks that found nothing to decode

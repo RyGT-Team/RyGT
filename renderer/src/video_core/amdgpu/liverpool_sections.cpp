@@ -59,6 +59,7 @@ extern "C" const char __ImageBase; // where this module lies
 #endif
 
 namespace Vulkan {
+bool RytyRaceRunning(); // GAME-006, ryty_game_patch.cpp
 bool SeenPlainDraw(const AmdGpu::Regs& regs); // vk_rasterizer_ahead.cpp
 bool NativeModeRequested();                   // vk_rasterizer_native.cpp
 } // namespace Vulkan
@@ -134,7 +135,12 @@ struct Liverpool::Sections {
     u32 together{};           ///< now
     /// SHADGT_RECORDERS_TEST: 1 no section is shared, 2 the compute queues' jobs end it, 4 none is opened, 8 none draws the wet
     /// road's mirror, 16 none draws small pictures of two samples (the car's mirrors, the course maps).
-    u32 test{};
+    /// Several, "24,28,26": the next one 5 s after each pause, so that one drive compares them (NextTest).
+    std::atomic<u32> test{};
+    std::vector<u32> tests{};
+    size_t test_at{};
+    bool raced{}, race_ran{}; ///< a race ran before; it ran in the last picture
+    std::optional<std::chrono::steady_clock::time_point> test_due{};
     enum First : u32 { Opened, Lane, Alone, Shared, Closed };
     std::atomic<u32> firsts{}; ///< those the log knows of
 
@@ -876,7 +882,14 @@ void Liverpool::MakeSections() {
     const char* const log = std::getenv("SHADGT_RECORDERS_LOG");
     sections->log = log && log[0] == '1';
     const char* const test = std::getenv("SHADGT_RECORDERS_TEST");
-    sections->test = test ? u32(std::strtoul(test, nullptr, 10)) : 0;
+    for (const char* at = test ? test : ""; *at;) {
+        char* end = nullptr;
+        const u32 value = u32(std::strtoul(at, &end, 10));
+        if (end == at) break;
+        sections->tests.push_back(value);
+        at = *end == ',' ? end + 1 : "";
+    }
+    if (!sections->tests.empty()) sections->test = sections->tests.front();
     if (const char* const lead_env = std::getenv("SHADGT_DRAW_PIPE_LEAD"); lead_env && *lead_env) {
         sections->lead = lead.most[0] == 0 ? 1u << 20 : std::max(lead.most[0], 64u);
     }
@@ -935,10 +948,30 @@ std::array<u64, 10> Liverpool::WaitsOf() {
             read(w.commands_dry), read(w.commands_chunk)};
 }
 
+[[gnu::noinline]] void Liverpool::NextTest(std::chrono::steady_clock::time_point now) {
+    auto& s = *sections;
+    const bool runs = Vulkan::RytyRaceRunning();
+    if (runs && !s.race_ran) {
+        if (std::exchange(s.raced, true)) {
+            s.test_due = now + std::chrono::seconds{5};
+        } else {
+            LOG_WARNING(Render, "PERF-SGT-516 test: SHADGT_RECORDERS_TEST is {} until the first pause is over", s.tests[0]);
+        }
+    }
+    s.race_ran = runs;
+    if (!runs || !s.test_due || now < *s.test_due) return;
+    s.test_due.reset();
+    EndSection(SectionCut::Turn);
+    s.test = s.tests[++s.test_at % s.tests.size()];
+    LOG_WARNING(Render, "PERF-SGT-516 test: from frame {} on SHADGT_RECORDERS_TEST is {}, for pause {}", frames_decoded, s.test.load(),
+                s.test_at + 1);
+}
+
 void Liverpool::SectionFrame() {
     auto& s = *sections;
     s.frame = frames_decoded;
     const auto now = std::chrono::steady_clock::now();
+    if (s.tests.size() > 1) NextTest(now);
     s.on_frames += s.on; // the one that just ended
     const u32 arm = s.in_turns ? s.turns.Begin(frames_decoded, now) : 0;
     if (!s.windows.empty()) read_ahead_window = int(s.windows[arm]);

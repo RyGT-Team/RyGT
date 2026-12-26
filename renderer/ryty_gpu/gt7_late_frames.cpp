@@ -365,6 +365,7 @@ void Install(u8* exe_base) {
                  patched && Wanted() == Mode::Turns ? ", by turns of 128" : "");
 }
 
+
 bool EndsAtDecode() {
     return g.ready ? g.ahead.load(std::memory_order_relaxed) : RytyVr::EndsAtDecode();
 }

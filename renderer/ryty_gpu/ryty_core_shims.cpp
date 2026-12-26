@@ -539,6 +539,7 @@ std::pair<u64, u64> GuestArena() { // FEAT-SGT-117
     return {Arena.start, Arena.end};
 }
 
+
 static std::optional<GuestRange> GuestRangeOf(VAddr address) {
     if (address >= Arena.start && address < Arena.end) {
         return Arena;

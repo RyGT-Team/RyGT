@@ -133,6 +133,11 @@ private:
 
 /// Puts the hooks into GT7's submit loop (updates 1.71 and 1.73), if the race rate's are in. Before the game runs.
 void Install(u8* exe_base);
+} // namespace Vulkan::Gt7LateFrames
+namespace Vulkan::Gt7ExposureLog {
+void Install(u8* exe_base); ///< DIAG-SGT-521, gt7_exposure_log.cpp
+} // namespace Vulkan::Gt7ExposureLog
+namespace Vulkan::Gt7LateFrames {
 
 // The command processor's questions at a frame's end, for the headset (ryty_vr.h) and the monitor alike.
 

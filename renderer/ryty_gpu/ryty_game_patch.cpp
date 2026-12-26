@@ -11121,6 +11121,7 @@ void RytyApplyGamePatches() {
     InstallGt7ShapePump(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));  // PERF-GT7-260
     Gt7RaceRateHooks::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-GT7-317
     Vulkan::Gt7LateFrames::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // PERF-SGT-501, after it
+    Vulkan::Gt7ExposureLog::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // DIAG-SGT-521
     InstallGtsRaceStartSignal(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-006
     GtsRaceRateHooks::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-GTS-536
     InstallGt7CpuOcclusion(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-003
@@ -11191,6 +11192,7 @@ bool RytyGt7ReplayReady() {
 void RytyGt7SetPlayerCar(s32 code) {
     g_gt7_player_car = code;
 }
+
 
 bool RytyRaceRunning() {
     return g_race_running.load(std::memory_order_relaxed);

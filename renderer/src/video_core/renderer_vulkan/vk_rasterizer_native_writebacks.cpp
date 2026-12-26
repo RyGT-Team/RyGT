@@ -246,6 +246,8 @@ bool NativeRenderer::SendWritebacksDue() {
 [[gnu::noinline]] static void LogLightGoingBack(const Native::ImageEntry& entry, u64 frame) {
     const auto& info = entry.info;
     const bool halves = info.pixel_format == vk::Format::eR16G16B16A16Sfloat;
+    // (from 0xe0'0000'0000 up is the memory GT7's CPU reads; its bloom's steps lie below and change every picture)
+    if (info.guest_address < 0xe000000000ULL) return;
     if ((!halves && info.pixel_format != vk::Format::eR32Sfloat) || info.size.width > 64 || info.size.height > 64 || info.guest_size > 64_KB) return;
     static std::vector<u8> memory;
     memory.resize(info.guest_size);

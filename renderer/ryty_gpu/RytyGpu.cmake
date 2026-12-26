@@ -188,6 +188,7 @@ ryty_add_library(ryty_gpu libSceVideoOut
         ryty_gpu/gt7_scene.cpp
         # PERF-SGT-501: a race's next picture is handed over while the card draws the last one.
         ryty_gpu/gt7_late_frames.cpp
+        ryty_gpu/gt7_exposure_log.cpp
         ryty_gpu/ryty_wheel.cpp
         # FEAT-GT7-464: Gran Turismo Sophy for the PS4 game's computer cars (ryty_sophy.h).
         ryty_gpu/ryty_sophy.cpp
