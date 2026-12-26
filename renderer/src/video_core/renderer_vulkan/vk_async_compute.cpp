@@ -64,7 +64,7 @@ u64 AsyncCompute::Submit(CommandRing& ring, const vk::CommandBuffer* slot,
                          vk::Semaphore graphics_handle, u64 wait, vk::Semaphore side, u64 side_wait) {
     const u64 value = timeline.NextTick();
     RYVR_TIME('b', value);
-    if (GpuMarkers::On()) {
+    if (GpuMarkers::WorkOn()) {
         const u32 at = told_count.load(std::memory_order_relaxed);
         told[at % told.size()] = {value, wait, graphics.CurrentTick(), GpuMarkers::Newest(), GpuMarkers::NowMs()};
         told_count.store(at + 1, std::memory_order_release);
@@ -153,9 +153,11 @@ void AsyncCompute::WaitRan(u64 number) {
 }
 
 /// Both timelines, to see which one stands still and whether what is awaited was submitted at all.
-void AsyncCompute::TellStuck(const char* who, u64 value, u64 seconds) {
-    timeline.Refresh();
-    graphics.Refresh();
+void AsyncCompute::TellStuck(const char* who, u64 value, u64 seconds, bool refresh) {
+    if (refresh) {
+        timeline.Refresh();
+        graphics.Refresh();
+    }
     u64 labels;
     {
         std::scoped_lock lock{mutex};
@@ -171,7 +173,8 @@ void AsyncCompute::TellStuck(const char* who, u64 value, u64 seconds) {
 }
 
 void AsyncCompute::TellLists() {
-    TellStuck("report, last submitted list", submitted.load(), 0);
+    // PERF-SGT-516: as last seen. After a lost device Refresh would end the process in the middle of the report.
+    TellStuck("report, last submitted list", submitted.load(), 0, false);
     const u32 count = told_count.load(std::memory_order_acquire);
     for (u32 i = count > 12 ? count - 12 : 0; i < count; ++i) {
         const Told& list = told[i % told.size()];

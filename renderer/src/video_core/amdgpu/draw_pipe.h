@@ -163,6 +163,11 @@ public:
     DrawPipe(const DrawPipe&) = delete;
     DrawPipe& operator=(const DrawPipe&) = delete;
 
+    /// PERF-SGT-516 (the pushing thread, before its first use): called before a Push waits for room, with the pipe's lock held.
+    /// The job that is running may be waiting for this very thread: here it gets what it waits for.
+    void SetFullHook(std::function<void()> hook) {
+        full_hook = std::move(hook);
+    }
     /// Queues work behind everything pushed before it. Waits while `max_pending` jobs are queued.
     void Push(Work&& work);
     /// PERF-067: the same, with the job's kind and the work the buffer stage does for it first
@@ -210,6 +215,14 @@ public:
     }
     /// Recorder thread, at a point where no job is half done: runs the queued urgent work.
     void RunUrgent();
+    /// PERF-SGT-516 (recorder thread): between two draws of a section it records alone, what Run does between two jobs.
+    void BetweenDraws() {
+        RunUrgent();
+        RunFast();
+    }
+    bool HasUrgent() const noexcept {
+        return has_urgent.load(std::memory_order_acquire);
+    }
 
     /// Command thread: runs the queued urgent work if it owns the caches after a drain.
     void RunUrgentIfExclusive();
@@ -347,6 +360,8 @@ private:
     alignas(64) std::atomic<u64> finished_jobs{};
     alignas(64) bool recorder_waiting{}; // PERF-GT7-858: read at each push, not on the line the recorder writes at each job
     const size_t max_pending;
+    std::function<void()> full_hook; ///< the pushing thread's
+    [[gnu::noinline]] void TellFull() noexcept; ///< (a function of its own: Push keeps its speed profile)
     std::atomic<std::thread::id> recorder_id{};
     std::function<void()> thread_init;
     const std::function<void()> idle_hook; // D5

@@ -30,6 +30,7 @@
 #include "common/logging/log.h"
 #include "ryty_gpu/native/rhi/rhi_vulkan.h"
 #include "ryty_gpu/native/rhi/completed_resource_worker.h"
+#include "ryty_gpu/native/rhi/copy_regions.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/buffer_families.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
@@ -463,9 +464,9 @@ public:
     }
     const u64* NativeHandleSlot() const override {
         static_assert(sizeof(vk::CommandBuffer) == sizeof(u64));
-        return ring ? reinterpret_cast<const u64*>(&cmd) : nullptr;
+        return ring ? reinterpret_cast<const u64*>(at) : nullptr;
     }
-    Vulkan::CmdBuf C() const { return ring ? Vulkan::CmdBuf{ring, &cmd} : Vulkan::CmdBuf{cmd}; }
+    Vulkan::CmdBuf C() const { return ring ? Vulkan::CmdBuf{ring, at} : Vulkan::CmdBuf{cmd}; }
     void BeginHere();
 
     /// Whether the GPU is done with the list (its retire fence reached the value).
@@ -485,6 +486,7 @@ public:
     vk::DescriptorPool descriptor_pool{}; // descriptor sets of layouts too big to push
     /// PERF-GT7-018: the ring a deferred list's commands go into (AcquireDeferredCommandList).
     Vulkan::CommandRing* ring = nullptr;
+    const vk::CommandBuffer* at = &cmd; ///< its own, or that of the list it was lent for (PERF-SGT-516)
     const VulkanPipeline* graphics = nullptr;
     const VulkanPipeline* compute = nullptr;
     vk::PipelineBindPoint last_bind = vk::PipelineBindPoint::eGraphics;
@@ -565,6 +567,7 @@ public:
     std::unique_ptr<Fence> ImportFence(u64 native_handle) override;
     CommandList* AcquireCommandList(CommandListLevel level) override;
     CommandList* AcquireDeferredCommandList(void* command_ring, bool compute) override;
+    std::unique_ptr<CommandList> LendCommandList(const CommandList* of, void* command_ring) override;
     std::unique_ptr<CommandList> WrapCommandBuffer(u64 native_cmdbuf) override;
     void ReleaseUnsubmitted(CommandList* list) override;
     void MarkExecuted(CommandList* list, FenceValue retire) override;
@@ -2060,6 +2063,15 @@ std::unique_ptr<CommandList> VulkanDevice::WrapCommandBuffer(u64 native_cmdbuf) 
     return std::make_unique<VulkanCommandList>(*this, nullptr, cmdbuf, CommandListLevel::Primary);
 }
 
+std::unique_ptr<CommandList> VulkanDevice::LendCommandList(const CommandList* of, void* command_ring) {
+    const auto* const from = static_cast<const VulkanCommandList*>(of);
+    if (!from || !from->ring) return nullptr;
+    auto lent = std::make_unique<VulkanCommandList>(*this, nullptr, vk::CommandBuffer{}, CommandListLevel::Secondary);
+    lent->ring = static_cast<Vulkan::CommandRing*>(command_ring);
+    lent->at = from->at;
+    return lent;
+}
+
 void VulkanDevice::ReleaseUnsubmitted(CommandList* list) {
     if (!list) return;
     auto* vk_list = static_cast<VulkanCommandList*>(list);
@@ -2645,6 +2657,21 @@ void VulkanCommandList::CopyBufferToImage(const Buffer* src, const Image* dst,
         }
     }
 #endif
+    if (const BufferImageCopy* const outside = RegionOutside(dst->Desc(), regions)) {
+        // FIX-SGT-517: must be 0. The picture keeps what it had; the copy would end the game.
+        static std::atomic<u32> refused{};
+        if (const u32 n = refused.fetch_add(1, std::memory_order_relaxed); n < 16 || n % 1024 == 0) {
+            const ImageDesc& image = dst->Desc();
+            LOG_ERROR(Render_Vulkan,
+                      "FIX-SGT-517: upload left out, it does not fit its picture ({} so far): image {:#x} {}x{}x{} mips {} "
+                      "layers {} format {}; region mip {} layers {}+{} at {},{},{} size {}x{}x{}, {} regions",
+                      n + 1, dst->NativeHandle(), image.width, image.height, image.depth, image.mips, image.layers,
+                      static_cast<u32>(image.format), outside->mip, outside->base_layer, outside->layers, outside->offset[0],
+                      outside->offset[1], outside->offset[2], outside->extent[0], outside->extent[1], outside->extent[2],
+                      regions.size());
+        }
+        return;
+    }
     const auto out = ToVkRegions(regions);
     C().copyBufferToImage(static_cast<const VulkanBuffer*>(src)->buffer,
                           static_cast<const VulkanImage*>(dst)->image, vk::ImageLayout::eGeneral,

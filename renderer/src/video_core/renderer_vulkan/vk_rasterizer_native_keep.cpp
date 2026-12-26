@@ -303,7 +303,7 @@ NativeRenderer::Repeat NativeRenderer::RepeatDraw(const AmdGpu::Regs& regs,
     // The kept pictures are quiet, and the last draw read them in this pass.
     const std::span<const Native::ImageEntry* const> pictures{b.sampled};
     const auto others = pictures.subspan(b.pixel.kept ? b.pixel.sampled : 0);
-    PrepareImages(others, {});
+    DrawPrepareImages(others, {});
     // Anything recorded for the bindings ended the pass; a picture written since the last barrier (the
     // targets are among them) needs one.
     if (!in_pass() || s.buffers_written || writebacks_due || !PassStillKept(targets) ||
@@ -328,7 +328,7 @@ NativeRenderer::Repeat NativeRenderer::RepeatDraw(const AmdGpu::Regs& regs,
         }
         RingHold(const RingHold&) = delete;
         RingHold& operator=(const RingHold&) = delete;
-    } ring_hold{publish_once ? r.scheduler.CommandThreadRing() : nullptr};
+    } ring_hold{publish_once ? s.cmd.Ring() : nullptr}; // PERF-SGT-516
     {
         SetupClock setup{ctx.setup_timed, Native::MemoSetupVertexTicks};
         if (record) {

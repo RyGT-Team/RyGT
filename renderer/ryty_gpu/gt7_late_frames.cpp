@@ -365,6 +365,16 @@ void Install(u8* exe_base) {
                  patched && Wanted() == Mode::Turns ? ", by turns of 128" : "");
 }
 
+#ifdef RYGT_REPLAY
+void ReplayNext(bool ahead) { // DIAG-SGT-522: as TakeHook does it for the next frame
+    std::scoped_lock lock{g.mutex};
+    g.book.BeforeTake();
+    g.ahead.store(ahead, std::memory_order_relaxed);
+    g.book.Submits(ahead);
+    g.ready = true;
+}
+#endif
+
 bool EndsAtDecode() {
     return g.ready ? g.ahead.load(std::memory_order_relaxed) : RytyVr::EndsAtDecode();
 }

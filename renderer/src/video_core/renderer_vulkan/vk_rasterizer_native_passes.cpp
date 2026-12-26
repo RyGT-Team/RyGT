@@ -143,8 +143,8 @@ CmdBuf NativeRenderer::CmdOf(Native::Rhi::CommandList& list) const {
 
 NativeRenderer::Stream& NativeRenderer::Begin() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Begin}; // DIAG-SGT-023
-    if (in_async) {
-        return BeginAsync(); // FEAT-GT7-300
+    if (in_async | (Ctx().section != nullptr)) {
+        return BeginAside(); // FEAT-GT7-300, PERF-SGT-516
     }
     // DLSS-GT7-001: work other than a HUD draw of the open batch runs after the batch.
     if (temporal.hud_batch_open && !temporal.display_draw_now) {

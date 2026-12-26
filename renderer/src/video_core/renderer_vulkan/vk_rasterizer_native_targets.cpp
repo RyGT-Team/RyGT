@@ -569,7 +569,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
         if (found) return true;
         Ctx().pass_kept = false;
     }
-    if (memo && TargetsFromMemo(regs, pipeline, out)) return true;
+    if (memo && DrawTargetsFromMemo(regs, pipeline, out)) return true; // (PERF-SGT-516)
     const u64 generation = registry->Generation() + unmap_generation.load(std::memory_order_relaxed);
     bool htile_meta = false;
     const auto& key = pipeline.GetGraphicsKey();
@@ -598,14 +598,14 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
             auto backing = desc.info;
             backing.size.height = backing_height;
             backing.UpdateSize();
-            entry = registry->Find(backing, true, frame);
+            entry = registry->FindOrMake(backing, true, frame);
             if (entry && entry->made_frame == frame) {
                 // Retire any shorter target created before the first full-height draw.
                 registry->Find(desc.info, true, frame, false);
             }
         }
         if (!entry) {
-            entry = registry->Find(desc.info, true, frame);
+            entry = registry->FindOrMake(desc.info, true, frame);
         }
         if (!entry) {
             NATIVE_DIAGNOSTIC(++stats.null_images);
@@ -663,7 +663,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
                                                       regs.depth_control, htile,
                                                       r.liverpool->DrawDbExtent()};
         htile_meta = desc.info.meta_info.htile_addr != 0;
-        Native::ImageEntry* entry = registry->Find(desc.info, true, frame);
+        Native::ImageEntry* entry = registry->FindOrMake(desc.info, true, frame);
         const vk::ImageView view =
             entry ? View(*entry, desc.view_info, ViewUse::Attachment) : vk::ImageView{};
         if (view) {

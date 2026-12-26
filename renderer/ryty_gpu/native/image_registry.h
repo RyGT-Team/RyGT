@@ -74,6 +74,9 @@ struct MadeImage {
 };
 using ImageFactory =
     std::function<MadeImage(const VideoCore::ImageInfo& info, bool render_target)>;
+/// FIX-SGT-517: takes back what the factory made when another thread had made the same picture meanwhile. Called with locks of
+/// the registry held.
+using ImageUnused = std::function<void(MadeImage&& made)>;
 
 /// NAT-104: where a render target's picture goes in a texture made of it: the texture's mip and
 /// layer and the size copied (a crop copies the texture's size from the target's corner).
@@ -305,8 +308,9 @@ public:
 
     /// NAT-100: images are made by `factory` instead of from the RHI description (native mode
     /// makes them as the texture cache does: its formats and usage).
-    void SetImageFactory(ImageFactory factory) {
+    void SetImageFactory(ImageFactory factory, ImageUnused unused = {}) {
         image_factory = std::move(factory);
+        image_unused = std::move(unused);
     }
     /// NAT-100: how much of a guest range is mapped (uploads copy only that much).
     void SetBackingValidator(std::function<bool(VAddr, u64)> validate) {
@@ -323,6 +327,7 @@ public:
         u64 offset = 0;
         u8 kind = 0; ///< FIX-153 (diagnosis): see ImageEntry::upload_kind
         bool guest_writes_tracked = false;
+        bool behind = false; ///< PERF-SGT-516: the CPU wrote there and the source does not have it yet
         std::vector<std::unique_ptr<Rhi::Buffer>> keep; ///< alive until the GPU used them
     };
     void SetUploadSource(std::function<UploadSource(const ImageEntry&, Rhi::CommandList&)> source) {
@@ -359,6 +364,9 @@ public:
     /// OPT-010: `create` false: none when there is none yet (game job threads look ahead).
     ImageEntry* Find(const VideoCore::ImageInfo& info, bool render_target, u64 frame,
                      bool create = true, bool exact_format = false);
+    /// FIX-SGT-517: as Find, for recorders that may want the same new picture at once: one makes it, the others wait for it
+    /// and take it.
+    ImageEntry* FindOrMake(const VideoCore::ImageInfo& info, bool render_target, u64 frame);
 
     /// OPT-010: whether no picture was made or dropped over any of the ranges since generation
     /// `since` (false when the log of changes no longer reaches back that far).
@@ -401,6 +409,10 @@ public:
     }
 
     /// NAT-100: whether uploads are queued (RecordUploads has work).
+    /// PERF-SGT-516: after a section: what was uploaded from regions that did not know the CPU's last writes.
+    void UploadBehindAgain();
+    /// PERF-SGT-516: set, RecordUploads on this thread leaves the queue to the recorders that filled it.
+    static inline thread_local bool only_bound = false;
     bool HasPendingUploads() {
         return upload_work.Any(upload_mutex, pending_uploads);
     }
@@ -580,6 +592,7 @@ private:
     struct Shard {
         std::shared_mutex mutex;
         std::unordered_multimap<VAddr, std::unique_ptr<ImageEntry>> images; // by guest address
+        std::mutex making; ///< FIX-SGT-517: held while a picture of this shard is made; taken before every other lock here
     };
     static constexpr u32 NumShards = 64;
     Shard& ShardOf(VAddr address) {
@@ -618,6 +631,8 @@ private:
 
     Rhi::Device& device;
     ImageFactory image_factory;
+    ImageUnused image_unused;
+    ImageEntry* MadeByAnother(ImageEntry& unused, ImageEntry& theirs) noexcept;
     std::function<bool(VAddr, u64)> backing_validator;
     std::function<u64(VAddr, u64)> memory_clamp;
     std::function<void(ImageEntry&)> upload_hook;
@@ -654,6 +669,19 @@ private:
     }
     PendingImageWork upload_work;
     std::vector<ImageEntry*> pending_uploads;
+    std::vector<ImageEntry*>& QueueToTake() noexcept;
+    std::vector<ImageEntry*> uploaded_behind; ///< upload_mutex: due again once the writes are filed (UploadBehindAgain)
+    void NoteBehind(ImageEntry& entry, bool behind);
+    /// DIAG-SGT-518 (SHADGT_TINY_LIGHTS_LOG=1): what the driver's two 4x4 light textures are filled with, as memory holds it and
+    /// as the card copies it.
+    void LogTinyLight(Rhi::CommandList& list, const ImageEntry& entry, const Rhi::Buffer* bytes, u64 offset, u8 kind, bool zero);
+    struct TinyLight {
+        std::unique_ptr<Rhi::Buffer> copy;
+        VAddr address = 0;
+        u64 frame = 0;
+        u32 number = 0;
+    };
+    std::vector<TinyLight> tiny_lights;
     /// FIX-SGT-140: uploads left out when device memory ran out, due again from the next frame
     /// on (upload_mutex, like pending_uploads).
     std::vector<ImageEntry*> retry_uploads;

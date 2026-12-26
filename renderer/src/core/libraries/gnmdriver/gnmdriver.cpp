@@ -28,6 +28,7 @@
 #include "ryty_gpu/gt7_car_sign.h"
 #endif
 #include "ryty_gpu/gt7_late_frames.h"
+#include "ryty_gpu/ryty_replay_record.h"
 #include "ryty_gpu/ryty_diag.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_times.h"
@@ -92,6 +93,13 @@ static bool send_init_packet{true}; // initialize HW state before first game's s
 static s32 sdk_version{0};
 
 static u32 asc_next_offs_dw[Liverpool::NumComputeRings];
+
+#ifdef RYGT_REPLAY
+void ReplaySetQueue(u32 gnm_vqid, u32 next) { // DIAG-SGT-522: a ring begins where it did in the game
+    std::scoped_lock lk{m_submit_lock};
+    asc_next_offs_dw[gnm_vqid - 1] = next;
+}
+#endif
 
 // This address is initialized in sceGnmGetTheTessellationFactorRingBufferBaseAddress
 static VAddr tessellation_factors_ring_addr = -1;
@@ -386,6 +394,8 @@ void PS4_SYSV_ABI sceGnmDingDong(u32 gnm_vqid, u32 next_offs_dw) {
     if (next_offs_dw == offs_dw) {
         return;
     }
+
+    RYTY_JOURNAL(DingDong(gnm_vqid, asc_queue.map_addr, asc_queue.ring_size_dw, offs_dw, next_offs_dw)); // DIAG-SGT-522
 
     if (next_offs_dw < offs_dw && next_offs_dw != 0) {
         // For cases if a submission is split at the end of the ring buffer, we need to submit it in
@@ -1323,6 +1333,7 @@ int PS4_SYSV_ABI sceGnmMapComputeQueue(u32 pipe_id, u32 queue_id, VAddr ring_bas
     // ring's unwritten tail (Invalid PM4 type 0).
     asc_next_offs_dw[vqid.index] = 0;
 
+    RYTY_JOURNAL(Refuse("a compute queue was mapped")); // DIAG-SGT-522
     return gnm_vqid;
 }
 
@@ -2395,6 +2406,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
         std::scoped_lock lk{m_submit_lock};
         WaitGpuIdle();
 
+        RYTY_JOURNAL(Refuse("sceGnmSubmitAndFlipCommandBuffers")); // DIAG-SGT-522
         const s32 patch_result = PatchFlipRequest(cmdbuf, size_dw, vo_handle, buf_idx, flip_mode,
                                                   flip_arg, nullptr /*unk*/);
         if (patch_result != ORBIS_OK) {
@@ -2443,6 +2455,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
 
+    RYTY_JOURNAL(Submit(count, dcb_gpu_addrs, dcb_sizes_in_bytes, ccb_gpu_addrs, ccb_sizes_in_bytes)); // DIAG-SGT-522
     return PerformSubmit(count, const_cast<const u32**>(dcb_gpu_addrs), dcb_sizes_in_bytes,
                          const_cast<const u32**>(ccb_gpu_addrs), ccb_sizes_in_bytes);
 }
@@ -2468,11 +2481,13 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     liverpool->SubmitDone();
     send_init_packet = true;
     ++frames_submitted;
+    RYTY_JOURNAL(SubmitDone(asc_next_offs_dw)); // DIAG-SGT-522: with the lock, so nothing more is handed in meanwhile
     DebugState.IncGnmFrameNum();
     return ORBIS_OK;
 }
 
 int PS4_SYSV_ABI sceGnmUnmapComputeQueue(u32 vqid) {
+    RYTY_JOURNAL(Refuse("a compute queue was unmapped")); // DIAG-SGT-522
     liverpool->asc_queues.Erase(Common::SlotId{vqid - 1});
     return ORBIS_OK;
 }

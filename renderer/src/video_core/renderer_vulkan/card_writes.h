@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 #include "common/types.h"
+#include "video_core/renderer_vulkan/vk_pipeline_common.h"
 
 // FIX-GT7-458: what shaders wrote into regions this frame and the last, so that a page of guest memory copied
 // in after a CPU write does not go over it. RefreshRegion copies such a page whole when the CPU had not written
@@ -64,17 +65,23 @@ struct IndirectDraw {
     VAddr arguments = 0;
     u64 tick = 0; ///< the GPU is done with it at this one
 };
-inline std::array<IndirectDraw, 4096> g_draws; ///< some eight frames
+struct alignas(64) DrawRing { ///< PERF-SGT-516: one a recorder
+    u64 count = 0;
+    std::array<IndirectDraw, 4096> draws; ///< some eight frames
+};
+inline std::array<DrawRing, MaxRecorders> g_rings;
+inline constexpr auto& g_draws = g_rings[0].draws; ///< the main recorder's
 /// The per-frame copy, mapped: the arguments as the GPU has them can be read there while it hangs.
 inline const u8* g_copy = nullptr;
 inline VAddr g_copy_begin = 0;
 inline u64 g_copy_size = 0;
 inline u64 (*g_done_tick)() = nullptr; ///< how far the GPU is, as last known; 0: not known
-inline u64 g_draw_count = 0;
+inline constexpr u64& g_draw_count = g_rings[0].count;
 inline u32 g_not_read = 0; ///< TellLargest: draws the GPU is not done with whose arguments lie outside the copy
 
 inline void NoteDraw(u64 frame, u64 vertex_program, VAddr arguments, u64 tick) {
-    g_draws[g_draw_count++ % g_draws.size()] = {frame, vertex_program, arguments, tick};
+    DrawRing& ring = g_rings[t_recorder_slot];
+    ring.draws[ring.count++ % ring.draws.size()] = {frame, vertex_program, arguments, tick};
 }
 
 /// DIAG-GT7-460: the largest draws the GPU is not done with, by indices times instances, with their arguments as they
@@ -91,9 +98,10 @@ u32 TellLargest(Read&& read, Say&& say) {
     std::array<Found, 8> most{};
     u32 seen = 0;
     g_not_read = 0;
-    const u64 done = g_done_tick ? g_done_tick() : 0, count = std::min<u64>(g_draw_count, g_draws.size());
-    for (u64 back = 0; back < count; ++back) {
-        Found f{.draw = g_draws[(g_draw_count - 1 - back) % g_draws.size()]};
+    const u64 done = g_done_tick ? g_done_tick() : 0;
+    for (const DrawRing& ring : g_rings)
+    for (u64 back = 0, count = std::min<u64>(ring.count, ring.draws.size()); back < count; ++back) {
+        Found f{.draw = ring.draws[(ring.count - 1 - back) % ring.draws.size()]};
         if (f.draw.tick <= done) break;
         const u64 at = f.draw.arguments - g_copy_begin;
         if (!g_copy || f.draw.arguments < g_copy_begin || at + 20 > g_copy_size || !read(f.words.data(), g_copy + at, 20)) {

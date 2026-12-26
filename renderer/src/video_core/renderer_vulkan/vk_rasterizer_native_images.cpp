@@ -258,12 +258,54 @@ Native::MadeImage NativeRenderer::MakeImage(const VideoCore::ImageInfo& info, bo
     }
     made.usage = static_cast<u32>(static_cast<VkImageUsageFlags>(usage));
     made.features = static_cast<u64>(static_cast<VkFormatFeatureFlags2>(features));
+    NewImageHandle(made);
     if (recycle_key != 0 && made.image) {
         std::scoped_lock lock{recycle_mutex};
         recycle_keys[made.image->NativeHandle()] = recycle_key;
         ++recycle_made;
     }
     return made;
+}
+
+// FIX-SGT-517: an image of a shape that is used again goes back to the pool with its views: no picture held it, so nothing
+// waits for it. (Freed instead, its handle would come back for an image of another shape with this one's key.) Called with
+// locks of the registry held; recycle_mutex is always the last one taken.
+[[gnu::noinline]] void NativeRenderer::UnusedImage(Native::MadeImage&& made) noexcept {
+    std::scoped_lock lock{recycle_mutex};
+    const u64 handle = made.image->NativeHandle();
+    const auto key = recycle_keys.find(handle);
+    if (key == recycle_keys.end()) return; // of no such shape: freed, nothing knows its handle
+    RecycledImage free{std::move(made.image), {}, made.usage, made.features};
+    if (const auto kept = recycle_views.find(handle); kept != recycle_views.end()) {
+        free.records = std::move(kept->second);
+        recycle_views.erase(kept);
+    }
+    recycle_pool[key->second].push_back(std::move(free));
+    ++recycle_free;
+    static std::atomic<u32> told{};
+    if (const u32 n = told.fetch_add(1, std::memory_order_relaxed); n < 4 || n % 1024 == 0) {
+        LOG_INFO(Render_Vulkan, "FIX-SGT-517: a picture made by two threads at once, one image goes back to the pool ({} so far)", n + 1);
+    }
+}
+
+// FIX-SGT-517: a new image has no history. What an earlier one left under its handle goes, whichever way it got lost.
+[[gnu::noinline]] void NativeRenderer::NewImageHandle(const Native::MadeImage& made) noexcept {
+    if (!made.image) return;
+    std::scoped_lock lock{recycle_mutex};
+    const u64 handle = made.image->NativeHandle();
+    bool stale = recycle_keys.erase(handle) != 0;
+    if (const auto kept = recycle_views.find(handle); kept != recycle_views.end()) {
+        for (auto& record : kept->second) recycle_orphans.push_back(std::move(record)); // a list may still name them
+        recycle_views.erase(kept);
+        stale = true;
+    }
+    if (!stale) return;
+    static std::atomic<u32> told{};
+    if (const u32 n = told.fetch_add(1, std::memory_order_relaxed); n < 16 || n % 1024 == 0) {
+        const auto& image = made.image->Desc();
+        LOG_WARNING(Render_Vulkan, "FIX-SGT-517: the new image {:#x} ({}x{} mips {}) had another one's shape noted ({} so far, must be 0)",
+                    handle, image.width, image.height, image.mips, n + 1);
+    }
 }
 
 // DIAG-SGT-019 (SHADGT_DIAG_DESCRIPTOR_REUSE=1): what a view shows, for the report of the

@@ -188,6 +188,7 @@ ryty_add_library(ryty_gpu libSceVideoOut
         ryty_gpu/gt7_scene.cpp
         # PERF-SGT-501: a race's next picture is handed over while the card draws the last one.
         ryty_gpu/gt7_late_frames.cpp
+        ryty_gpu/gt7_exposure_log.cpp
         ryty_gpu/ryty_wheel.cpp
         # FEAT-GT7-464: Gran Turismo Sophy for the PS4 game's computer cars (ryty_sophy.h).
         ryty_gpu/ryty_sophy.cpp
@@ -241,6 +242,7 @@ ryty_add_library(ryty_gpu libSceVideoOut
         src/video_core/renderer_vulkan/vk_rasterizer_native_second_queue.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_draw.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_temporal.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_section.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_smooth_mirror.cpp
         src/video_core/renderer_vulkan/smooth_mirror.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_prepared.cpp
@@ -409,6 +411,18 @@ foreach(target IN ITEMS ryty_ngs2 ryty_ajm ryty_audio3d ryty_zlib ryty_discmap r
 endforeach()
 
 target_link_libraries(ryty_gpu PRIVATE bcrypt windowscodecs ole32 shell32 mfplat mfreadwrite mfuuid mmdevapi ws2_32) # GTS-010, GTS-015
+
+# DIAG-SGT-522: ryty-replay plays work for the renderer without the game and compares one recorder with several.
+option(RYGT_REPLAY "Build ryty-replay and what it needs in the renderer (never for a package)" OFF)
+if (RYGT_REPLAY)
+    target_sources(ryty_gpu PRIVATE ryty_gpu/ryty_replay.cpp ryty_gpu/ryty_replay_record.cpp ryty_gpu/ryty_replay_memory.cpp)
+    target_compile_definitions(ryty_gpu PRIVATE RYGT_REPLAY)
+    add_executable(ryty_replay ryty_gpu/tools/replay.cpp)
+    set_target_properties(ryty_replay PROPERTIES OUTPUT_NAME ryty-replay)
+    target_include_directories(ryty_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    # (away from where the game's image and memory lie)
+    target_link_options(ryty_replay PRIVATE /BASE:0x700000000000 /DYNAMICBASE:NO /HIGHENTROPYVA:NO)
+endif()
 
 # FEAT-GTS-436: ryty-feel-test, the launcher's Test buttons for HD rumble and the adaptive triggers
 # (shipped in tools\). It plays one effect through the same headers the renderer uses.

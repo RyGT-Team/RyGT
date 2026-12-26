@@ -511,6 +511,24 @@ private:
     std::vector<u8> data;
 };
 
+void GraphicsPipeline::NoteSectionFacts() noexcept {
+    // PERF-SGT-516. The temporal pass, the HUD and final compositions and the wet mirror's levels are programs the
+    // renderer has rules of its own for.
+    section_facts = {.mrt_mask = key.mrt_mask, .allowed = lds_emulation == 0};
+    for (const auto* stage : GetStages()) if (stage) {
+        static constexpr std::array<u32, 7> own_rules{0xcfa125dd, 0x184b619c, 0xb33ec4df, 0xcc4e73c3,
+                                                      0xdf75f23b, 0x339649b3, 0x90885c7b};
+        section_facts.allowed &=
+            !stage->translation_failed && stage->fmasks.empty() && !stage->has_storage_images && !stage->uses_dma &&
+            !std::ranges::contains(own_rules, u32(stage->pgm_hash)) &&
+            std::ranges::none_of(stage->buffers, [](const auto& buffer) {
+                return buffer.is_written || buffer.buffer_type == Shader::BufferType::GdsBuffer ||
+                       buffer.buffer_type == Shader::BufferType::SharedMemory;
+            }) &&
+            std::ranges::none_of(stage->images, [](const auto& image) { return image.is_written || image.is_atomic; });
+    }
+}
+
 void GraphicsPipeline::SetStageInfos(std::span<const Shader::Info*, MaxShaderStages> infos) {
     for (u32 stage = 0; stage < infos.size(); ++stage) {
         SetCanonicalStage(stage, infos[stage]);
@@ -563,6 +581,7 @@ GraphicsPipeline::GraphicsPipeline(
 
     const vk::Device device = instance.GetDevice();
     SetStageInfos(infos);
+    NoteSectionFacts();
     // PERF-038: `preloading` builds a stored pipeline in the background. Its shader infos carry no
     // user data and there are no guest buffers to read: vertex inputs and the tessellation
     // helpers come from the stored serialization data; the runtime infos are the ones stored

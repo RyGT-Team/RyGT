@@ -1594,7 +1594,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
         }
         RingHold(const RingHold&) = delete;
         RingHold& operator=(const RingHold&) = delete;
-    } ring_hold{r.scheduler.CommandThreadRing()};
+    } ring_hold{s.cmd.Ring()}; // PERF-SGT-516
     binding_prepared = nullptr;
     PushBindings(*pipeline, vk::PipelineBindPoint::eGraphics, b);
     if (last.moved_viewports) {
@@ -1989,7 +1989,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             if (Native::ImageEntry* entry = registry->Find(desc.info, true, frame)) {
                 Stream& s = Begin();
                 ApplyRewrite(*entry); // NAT-122
-                PrepareImages();
+                DrawPrepareImages();
                 GlobalBarrier();
                 const vk::ImageSubresourceRange range{
                     .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -2283,7 +2283,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 if (!empty_target || info.num_samples != 1 || existing) {
                     continue;
                 }
-                Native::ImageEntry* const made = registry->Find(info, true, frame);
+                Native::ImageEntry* const made = registry->FindOrMake(info, true, frame);
                 if (!made || made->write_version.load(std::memory_order_relaxed) != 0) {
                     continue;
                 }
@@ -2719,7 +2719,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     if (HudSplitOn() && targets.colors[0] && targets.depth &&
         targets.colors[0]->info.num_samples > 1 &&
         targets.colors[0]->info.size.width <= 1024 && targets.colors[0]->info.size.height <= 600) {
-        hud_depth_drawn[targets.colors[0]->info.guest_address] = frame;
+        HudDepthBook()[targets.colors[0]->info.guest_address] = frame;
     }
 #ifdef RYTY_GPU
     // FIX-GT7-855: the two blur passes write the full dialog backdrop into
@@ -3616,7 +3616,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     {
         PhaseClock clock{stats.phase_ns[6]};
         // (FEAT-SGT-094: a kept stage's pictures are quiet.)
-        PrepareImages(std::span<const Native::ImageEntry* const>{b.sampled}.subspan(
+        DrawPrepareImages(std::span<const Native::ImageEntry* const>{b.sampled}.subspan(
                           b.pixel.kept ? b.pixel.sampled : 0),
                       b.stored); // PERF-SGT-467
     }
@@ -3740,7 +3740,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         vi = &vertex_index;
         WritebacksAfterSide(b);
         if (b.failed) return;
-        PrepareImages();
+        DrawPrepareImages();
     }
     targets.state.smooth = PrepareSmoothMirror(targets, *pipeline); // FEAT-SGT-511
     // GFX-GT7-428: the glass of a car's mirror shows a picture 1024 texels wide: at the edge of the view, one shader
@@ -3937,7 +3937,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         // Earlier parallel nodes must be submitted before this pre-draw copy.
         Splice();
         Begin();
-        PrepareImages();
+        DrawPrepareImages();
         GlobalBarrier();
         Native::ReserveAdditional(s.writeback_plan_leases, 1);
         s.writeback_plan_leases.push_back(depth_snapshot);
@@ -4301,7 +4301,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
         RingHold(const RingHold&) = delete;
         RingHold& operator=(const RingHold&) = delete;
-    } ring_hold{publish_once ? r.scheduler.CommandThreadRing() : nullptr};
+    } ring_hold{publish_once ? s.cmd.Ring() : nullptr}; // PERF-SGT-516: the ring this draw goes into
     auto* parallel=FindParallelRuntime(this);
     const auto partition_mode=parallel && parallel->applied_mode.Enabled()?1u:0u;
     RecordPartitionEndGuard end_partition_guard{parallel?&parallel->record_partition[partition_mode][4]:nullptr};
@@ -5638,7 +5638,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // NEO-GTS-511: the positions a multi-sample depth is written with, for its layout changes.
     if (targets.depth && depth_writes && !depth_feedback.read_only &&
         targets.depth->image->Desc().samples > 1) {
-        targets.depth->written_locations = r.SampleLocationPattern(pipeline);
+        LocationsToNote(*targets.depth, pipeline) = r.SampleLocationPattern(pipeline);
     }
     // The renderer's dynamic state code, filling this list's state.
     {

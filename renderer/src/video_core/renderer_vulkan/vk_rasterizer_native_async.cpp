@@ -1054,7 +1054,12 @@ bool NativeRenderer::RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u3
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.Handle());
     });
     PushBindings(pipeline, vk::PipelineBindPoint::eCompute, b);
+    const u32 gpu_marker =
+        GpuMarkers::WorkOn() ? GpuMarkers::Begin(s.cmd, GpuMarkers::Kind::Dispatch, frame, 0, pipeline.GetStages(),
+                                                 u64(x & 0x1fffff) | u64(y & 0x1fffff) << 21 | u64(z & 0x1fffff) << 42)
+                             : 0;
     if (!b.failed) cmdbuf.dispatch(x, y, z); // (as in full: no memory for its table)
+    if (gpu_marker) GpuMarkers::End(s.cmd, gpu_marker);
     s.buffers_written = true; // what it wrote is noted since the job before, which wrote the same
     s.buffers_written.foreign = false;
     NATIVE_DIAGNOSTIC(++stats.dispatches);

@@ -43,6 +43,7 @@
 #endif
 #include "video_core/renderdoc.h"
 #include "video_core/capture_hotkeys.h" // FEAT-SGT-002
+#include "ryty_gpu/ryty_replay_record.h"
 
 #ifdef __APPLE__
 #include <SDL3/SDL_metal.h>
@@ -146,6 +147,11 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     // width/height as the windowed size to restore when leaving fullscreen.
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN,
                            EmulatorSettings.IsFullScreen());
+#ifdef RYGT_REPLAY // DIAG-SGT-522: nobody looks at it; ryty-replay --window shows it
+    if (const char* const shown = std::getenv("RYTY_REPLAY_WINDOW"); shown && shown[0] == '0') {
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
+    }
+#endif
     window = SDL_CreateWindowWithProperties(props);
     SDL_DestroyProperties(props);
     if (window == nullptr) {
@@ -258,6 +264,13 @@ void WindowSDL::WaitEvent() {
         }
         return;
     }
+#ifdef RYGT_REPLAY // DIAG-SGT-522: Ctrl+F9 records one picture for ryty-replay
+    if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) && event.key.scancode == SDL_SCANCODE_F9 &&
+        (event.key.mod & SDL_KMOD_CTRL) && SDL_GetKeyboardFocus() == window) {
+        if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) Vulkan::ReplayRecord::Ask();
+        return;
+    }
+#endif
     // Plain F8 (frame dump) and F1 (full capture with the presented HUD): Debug and diagnostics
     // builds only (PERF-SGT-025). Release leaves both keys to the game's input bindings.
 #if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)

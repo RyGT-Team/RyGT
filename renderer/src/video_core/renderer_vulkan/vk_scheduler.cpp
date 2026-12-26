@@ -21,6 +21,7 @@
 #include "common/scope_exit.h"
 #include "common/sampling_profiler.h"
 #include "common/thread.h"
+#include "common/thread_waits.h"
 #include "imgui/renderer/texture_manager.h"
 #include "ryty_gpu/ryty_vr_ab.h"
 #include "ryty_gpu/ryty_vr_times.h"
@@ -223,12 +224,14 @@ void CommandRing::WaitForSpace(size_t needed) {
     ++full_waits;
 #endif
     PublishHeld(); // PERF-SGT-463: the command thread frees space only past what it can see
+    const Common::WaitTime waited{Common::thread_waits.recorder_ring};
     while (head_local + needed - tail.load(std::memory_order_acquire) > Capacity) {
         std::this_thread::yield();
     }
 }
 
 void CommandRing::WaitForWork(u64 seen, const std::stop_token& stoken) {
+    const Common::WaitTime waited{Common::thread_waits.commands_dry};
     // The recorder hands over commands steadily while it works; spin briefly before sleeping.
     // PERF-125: SHADGT_CMD_SPIN pauses (default 2048). The spin was most of this thread's
     // CPU time (replay itself ~23% busy).

@@ -387,7 +387,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             const auto vsharp = desc.GetSharp(stage);
             const u64 base = vsharp.base_address;
             const u64 sharp_size = vsharp.GetSize();
-            if (GpuMarkers::On()) { // DIAG-SGT-474 (how it is bound is not followed here)
+            if (GpuMarkers::WorkOn()) { // DIAG-SGT-474 (how it is bound is not followed here)
                 GpuMarkers::NoteRange('b', base, sharp_size, buffer_index, u8(stage.sw_stage), 5,
                                       desc.is_written);
             }
@@ -780,7 +780,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
 #if !defined(NDEBUG)
                     note_path(4); // first use: mirror made, this bind reads a direct view
 #endif
-                    std::ignore = MirrorBuffer(base, size);
+                    std::ignore = DrawMirrorBuffer(base, size); // (PERF-SGT-516)
                     memo_mirror_try = true;
                     mirror_bound = false;
                     if (direct && direct->EnsureImported(base, size)) {
@@ -1820,7 +1820,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             }
         }
         if (!entry) {
-            entry = registry->Find(desc.info, storage, frame);
+            entry = registry->FindOrMake(desc.info, storage, frame);
         }
         if (!entry) {
             bind_null(6);
@@ -2199,8 +2199,9 @@ static bool LateBindingsOn() {
 // PERF-SGT-020: the recorder's last looked-up buffer sizes. Emptied when handles die: the
 // driver may give a new buffer of another size the same handle value.
 namespace {
-/// FEAT-SGT-022: bumped when handles die, so the binder thread's cache is emptied too.
-std::atomic<u64> g_buffer_size_epoch{0};
+/// FEAT-SGT-022: bumped when handles die, so the binder thread's cache is emptied too. (PERF-SGT-516: Take does it in time for
+/// all recorders; that those who took some do it again costs nothing.)
+constexpr std::atomic<u64>& g_buffer_size_epoch = Native::DeadHandles::taken;
 struct BufferSizeCache {
     std::array<std::pair<u64, u64>, 64> entries{};
     u64 epoch = 0;

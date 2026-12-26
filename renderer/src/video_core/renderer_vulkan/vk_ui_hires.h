@@ -111,14 +111,17 @@ struct State {
     std::deque<Retired> retired; ///< freed some frames later: the GPU may still read them
     u64 frames = 0;
     /// Nonzero while a draw into the proxy is recorded: its viewport and scissor scale.
-    float scale = 0.0f;
+    /// PERF-SGT-516: this and widen_x_from are written by every draw, so each thread has its own; in a section they stay 0
+    /// (NativeRenderer::SectionRefusal), and nobody writes the others.
+    static inline constinit thread_local float scale = 0.0f;
     /// WIDE-001: the vertical scale and the offset of that mapping (scale is the horizontal one).
     float scale_y = 0.0f;
     float offset_x = 0.0f;
     float offset_y = 0.0f;
     /// FEAT-SGT-189: a viewport scissor edge at `from` is widened to `to` before scaling (GT7's
     /// race HUD clips at its screen times screen / 1920 x 1080; 0 = none).
-    u32 widen_x_from = 0, widen_x_to = 0, widen_y_from = 0, widen_y_to = 0;
+    static inline constinit thread_local u32 widen_x_from = 0;
+    u32 widen_x_to = 0, widen_y_from = 0, widen_y_to = 0;
     /// Lock-free checks for every draw: the display buffer addresses with a proxy, and how
     /// many proxies hold draws their display buffer has not.
     std::array<std::atomic<VAddr>, 8> addresses{};

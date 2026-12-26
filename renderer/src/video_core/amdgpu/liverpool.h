@@ -55,6 +55,13 @@ namespace AmdGpu {
 
 class DrawPipe;
 struct PM4CmdWaitRegMem;
+struct SectionDraw; // PERF-SGT-516 (liverpool_sections.cpp)
+struct SectionSlot;
+/// PERF-SGT-516: what ended a section.
+enum class SectionCut : u32 {
+    None, OtherJob, Dispatch, Command, Drain, Fault, SubmitEnd, NotPlain, Quads, Clear, WorldHud,
+    Targets, Display, SmoothMirror, SmallSamples, NoPipeline, Pipeline, Attachments, Full, Turn, Behind, Count
+};
 
 struct Liverpool {
     static constexpr u32 GfxQueueId = 0u;
@@ -159,6 +166,40 @@ public:
     bool IsGpuIdle() const {
         return num_submits == 0;
     }
+
+#ifdef RYGT_REPLAY // DIAG-SGT-522: for ryty_replay.cpp and ryty_replay_record.cpp, while the game's calls are held off
+    /// All handed in is decoded and recorded, and the command thread has taken note of the picture's end.
+    bool ReplayIdle() const {
+        return num_submits == 0 && num_tasks == 0 && !submit_done;
+    }
+    std::string ReplayWhatStands();
+    /// All a queue was handed is decoded: its command buffers may be written over.
+    bool ReplayQueueIdle(u32 queue) {
+        std::scoped_lock lock{mapped_queues[queue].m_access};
+        return mapped_queues[queue].submits.empty();
+    }
+    /// What a picture's packets find of the ones before: each(place, bytes), always in the same order. Only while idle.
+    template <typename Each>
+    void ReplayState(Each&& each) {
+        each(regs.reg_array.data(), sizeof(regs.reg_array));
+        each(last_cb_extent.data(), sizeof(last_cb_extent));
+        each(&last_db_extent, sizeof(last_db_extent));
+        each(ConstantEngine::constants_heap.data(), ConstantEngine::constants_heap.size());
+        for (auto& queue : mapped_queues) each(&queue.cs_state, sizeof(queue.cs_state));
+        each(guest_synced.data(), sizeof(guest_synced));
+        each(asc_lanes.data(), sizeof(asc_lanes));
+        each(asc_last_labels.data(), sizeof(asc_last_labels));
+        each(&grid_in_lane, sizeof(grid_in_lane));
+        each(&indirect_args_addr, sizeof(indirect_args_addr)); // of the last SET_BASE
+        each(&pixel_counter, sizeof(pixel_counter));
+    }
+    /// It has been written over: as after a CLEAR_STATE.
+    void ReplayStateChanged() {
+        regs_dirty.MarkAll();
+        pipeline_regs_written = true;
+        seen_regs.written = true;
+    }
+#endif
 
     void SetVoPort(Libraries::VideoOut::VideoOutPort* port) {
         vo_port = port;
@@ -665,6 +706,50 @@ private:
         u16 vertex;
         u16 instance;
     };
+    /// PERF-SGT-516: what the packets call: RecordDraw, or with several recorders the way through the sections.
+    [[gnu::noinline]] void RecordJob(Common::UniqueFunction<void>&& draw, bool compute, bool direct_draw = false,
+                                     const IndirectSgprs* indirect = nullptr);
+    void RecordWithSections(Common::UniqueFunction<void>&& draw, bool compute, bool direct_draw, const IndirectSgprs* indirect);
+    [[gnu::noinline]] void PushBehind(Common::UniqueFunction<void>&& work);
+    [[gnu::noinline]] void DrainBehind();
+    [[gnu::noinline]] void PushCommand(Common::UniqueFunction<void>&& work);
+    bool TooMuchBehind() const noexcept;
+    [[gnu::noinline]] u64 JobsWithinReach() const noexcept;
+    struct AloneWait;
+    void WaitForMore(AloneWait& wait);
+    /// `from`: the caller's caller, for the log (SHADGT_RECORDERS_LOG).
+    [[gnu::noinline]] void CutSection(const void* from = nullptr) noexcept; ///< a job of the graphics queue comes next (nothing for another queue's)
+    /// At a WAIT_REG_MEM of the graphics queue: ends an open section, unless the wait is over already and the CPU has written
+    /// nothing meanwhile that would be filed for the draws after it.
+    [[gnu::noinline]] void CutAtWait(const PM4CmdWaitRegMem& wait) noexcept;
+    bool LabelToBeWritten(const PM4CmdWaitRegMem& wait); ///< by a job that has not run yet
+    /// The command thread is about to wait, or to do something the recorder must be through for.
+    [[gnu::noinline]] void EndSection(SectionCut why) noexcept;
+    // (Conditions in here and not where they are called: a new branch there costs that function its speed profile.)
+    [[gnu::noinline]] void EndSectionOfSubmit() noexcept;
+    [[gnu::noinline]] void EndSectionAtFault() noexcept;
+    void MakeSections();
+    void StartSections();
+    void StopSections() noexcept;
+    void SectionFrame();
+    void NextTest(std::chrono::steady_clock::time_point now);
+    std::array<u64, 10> WaitsOf(); ///< as ThreadLoads::Waits
+    void NoteLook(u64 ticks) noexcept;
+    u64 polled{};              ///< ticks of the command thread's looks that found nothing to decode
+    SectionCut CutByRegisters(bool direct_draw);
+    void NoteMarks();
+    void PayMain();
+    bool OpenSection();
+    void PushLaneDispatch(Common::UniqueFunction<void>&& draw, bool direct_draw);
+    void PushOrdinary(SectionDraw&& job);
+    void GiveBack(SectionDraw& job);
+    void TakeBackDraws(u32 most);
+    void RunSection(SectionSlot& slot);
+    void HelpWithSections(u32 who);
+    void RunSectionDraw(SectionDraw& job, RecorderState& state, Vulkan::Rasterizer& view, bool in_section);
+    void RecordSectionChunk(SectionSlot& slot, void* taken, RecorderState& state, Vulkan::Rasterizer& view, u32 who);
+    static void SetExtents(RecorderState& state, const std::array<CbDbExtent, NUM_COLOR_BUFFERS>& cb, CbDbExtent db);
+    [[gnu::noinline]] bool IsSectionHelper(std::thread::id id) const noexcept;
     void RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bool direct_draw = false,
                     const IndirectSgprs* indirect = nullptr);
     /// MT-005: set by the indexed direct draw packets for the next RecordDraw (its index offset).
@@ -824,6 +909,14 @@ private:
     u32 gpu_tid;
 #endif
     s32 curr_qid{-1};
+    struct Sections;
+    Sections* sections{}; ///< PERF-SGT-516 (SHADGT_RECORDERS): null with one recorder
+    /// Of a helper: how far its own view of the renderer, which the draws it runs go to, is from `rasterizer`. Added, not
+    /// asked for: a branch would cost the packets' functions their speed profile.
+    static inline constinit thread_local std::ptrdiff_t recording_view = 0;
+    Vulkan::Rasterizer* Recording() const {
+        return reinterpret_cast<Vulkan::Rasterizer*>(reinterpret_cast<std::uintptr_t>(rasterizer) + recording_view);
+    }
 };
 
 } // namespace AmdGpu

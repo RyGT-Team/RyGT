@@ -123,6 +123,7 @@ void PipelineCache::FinishBuild(PipelineBuild& build) {
         }
         // The copies were only needed while building; draws use the cached infos.
         build.pipeline->SetStageInfos(build.canonical);
+    build.pipeline->NoteSectionFacts();
         build.info_copies = {};
         build.user_data = {};
         // FIX-SGT-086: stored before the build is published, while only this thread uses it

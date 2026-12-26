@@ -26,6 +26,7 @@
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/stage_contents.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "common/object_views.h"
 #include "video_core/texture_cache/texture_cache.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_gts_dlss.h"
@@ -57,6 +58,12 @@ inline constinit Common::DiagSwitch g_trace_range{[] {
 
 class Rasterizer {
 public:
+    /// PERF-SGT-516: with several recorders asked for, memory that can be seen at several addresses.
+    static void* operator new(size_t size);
+    static void operator delete(void* at) noexcept;
+    /// Views of this and of the native renderer for `count` recorders in all. False: not possible.
+    bool MakeRecorderViews(u32 count);
+    Rasterizer& RecorderView(u32 recorder);
     explicit Rasterizer(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
                         AmdGpu::Liverpool* liverpool);
     ~Rasterizer();
@@ -719,7 +726,6 @@ private:
         std::array<StageContents, Shader::MaxStageTypes> contents{};
         const SelectedVertices* vertices{};
     };
-    RecorderStages main_recorder_stages;
     RecorderStages& Rec() {
         return main_recorder_stages;
     }
@@ -728,16 +734,6 @@ private:
     }
     // FIX-077 (under the lookup lock): the identity each cache info was last seeded with.
     tsl::robin_map<const Shader::Info*, u64, Common::PointerHash> seeded_infos; ///< PERF-SGT-026
-    struct {
-        u64 ahead;
-        u64 compute_ahead; // PERF-055
-        u64 mismatched;
-        u64 recorder;
-        u64 verified;
-        u64 verify_failed;
-        std::chrono::steady_clock::time_point since;
-    } select_stats{};
-    u64 select_verify_count{};
     std::atomic<u32> shared_lookup_turn{};  ///< PERF-415
     std::atomic<u32> shared_lookup_draws{}; ///< PERF-415: not yet counted by the cache
     Common::Recycler<SelectedPipelinePtr, 4096> selected_recycler;
@@ -752,7 +748,6 @@ public:
     void ForgetPixelRun();
 private:
     void SeenWindow(SeenTable& t, bool force_line);
-    const Common::ReadCapture* read_capture{}; // PERF-063
     const char* capture_failure{};
     std::vector<std::pair<VAddr, u64>> capture_writes; // PERF-070
     std::atomic<u64> guards_dropped{};
@@ -879,7 +874,6 @@ private:
         vk::ImageAspectFlags attachment_feedback_loop{};
         bool needs_barrier{};
     };
-    DrawContext main_ctx;
 #ifdef RYTY_GPU
     GtsDlssPass temporalDlss;
     void applyTemporalDlss(const GraphicsPipeline* pipeline, const RenderState& state,
@@ -887,7 +881,6 @@ private:
     void prepareNativeHud(RenderState& state);
 #endif
     bool TemporalOwnsDisplay();
-    DrawContext* ctx = &main_ctx;
     /// DIAG-041: buffers and images of the current draw that were bound empty.
     /// DIAG-044: records the current draw or dispatch in the dependency history.
     void RecordDiagHistory(const Pipeline* pipeline, bool compute, u32 count);
@@ -948,9 +941,6 @@ private:
     Shader::FlatSourcesProbe flat_sources_probe{&FlatSourcesMayChange, this}; // FIX-SGT-115
     u64 gpu_constant_refresh_count{};
     u64 next_gpu_constant_refresh_report{1000};
-#ifdef RYTY_GPU
-    std::unique_ptr<NativeRenderer> native; // NAT-100
-#endif
     // NAT-116
     bool frame_dump_collecting{};
     bool frame_dump_done{};
@@ -995,6 +985,32 @@ private:
     void FrameDumpWriteEvents(const std::filesystem::path& dir);
     /// NAT-123: GPU-written images the frame sampled, by texture key (old path).
     std::vector<std::tuple<std::string, VideoCore::ImageId, u64>> frame_dump_textures;
+
+    /// PERF-SGT-516: each recorder's own, as in NativeRenderer.
+    std::byte own_pad_front[Common::ObjectViews::Page]; ///< (never touched)
+    alignas(8) std::byte own_from;
+    /// A helper's counts only for itself: CloseSection adds its draws to the ones all count together.
+    std::atomic<u64>* draw_counter = &Common::GetWorkCounters().draws;
+    std::atomic<u64> view_draws{};
+    RecorderStages main_recorder_stages;
+    struct {
+        u64 ahead;
+        u64 compute_ahead; // PERF-055
+        u64 mismatched;
+        u64 recorder;
+        u64 verified;
+        u64 verify_failed;
+        std::chrono::steady_clock::time_point since;
+    } select_stats{};
+    u64 select_verify_count{};
+    const Common::ReadCapture* read_capture{}; // PERF-063
+    DrawContext main_ctx;
+    DrawContext* ctx = &main_ctx;
+#ifdef RYTY_GPU
+    std::unique_ptr<NativeRenderer> native; // NAT-100
+#endif
+    std::byte own_to;
+    std::byte own_pad_back[Common::ObjectViews::Page]; ///< (never touched)
 };
 
 } // namespace Vulkan

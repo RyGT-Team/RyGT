@@ -24,6 +24,7 @@
 #include "ryty_gpu/ryty_hdr_ui.h"
 #endif
 #include "ryty_gpu/ryty_diag.h"
+#include "ryty_gpu/ryty_replay_record.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #ifdef RYTY_GPU
@@ -43,6 +44,12 @@ void RytyPrepareFrameTick(); // FEAT-SGT-389, ryty_game_patch.cpp
 namespace Libraries::VideoOut {
 
 static std::unique_ptr<VideoOutDriver> driver;
+
+#ifdef RYGT_REPLAY
+VideoOutPort* ReplayPort() { // DIAG-SGT-522, ryty_replay_record.cpp
+    return driver ? driver->GetPort(1) : nullptr;
+}
+#endif
 
 static bool GameSupportsHdr() {
     const auto& game_info = Common::ElfInfo::Instance();
@@ -226,6 +233,7 @@ s32 PS4_SYSV_ABI sceVideoOutRegisterBuffers(s32 handle, s32 startIndex, void* co
         Ryty::AddDisplayAddress(reinterpret_cast<u64>(addresses[i])); // HDR-UI
     }
 #endif
+    RYTY_JOURNAL(Refuse("display buffers were registered")); // DIAG-SGT-522
     return driver->RegisterBuffers(port, startIndex, addresses, bufferNum, attribute);
 }
 
@@ -275,6 +283,7 @@ s32 PS4_SYSV_ABI sceVideoOutSubmitFlip(s32 handle, s32 bufferIndex, s32 flipMode
     LOG_DEBUG(Lib_VideoOut, "bufferIndex = {}, flipMode = {}, flipArg = {}", bufferIndex, flipMode,
               flipArg);
 
+    RYTY_JOURNAL(Flip(bufferIndex, flipMode, flipArg)); // DIAG-SGT-522
     if (!driver->SubmitFlip(port, bufferIndex, flipArg)) {
         LOG_ERROR(Lib_VideoOut, "Flip queue is full");
         return ORBIS_VIDEO_OUT_ERROR_FLIP_QUEUE_FULL;
@@ -432,6 +441,7 @@ s32 PS4_SYSV_ABI sceVideoOutUnregisterBuffers(s32 handle, s32 attributeIndex) {
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
 
+    RYTY_JOURNAL(Refuse("display buffers were changed")); // DIAG-SGT-522
     return driver->UnregisterBuffers(port, attributeIndex);
 }
 
@@ -616,6 +626,7 @@ s32 PS4_SYSV_ABI sceVideoOutSubmitChangeBufferAttribute(s32 handle, s32 attribut
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
 
+    RYTY_JOURNAL(Refuse("display buffers were changed")); // DIAG-SGT-522
     return driver->ChangeBufferAttribute(port, attributeIndex, attribute);
 }
 

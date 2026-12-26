@@ -656,6 +656,7 @@ std::pair<VAddr, s32> NativeRenderer::TextureLevelOf(const VideoCore::ImageInfo&
 }
 
 bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
+    if (Ctx().section) [[unlikely]] SectionHoldDraw(SectionCause::NoPipeline); // PERF-SGT-516
     // FIX-198: GPU.compile_mode 2 (keep going) skips a draw while its new pipeline builds, so
     // the game never stops for a compile: what it draws shows a frame or so later, as it's drawn
     // again every frame. A draw into a picture that isn't drawn every frame (one drawn once and

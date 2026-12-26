@@ -908,6 +908,8 @@ set(COMMON src/common/logging/classes.cpp
            src/common/lean_mutex.h
            src/common/perf_monitor.cpp
            src/common/perf_monitor.h
+           src/common/object_views.cpp
+           src/common/object_views.h
            src/common/renderer_cores.h
            src/common/thread.cpp
            src/common/thread.h
@@ -1177,7 +1179,9 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/amdgpu/draw_pipe.cpp
                src/video_core/amdgpu/draw_pipe.h
                src/video_core/amdgpu/guest_dispatch.h
+               src/video_core/amdgpu/draw_section.h
                src/video_core/amdgpu/liverpool.cpp
+               src/video_core/amdgpu/liverpool_sections.cpp
                src/video_core/amdgpu/liverpool.h
                src/video_core/amdgpu/pixel_format.cpp
                src/video_core/amdgpu/pixel_format.h

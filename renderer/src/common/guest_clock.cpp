@@ -163,7 +163,17 @@ std::chrono::seconds PrecompileHoldMax() {
     return limit;
 }
 
+// PERF-SGT-516
+thread_local void (*t_before_compile)(void*) noexcept = nullptr;
+thread_local void* t_before_compile_with = nullptr;
+
+void SetBeforeCompile(void (*call)(void* with) noexcept, void* with) noexcept {
+    t_before_compile = call;
+    t_before_compile_with = with;
+}
+
 CompilePause::CompilePause(HoldSite site_) : active{is_gpu_command_thread && Enabled()}, site{site_} {
+    if (t_before_compile) t_before_compile(t_before_compile_with);
     if (active) {
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         start = std::chrono::steady_clock::now();
