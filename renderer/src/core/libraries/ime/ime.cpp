@@ -17,6 +17,8 @@ namespace Libraries::Ime {
 
 static std::queue<OrbisImeEvent> g_ime_events;
 static std::unique_ptr<ImeState> g_ime_state;
+// FIX-SGT-515: made once and then kept. The present thread takes a layer off its list only with its next
+// picture, and a panel deleted when the game closed the keyboard was still asked whether it needs drawing.
 static std::unique_ptr<ImeUi> g_ime_ui;
 
 namespace {
@@ -220,7 +222,10 @@ public:
 
         if (ime_mode) {
             g_ime_state = std::make_unique<ImeState>(&m_param.ime, &m_param.ime_ext);
-            g_ime_ui = std::make_unique<ImeUi>(g_ime_state.get(), &m_param.ime, &m_param.ime_ext);
+            if (!g_ime_ui) {
+                g_ime_ui = std::make_unique<ImeUi>();
+            }
+            *g_ime_ui = ImeUi(g_ime_state.get(), &m_param.ime, &m_param.ime_ext);
 
             // Queue the Open event so it is delivered on next sceImeUpdate
             LOG_DEBUG(Lib_Ime, "IME Event queued: Open rect x={}, y={}, w={}, h={}",
@@ -373,12 +378,15 @@ Error PS4_SYSV_ABI sceImeClose() {
         return Error::NOT_OPENED;
     }
 
+    // The panel lets go of the handler's parameters and the state before they are freed.
+    if (g_ime_ui) {
+        *g_ime_ui = ImeUi();
+    }
     g_ime_handler.reset();
     if (g_ime_handler) {
         LOG_ERROR(Lib_Ime, "Failed to close IME handler, it is still open");
         return Error::INTERNAL;
     }
-    g_ime_ui = std::make_unique<ImeUi>();
     g_ime_state = std::make_unique<ImeState>();
 
     LOG_DEBUG(Lib_Ime, "IME closed successfully");
