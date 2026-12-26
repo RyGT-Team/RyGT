@@ -62,6 +62,7 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "core/libraries/system/systemservice.h"
 #include "ryty_gpu/gt7_late_frames.h"
+#include "ryty_gpu/ryty_replay_record.h"
 #include "ryty_gpu/ryty_diag.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_ab.h"
@@ -1899,6 +1900,7 @@ void Liverpool::SyncRecorder(std::string_view reason) {
 
 void Liverpool::RecordLabelWrite(VAddr address, std::vector<u8> value,
                                  Common::UniqueFunction<void>&& work) {
+    RYTY_JOURNAL(Label(u32(curr_qid), address, value.data(), value.size())); // DIAG-SGT-522
     if (waiting_queues != 0) { // PERF-SGT-028: a write over a label a compute queue waits on
         for (size_t slot = 0; slot < waited_labels.size(); ++slot) {
             const VAddr waited = waited_labels[slot];
@@ -2420,6 +2422,7 @@ void Liverpool::Process(std::stop_token stoken) {
                     queue.submits.pop();
                     if (curr_qid != GfxQueueId) queue.pending.fetch_sub(1, std::memory_order_relaxed);
                 }
+                RYTY_JOURNAL(Decoded(u32(curr_qid))); // DIAG-SGT-522
                 --num_tasks;
                 if (g_end_at_decode && num_tasks == 0 && num_commands == 0) { // PERF-GT7-395
                     g_end_at_decode = false;
@@ -2616,6 +2619,7 @@ void Liverpool::Process(std::stop_token stoken) {
 
 Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     FIBER_ENTER(ccb_task_name);
+    RYTY_JOURNAL(CommandBuffer(0, ccb.data(), ccb.size(), false, true)); // DIAG-SGT-522
 
     while (!ccb.empty()) {
         ProcessCommands();
@@ -2841,6 +2845,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     const auto submitted_dcb = dcb;
     const auto live_dcb = original_dcb.empty() ? submitted_dcb : original_dcb;
     live_cmd_buffers.push_back(live_dcb);
+    RYTY_JOURNAL(CommandBuffer(0, live_dcb.data(), live_dcb.size(), original_dcb.empty())); // DIAG-SGT-522
     // DIAG-052: the last packets decoded, for an invalid-packet report.
     std::array<std::pair<u32, u32>, 16> recent_packets{};
     u32 num_recent = 0;
@@ -3899,6 +3904,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::MemSemaphore: {
                 const auto* mem_semaphore = reinterpret_cast<const PM4CmdMemSemaphore*>(header);
+                RYTY_JOURNAL(Refuse("a memory semaphore")); // DIAG-SGT-522
                 if (mem_semaphore->IsSignaling()) {
                     Record([semaphore = *mem_semaphore] { semaphore.Signal(); }, "memory semaphore");
                 } else {
@@ -3953,6 +3959,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     }
                     YIELD_GFX();
                 }
+                RYTY_JOURNAL(Rewind(0, live_dcb.data() + rewind_offset, live_dcb.size() - rewind_offset, rewind_waited)); // DIAG-SGT-522
                 if (rewind_waited) {
                     RecordFrontendWait(FrontendWait::GfxRewind, reinterpret_cast<uintptr_t>(header),
                                        rewind_start);
@@ -3961,6 +3968,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::WaitRegMem: {
                 CutAtWait(*reinterpret_cast<const PM4CmdWaitRegMem*>(header)); // PERF-SGT-516
+                RYTY_JOURNAL(Wait(0, *reinterpret_cast<const PM4CmdWaitRegMem*>(header))); // DIAG-SGT-522
                 if (rasterizer) rasterizer->ForgetPixelRun(); // FEAT-SGT-094: the CPU wrote before it
                 const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
                 // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
@@ -4569,6 +4577,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 
     auto base_addr = reinterpret_cast<VAddr>(acb.data());
     size_t acb_size = acb.size_bytes();
+    RYTY_JOURNAL(CommandBuffer(vqid + 1, acb.data(), acb.size(), is_indirect)); // DIAG-SGT-522
     while (!acb.empty()) {
         ProcessCommands();
 
@@ -4724,6 +4733,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             while (!rewind->Valid()) {
                 YIELD_ASC(vqid);
             }
+            RYTY_JOURNAL(Rewind(vqid + 1, acb.data(), acb.size(), waited)); // DIAG-SGT-522
             if (waited) {
                 RecordFrontendWait(FrontendWait::AscRewind, reinterpret_cast<uintptr_t>(header),
                                    wait_start);
@@ -4877,6 +4887,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
         case PM4ItOpcode::MemSemaphore: {
             const auto* mem_semaphore = reinterpret_cast<const PM4CmdMemSemaphore*>(header);
+                RYTY_JOURNAL(Refuse("a memory semaphore")); // DIAG-SGT-522
             if (mem_semaphore->IsSignaling()) {
                 Record([semaphore = *mem_semaphore] { semaphore.Signal(); }, "memory semaphore");
             } else {
@@ -4901,6 +4912,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 if (rasterizer) rasterizer->ForgetPixelRun(); // FEAT-SGT-094: the CPU wrote before it
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
+            RYTY_JOURNAL(Wait(vqid + 1, *wait_reg_mem)); // DIAG-SGT-522
             const auto wait_start = FrontendWaitNow();
             ComputeParkedScope parked{mapped_queues[vqid + 1].parked};
             // PERF-048: as for graphics waits, the other queues decode first.
@@ -5590,5 +5602,21 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
     ++num_tasks;
     submit_cv.notify_one();
 }
+
+#ifdef RYGT_REPLAY
+std::string Liverpool::ReplayWhatStands() { // DIAG-SGT-522: for the log; the labels are read while the command thread may write them
+    std::string text;
+    const u32 count = num_mapped_queues.load(std::memory_order_acquire);
+    for (u32 q = 0; q < count; ++q) {
+        auto& queue = mapped_queues[q];
+        std::scoped_lock lock{queue.m_access};
+        if (queue.submits.empty()) continue;
+        const VAddr label = q == GfxQueueId ? waited_label : q < waited_labels.size() ? waited_labels[q] : 0;
+        text += fmt::format("{}queue {} has {} to decode{}", text.empty() ? "" : ", ", q, queue.submits.size(),
+                            label ? fmt::format(" and waits for {:#x}", label) : "");
+    }
+    return text.empty() ? fmt::format("the recorder has {} submissions to finish", num_submits.load()) : text;
+}
+#endif
 
 } // namespace AmdGpu

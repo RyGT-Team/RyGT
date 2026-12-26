@@ -1053,6 +1053,9 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_LOG_KEYS|flag|Diagnostics & tracing|off|exactly 1 = on; Debug builds only|Logs every new graphics pipeline key, up to 5,000 (DIAG-050). Diagnosis only.",
     "RYGTSW1|SHADGT_MT_RING_TEST|flag|Diagnostics & tracing|off|exactly 1 = on; old (non-native) renderer draw path|Self-test: each draw's commands go through a second command ring and are put back in order (MT-002). Testing only. Diagnosis only.",
     "RYGTSW1|SHADGT_NO_LAST_FRAME|flag|Diagnostics & tracing|off|exactly 1 = on; Debug builds only|During compile pauses after the first frame, keeps what is on screen instead of showing the last frame again (DIAG-126). Diagnosis only.",
+#ifdef RYGT_REPLAY // DIAG-SGT-522
+    "RYGTSW1|SHADGT_OFFLINE_RECORDER|string|Diagnostics & tracing|off|1 = the folder offline-recordings beside the game; or another folder's path. Only in builds with RYGT_REPLAY.|Ctrl+F9 records one picture of the game for ryty-replay, about 5 GB. The game stands still for some seconds.",
+#endif
     "RYGTSW1|SHADGT_PROFILE|choice|Diagnostics & tracing|off|0 = off; 1 = renderer threads; 2 = also game threads (costs time)|Sampling CPU profiler of the renderer's threads (DIAG-048); =2 also samples the game's threads. Diagnosis only; slows the game. Debug builds only.",
     "RYGTSW1|SHADGT_PROTO_IMPORT|choice|Diagnostics & tracing|off|0 = off; 1 = import test; 2 = import survey; 3 = alias test|Prototype test: once, 200 s in, tries importing guest memory into Vulkan (P1). Testing only; can lose the GPU device. Diagnosis only. Also turns off the snapshot backing protocol.",
     "RYGTSW1|SHADGT_PROTO_RESTORE|flag|Diagnostics & tracing|off|exactly 1 = on; only in the SHADGT_PROTO_IMPORT test|In the SHADGT_PROTO_IMPORT test, puts page protections back after the import (that lost the device). Testing only. Diagnosis only.",

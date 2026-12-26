@@ -167,6 +167,35 @@ public:
         return num_submits == 0;
     }
 
+#ifdef RYGT_REPLAY // DIAG-SGT-522: for ryty_replay.cpp and ryty_replay_record.cpp, while the game's calls are held off
+    /// All handed in is decoded and recorded, and the command thread has taken note of the picture's end.
+    bool ReplayIdle() const {
+        return num_submits == 0 && num_tasks == 0 && !submit_done;
+    }
+    std::string ReplayWhatStands();
+    /// What a picture's packets find of the ones before: each(place, bytes), always in the same order. Only while idle.
+    template <typename Each>
+    void ReplayState(Each&& each) {
+        each(regs.reg_array.data(), sizeof(regs.reg_array));
+        each(last_cb_extent.data(), sizeof(last_cb_extent));
+        each(&last_db_extent, sizeof(last_db_extent));
+        each(ConstantEngine::constants_heap.data(), ConstantEngine::constants_heap.size());
+        for (auto& queue : mapped_queues) each(&queue.cs_state, sizeof(queue.cs_state));
+        each(guest_synced.data(), sizeof(guest_synced));
+        each(asc_lanes.data(), sizeof(asc_lanes));
+        each(asc_last_labels.data(), sizeof(asc_last_labels));
+        each(&grid_in_lane, sizeof(grid_in_lane));
+        each(&indirect_args_addr, sizeof(indirect_args_addr)); // of the last SET_BASE
+        each(&pixel_counter, sizeof(pixel_counter));
+    }
+    /// It has been written over: as after a CLEAR_STATE.
+    void ReplayStateChanged() {
+        regs_dirty.MarkAll();
+        pipeline_regs_written = true;
+        seen_regs.written = true;
+    }
+#endif
+
     void SetVoPort(Libraries::VideoOut::VideoOutPort* port) {
         vo_port = port;
     }

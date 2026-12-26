@@ -415,10 +415,11 @@ target_link_libraries(ryty_gpu PRIVATE bcrypt windowscodecs ole32 shell32 mfplat
 # DIAG-SGT-522: ryty-replay plays work for the renderer without the game and compares one recorder with several.
 option(RYGT_REPLAY "Build ryty-replay and what it needs in the renderer (never for a package)" OFF)
 if (RYGT_REPLAY)
-    target_sources(ryty_gpu PRIVATE ryty_gpu/ryty_replay.cpp)
+    target_sources(ryty_gpu PRIVATE ryty_gpu/ryty_replay.cpp ryty_gpu/ryty_replay_record.cpp ryty_gpu/ryty_replay_memory.cpp)
     target_compile_definitions(ryty_gpu PRIVATE RYGT_REPLAY)
     add_executable(ryty_replay ryty_gpu/tools/replay.cpp)
     set_target_properties(ryty_replay PROPERTIES OUTPUT_NAME ryty-replay)
+    target_include_directories(ryty_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     # (away from where the game's image and memory lie)
     target_link_options(ryty_replay PRIVATE /BASE:0x700000000000 /DYNAMICBASE:NO /HIGHENTROPYVA:NO)
 endif()

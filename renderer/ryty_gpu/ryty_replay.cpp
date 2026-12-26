@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -13,6 +14,7 @@
 #include "common/logging/log.h"
 #include "core/guest_hash.h"
 #include "ryty_gpu/gt7_late_frames.h"
+#include "ryty_gpu/ryty_replay_record.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
@@ -20,6 +22,9 @@
 
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
 
+namespace Libraries::GnmDriver {
+void ReplaySetQueue(u32 gnm_vqid, u32 next); // gnmdriver.cpp
+}
 namespace Core::RytyMemory {
 void SetReplayImage(VAddr base, u64 size); // ryty_core_shims.cpp
 }
@@ -100,6 +105,32 @@ __declspec(dllexport) int RytyReplayDrain(u32 limit_ms) {
 /// Of the game's memory, also where the renderer has closed pages.
 __declspec(dllexport) u64 RytyReplayHashMemory(u64 address, u64 size) {
     return Core::RytyMemory::HashGuestMemory(address, size);
+}
+
+
+/// The command processor's registers of a recording (File::Kind::Registers). Only after RytyReplayDrain. 1: they are of another
+/// build of the renderer.
+__declspec(dllexport) int RytyReplaySetRegisters(const u8* data, u64 size) {
+    if (!liverpool) return 1;
+    u64 bytes = 0;
+    liverpool->ReplayState([&](void*, u64 part) { bytes += part; });
+    if (bytes != size) return 1;
+    liverpool->ReplayState([&](void* to, u64 part) {
+        std::memcpy(to, data, part);
+        data += part;
+    });
+    liverpool->ReplayStateChanged();
+    return 0;
+}
+
+/// The word of a mapped compute queue's ring the next sceGnmDingDong begins at.
+__declspec(dllexport) void RytyReplaySetQueue(u32 queue, u32 next) {
+    Libraries::GnmDriver::ReplaySetQueue(queue, next);
+}
+
+/// As Ctrl+F9 in the game. 1: a picture will be recorded.
+__declspec(dllexport) int RytyReplayAsk() {
+    return Vulkan::ReplayRecord::Ask() ? 1 : 0;
 }
 
 } // extern "C"

@@ -5,14 +5,20 @@
 // example one recorder with three. Each run is a process of its own: the renderer reads its switches once.
 //
 //   ryty-replay selftest <folder> [--loops n] [--plant loop] [--hold-b] [--window]
+//   ryty-replay record <folder> [--once]              waits beside the game and saves its memory when Ctrl+F9 records a picture
+//   ryty-replay study <folder> --recording <picture>  plays a recorded picture: one recorder twice, then three
+//   ryty-replay recordtest <folder> [--die]           the same with the self-test's picture, recorded from a run of its own
 //
 // The self-test's picture is made here, word by word: the graphics queue and a compute queue wait for each other, a label tells
 // the end, the display's colour changes. It has no draws, so it says nothing about several recorders yet: it proves the program,
 // the game's memory at its addresses, both queues, labels, flips and the comparison.
 //   --plant loop   the second run finds one word changed in that loop: the comparison must name it (ends with 1)
+//   --die          the helper ends while the recorded run is stopped: that run must go on to its end
 //   --hold-b       the compute queue's work is left out: the program must say what the graphics wait for (ends with 3)
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -20,11 +26,19 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <ranges>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <windows.h>
+
+#include "ryty_gpu/ryty_replay_format.h"
+#include "ryty_gpu/ryty_replay_share.h"
 
 namespace {
 
@@ -54,6 +68,12 @@ struct Options {
     u32 plant = ~0u;
     bool hold_b = false;
     bool window = false;
+    bool once = false;
+    bool die = false;
+    bool ask = false;     ///< the self-test's run asks to be recorded
+    u32 skip = 2;         ///< loops of a recording that are not compared: the first ones find other states than the later
+    u32 limit_ms = 60000; ///< for a loop of a recording: the first builds its pipelines
+    std::filesystem::path recording;
     std::filesystem::path result; ///< of a child
 };
 
@@ -127,54 +147,80 @@ u32& Word(u64 address) {
     return *reinterpret_cast<u32*>(address);
 }
 
-int Child(const Options& options) {
+/// What the renderer and the kernel library offer, found and started.
+struct Guest {
+    s32 handle{};
+    void (*set_state)(int, int, int, int){};
+    int (*drain)(u32){};
+    u64 (*hash)(u64, u64){};
+    int (*set_registers)(const std::uint8_t*, u64){};
+    void (*set_queue)(u32, u32){};
+    int (*ask)(){};
+    int(GUEST* allocate)(s64, s64, size_t, size_t, int, s64*){};
+    int(GUEST* map)(void**, size_t, int, int, s64, size_t){};
+    s32(GUEST* register_buffers)(s32, s32, void* const*, s32, const BufferAttribute*){};
+    s32(GUEST* flip)(s32, s32, s32, s64){};
+    int(GUEST* map_queue)(u32, u32, u64, u32, u32*){};
+    int(GUEST* unmap_queue)(u32){};
+    s32(GUEST* submit)(u32, const u32**, u32*, const u32**, u32*){};
+    void(GUEST* ding_dong)(u32, u32){};
+    s32(GUEST* submit_done)(){};
+};
+
+Guest Start(const Options& options) {
     const auto libs = options.root / "libs";
     Load(libs / "libc.prx"); // first: it takes the addresses of the game's memory
     const HMODULE kernel = Load(libs / "libkernel.prx");
     const HMODULE gpu = Load(libs / "libSceVideoOut.prx");
-
-    const auto version = Find<int (*)()>(gpu, "RytyReplayVersion");
-    const auto set_image = Find<void (*)(u64, u64)>(gpu, "RytyReplaySetImage");
-    const auto set_state = Find<void (*)(int, int, int, int)>(gpu, "RytyReplaySetState");
-    const auto drain = Find<int (*)(u32)>(gpu, "RytyReplayDrain");
-    const auto hash = Find<u64 (*)(u64, u64)>(gpu, "RytyReplayHashMemory");
-    if (version() != 1) Fail("the renderer is of another version");
-
-    const auto allocate = Find<int(GUEST*)(s64, s64, size_t, size_t, int, s64*)>(kernel, "rTXw65xmLIA");
-    const auto map = Find<int(GUEST*)(void**, size_t, int, int, s64, size_t)>(kernel, "L-Q3LEjIbgA");
-    const auto open = Find<s32(GUEST*)(s32, s32, s32, const void*)>(gpu, "Up36PTk687E");
-    const auto register_buffers = Find<s32(GUEST*)(s32, s32, void* const*, s32, const BufferAttribute*)>(gpu, "w3BY+tAEiQY");
-    const auto flip = Find<s32(GUEST*)(s32, s32, s32, s64)>(gpu, "U46NwOiJpys");
-    const auto map_queue = Find<int(GUEST*)(u32, u32, u64, u32, u32*)>(gpu, "29oKvKXzEZo");
-    const auto submit = Find<s32(GUEST*)(u32, const u32**, u32*, const u32**, u32*)>(gpu, "zwY0YV91TTI");
-    const auto ding_dong = Find<void(GUEST*)(u32, u32)>(gpu, "bX5IbRvECXk");
-    const auto submit_done = Find<s32(GUEST*)()>(gpu, "yvZ73uQUqrk");
+    if (Find<int (*)()>(gpu, "RytyReplayVersion")() != 1) Fail("the renderer is of another version");
+    Guest guest;
+    const auto find = [](HMODULE module, const char* name, auto& function) { function = Find<std::remove_reference_t<decltype(function)>>(module, name); };
+    find(gpu, "RytyReplaySetState", guest.set_state);
+    find(gpu, "RytyReplayDrain", guest.drain);
+    find(gpu, "RytyReplayHashMemory", guest.hash);
+    find(gpu, "RytyReplaySetRegisters", guest.set_registers);
+    find(gpu, "RytyReplaySetQueue", guest.set_queue);
+    find(gpu, "RytyReplayAsk", guest.ask);
+    find(kernel, "rTXw65xmLIA", guest.allocate);
+    find(kernel, "L-Q3LEjIbgA", guest.map);
+    find(gpu, "w3BY+tAEiQY", guest.register_buffers);
+    find(gpu, "U46NwOiJpys", guest.flip);
+    find(gpu, "29oKvKXzEZo", guest.map_queue);
+    find(gpu, "ArSg-TGinhk", guest.unmap_queue);
+    find(gpu, "zwY0YV91TTI", guest.submit);
+    find(gpu, "bX5IbRvECXk", guest.ding_dong);
+    find(gpu, "yvZ73uQUqrk", guest.submit_done);
 
     Say("the game's program gets its place");
     if (!VirtualAlloc(reinterpret_cast<void*>(kImage), kImageSize, MEM_RESERVE, PAGE_NOACCESS)) Fail("0x140000000 is taken");
-    set_image(kImage, kImageSize);
-    set_state(0, 0, 0, 0);
+    Find<void (*)(u64, u64)>(gpu, "RytyReplaySetImage")(kImage, kImageSize);
+    guest.set_state(0, 0, 0, 0);
 
     Say("starting the renderer");
-    const s32 handle = open(0xff, 0, 0, nullptr);
-    if (handle < 0) Fail("sceVideoOutOpen");
+    guest.handle = Find<s32(GUEST*)(s32, s32, s32, const void*)>(gpu, "Up36PTk687E")(0xff, 0, 0, nullptr);
+    if (guest.handle < 0) Fail("sceVideoOutOpen");
+    return guest;
+}
+
+int Child(const Options& options) {
+    const Guest guest = Start(options);
 
     Say("mapping memory");
     s64 place = -1;
     constexpr int kWriteCombined = 3, kAll = 0x33, kFixed = 0x10;
-    if (allocate(0, kMemorySize, kMemorySize, 0, kWriteCombined, &place) != 0 || place != 0) Fail("sceKernelAllocateDirectMemory");
+    if (guest.allocate(0, kMemorySize, kMemorySize, 0, kWriteCombined, &place) != 0 || place != 0) Fail("sceKernelAllocateDirectMemory");
     void* at = reinterpret_cast<void*>(kMemory);
-    if (map(&at, kMemorySize, kAll, kFixed, place, 0) != 0 || at != reinterpret_cast<void*>(kMemory)) Fail("sceKernelMapDirectMemory");
+    if (guest.map(&at, kMemorySize, kAll, kFixed, place, 0) != 0 || at != reinterpret_cast<void*>(kMemory)) Fail("sceKernelMapDirectMemory");
     std::memset(at, 0, kMemorySize);
 
     Say("registering the display's buffers");
     std::array<void*, kBuffers> buffers;
     for (u32 i = 0; i < kBuffers; ++i) buffers[i] = reinterpret_cast<void*>(kMemory + i * kBufferSize);
     const BufferAttribute attribute{.pixel_format = 0x80000000, .tiling = 1, .aspect = 0, .width = kWidth, .height = kHeight, .pitch = kWidth};
-    if (const s32 result = register_buffers(handle, 0, buffers.data(), kBuffers, &attribute); result < 0) Fail("sceVideoOutRegisterBuffers");
+    if (const s32 result = guest.register_buffers(guest.handle, 0, buffers.data(), kBuffers, &attribute); result < 0) Fail("sceVideoOutRegisterBuffers");
 
     Say("mapping a compute queue");
-    const int queue = map_queue(0, 0, kRing, kRingWords, reinterpret_cast<u32*>(kReadPointer));
+    const int queue = guest.map_queue(0, 0, kRing, kRingWords, reinterpret_cast<u32*>(kReadPointer));
     if (queue <= 0) Fail("sceGnmMapComputeQueue");
 
     std::ofstream result{options.result};
@@ -200,12 +246,13 @@ int Child(const Options& options) {
         const u32* list = first;
         u32 bytes = u32(words - first) * 4;
 
-        set_state(0, 0, 0, 0);
-        if (submit(1, &list, &bytes, nullptr, nullptr) != 0) Fail("sceGnmSubmitCommandBuffers");
-        if (!options.hold_b) ding_dong(u32(queue), (ring_at + kWordsALoop) % kRingWords);
-        submit_done();
-        flip(handle, s32(buffer), 1, loop);
-        if (const int left = drain(10000); left != 0) {
+        guest.set_state(0, 0, 0, 0);
+        if (options.ask && loop == 3 && guest.ask() == 0) Fail("nothing will be recorded");
+        if (guest.submit(1, &list, &bytes, nullptr, nullptr) != 0) Fail("sceGnmSubmitCommandBuffers");
+        if (!options.hold_b) guest.ding_dong(u32(queue), (ring_at + kWordsALoop) % kRingWords);
+        guest.submit_done();
+        guest.flip(guest.handle, s32(buffer), 1, loop);
+        if (const int left = guest.drain(10000); left != 0) {
             std::printf("HANGS in loop %u (drain says %d): A is %u, B is %u, C is %u, each should be %u. ", loop, left, Word(kLabelA), Word(kLabelB),
                         Word(kLabelC), value);
             std::printf(Word(kLabelB) != value ? "The graphics queue waits for label B at %#llx, which the compute queue writes.\n"
@@ -217,7 +264,7 @@ int Child(const Options& options) {
         if (loop == options.plant) Word(kPlant) = 1;
         // In pieces, so that a difference has an address.
         for (u64 part = 0; part < kMemorySize; part += 64 << 10) {
-            result << loop << ' ' << std::hex << kMemory + part << ' ' << hash(kMemory + part, 64 << 10) << std::dec << '\n';
+            result << loop << ' ' << std::hex << kMemory + part << ' ' << guest.hash(kMemory + part, 64 << 10) << std::dec << '\n';
         }
         if (loop == options.plant) Word(kPlant) = 0;
     }
@@ -226,20 +273,45 @@ int Child(const Options& options) {
     End(right == options.loops ? Equal : Failed);
 }
 
+#include "ryty_gpu/tools/replay_recording.inl"
+
 /// Runs this program again as a child, with the switches of `extra` set.
 int Run(const Options& options, const std::vector<std::pair<std::wstring, std::wstring>>& extra, bool second, const std::filesystem::path& result) {
     const std::vector<std::pair<std::wstring, std::wstring>> common{
         {L"SHADGT_GAME", L"gt7"}, {L"RYGT_NEO", L"1"}, {L"SHADGT_NEO_TV", L"1080"}, {L"RYTY_INTEROP_BASE", L"8000000000"}};
+    const bool play = !options.recording.empty();
+    if (play) { // as the game had them, but for where it runs
+        std::ifstream recorded{options.recording / "environment.txt"};
+        for (std::string line; std::getline(recorded, line);) {
+            const size_t equal = line.find('=');
+            if (equal == std::string::npos || line.starts_with("VK_") || line.contains("_LOG") || line.contains("FOLDER") || line.contains("DIRECTORY")) continue;
+            SetEnvironmentVariableA(line.substr(0, equal).c_str(), line.substr(equal + 1).c_str());
+        }
+        // Its own store: the game's is never touched. And no draw is left out for a pipeline that is still to be built.
+        for (const auto& [name, value] : {std::pair{L"SHADGT_STORE_KEEP", L"0"}, std::pair{L"SHADGT_ASYNC_PIPELINES", L"0"}}) SetEnvironmentVariableW(name, value);
+        if (std::ifstream settings{options.recording / "settings.json"}; settings) {
+            std::string text{std::istreambuf_iterator<char>{settings}, {}};
+            for (const std::string_view key : {"\"full_screen\":"}) {
+                if (const size_t at = text.find(key); at != std::string::npos) {
+                    if (const size_t value = text.find("true", at); value != std::string::npos && value - at < key.size() + 4) text.replace(value, 4, "false");
+                }
+            }
+            std::ofstream{options.root / "user" / "custom_configs" / "CUSA24769.json"} << text;
+        }
+    }
+    SetEnvironmentVariableW(L"SHADGT_OFFLINE_RECORDER", options.ask ? (options.root / "recordings").c_str() : nullptr);
     for (const auto* const list : {&common, &extra}) {
         for (const auto& [name, value] : *list) SetEnvironmentVariableW(name.c_str(), value.c_str());
     }
     SetEnvironmentVariableW(L"RYTY_REPLAY_WINDOW", options.window ? L"1" : L"0");
     std::array<wchar_t, 32768> self{};
     GetModuleFileNameW(nullptr, self.data(), DWORD(self.size()));
-    std::wstring line = L"\"" + std::wstring{self.data()} + L"\" child \"" + options.root.wstring() + L"\" --loops " + std::to_wstring(options.loops) +
+    std::wstring line = L"\"" + std::wstring{self.data()} + (play ? L"\" play \"" : L"\" child \"") + options.root.wstring() + L"\" --loops " + std::to_wstring(options.loops) +
                         L" --result \"" + result.wstring() + L"\"";
     if (second && options.plant != ~0u) line += L" --plant " + std::to_wstring(options.plant);
     if (options.hold_b) line += L" --hold-b";
+    if (options.ask) line += L" --ask";
+    if (play) line += L" --recording \"" + options.recording.wstring() + L"\" --skip " + std::to_wstring(options.skip);
     STARTUPINFOW start{.cb = sizeof(start)};
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, options.root.c_str(), &start, &process)) Fail("cannot start a run");
@@ -278,6 +350,93 @@ int Compare(const std::filesystem::path& a, const std::filesystem::path& b) {
     return different ? Different : Equal;
 }
 
+/// What differs between two runs of one recorder says nothing; what is different beyond that with three does.
+int Study(const Options& options) {
+    const std::array<std::pair<const wchar_t*, std::filesystem::path>, 3> runs{{
+        {L"1", options.root / "study-1a.txt"}, {L"1", options.root / "study-1b.txt"}, {L"3", options.root / "study-3.txt"}}};
+    std::vector<std::vector<std::pair<std::string, std::string>>> found; ///< loop and address, hash
+    for (const auto& [recorders, file] : runs) {
+        std::printf("--- %ls recorder(s)\n", recorders);
+        std::fflush(stdout);
+        std::error_code gone;
+        std::filesystem::remove(file, gone);
+        if (const int code = Run(options, {{L"SHADGT_RECORDERS", recorders}}, false, file); code != 0) {
+            std::printf("this run ended with %d\n", code);
+            return code == Hangs ? Hangs : Failed;
+        }
+        auto& lines = found.emplace_back();
+        std::ifstream in{file};
+        for (std::string line; std::getline(in, line);) {
+            const size_t cut = line.rfind(' ');
+            lines.emplace_back(line.substr(0, cut), line.substr(cut + 1));
+        }
+    }
+    if (found[0].empty() || found[0].size() != found[1].size() || found[0].size() != found[2].size()) {
+        std::printf("the runs do not hold the same pieces: nothing is said\n");
+        return Failed;
+    }
+    const auto address = [](const std::string& key) { return key.substr(key.find(' ') + 1); };
+    std::set<std::string> noise, beyond;
+    for (size_t i = 0; i < found[0].size(); ++i) {
+        if (found[0][i].second != found[1][i].second) noise.insert(address(found[0][i].first));
+    }
+    for (size_t i = 0; i < found[0].size(); ++i) {
+        const std::string at = address(found[0][i].first);
+        if (found[0][i].second != found[2][i].second && !noise.contains(at)) beyond.insert(at);
+    }
+    std::printf("%zu pieces of 64 KB in each of %zu; one recorder against itself: %zu places differ; three against one: %zu more\n",
+                found[0].size() / std::max<size_t>(options.loops - options.skip, 1), size_t(options.loops - options.skip), noise.size(), beyond.size());
+    u32 told = 0;
+    for (const auto& at : beyond) {
+        if (told++ < 20) std::printf("  0x%s\n", at.c_str());
+    }
+    return beyond.empty() ? Equal : Different;
+}
+
+int RecordTest(Options options) {
+    const auto recordings = options.root / "recordings";
+    std::filesystem::create_directories(recordings);
+    std::set<std::filesystem::path> before;
+    for (const auto& entry : std::filesystem::directory_iterator{recordings}) before.insert(entry.path());
+    std::array<wchar_t, 32768> self{};
+    GetModuleFileNameW(nullptr, self.data(), DWORD(self.size()));
+    std::wstring line = L"\"" + std::wstring{self.data()} + L"\" record \"" + options.root.wstring() + L"\" --once";
+    STARTUPINFOW start{.cb = sizeof(start)};
+    PROCESS_INFORMATION helper{};
+    SetEnvironmentVariableW(L"RYTY_REPLAY_DIE", options.die ? L"1" : nullptr);
+    if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, options.root.c_str(), &start, &helper)) Fail("cannot start the helper");
+    Sleep(500);
+    options.ask = true, options.loops = 12;
+    Say("--- a run that is recorded");
+    const int code = Run(options, {{L"SHADGT_RECORDERS", L"1"}}, false, options.root / "run-1.txt");
+    if (WaitForSingleObject(helper.hProcess, 3000) == WAIT_TIMEOUT) TerminateProcess(helper.hProcess, 1);
+    CloseHandle(helper.hThread), CloseHandle(helper.hProcess);
+    std::filesystem::path made;
+    for (const auto& entry : std::filesystem::directory_iterator{recordings}) {
+        if (!before.contains(entry.path())) made = entry.path();
+    }
+    if (options.die) {
+        const bool cut_off = !made.empty() && !std::filesystem::exists(made / "memory.idx");
+        std::printf("%s\n", code == 0 && cut_off ? "the run went on without its helper" : "NOT as it should be");
+        std::error_code gone;
+        if (!made.empty()) std::filesystem::remove_all(made, gone);
+        return code == 0 && cut_off ? Equal : Failed;
+    }
+    if (code != 0 || made.empty() || !std::filesystem::exists(made / "memory.idx")) {
+        std::printf("the run ended with %d and %s\n", code, made.empty() ? "recorded nothing" : "its memory is not saved");
+        return Failed;
+    }
+    {
+        std::ifstream check{made / "check.txt"};
+        std::printf("%s", std::string{std::istreambuf_iterator<char>{check}, {}}.c_str());
+    }
+    options.ask = false, options.loops = 6, options.recording = made;
+    const int result = Study(options);
+    std::error_code gone;
+    std::filesystem::remove_all(made, gone); // (made here, a moment ago)
+    return result;
+}
+
 int SelfTest(const Options& options) {
     const auto a = options.root / "run-1.txt", b = options.root / "run-3.txt";
     std::error_code gone;
@@ -300,7 +459,7 @@ int SelfTest(const Options& options) {
 
 int wmain(int count, wchar_t** arguments) {
     if (count < 3) {
-        std::printf("ryty-replay selftest <folder> [--loops n] [--plant loop] [--hold-b] [--window]\n");
+        std::printf("ryty-replay selftest|record|study|recordtest <folder> ...: see the head of tools/replay.cpp\n");
         return Failed;
     }
     const std::wstring what = arguments[1];
@@ -310,6 +469,16 @@ int wmain(int count, wchar_t** arguments) {
         const bool more = i + 1 < count;
         if (name == L"--window") {
             options.window = true;
+        } else if (name == L"--once") {
+            options.once = true;
+        } else if (name == L"--die") {
+            options.die = true;
+        } else if (name == L"--ask") {
+            options.ask = true;
+        } else if (name == L"--recording" && more) {
+            options.recording = std::filesystem::absolute(arguments[++i]);
+        } else if (name == L"--skip" && more) {
+            options.skip = u32(_wtoi(arguments[++i]));
         } else if (name == L"--hold-b") {
             options.hold_b = true;
         } else if (name == L"--loops" && more) {
@@ -325,6 +494,10 @@ int wmain(int count, wchar_t** arguments) {
     }
     if (what == L"child") return Child(options);
     if (what == L"selftest") return SelfTest(options);
+    if (what == L"record") return Record(options.once);
+    if (what == L"play") return Play(options);
+    if (what == L"study") return Study(options);
+    if (what == L"recordtest") return RecordTest(options);
     std::printf("not known: %ls\n", what.c_str());
     return Failed;
 }
