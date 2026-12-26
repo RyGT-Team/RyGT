@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <xmmintrin.h>
 
 #include "common/bindless_switch.h"
@@ -37,18 +38,24 @@
 #include "common/sampling_profiler.h"
 #include "common/thread.h"
 #include "common/vr_switch.h"
+#include "core/libraries/videoout/driver.h"
 #include "ryty_gpu/ryty_hdr_ui.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "video_core/amdgpu/draw_pipe.h"
 #include "video_core/amdgpu/draw_section.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
+#include "video_core/amdgpu/thread_loads.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderer_vulkan/smooth_mirror.h"
 #include "video_core/renderer_vulkan/stage_contents.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
+
+#ifdef _WIN32
+extern "C" const char __ImageBase; // where this module lies
+#endif
 
 namespace Vulkan {
 bool SeenPlainDraw(const AmdGpu::Regs& regs); // vk_rasterizer_ahead.cpp
@@ -95,12 +102,13 @@ struct SectionSlot {
     std::vector<u32> base; ///< the registers changed since the section before was opened
     Extents cb_extent{};
     CbDbExtent db_extent{};
+    u32 helpers{}; ///< of all there are, so many may take chunks
     u32 taken_chunks{}, taken_jobs{}; ///< command thread: how far its draws were taken back
     bool in_use{};                    ///< command thread: not all were
 };
 
 struct Liverpool::Sections {
-    static constexpr u32 Slots = 8;
+    static constexpr u32 Slots = 16;
     static constexpr u32 HeadDraws = 4; ///< of a pass the main recorder records first: clears and targets are settled then
     static constexpr u32 LongRun = 32;  ///< so many in a row: it is a long pass
     static constexpr u32 WorthIt = 48;  ///< or it had so many the last time
@@ -110,6 +118,8 @@ struct Liverpool::Sections {
     enum class State : u32 { NotStarted, Running, Refused } state{};
     u32 recorders{};
     bool in_turns{}, log{};
+    std::vector<u32> arms{};  ///< in turns: how many record together in each, the fewest first
+    u32 together{};           ///< now
     /// SHADGT_RECORDERS_TEST: 1 no section is shared, 2 the compute queues' jobs end it, 4 none is opened.
     u32 test{};
     enum First : u32 { Opened, Lane, Alone, Shared, Closed };
@@ -138,8 +148,22 @@ struct Liverpool::Sections {
     KeepClose keep;
     FrameTurns turns{2, 16};
     TurnPairs pairs{16};
+#ifdef _WIN32
+    ThreadLoads loads;
+#endif
     std::array<u64, size_t(SectionCut::Count)> cuts{};
+    std::array<std::pair<const void*, u64>, 24> cutters{}; ///< places in the code whose jobs ended sections, and how often
+    void NoteCutter(const void* from) noexcept {
+        for (auto& [at, count] : cutters) {
+            if (at == nullptr) at = from;
+            if (at == from) {
+                ++count;
+                return;
+            }
+        }
+    }
     u64 opened{}, no_slot{}, ordinary{}, told_draws{};
+    u64 waits_over{}, waits_with_writes{}, waits_to_write{}; ///< waits inside a section that were over: it went on, or not
     std::chrono::steady_clock::time_point told{};
     u64 on_frames{}; ///< with several recorders, since the last line in the log
 
@@ -149,7 +173,7 @@ struct Liverpool::Sections {
     alignas(64) std::atomic<u64> recorded{}; ///< their draws, added once a chunk
     /// Each written by one recorder, read by the command thread for the line in the log.
     struct alignas(64) Counts {
-        std::atomic<u64> draws{}, ticks{}, sections{}, late{}, wait_ticks{}, alone{}, cut{};
+        std::atomic<u64> draws{}, ticks{}, sections{}, late{}, wait_ticks{}, alone{}, cut{}, open_ticks{}, close_ticks{};
     };
     std::array<Counts, Vulkan::MaxRecorders> counts{};
     std::array<std::unique_ptr<RecorderState>, Vulkan::MaxRecorders> states; ///< [0] unused: Liverpool::recorder
@@ -333,7 +357,7 @@ void Liverpool::RecordWithSections(Common::UniqueFunction<void>&& draw, bool com
         }
         ++s.pass_draws;
         if (!s.open && s.run >= Sections::HeadDraws &&
-            (s.run >= Sections::LongRun || s.lengths[s.pass_key] >= Sections::WorthIt)) {
+            (std::max(s.run, s.pass_draws) >= Sections::LongRun || s.lengths[s.pass_key] >= Sections::WorthIt)) {
             OpenSection();
         }
         ++s.run;
@@ -367,6 +391,33 @@ bool Liverpool::TooMuchBehind() const noexcept {
     return sections->open && draw_pipe->PushedJobs() - sections->jobs_at_open >= Sections::MostBehind;
 }
 
+bool Liverpool::LabelToBeWritten(const PM4CmdWaitRegMem& wait) {
+    if (wait.mem_space != PM4CmdWaitRegMem::MemSpace::Memory) return false;
+    const auto address = reinterpret_cast<VAddr>(wait.Address<const u32*>());
+    std::scoped_lock lk{pending_labels_mutex};
+    return pending_labels.contains(address) || pending_labels.contains(address - sizeof(u32));
+}
+
+void Liverpool::CutAtWait(const PM4CmdWaitRegMem& wait) noexcept {
+    if (!sections) return;
+    // GT7 waits some 15 times a picture inside its passes for labels that are long there. What the CPU wrote before it wrote the
+    // label is noted by now, or its fault is under way: the section goes on only if there is neither. Pictures are told at the
+    // write itself. And not if a job still to run writes the label: what is there may be of the time before, and the work it
+    // stands for behind the section.
+    if (sections->open && !vo_port->IsVoLabel(wait.Address<const u64*>()) && wait.Test(regs.reg_array)) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (rasterizer->Native()->HasPendingRegionWrites()) {
+            ++sections->waits_with_writes;
+        } else if (LabelToBeWritten(wait)) {
+            ++sections->waits_to_write;
+        } else {
+            ++sections->waits_over;
+            return;
+        }
+    }
+    CutSection(__builtin_return_address(0));
+}
+
 /// What the recorders have to do and can get at: not what stands behind an open section.
 u64 Liverpool::JobsWithinReach() const noexcept {
     const auto& s = *sections;
@@ -374,9 +425,10 @@ u64 Liverpool::JobsWithinReach() const noexcept {
     return (done < until ? until - done : 0) + (s.pushed - s.recorded.load(std::memory_order_acquire));
 }
 
-void Liverpool::CutSection() noexcept {
+void Liverpool::CutSection(const void* from) noexcept {
     if (!sections) return;
     if (curr_qid <= 0) {
+        if (sections->log && sections->open) sections->NoteCutter(from ? from : __builtin_return_address(0));
         EndSection(SectionCut::OtherJob);
     } else if (TooMuchBehind()) {
         EndSection(SectionCut::Behind);
@@ -386,7 +438,9 @@ void Liverpool::CutSection() noexcept {
 void Liverpool::EndSection(SectionCut why) noexcept {
     if (!sections) return;
     auto& s = *sections;
-    s.run = 0; // the pass is not open afterwards: some ordinary draws first
+    // The pass is not open afterwards: some ordinary draws first. Where it goes on into the same targets, one opens it again.
+    const bool goes_on = why == SectionCut::OtherJob || why == SectionCut::Drain || why == SectionCut::Behind || why == SectionCut::Full;
+    s.run = goes_on ? std::min(s.run, Sections::HeadDraws - 1) : 0; // (one packet may push two jobs)
     if (!s.open) return;
     ++s.cuts[size_t(why)];
     s.owes_main = true;
@@ -420,6 +474,7 @@ bool Liverpool::OpenSection() {
     slot.db_extent = last_db_extent;
     slot.taken_chunks = slot.taken_jobs = 0;
     slot.in_use = true;
+    slot.helpers = s.together - 1;
     slot.section.Open(s.recorders - 1);
     s.used[s.used_to++ % Sections::Slots] = &slot;
     ++s.opened;
@@ -633,6 +688,7 @@ void Liverpool::RunSection(SectionSlot& slot) { // the main recorder: one job of
         s.native_report = native.SectionReport(1.0);
         s.report_due.store(2, std::memory_order_release);
     }
+    const u64 before_open = s.log ? __rdtsc() : 0;
     const bool shared = (s.test & 1) == 0 && !section.EndedWithin(1) && native.OpenSection(ReplayOf(section)); // false: nothing is open
     if (shared) {
         TELL_FIRST(Shared, "section shared by the recorders");
@@ -646,6 +702,7 @@ void Liverpool::RunSection(SectionSlot& slot) { // the main recorder: one job of
     s.begun.notify_all();
     if (shared) {
         native.JoinSection();
+        if (s.log) Add(mine.open_ticks, __rdtsc() - before_open);
         u32 draws = 0;
         auto since = std::chrono::steady_clock::now();
         u32 looks = 0;
@@ -665,7 +722,9 @@ void Liverpool::RunSection(SectionSlot& slot) { // the main recorder: one job of
         if (s.log) Add(mine.wait_ticks, __rdtsc() - from);
         u32 all = 0;
         for (u32 i = 0; i < chunks; ++i) all += section.DrawsOf(i);
-        native.CloseSection(all - draws);
+        const u64 before_close = s.log ? __rdtsc() : 0;
+        native.CloseSection(all, all - draws);
+        if (s.log) Add(mine.close_ticks, __rdtsc() - before_close);
         TELL_FIRST(Closed, "shared section handed over");
         if (s.log) Add(mine.sections, 1);
     } else {
@@ -725,7 +784,7 @@ void Liverpool::HelpWithSections(u32 who) {
         seen = (seen + 1) & ~Sections::Stop;
         ApplyVersioned(slot.base, state.regs, state.versions); // also of one the main recorder takes alone
         SetExtents(state, slot.cb_extent, slot.db_extent);
-        if (slot.section.Join() == DrawnSection::Way::Shared) {
+        if (slot.section.Join() == DrawnSection::Way::Shared && who <= slot.helpers) {
             bool joined = false;
             while (auto* const chunk = slot.section.Take()) {
                 // Only now: the main recorder cannot go on before this chunk is recorded.
@@ -760,7 +819,15 @@ void Liverpool::MakeSections() {
         [](void* with) noexcept { static_cast<Liverpool*>(with)->EndSection(SectionCut::NoPipeline); }, this);
     sections->recorders = std::min(asked, Vulkan::MaxRecorders);
     const char* const env = std::getenv("SHADGT_RECORDERS");
-    sections->in_turns = env && std::strchr(env, ',') != nullptr;
+    for (const char* at = env; at; at = std::strchr(at, ',')) { // "3,1", "3,2,1"
+        if (*at == ',') ++at;
+        const u32 count = std::clamp(u32(std::strtoul(at, nullptr, 10)), 1u, sections->recorders);
+        if (!std::ranges::contains(sections->arms, count) && sections->arms.size() < FrameTurns::MaxArms) sections->arms.push_back(count);
+    }
+    std::ranges::sort(sections->arms);
+    sections->in_turns = sections->arms.size() > 1;
+    sections->turns = FrameTurns{u32(sections->arms.size()), 16};
+    sections->pairs = TurnPairs{16, u32(sections->arms.size())};
     const char* const log = std::getenv("SHADGT_RECORDERS_LOG");
     sections->log = log && log[0] == '1';
     const char* const test = std::getenv("SHADGT_RECORDERS_TEST");
@@ -804,7 +871,19 @@ void Liverpool::StartSections() { // at the first draw: the renderer is made by 
     }
     s.state = Sections::State::Running;
     LOG_WARNING(Render, "PERF-SGT-516 (SHADGT_RECORDERS): long passes are recorded by {} threads together{}, {} draws ahead", s.recorders,
-                s.in_turns ? ", in turns of 16 frames with one" : "", s.lead);
+                s.in_turns ? fmt::format(", in turns of 16 frames of {}", fmt::join(s.arms, ", ")) : std::string{}, s.lead);
+}
+
+/// The processor's clock against the system's.
+static double TicksAUs() {
+    static const double ticks = [] {
+        const auto from = std::chrono::steady_clock::now();
+        const u64 tsc = __rdtsc();
+        while (std::chrono::steady_clock::now() - from < std::chrono::microseconds{200}) _mm_pause();
+        return double(__rdtsc() - tsc) /
+               std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - from).count();
+    }();
+    return ticks;
 }
 
 void Liverpool::SectionFrame() {
@@ -812,7 +891,10 @@ void Liverpool::SectionFrame() {
     s.frame = frames_decoded;
     const auto now = std::chrono::steady_clock::now();
     s.on_frames += s.on; // the one that just ended
-    const bool on = !s.in_turns || s.turns.Begin(frames_decoded, now) != 0;
+    const u32 together = s.in_turns ? s.arms[s.turns.Begin(frames_decoded, now)] : s.recorders;
+    if (s.on && together != s.together) EndSection(SectionCut::Turn);
+    s.together = together;
+    const bool on = together > 1;
     if (on != s.on) {
         EndSection(SectionCut::Turn);
         if (on) {
@@ -824,15 +906,30 @@ void Liverpool::SectionFrame() {
         }
         s.on = on;
     }
+#ifdef _WIN32
+    if (s.log && s.in_turns && frames_decoded % 16 == 0 && frames_decoded >= 16) {
+        s.loads.TurnEnded(u32((frames_decoded - 1) / 16 % s.arms.size()), 16);
+    }
+#endif
     if (s.in_turns) {
         s.pairs.Begin(frames_decoded, now);
         if (const auto arms = s.turns.Take(now, std::chrono::seconds{10})) {
-            const auto &one = (*arms)[0], &several = (*arms)[1];
             const auto pairs = s.pairs.Take();
-            LOG_WARNING(Render, "PERF-SGT-516 turns in 10 s: ms a frame (frames): one recorder {:.3f} ({}), {} together {:.3f} ({}); "
-                                "difference {:+.3f} +- {:.3f} over {} pairs of turns; turns with a hitch {} and {}",
-                        one.Mean(), one.frames, s.recorders, several.Mean(), several.frames, pairs.difference, pairs.error, pairs.pairs,
-                        pairs.hitches[0], pairs.hitches[1]);
+            const auto& one = (*arms)[0];
+            for (u32 i = 1; i < s.arms.size(); ++i) {
+                const auto& several = (*arms)[i];
+                LOG_WARNING(Render, "PERF-SGT-516 turns in 10 s: ms a frame (frames): {} {:.3f} ({}), {} together {:.3f} ({}); "
+                                    "difference {:+.3f} +- {:.3f} over {} pairs of turns; turns with a hitch {} and {}",
+                            s.arms[0] == 1 ? "one recorder" : fmt::format("{} recorders", s.arms[0]), one.Mean(), one.frames, s.arms[i],
+                            several.Mean(), several.frames, pairs[i].difference, pairs[i].error, pairs[i].pairs, pairs[0].hitches,
+                            pairs[i].hitches);
+            }
+#ifdef _WIN32
+            for (u32 i = 0; s.log && i < s.arms.size(); ++i) {
+                LOG_WARNING(Render, "PERF-SGT-516, processor time, ms a frame, with {}: {}", s.arms[i], s.loads.Tell(i, TicksAUs() * 1000));
+            }
+            if (s.log) s.loads.Begin();
+#endif
         }
     }
     if (!s.log) return;
@@ -848,13 +945,7 @@ void Liverpool::SectionFrame() {
     if (s.report_due.load(std::memory_order_acquire) != 2) return;
     s.report_due.store(0, std::memory_order_relaxed);
     const double frames = double(std::max<u64>(std::exchange(s.on_frames, 0), 1)); // (not those of one recorder in between)
-    static const double ticks_a_us = [] { // the processor's clock against the system's
-        const auto from = std::chrono::steady_clock::now();
-        const u64 tsc = __rdtsc();
-        while (std::chrono::steady_clock::now() - from < std::chrono::microseconds{200}) _mm_pause();
-        return double(__rdtsc() - tsc) /
-               std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - from).count();
-    }();
+    const double ticks_a_us = TicksAUs();
     const auto taken = [](std::atomic<u64>& counter) { return double(counter.exchange(0, std::memory_order_relaxed)); };
     std::string text;
     for (u32 who = 0; who < s.recorders; ++who) {
@@ -864,8 +955,9 @@ void Liverpool::SectionFrame() {
                             draws != 0 ? ticks / draws / ticks_a_us : 0.0, taken(c.sections) / frames);
         if (who != 0) text += fmt::format(", too late {:.1f};", late / frames);
         if (who == 0) {
-            text += fmt::format(", waits at their ends {:.3f} ms, alone {:.1f}, cut {:.2f};", taken(c.wait_ticks) / ticks_a_us / 1000 / frames,
-                                taken(c.alone) / frames, taken(c.cut) / frames);
+            text += fmt::format(", waits at their ends {:.3f} ms, alone {:.1f}, cut {:.2f}, opening them {:.3f} ms, closing {:.3f} ms;",
+                                taken(c.wait_ticks) / ticks_a_us / 1000 / frames, taken(c.alone) / frames, taken(c.cut) / frames,
+                                taken(c.open_ticks) / ticks_a_us / 1000 / frames, taken(c.close_ticks) / ticks_a_us / 1000 / frames);
         }
     }
     std::string cuts;
@@ -877,6 +969,16 @@ void Liverpool::SectionFrame() {
                 frames, std::exchange(s.opened, 0) / frames, (s.pushed - std::exchange(s.told_draws, s.pushed)) / frames,
                 std::exchange(s.ordinary, 0) / frames, std::exchange(s.no_slot, 0) / frames, text, cuts);
     LOG_WARNING(Render, "PERF-SGT-516, the renderer, over these {:.0f} frames: {}", frames, s.native_report);
+#ifdef _WIN32
+    std::string cutters;
+    for (auto& [at, count] : s.cutters) {
+        if (at) cutters += fmt::format(" {:#x} {:.2f},", reinterpret_cast<uintptr_t>(at) - reinterpret_cast<uintptr_t>(&__ImageBase), count / frames);
+    }
+    s.cutters = {};
+    LOG_WARNING(Render, "PERF-SGT-516, places in the module whose jobs ended them, a frame:{}; waits that were over: {:.2f} went by, {:.2f} "
+                        "after writes of the CPU, {:.2f} with the label to be written again", cutters,
+                std::exchange(s.waits_over, 0) / frames, std::exchange(s.waits_with_writes, 0) / frames, std::exchange(s.waits_to_write, 0) / frames);
+#endif
     s.told = now;
 }
 

@@ -387,7 +387,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             const auto vsharp = desc.GetSharp(stage);
             const u64 base = vsharp.base_address;
             const u64 sharp_size = vsharp.GetSize();
-            if (GpuMarkers::On()) { // DIAG-SGT-474 (how it is bound is not followed here)
+            if (GpuMarkers::WorkOn()) { // DIAG-SGT-474 (how it is bound is not followed here)
                 GpuMarkers::NoteRange('b', base, sharp_size, buffer_index, u8(stage.sw_stage), 5,
                                       desc.is_written);
             }
@@ -1820,7 +1820,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             }
         }
         if (!entry) {
-            entry = registry->Find(desc.info, storage, frame);
+            entry = registry->FindOrMake(desc.info, storage, frame);
         }
         if (!entry) {
             bind_null(6);

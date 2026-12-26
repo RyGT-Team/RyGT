@@ -662,7 +662,7 @@ void Liverpool::ChooseCullLane() {
 // PERF-SGT-516: what stands behind an open section ends it. One call for one: Record and SyncRecorder are small enough
 // to be inlined into the packets' functions, and must stay so.
 void Liverpool::PushBehind(Common::UniqueFunction<void>&& work) {
-    CutSection();
+    CutSection(__builtin_return_address(0));
     draw_pipe->Push(std::move(work));
 }
 void Liverpool::PushCommand(Common::UniqueFunction<void>&& work) {
@@ -1998,6 +1998,7 @@ bool Liverpool::LabelWrittenOver(u64 done, u64 pushed, VAddr address, u64 size) 
 }
 
 bool Liverpool::PendingLabelSatisfies(const PM4CmdWaitRegMem& wait, u64* after) {
+    CutSection(); // PERF-SGT-516: asked before any turn of a wait that is not over (see CutAtWait)
     if (!draw_pipe || wait.mem_space != PM4CmdWaitRegMem::MemSpace::Memory) {
         return false;
     }
@@ -3943,7 +3944,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::WaitRegMem: {
-                CutSection(); // PERF-SGT-516: also if it need not wait, for the same reason
+                CutAtWait(*reinterpret_cast<const PM4CmdWaitRegMem*>(header)); // PERF-SGT-516
                 if (rasterizer) rasterizer->ForgetPixelRun(); // FEAT-SGT-094: the CPU wrote before it
                 const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
                 // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);

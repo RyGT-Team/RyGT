@@ -289,6 +289,22 @@ bool FreeSupersededOn() {
 }
 } // namespace
 
+ImageEntry* ImageRegistry::FindOrMake(const VideoCore::ImageInfo& info, bool render_target, u64 frame) {
+    if (ImageEntry* const found = Find(info, render_target, frame, false)) return found;
+    std::scoped_lock lock{ShardOf(info.guest_address).making};
+    return Find(info, render_target, frame); // another recorder may have made it while this one waited
+}
+
+// FIX-SGT-517: two threads made the same picture at once, neither through FindOrMake. Freed as any other image, the one that came second left behind what
+// the factory remembers of it by its handle; the driver gave the handle to another image, which was then used again as one of
+// the first one's shape, and an upload wrote past its end.
+[[gnu::noinline]] ImageEntry* ImageRegistry::MadeByAnother(ImageEntry& unused, ImageEntry& theirs) noexcept {
+    if (image_unused && unused.image) {
+        image_unused({std::move(unused.image), unused.backend_usage, unused.backend_features});
+    }
+    return &theirs;
+}
+
 ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_target, u64 frame,
                                 bool create, bool exact_format) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::RegistryFind}; // DIAG-SGT-023
@@ -601,7 +617,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
 #ifndef NDEBUG
                 ++stats.hits;
 #endif
-                return it->second.get();
+                return MadeByAnother(*entry, *it->second);
             }
         }
         result = entry.get();
@@ -2454,6 +2470,13 @@ static void ForgetUploadedHash(ImageEntry& entry) {
     }
 }
 
+// PERF-SGT-516 (upload_mutex held). A picture queues its first layout before its upload.
+[[gnu::noinline]] std::vector<ImageEntry*>& ImageRegistry::QueueToTake() noexcept {
+    static thread_local std::vector<ImageEntry*> none;
+    none.clear();
+    return only_bound ? none : pending_uploads;
+}
+
 u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* const> bound,
                                  bool trace_slow_calls) {
     SampleGuestHashCalls hash_sampling{trace_slow_calls};
@@ -2464,9 +2487,12 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
     std::vector<ImageEntry*> pending;
     {
         std::scoped_lock lock{upload_mutex};
-        pending.swap(pending_uploads);
-        upload_work.Publish(false);
+        pending.swap(QueueToTake());
+        upload_work.Publish(!pending_uploads.empty());
     }
+    // PERF-SGT-516: other recorders may have made one of these since the layouts were recorded. With nothing taken the layouts
+    // are left too: this list may run after the one that uploads them (only_bound).
+    if (!pending.empty()) device.RecordPendingImageInit(list);
     {
         // FIX-SGT-140: uploads left out in an earlier frame are due again.
         std::scoped_lock lock{upload_mutex};

@@ -540,7 +540,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     }
     registry->SetImageFactory([this](const VideoCore::ImageInfo& info, bool render_target) {
         return ViewOf(t_recorder_slot).MakeImage(info, render_target);
-    });
+    }, [this](Native::MadeImage&& made) { UnusedImage(std::move(made)); });
     registry->SetBackingValidator([this](VAddr address, u64 size) {
         return HasImageBacking(address, size);
     });

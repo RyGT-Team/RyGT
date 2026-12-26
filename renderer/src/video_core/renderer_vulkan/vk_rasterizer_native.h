@@ -150,6 +150,11 @@ public:
     NativeRenderer& ViewOf(u32 recorder) {
         return *recorder_views[recorder];
     }
+    /// Any thread: whether the CPU wrote to pages of regions or mirrors that are not filed yet, or may be doing so. False: what
+    /// it wrote before anything this thread has seen of it is filed.
+    bool HasPendingRegionWrites() const noexcept {
+        return cpu_writes_under_way.load(std::memory_order_acquire) != 0 || has_pending_region_writes.load(std::memory_order_acquire);
+    }
     /// Why there can be no sections in this run (null: they can).
     const char* WhyNoSections() const;
     void MakeRecorderViews(std::span<Rasterizer* const> rasterizers); ///< [0]: the one this was made with
@@ -169,7 +174,7 @@ public:
     };
     /// The main recorder: false: the pass cannot be shared, nothing is open. Else the renderer is its own until CloseSection.
     bool OpenSection(const SectionReplay& replay);
-    void CloseSection(u32 draws); ///< all chunks taken are recorded
+    void CloseSection(u32 draws, u32 helpers); ///< all chunks taken are recorded: so many draws, so many of them not by this one
     /// Every recorder on its own view, the first time it has a chunk; then around each chunk.
     void JoinSection();
     void BeginChunk(u32 number);
@@ -752,6 +757,7 @@ private:
         const Stream* stream = nullptr; ///< the main recorder's: not touched until the end
         RenderState state{};            ///< of the pass, without clears
         u64 tick = 0;                   ///< of the submission the lists go with
+        u64 unsent_tick = 0, unsent = 0; ///< draws of sections in the submission being recorded
         void* section = nullptr;
         void (*wait_before)(void*, u32) = nullptr;
         std::mutex lock;
@@ -844,6 +850,8 @@ private:
     };
 
     Native::MadeImage MakeImage(const VideoCore::ImageInfo& info, bool render_target);
+    void UnusedImage(Native::MadeImage&& made) noexcept;       ///< FIX-SGT-517: another thread had made the picture
+    void NewImageHandle(const Native::MadeImage& made) noexcept; ///< FIX-SGT-517
 
     /// GT7-UW: with a wider-than-16:9 screen (GPU.aspect_ratio), the draws into a display
     /// buffer after the frame's first one (the picture of the 3D scene) are the HUD. They go
@@ -1206,6 +1214,7 @@ private:
     std::vector<std::pair<VAddr, VAddr>> pending_region_writes;
     std::vector<std::pair<VAddr, VAddr>> pending_stack_retirements;
     std::atomic<bool> has_pending_region_writes{false};
+    std::atomic<u32> cpu_writes_under_way{0}; ///< PERF-SGT-516: faults whose page is open already and whose write is not noted yet
     u64 region_writes_sorted = 0; ///< FEAT-SGT-094: times SortRegionWrites had any
     /// FIX-173: region pages as guest memory held them before the CPU's first write since they
     /// were last copied in (taken at the write fault; guarded by region_dirty_mutex).
@@ -3883,6 +3892,7 @@ private:
     u32 recycle_free = 0;
     /// image handle -> the views of an image taken from the pool, until its texture asks for one
     std::unordered_map<u64, std::vector<ViewRecord>> recycle_views;
+    std::vector<ViewRecord> recycle_orphans; ///< FIX-SGT-517: views left under a handle that came back; kept, must be none
     std::vector<const Native::ImageEntry*> recycle_live; ///< textures with such an image (views_mutex)
     u64 recycle_taken = 0, recycle_made = 0, recycle_pooled = 0, recycle_early = 0;
     /// NAT-108: views of evicted images, destroyed once the GPU passed the tick.

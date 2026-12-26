@@ -226,6 +226,9 @@ bool NativeRenderer::OpenSection(const SectionReplay& replay) {
     std::ignore = DepthStandIn(false, true);
     std::ignore = DepthStandIn(true, true);
     PrepareImages();
+    SectionBook& book = *section_book;
+    if (const u64 tick = r.scheduler.CurrentTick(); std::exchange(book.unsent_tick, tick) != tick) book.unsent = 0;
+    book.unsent += s.commands; // (Begin counts anew: see CloseSection)
     Splice(); // the pass so far
     DropDuePerFrameRegions();
     SortRegionWrites(); // the CPU's writes up to here; later ones wait for the end
@@ -241,7 +244,6 @@ bool NativeRenderer::OpenSection(const SectionReplay& replay) {
     s.kept_pass = kept;
     s.kept_pass.list = s.serial;
     s.kept_pass.pass = s.pass_serial;
-    SectionBook& book = *section_book;
     book.drawn.clear();
     const auto drawn = [&](const Native::ImageEntry* entry) {
         if (!entry) return;
@@ -401,7 +403,7 @@ NativeRenderer::ChunkRange NativeRenderer::EndChunk() {
     return {ring, part.from, ring->FinishPart()};
 }
 
-void NativeRenderer::CloseSection(u32 draws) {
+void NativeRenderer::CloseSection(u32 draws, u32 helpers) {
     SectionBook& book = *section_book;
     RecordContext& c = Ctx();
     ASSERT_MSG(r.scheduler.CurrentTick() == book.tick, "PERF-SGT-516: a submission inside a section");
@@ -473,8 +475,12 @@ void NativeRenderer::CloseSection(u32 draws) {
     ++s.resource_recording_serial;
     r.scheduler.ResumePendingOperations();
     auto& counted = Common::GetWorkCounters().draws; // as Rasterizer::Draw does
-    counted.store(counted.load(std::memory_order_relaxed) + draws, std::memory_order_relaxed);
-    r.scheduler.Flush();
+    counted.store(counted.load(std::memory_order_relaxed) + helpers, std::memory_order_relaxed);
+    // Sent as ChunkFlushCheck does it: each submission costs the card. What waits for it (labels) goes with a later one, or when
+    // this thread runs dry.
+    if (std::exchange(book.unsent_tick, book.tick) != book.tick) book.unsent = 0;
+    book.unsent += draws;
+    if (book.unsent >= 512 || (book.unsent >= 128 && book.tick > 1 && r.scheduler.IsOwnDone(book.tick - 1))) r.scheduler.Flush();
     mutex.unlock();
 }
 
@@ -670,9 +676,9 @@ void NativeRenderer::DrawPrepareImages(std::span<const Native::ImageEntry* const
             device->RecordPendingImageInit(*s.list);
             c.stream_now = own;
         }
-        c.inits_aside = true;
+        c.inits_aside = Native::ImageRegistry::only_bound = true; // what others queued must come before the section, too
         PrepareImages(sampled, stored);
-        c.inits_aside = false;
+        c.inits_aside = Native::ImageRegistry::only_bound = false;
         return;
     }
     PrepareImages(sampled, stored);

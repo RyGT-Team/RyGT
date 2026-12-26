@@ -74,6 +74,9 @@ struct MadeImage {
 };
 using ImageFactory =
     std::function<MadeImage(const VideoCore::ImageInfo& info, bool render_target)>;
+/// FIX-SGT-517: takes back what the factory made when another thread had made the same picture meanwhile. Called with locks of
+/// the registry held.
+using ImageUnused = std::function<void(MadeImage&& made)>;
 
 /// NAT-104: where a render target's picture goes in a texture made of it: the texture's mip and
 /// layer and the size copied (a crop copies the texture's size from the target's corner).
@@ -305,8 +308,9 @@ public:
 
     /// NAT-100: images are made by `factory` instead of from the RHI description (native mode
     /// makes them as the texture cache does: its formats and usage).
-    void SetImageFactory(ImageFactory factory) {
+    void SetImageFactory(ImageFactory factory, ImageUnused unused = {}) {
         image_factory = std::move(factory);
+        image_unused = std::move(unused);
     }
     /// NAT-100: how much of a guest range is mapped (uploads copy only that much).
     void SetBackingValidator(std::function<bool(VAddr, u64)> validate) {
@@ -359,6 +363,9 @@ public:
     /// OPT-010: `create` false: none when there is none yet (game job threads look ahead).
     ImageEntry* Find(const VideoCore::ImageInfo& info, bool render_target, u64 frame,
                      bool create = true, bool exact_format = false);
+    /// FIX-SGT-517: as Find, for recorders that may want the same new picture at once: one makes it, the others wait for it
+    /// and take it.
+    ImageEntry* FindOrMake(const VideoCore::ImageInfo& info, bool render_target, u64 frame);
 
     /// OPT-010: whether no picture was made or dropped over any of the ranges since generation
     /// `since` (false when the log of changes no longer reaches back that far).
@@ -401,6 +408,8 @@ public:
     }
 
     /// NAT-100: whether uploads are queued (RecordUploads has work).
+    /// PERF-SGT-516: set, RecordUploads on this thread leaves the queue to the recorders that filled it.
+    static inline thread_local bool only_bound = false;
     bool HasPendingUploads() {
         return upload_work.Any(upload_mutex, pending_uploads);
     }
@@ -580,6 +589,7 @@ private:
     struct Shard {
         std::shared_mutex mutex;
         std::unordered_multimap<VAddr, std::unique_ptr<ImageEntry>> images; // by guest address
+        std::mutex making; ///< FIX-SGT-517: held while a picture of this shard is made; taken before every other lock here
     };
     static constexpr u32 NumShards = 64;
     Shard& ShardOf(VAddr address) {
@@ -618,6 +628,8 @@ private:
 
     Rhi::Device& device;
     ImageFactory image_factory;
+    ImageUnused image_unused;
+    ImageEntry* MadeByAnother(ImageEntry& unused, ImageEntry& theirs) noexcept;
     std::function<bool(VAddr, u64)> backing_validator;
     std::function<u64(VAddr, u64)> memory_clamp;
     std::function<void(ImageEntry&)> upload_hook;
@@ -654,6 +666,7 @@ private:
     }
     PendingImageWork upload_work;
     std::vector<ImageEntry*> pending_uploads;
+    std::vector<ImageEntry*>& QueueToTake() noexcept;
     /// FIX-SGT-140: uploads left out when device memory ran out, due again from the next frame
     /// on (upload_mutex, like pending_uploads).
     std::vector<ImageEntry*> retry_uploads;

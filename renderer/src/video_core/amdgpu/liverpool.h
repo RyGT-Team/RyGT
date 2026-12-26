@@ -683,7 +683,12 @@ private:
     [[gnu::noinline]] u64 JobsWithinReach() const noexcept;
     struct AloneWait;
     void WaitForMore(AloneWait& wait);
-    [[gnu::noinline]] void CutSection() noexcept; ///< a job of the graphics queue comes next (nothing for another queue's)
+    /// `from`: the caller's caller, for the log (SHADGT_RECORDERS_LOG).
+    [[gnu::noinline]] void CutSection(const void* from = nullptr) noexcept; ///< a job of the graphics queue comes next (nothing for another queue's)
+    /// At a WAIT_REG_MEM of the graphics queue: ends an open section, unless the wait is over already and the CPU has written
+    /// nothing meanwhile that would be filed for the draws after it.
+    [[gnu::noinline]] void CutAtWait(const PM4CmdWaitRegMem& wait) noexcept;
+    bool LabelToBeWritten(const PM4CmdWaitRegMem& wait); ///< by a job that has not run yet
     /// The command thread is about to wait, or to do something the recorder must be through for.
     [[gnu::noinline]] void EndSection(SectionCut why) noexcept;
     // (Conditions in here and not where they are called: a new branch there costs that function its speed profile.)

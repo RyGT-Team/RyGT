@@ -109,21 +109,39 @@ TEST(TurnPairs, ComparesEachTurnWithTheOneBeforeIt) {
         const s64 us = 20000 + s64(turn) * 1000 - (turn % 2 == 0 ? 0 : 4000 + (turn % 4 == 1 ? 1000 : -1000));
         at += std::chrono::microseconds{frame % 16 < 3 ? 40000 : us}; // the first three do not count
     }
-    const auto all = pairs.Take();
+    const auto all = pairs.Take()[1];
     EXPECT_EQ(all.pairs, 4u);
     EXPECT_NEAR(all.difference, -3.0, 1e-6);
     EXPECT_NEAR(all.error, std::sqrt(4.0 / 3 / 4), 1e-6); // -4, -2, -4, -2
-    EXPECT_EQ(pairs.Take().pairs, 0u);
+    EXPECT_EQ(pairs.Take()[1].pairs, 0u);
     // A hitch leaves out its pair, and so does a turn that was not seen whole.
     for (u64 frame = 129; frame <= 256; ++frame) {
         pairs.Begin(frame, at);
         at += frame == 184 ? 200ms : 20ms;
     }
     const auto rest = pairs.Take();
-    EXPECT_EQ(rest.pairs, 3u);
-    EXPECT_NEAR(rest.difference, 0.0, 1e-6);
-    EXPECT_EQ(rest.hitches[0], 0u);
-    EXPECT_EQ(rest.hitches[1], 1u);
+    EXPECT_EQ(rest[1].pairs, 3u);
+    EXPECT_NEAR(rest[1].difference, 0.0, 1e-6);
+    EXPECT_EQ(rest[0].hitches, 0u);
+    EXPECT_EQ(rest[1].hitches, 1u);
+}
+
+TEST(TurnPairs, ComparesSeveralArmsWithTheFirstOfTheirRound) {
+    using namespace std::chrono_literals;
+    AmdGpu::TurnPairs pairs{16, 3};
+    AmdGpu::TurnPairs::Clock::time_point at{1h};
+    for (u64 frame = 0; frame <= 16 * 9; ++frame) { // three rounds: 15 ms, 14.4 and 14.2; a hitch in the last turn of arm 0
+        pairs.Begin(frame, at);
+        const u64 turn = frame / 16;
+        static constexpr std::array<s64, 3> us{15000, 14400, 14200};
+        at += frame == 100 ? 90ms : std::chrono::microseconds{us[turn % 3]};
+    }
+    const auto all = pairs.Take();
+    EXPECT_EQ(all[1].pairs, 2u);
+    EXPECT_NEAR(all[1].difference, -0.6, 1e-6);
+    EXPECT_EQ(all[2].pairs, 2u);
+    EXPECT_NEAR(all[2].difference, -0.8, 1e-6);
+    EXPECT_EQ(all[0].hitches, 1u);
 }
 
 TEST(FrameTurns, CountsTheFramesOfEachArmPastTheFirstThree) {

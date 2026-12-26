@@ -30,6 +30,7 @@
 #include "common/logging/log.h"
 #include "ryty_gpu/native/rhi/rhi_vulkan.h"
 #include "ryty_gpu/native/rhi/completed_resource_worker.h"
+#include "ryty_gpu/native/rhi/copy_regions.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/buffer_families.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
@@ -2656,6 +2657,21 @@ void VulkanCommandList::CopyBufferToImage(const Buffer* src, const Image* dst,
         }
     }
 #endif
+    if (const BufferImageCopy* const outside = RegionOutside(dst->Desc(), regions)) {
+        // FIX-SGT-517: must be 0. The picture keeps what it had; the copy would end the game.
+        static std::atomic<u32> refused{};
+        if (const u32 n = refused.fetch_add(1, std::memory_order_relaxed); n < 16 || n % 1024 == 0) {
+            const ImageDesc& image = dst->Desc();
+            LOG_ERROR(Render_Vulkan,
+                      "FIX-SGT-517: upload left out, it does not fit its picture ({} so far): image {:#x} {}x{}x{} mips {} "
+                      "layers {} format {}; region mip {} layers {}+{} at {},{},{} size {}x{}x{}, {} regions",
+                      n + 1, dst->NativeHandle(), image.width, image.height, image.depth, image.mips, image.layers,
+                      static_cast<u32>(image.format), outside->mip, outside->base_layer, outside->layers, outside->offset[0],
+                      outside->offset[1], outside->offset[2], outside->extent[0], outside->extent[1], outside->extent[2],
+                      regions.size());
+        }
+        return;
+    }
     const auto out = ToVkRegions(regions);
     C().copyBufferToImage(static_cast<const VulkanBuffer*>(src)->buffer,
                           static_cast<const VulkanImage*>(dst)->image, vk::ImageLayout::eGeneral,

@@ -2283,7 +2283,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 if (!empty_target || info.num_samples != 1 || existing) {
                     continue;
                 }
-                Native::ImageEntry* const made = registry->Find(info, true, frame);
+                Native::ImageEntry* const made = registry->FindOrMake(info, true, frame);
                 if (!made || made->write_version.load(std::memory_order_relaxed) != 0) {
                     continue;
                 }

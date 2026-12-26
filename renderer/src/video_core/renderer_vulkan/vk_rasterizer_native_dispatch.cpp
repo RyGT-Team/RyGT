@@ -1696,7 +1696,7 @@ void NativeRenderer::DispatchDirect() {
         ProbeDispatch(pipeline->GetStage(Shader::SwStage::Compute), b, false); // DIAG-175
         // DIAG-SGT-473: the GPU's own record of starting and finishing this dispatch.
         const u32 gpu_marker =
-            GpuMarkers::On()
+            GpuMarkers::WorkOn()
                 ? GpuMarkers::Begin(s.cmd, GpuMarkers::Kind::Dispatch, frame, 0,
                                     pipeline->GetStages(),
                                     u64(cs_program.dim_x & 0x1fffff) |
@@ -1900,7 +1900,7 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     SceneTrace::GpuBegin(s.cmd);
     // DIAG-SGT-473: the GPU's own record of starting and finishing this dispatch.
     const u32 gpu_marker =
-        GpuMarkers::On() ? GpuMarkers::Begin(s.cmd, GpuMarkers::Kind::DispatchIndirect, frame, 0,
+        GpuMarkers::WorkOn() ? GpuMarkers::Begin(s.cmd, GpuMarkers::Kind::DispatchIndirect, frame, 0,
                                              pipeline->GetStages(), 0)
                          : 0;
     if (!b.failed) cmdbuf.dispatchIndirect(args->first, args->second); // PERF-SGT-478

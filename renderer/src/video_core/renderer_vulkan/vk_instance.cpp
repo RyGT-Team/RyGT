@@ -4,6 +4,8 @@
 #include "common/bindless_switch.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -2288,9 +2290,17 @@ void RytyPrepareGpuCrash(const char* what); // FEAT-SGT-332, ryty_game_patch.cpp
 void Instance::LogDeviceFault() const {
     // DIAG-206 / DIAG-243: once, after the device was lost.
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    // PERF-SGT-516: whoever comes later ends the process with an assert; let the report be written first (5 s at most, as
+    // it may hold a lock the report needs).
+    static std::atomic<bool> done{false};
+    static thread_local bool reporting = false;
     if (logged.test_and_set()) {
+        for (int i = 0; !reporting && i < 500 && !done.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
         return;
     }
+    reporting = true;
     LOG_CRITICAL(Render_Vulkan, "DIAG-243: the GPU device was lost");
 #ifdef RYTY_GPU
     RytyPrepareGpuCrash("the GPU device was lost"); // FEAT-SGT-332
@@ -2344,7 +2354,7 @@ void Instance::LogDeviceFault() const {
                 LOG_CRITICAL(Render_Vulkan, "DIAG-206: address {:#x} (precision {:#x}): {}",
                              address.reportedAddress, address.addressPrecision,
                              type < std::size(types) ? types[type] : "?");
-                if (GpuMarkers::On()) {
+                if (GpuMarkers::WorkOn()) {
                     GpuMarkers::ReportAddress(address.reportedAddress); // DIAG-GT7-300
                 }
             }
@@ -2400,6 +2410,7 @@ void Instance::LogDeviceFault() const {
                      back, entry.hash.load(std::memory_order_relaxed), (info >> 8) & 1,
                      info & 0xff);
     }
+    done.store(true, std::memory_order_release);
 }
 
 // DIAG-243 (shadgt7's name): the same report as LogDeviceFault, once.
