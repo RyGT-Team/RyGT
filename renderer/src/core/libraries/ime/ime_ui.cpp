@@ -244,7 +244,8 @@ ImeUi::ImeUi(ImeState* state, const OrbisImeParam* param, const OrbisImeParamExt
         InitializeDefaultOskSelectionAnchor(kb_layout_selection, ext_option, pending_keyboard_row,
                                             pending_keyboard_col, last_keyboard_selected_row,
                                             last_keyboard_selected_col);
-        AddLayer(this);
+        // FIX-SGT-515: only the panel it is moved into is a layer (operator=). This one is gone before
+        // the layer list knows of it.
         ImGui::Core::AcquireGamepadInputCapture();
         gamepad_input_capture_active = true;
     }
@@ -354,7 +355,9 @@ ImeUi& ImeUi::operator=(ImeUi&& other) {
     other.kb_alpha_family = ImeKbLayoutFamily::Latin;
     other.gamepad_input_capture_active = false;
 
-    AddLayer(this);
+    if (ime_param) {
+        AddLayer(this);
+    }
     if (!gamepad_input_capture_active && ime_param) {
         ImGui::Core::AcquireGamepadInputCapture();
         gamepad_input_capture_active = true;
