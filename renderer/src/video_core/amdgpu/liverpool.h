@@ -60,7 +60,7 @@ struct SectionSlot;
 /// PERF-SGT-516: what ended a section.
 enum class SectionCut : u32 {
     None, OtherJob, Dispatch, Command, Drain, Fault, SubmitEnd, NotPlain, Quads, Clear, WorldHud,
-    Targets, BadTarget, NoPipeline, Pipeline, Attachments, Full, Turn, Behind, Count
+    Targets, Display, SmoothMirror, SmallSamples, NoPipeline, Pipeline, Attachments, Full, Turn, Behind, Count
 };
 
 struct Liverpool {
@@ -698,6 +698,9 @@ private:
     void StartSections();
     void StopSections() noexcept;
     void SectionFrame();
+    std::array<u64, 10> WaitsOf(); ///< as ThreadLoads::Waits
+    void NoteLook(u64 ticks) noexcept;
+    u64 polled{};              ///< ticks of the command thread's looks that found nothing to decode
     SectionCut CutByRegisters(bool direct_draw);
     void NoteMarks();
     void PayMain();

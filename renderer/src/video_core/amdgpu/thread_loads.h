@@ -21,6 +21,11 @@ namespace AmdGpu {
 class ThreadLoads {
 public:
     static constexpr u32 MaxArms = 4;
+    /// Ticks waited so far, by place: three of the command thread, five of the recorders, two of the Vulkan thread.
+    using Waits = std::array<u64, 10>;
+    static constexpr std::array<const char*, 10> WaitNames{
+        "decoder held back", "decoder polling", "decoder drain", "recorder no job", "recorder no chunk",
+        "recorder section end", "recorder alone", "recorder ring full", "commands none", "commands chunk"};
 
     ThreadLoads() = default;
     ThreadLoads(const ThreadLoads&) = delete;
@@ -30,8 +35,12 @@ public:
     }
 
     /// A turn of `arm` with `frames` frames has just ended.
-    void TurnEnded(u32 arm, u64 frames) {
+    void TurnEnded(u32 arm, u64 frames, const Waits& waits) {
         if (arm >= MaxArms) return;
+        for (size_t i = 0; i < waits.size(); ++i) {
+            if (counting) waited[arm][i] += waits[i] - waits_before[i];
+        }
+        waits_before = waits;
         for (One& one : threads) {
             u64 now = 0;
             if (!QueryThreadCycleTime(one.handle, &now)) continue;
@@ -55,6 +64,15 @@ public:
         return text;
     }
 
+    std::string TellWaits(u32 arm, double ticks_a_ms) const {
+        if (arm >= MaxArms || counted[arm] == 0) return "nothing yet";
+        std::string text;
+        for (size_t i = 0; i < WaitNames.size(); ++i) {
+            text += fmt::format("{}{} {:.3f}", i ? ", " : "", WaitNames[i], waited[arm][i] / ticks_a_ms / double(counted[arm]));
+        }
+        return text;
+    }
+
     /// Looks for the threads again and begins anew.
     void Begin() {
         Forget();
@@ -72,6 +90,7 @@ public:
             return true; // the handle stays ours
         });
         counted = {};
+        waited = {};
         counting = false;
     }
 
@@ -88,6 +107,8 @@ private:
     }
 
     std::vector<One> threads;
+    std::array<Waits, MaxArms> waited{};
+    Waits waits_before{};
     std::array<u64, MaxArms> counted{};
     bool counting{};
 };

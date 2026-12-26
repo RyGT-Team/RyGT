@@ -21,8 +21,10 @@
 #include "common/object_views.h"
 #include "common/perf_monitor.h"
 #include "common/recorders_switch.h"
+#include "common/thread_waits.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderer_vulkan/gpu_markers.h"
+#include "video_core/renderer_vulkan/smooth_mirror.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
@@ -61,6 +63,32 @@ void* Rasterizer::operator new(size_t size) {
 }
 void Rasterizer::operator delete(void* at) noexcept {
     DeleteObject(at);
+}
+
+// The car's mirrors and the course maps are drawn with two samples. In a section the draws before it into the same pass have
+// noted the picture already (it opens in the frame of its pass only), and no other recorder may change the table.
+// (RecordDraw writes through what these two give it, so that it keeps its speed profile.)
+[[gnu::noinline]] std::unordered_map<VAddr, u64>& NativeRenderer::HudDepthBook() noexcept {
+    static thread_local std::unordered_map<VAddr, u64> nobody_reads;
+    return Ctx().section ? nobody_reads : hud_depth_drawn;
+}
+// Every draw of a pass mostly writes with the same positions: then the line all recorders read is not written.
+[[gnu::noinline]] SampleLocations::Pattern& NativeRenderer::LocationsToNote(const Native::ImageEntry& depth,
+                                                                            const GraphicsPipeline* pipeline) noexcept {
+    static thread_local SampleLocations::Pattern nobody_reads;
+    return Ctx().section && depth.written_locations == r.SampleLocationPattern(pipeline) ? nobody_reads : depth.written_locations;
+}
+
+// Asked after the pages are watched again and the hash is taken: a write that comes later marks the texture itself.
+[[gnu::noinline]] bool NativeRenderer::SectionBehindWrites(VAddr address, u64 size) {
+    if (!Ctx().section) return false;
+    if (cpu_writes_under_way.load(std::memory_order_acquire) != 0) return true;
+    std::scoped_lock lock{region_dirty_mutex};
+    return std::ranges::any_of(pending_region_writes, [&](const auto& write) { return write.first < address + size && address < write.second; });
+}
+
+bool NativeRenderer::SmoothsMirror() const noexcept {
+    return SmoothMirror::Samples(r.instance) != 1;
 }
 
 const char* NativeRenderer::WhyNoSections() const {
@@ -195,10 +223,7 @@ u32 NativeRenderer::SectionRefusal() const {
     for (const auto* color : kept.colors) {
         if (!color) continue;
         const auto& info = color->info;
-        if (IsDisplayAddress(info.guest_address) || info.guest_address == pause_blur_address ||
-            (info.num_samples > 1 && kept.depth && info.size.width <= 1024 && info.size.height <= 600)) {
-            return 6;
-        }
+        if (IsDisplayAddress(info.guest_address) || info.guest_address == pause_blur_address) return 6;
     }
     if (!OcclusionIdle()) return 7;
     if (temporal.pending_out || temporal.swapped_out || temporal.hud_batch_open) return 12; // draws into two pictures
@@ -267,7 +292,7 @@ bool NativeRenderer::OpenSection(const SectionReplay& replay) {
     begun.async_blocks = async_blocks;
     r.scheduler.PausePendingOperations();
     CommandRing::PublishThread(); // what this thread still holds of the main ring, before it goes over to its own
-    r.scheduler.CommandThreadRing()->RecordControl([replay, waited = &replay_wait](Scheduler& scheduler) {
+    r.scheduler.CommandThreadRing()->RecordControl([replay](Scheduler& scheduler) {
         u64 ticks = 0;
         for (u32 number = 0;; ++number) {
             CommandRing* ring = nullptr;
@@ -278,7 +303,7 @@ bool NativeRenderer::OpenSection(const SectionReplay& replay) {
             if (!more) break;
             scheduler.ReplayFrom(*ring, from, to);
         }
-        waited->fetch_add(ticks, std::memory_order_relaxed);
+        Common::thread_waits.commands_chunk.fetch_add(ticks, std::memory_order_relaxed);
         replay.replayed(replay.section); // not looked at again here
     });
     ++sections_opened;
@@ -471,6 +496,7 @@ void NativeRenderer::CloseSection(u32 draws, u32 helpers) {
         part->region_wishes.clear();
         part->mirror_wishes.clear();
     }
+    registry->UploadBehindAgain();
     c.last_draw.plain = false;
     ++s.resource_recording_serial;
     r.scheduler.ResumePendingOperations();

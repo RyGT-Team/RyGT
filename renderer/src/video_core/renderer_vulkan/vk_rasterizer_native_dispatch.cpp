@@ -513,8 +513,9 @@ void NativeRenderer::RefreshCleared(Native::ImageEntry& entry, bool skipped) {
 
 bool NativeRenderer::ApplyRewrite(Native::ImageEntry& entry, bool copied_next) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::ApplyRewrite}; // DIAG-SGT-023
+    // PERF-SGT-516: before its upload is queued: another recorder might upload it, and the clear would come after that.
+    RewriteInSection(entry);
     registry->QueueUploadForUse(entry);
-    RewriteInSection(entry); // PERF-SGT-516
     using Rewrite = Native::ImageEntry::Rewrite;
     if (entry.rewrite == Rewrite::None && !entry.stencil_clear_pending) {
         return false;

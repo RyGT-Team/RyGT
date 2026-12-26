@@ -2719,7 +2719,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     if (HudSplitOn() && targets.colors[0] && targets.depth &&
         targets.colors[0]->info.num_samples > 1 &&
         targets.colors[0]->info.size.width <= 1024 && targets.colors[0]->info.size.height <= 600) {
-        hud_depth_drawn[targets.colors[0]->info.guest_address] = frame;
+        HudDepthBook()[targets.colors[0]->info.guest_address] = frame;
     }
 #ifdef RYTY_GPU
     // FIX-GT7-855: the two blur passes write the full dialog backdrop into
@@ -5638,7 +5638,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // NEO-GTS-511: the positions a multi-sample depth is written with, for its layout changes.
     if (targets.depth && depth_writes && !depth_feedback.read_only &&
         targets.depth->image->Desc().samples > 1) {
-        targets.depth->written_locations = r.SampleLocationPattern(pipeline);
+        LocationsToNote(*targets.depth, pipeline) = r.SampleLocationPattern(pipeline);
     }
     // The renderer's dynamic state code, filling this list's state.
     {

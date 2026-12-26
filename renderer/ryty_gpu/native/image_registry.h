@@ -327,6 +327,7 @@ public:
         u64 offset = 0;
         u8 kind = 0; ///< FIX-153 (diagnosis): see ImageEntry::upload_kind
         bool guest_writes_tracked = false;
+        bool behind = false; ///< PERF-SGT-516: the CPU wrote there and the source does not have it yet
         std::vector<std::unique_ptr<Rhi::Buffer>> keep; ///< alive until the GPU used them
     };
     void SetUploadSource(std::function<UploadSource(const ImageEntry&, Rhi::CommandList&)> source) {
@@ -408,6 +409,8 @@ public:
     }
 
     /// NAT-100: whether uploads are queued (RecordUploads has work).
+    /// PERF-SGT-516: after a section: what was uploaded from regions that did not know the CPU's last writes.
+    void UploadBehindAgain();
     /// PERF-SGT-516: set, RecordUploads on this thread leaves the queue to the recorders that filled it.
     static inline thread_local bool only_bound = false;
     bool HasPendingUploads() {
@@ -667,6 +670,18 @@ private:
     PendingImageWork upload_work;
     std::vector<ImageEntry*> pending_uploads;
     std::vector<ImageEntry*>& QueueToTake() noexcept;
+    std::vector<ImageEntry*> uploaded_behind; ///< upload_mutex: due again once the writes are filed (UploadBehindAgain)
+    void NoteBehind(ImageEntry& entry, bool behind);
+    /// DIAG-SGT-518 (SHADGT_TINY_LIGHTS_LOG=1): what the driver's two 4x4 light textures are filled with, as memory holds it and
+    /// as the card copies it.
+    void LogTinyLight(Rhi::CommandList& list, const ImageEntry& entry, const Rhi::Buffer* bytes, u64 offset, u8 kind, bool zero);
+    struct TinyLight {
+        std::unique_ptr<Rhi::Buffer> copy;
+        VAddr address = 0;
+        u64 frame = 0;
+        u32 number = 0;
+    };
+    std::vector<TinyLight> tiny_lights;
     /// FIX-SGT-140: uploads left out when device memory ran out, due again from the next frame
     /// on (upload_mutex, like pending_uploads).
     std::vector<ImageEntry*> retry_uploads;

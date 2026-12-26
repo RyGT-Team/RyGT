@@ -157,6 +157,11 @@ public:
     }
     /// Why there can be no sections in this run (null: they can).
     const char* WhyNoSections() const;
+    bool SmoothsMirror() const noexcept; ///< FEAT-SGT-511 is on
+    /// In a section the CPU's writes are not filed into regions: whether some lie here.
+    bool SectionBehindWrites(VAddr address, u64 size);
+    std::unordered_map<VAddr, u64>& HudDepthBook() noexcept;
+    SampleLocations::Pattern& LocationsToNote(const Native::ImageEntry& depth, const GraphicsPipeline* pipeline) noexcept;
     void MakeRecorderViews(std::span<Rasterizer* const> rasterizers); ///< [0]: the one this was made with
     void DropRecorderViews();
     Rasterizer& Owner() const { ///< a view's is the rasterizer's view
@@ -3944,7 +3949,6 @@ private:
     std::unique_ptr<SectionBook> section_book; ///< null with one recorder
     std::array<u64, SectionRefusals> sections_refused{};
     u64 sections_opened = 0, sections_with_prologue = 0;
-    std::atomic<u64> replay_wait{}; ///< the Vulkan thread's ticks waiting for chunks
 
     /// PERF-SGT-516: what a draw writes for itself. Everything from own_from to own_to is each recorder's own: a helper of
     /// the main recorder calls the same functions on its view of this object (Common::ObjectViews), which has other memory

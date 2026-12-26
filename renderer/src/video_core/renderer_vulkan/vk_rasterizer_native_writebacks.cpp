@@ -1,4 +1,7 @@
 // REFACTOR-SGT-308: NativeRenderer's image writebacks, upload chunks and descriptor pools, moved from vk_rasterizer_native.cpp.
+#include <cmath>
+#include <map>
+#include <tuple>
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "video_core/renderer_vulkan/card_writes.h"
@@ -238,6 +241,72 @@ bool NativeRenderer::SendWritebacksDue() {
     return true;
 }
 
+// DIAG-SGT-520 (SHADGT_LIGHT_LOG=1): what the small float pictures that go back to the game held in its memory until now, when
+// it changes by much or their place changes. GT7's CPU works out the exposure from one of them.
+[[gnu::noinline]] static void LogLightGoingBack(const Native::ImageEntry& entry, u64 frame) {
+    const auto& info = entry.info;
+    const bool halves = info.pixel_format == vk::Format::eR16G16B16A16Sfloat;
+    if ((!halves && info.pixel_format != vk::Format::eR32Sfloat) || info.size.width > 64 || info.size.height > 64 || info.guest_size > 64_KB) return;
+    static std::vector<u8> memory;
+    memory.resize(info.guest_size);
+    if (!Core::RytyMemory::GuardedCopy(memory.data(), reinterpret_cast<const void*>(info.guest_address), memory.size())) return;
+    double sum = 0;
+    float most = 0;
+    u64 count = 0, zeros = 0, odd = 0;
+    const auto add = [&](float value) {
+        ++count;
+        zeros += value == 0;
+        if (!std::isfinite(value) || value < 0) {
+            ++odd;
+            return;
+        }
+        sum += value;
+        most = std::max(most, value);
+    };
+    if (halves) {
+        for (size_t at = 0; at + 8 <= memory.size(); at += 2) {
+            if (at % 8 == 6) continue; // alpha
+            u16 h;
+            std::memcpy(&h, memory.data() + at, sizeof(h));
+            const u32 exponent = (h >> 10) & 0x1f, fraction = h & 0x3ff;
+            const float value = exponent == 0    ? std::ldexp(float(fraction), -24)
+                                : exponent == 31 ? NAN
+                                                 : std::ldexp(float(fraction | 0x400), int(exponent) - 25);
+            add(h & 0x8000 ? -value : value);
+        }
+    } else {
+        for (size_t at = 0; at + 4 <= memory.size(); at += 4) {
+            float value;
+            std::memcpy(&value, memory.data() + at, sizeof(value));
+            add(value);
+        }
+    }
+    struct Last {
+        double mean = -1;
+        u64 frame = 0;
+    };
+    static std::map<std::tuple<VAddr, u32, u32, vk::Format>, Last> seen;
+    static u32 lines = 0;
+    const double mean = sum / double(std::max<u64>(count, 1));
+    const auto [at, fresh] = seen.try_emplace({info.guest_address, info.size.width, info.size.height, info.pixel_format});
+    Last& last = at->second;
+    const bool jump = std::max(mean, last.mean) > 1.4 * std::min(mean, last.mean);
+    if ((fresh || jump || last.frame + 30 < frame) && ++lines <= 3000) {
+        LOG_WARNING(Render_Vulkan, "DIAG-SGT-520: frame {} light {:#x} {}x{} {}: mean {:.4g} (before {:.4g}, frame {}), most {:.4g}, {} of {} zero, {} odd{}",
+                    frame, info.guest_address, info.size.width, info.size.height, halves ? "RGBA16F" : "R32F", mean, last.mean, last.frame,
+                    most, zeros, count, odd, fresh ? ", NEW PLACE" : "");
+    }
+    last = {mean, frame};
+}
+
+static bool LightLogOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_LIGHT_LOG");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
 void NativeRenderer::FlushWritebacks() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::FlushWritebacks}; // DIAG-SGT-023
     if (writebacks.empty() || !Ctx().stream.list || in_async) {
@@ -285,6 +354,7 @@ void NativeRenderer::FlushWritebacks() {
             if (RytyVr::InPlaceWatch::g_on) RytyVr::InPlaceWatch::Written(address, size); // DIAG-GT7-762
             std::optional<std::vector<VideoCore::DirectMemory::LeasedPart>> parts;
             std::vector<Native::LinearDownloadCopy> linear;
+            if (LightLogOn()) LogLightGoingBack(*entry, frame);
             const bool chunked = size > 256_MB;
             if (chunked) {
                 const auto pending = pending_linear_downloads.find(entry);

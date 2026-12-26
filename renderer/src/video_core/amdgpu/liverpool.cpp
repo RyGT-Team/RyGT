@@ -1154,9 +1154,22 @@ void Liverpool::InitLead() {
     lead.now = lead.most[0];
 }
 
+/// How long after a new pipeline each command buffer is read ahead on a monitor, ms (command thread only).
+/// SHADGT_READ_AHEAD_TURNS compares several in turns.
+int read_ahead_window = 5000;
+bool read_ahead_in_turns = false;
+/// PERF-GT7-912: in GT7's races on a monitor, too, only the miss itself starts a reading. New pipelines come all the time
+/// there, so nearly every command buffer was read twice: 1.1 ms a picture of the command thread, and with two recorders
+/// 0.40 +- 0.03 ms of the picture (Sugo, rain, 10 cars, in turns of 16 pictures).
+static void ReadAheadFrame() {
+    if (read_ahead_in_turns || Common::VrAsked()) return;
+    read_ahead_window = Vulkan::RytyVr::SceneRuns() ? 0 : 5000; // (without a headset: a race of GT7)
+}
+
 // The first job of a frame: how far ahead it may be made.
 void Liverpool::LeadFrame() {
     lead.frame = frames_decoded;
+    ReadAheadFrame();
     if (lead.count < 2) {
         return;
     }
@@ -1768,7 +1781,7 @@ static std::chrono::milliseconds ReadAheadWindow() {
         const char* const env = std::getenv("SHADGT_READ_AHEAD_WINDOW_MS");
         return env && *env ? std::atoi(env) : -1;
     }();
-    return std::chrono::milliseconds{set >= 0 ? set : Vulkan::RytyVr::RaceRefreshRate() != 0 ? 0 : 5000};
+    return std::chrono::milliseconds{set >= 0 ? set : Vulkan::RytyVr::RaceRefreshRate() != 0 ? 0 : read_ahead_window};
 }
 
 static bool ReadAheadSkipBuilt() {
@@ -2375,6 +2388,7 @@ void Liverpool::Process(std::stop_token stoken) {
                 }
                 task = queue.submits.front();
             }
+            const u64 resumed = __rdtsc();
             if (queue.nest.empty()) {
                 task.resume();
             } else {
@@ -2394,6 +2408,8 @@ void Liverpool::Process(std::stop_token stoken) {
                     }
                 }
             }
+
+            NoteLook(__rdtsc() - resumed);
 
             if (task.done()) {
                 EndSectionOfSubmit(); // PERF-SGT-516

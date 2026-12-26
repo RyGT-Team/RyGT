@@ -791,6 +791,7 @@ Native::ImageRegistry::UploadSource NativeRenderer::UploadSourceOf(const Native:
         (address - region->begin) % r.instance.StorageMinAlignment() == 0) {
         trace.Next(1);
         DrawRefreshAfterSide(*region, address, size); // (PERF-SGT-516)
+        source.behind = SectionBehindWrites(address, size);
         // RefreshRegion may record transfer writes after FlushUploads' initial barrier.
         // The upload or untiling dispatch must read those refreshed bytes (FIX-196).
         // SHADGT_NATIVE_UPLOAD_BARRIER=0: no barrier, as before FIX-196 (diagnosis only:
@@ -945,6 +946,7 @@ Native::ImageRegistry::UploadSource NativeRenderer::UploadSourceOf(const Native:
         });
     if (all) {
         if (overlap) {
+            source.behind = SectionBehindWrites(address, size);
             trace.Next(7);
             // The texture can straddle several GPU-written regions and imported guest
             // memory. Keep guest bytes in the gaps, but use the GPU's current bytes for
