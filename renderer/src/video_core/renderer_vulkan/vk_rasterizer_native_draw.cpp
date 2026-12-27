@@ -3742,6 +3742,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if (b.failed) return;
         PrepareImages();
     }
+    // FIX-GT7-914
+    const bool result_read = fsr_display_frame == frame && !indirect && !native_fsr_composition &&
+                             (regs.num_indices == 4 || regs.num_indices == 3) &&
+                             BindGt7Result(*pipeline, targets, b, scene_binding, scale_guest_display);
     targets.state.smooth = PrepareSmoothMirror(targets, *pipeline); // FEAT-SGT-511
     // GFX-GT7-428: the glass of a car's mirror shows a picture 1024 texels wide: at the edge of the view, one shader
     // run for 4x4 pixels turned that into blocks. A few draws a frame: full detail. SHADGT_VR_MIRROR_FULL=0: as before.
@@ -4379,7 +4383,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         parallel_bindings.ordinary_images=worker_result->ordinary_images;
     };
     // NAT-161 indirect draws and GT7-UW HUD draws stay on the serial recorder.
-    if(parallel && !parallel->closing && parallel->applied_mode.Enabled() && !indirect && !hud_black_state && !scale_guest_display) {
+    if(parallel && !parallel->closing && parallel->applied_mode.Enabled() && !indirect && !hud_black_state && !scale_guest_display && !result_read) {
 #if !defined(NDEBUG)
         static const bool whole_enabled=[] {const char* p=std::getenv("SHADGT_PARALLEL_WHOLE_PREFLIGHT");return p && p[0]=='1' && p[1]=='\0';}();
         const bool whole_sample=whole_enabled && ((++parallel->whole_seq & 127u)==0);
@@ -6888,7 +6892,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             !world_hud && !quad_list && !use_game_taa && !prepared && !retained_tag && !retained_draw &&
             !hud_black_state && !hud_white_state && !hud_batched && !hud_layer && !raw_scene_state &&
             !kept_result_state && !jitter_shift && feedback.empty() && !depth_snapshot &&
-            !scale_composition && !native_fsr_composition && !scale_guest_display && !widen_flat &&
+            !scale_composition && !native_fsr_composition && !scale_guest_display && !result_read && !widen_flat &&
             !widen_3d && !hud_spread && !own_rule && !every_barrier && !b.failed && b.stored.empty() && b.gpu_writes.empty() &&
             !b.writes_buffers && !b.region_writeback && !parallel && s.lds_readers.empty() && !s.fb_held &&
             pipeline->LdsEmulation() == 0 && !pipeline->UsesSampleTable() &&
@@ -6922,7 +6926,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     tail_partition.Finish();
     if (g_repeat_check.waiting) CheckRepeat(b, arguments ? &*arguments : nullptr);
     // PERF-GT7-384: what the next draw needs to be recorded from this one.
-    if (plain_draw && r.Rec().job != ~u64{0} && !quad_list && !quad_triangles && !from_prepared &&
+    if (plain_draw && !result_read && r.Rec().job != ~u64{0} && !quad_list && !quad_triangles && !from_prepared &&
         !prepared && feedback.empty() && !depth_snapshot && !scale_composition && !native_fsr_composition &&
         !use_game_taa && !hud_layer && !hud_black_state && !hud_white_state && !hud_batched && !lds_safe_draw &&
         !pipeline->LdsEmulation() && (!regs.stage_enable.hs_en || Rasterizer::RepeatsHulls()) && b.stored.empty() && !b.writes_buffers &&
