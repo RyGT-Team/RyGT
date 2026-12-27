@@ -1348,6 +1348,25 @@ namespace RyGT
                 "The per-game file keeps settings that are not edited by the launcher");
         }
 
+        static void PipelineReuseChecks()
+        {
+            foreach (bool prepare in new[] { false, true })
+            {
+                var start = new System.Diagnostics.ProcessStartInfo { UseShellExecute = false };
+                var env = start.EnvironmentVariables;
+                env.Remove("SHADGT_PREWARM");
+                env.Remove("SHADGT_PIPELINE_BINARIES");
+                LoaderForm.ConfigurePipelineReuse(start, false, prepare);
+                Check(env["SHADGT_PREWARM"] == null && env["SHADGT_PIPELINE_BINARIES"] == null, "Legacy shader settings are preserved");
+                LoaderForm.ConfigurePipelineReuse(start, true, prepare);
+                Check(env["SHADGT_PREWARM"] == (prepare ? "1" : "0") && env["SHADGT_PIPELINE_BINARIES"] == "1", "Only Prepare requests the bulk pass, both modes request the native store");
+                env["SHADGT_PREWARM"] = "1";
+                env["SHADGT_PIPELINE_BINARIES"] = "0";
+                LoaderForm.ConfigurePipelineReuse(start, true, false);
+                Check(env["SHADGT_PREWARM"] == "1" && env["SHADGT_PIPELINE_BINARIES"] == "0", "Explicit renderer overrides survive");
+            }
+        }
+
         /// FIX-RT-063: the setup log line names each applied custom variable and its value.
         static void CustomEnvironmentLogChecks()
         {
@@ -1911,6 +1930,7 @@ namespace RyGT
             Directory.CreateDirectory(root);
             try
             {
+                PipelineReuseChecks();
                 StateChecks(root);
                 SettingsChecks(root);
                 WheelSettingsChecks(root);

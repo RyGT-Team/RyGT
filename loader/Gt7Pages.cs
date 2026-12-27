@@ -1521,8 +1521,19 @@ namespace RyGT
         }
 
 
-        void PlayGt7()
+        // PERF-GT7-344: the renderer keys stored native libraries by driver and pipeline.
+        // A bulk build is explicitly requested for one process; Play loads libraries as needed.
+        internal static void ConfigurePipelineReuse(ProcessStartInfo start, bool reuse, bool prepare)
         {
+            if (!reuse) return;
+            var env = start.EnvironmentVariables;
+            if (!env.ContainsKey("SHADGT_PIPELINE_BINARIES")) env["SHADGT_PIPELINE_BINARIES"] = "1";
+            if (!env.ContainsKey("SHADGT_PREWARM")) env["SHADGT_PREWARM"] = prepare ? "1" : "0";
+        }
+
+        void PlayGt7(bool preparePipelines = false)
+        {
+            if (busy) return;
             if (IsGameRunning()) { RefreshState(); return; }
             MigrateGt7Serial(); // GAME-004
             if (!File.Exists(Exe)) { MessageBox.Show(this, "Press Set up first."); return; }
@@ -1582,7 +1593,7 @@ namespace RyGT
                     if (playDumpProblem != null) ShowRedumpHint(playDumpProblem);
                     if (prepared)
                     {
-                        StartGameGt7(root, ReportStartFailure);
+                        StartGameGt7(root, preparePipelines, ReportStartFailure);
                         status.Text = "GT7 is starting. Logs: logs\\stdout.log and logs\\stderr.log.";
                     }
                     else status.Text = "Could not prepare GT7. See the log.";
@@ -1595,7 +1606,7 @@ namespace RyGT
 
         /// Starts GT7.exe once, with session log rotation; after a GPU device loss it is not started
         /// again (FIX-GTS-491), the setup log says so.
-        static void StartGameGt7(string root, Action<string> failed)
+        static void StartGameGt7(string root, bool preparePipelines, Action<string> failed)
         {
             string exe = GameInfo.GT7.ExePath(root); // FEAT-RT-082
             // Folders set up by an earlier launcher get the icon and the Windows subsystem now.
@@ -1642,6 +1653,7 @@ namespace RyGT
                     // Shader cache size from the Graphics page. (FIX-RT-037: the AMD graphics fix is no
                     // longer set from the old setting; the switch stays on the Advanced page for tests.)
                     start.EnvironmentVariables["RYGT_DRIVER_CACHE_MAX_MB"] = DriverCacheMaxMb(root).ToString();
+                    ConfigurePipelineReuse(start, Equals(GpuSetting(root, "reuse_pipeline_binaries"), true), preparePipelines);
                     // PERF-GT7-111/117 from the Graphics page: each shader translation leaves a record
                     // (shaders\<serial>.manifest) and its code (shaders\<serial>.capture, this PC's only);
                     // at start, the ones the shader store lacks (after a renderer update) are translated

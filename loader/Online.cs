@@ -935,7 +935,7 @@ namespace RyGT
             join.Click += delegate
             {
                 joinCode.Text = code;
-                Join(PlayWithServer);
+                Join(delegate { PlayWithServer(false); });
             };
             row.Controls.Add(title);
             row.Controls.Add(ping);
@@ -1174,25 +1174,26 @@ namespace RyGT
         }
 
         /// The Play button: online or offline as the Online play switch says.
-        void PlayFromSwitch()
+        void PlayFromSwitch(bool preparePipelines = false)
         {
             if (preparingServer) return;
-            if (OnlinePlay.Enabled(root)) { PlayWithServer(); return; }
+            if (OnlinePlay.Enabled(root)) { PlayWithServer(preparePipelines); return; }
             GoOffline();
-            PlayGt7();
+            PlayGt7(preparePipelines);
         }
 
         /// Play: needs an account (see the Account page), starts this PC's server if the game uses it, and warns
         /// when a friend's server cannot be reached (GT7 takes ages to load without one).
-        void PlayWithServer()
+        void PlayWithServer(bool preparePipelines)
         {
             if (preparingServer) return;
+            Action startGame = delegate { PlayGt7(preparePipelines); };
             // Signed in, but this account has not used this PC's server yet: hosting makes its login.
             if (NeedsAccount && OnlinePlay.SignedIn(root) && OnlinePlay.Get(OnlinePlay.ReadIni(root), "online_server").StartsWith("127.0.0.1"))
             {
                 preparingServer = true;
                 SetStatus("Starting your server...");
-                StartHosting(PlayGt7);
+                StartHosting(startGame);
                 return;
             }
             if (NeedsAccount)
@@ -1205,14 +1206,14 @@ namespace RyGT
                 return;
             }
             string server = OnlinePlay.Get(OnlinePlay.ReadIni(root), "online_server");
-            if (!OnlinePlay.Enabled(root)) { PlayGt7(); return; }
+            if (!OnlinePlay.Enabled(root)) { startGame(); return; }
             UseShadNet(server.Substring(0, Math.Max(0, server.LastIndexOf(':'))));
             if (server.StartsWith("127.0.0.1"))
             {
-                if (Hosting) { PlayGt7(); return; }
+                if (Hosting) { startGame(); return; }
                 preparingServer = true;
                 SetStatus("Starting your server...");
-                StartHosting(PlayGt7);
+                StartHosting(startGame);
                 return;
             }
             preparingServer = true;
@@ -1225,7 +1226,7 @@ namespace RyGT
                 {
                     preparingServer = false;
                     if (open || MessageBox.Show(this, "The server at " + server + " is not answering, so GT7 will take a long time to load. Play anyway?",
-                                                "ryGT7", MessageBoxButtons.YesNo) == DialogResult.Yes) PlayGt7();
+                                                "ryGT7", MessageBoxButtons.YesNo) == DialogResult.Yes) startGame();
                 }));
             });
             thread.IsBackground = true;

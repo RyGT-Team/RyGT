@@ -9,6 +9,7 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* PERF-GT7-344 adds optional native pipeline binary reuse to GT7. Play loads saved pipelines as needed. **Prepare recorded pipelines and play** requests a full precompile for one session.
 * FEAT-RT-173: both games' Graphics pages have the same Picture card: texture sharpness, shadow resolution, wet road
   reflections, car reflections and spectators, and in GT7 shadow distance. New are lower steps for weak graphics cards
   (shadows 512, car reflections 64 and 128, wet road reflections off or at half size, in GT7 shadows at half the distance),
