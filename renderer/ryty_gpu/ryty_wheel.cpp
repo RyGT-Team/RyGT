@@ -612,6 +612,17 @@ void Guard() {
 }
 
 bool g_fanatec = true; ///< the game is told it has a Fanatec wheel (Present)
+bool g_moza = false;   ///< FEAT-RT-177: or a MOZA base, whose force comes from libScePad's MozaBridge without reports
+
+void PlainForce(float force, bool playing) {
+    std::scoped_lock lock{g_shaper_mutex};
+    g_shaper.Force(Seconds(), std::clamp(force, -1.0f, 1.0f), playing);
+    g_reports = true;
+}
+void PlainSteering(float degrees) {
+    std::scoped_lock lock{g_shaper_mutex};
+    g_shaper.Steering(Seconds(), degrees);
+}
 
 /// The wheel's settings, from the file libScePad reads (the launcher's wheel page).
 ForceSettings Settings() {
@@ -637,7 +648,11 @@ ForceSettings Settings() {
         for (const char c : line.substr(0, equals))
             if (!std::isspace(u8(c))) key += char(std::tolower(u8(c)));
         const int value = std::atoi(line.c_str() + equals + 1);
-        if (key == "present") g_fanatec = (std::strtoul(line.c_str() + equals + 1, nullptr, 16) & 0xffff) == 0x0eb7;
+        if (key == "present") {
+            const auto vendor = std::strtoul(line.c_str() + equals + 1, nullptr, 16) & 0xffff;
+            g_fanatec = vendor == 0x0eb7;
+            g_moza = vendor == 0x346e;
+        }
         if (key == "ffbgain") result.gain = float(std::clamp(value, 0, 200)) / 100.0f;
         else if (key == "ffbinvert") invert = value != 0;
         else if (key == "ffbdamping") result.damping = float(std::clamp(value, 0, 100)) / 100.0f;
@@ -677,9 +692,23 @@ void Start(u8* exe_base) {
         }
     }
     // FEAT-RT-176: Report reads a Fanatec wheel's commands. For a G29 or a T300RS the force stays with libScePad, which knows theirs.
-    g_smooth = smooth && g_fanatec && narrow && wide;
+    g_smooth = smooth && (g_fanatec || g_moza) && narrow && wide;
     if (g_smooth) std::thread(Play).detach();
     if (narrow || wide) std::thread(Guard).detach();
+    if (g_moza) {
+        std::thread([] {
+            for (u32 i = 0; i < 6000; ++i, Sleep(10)) {
+                const HMODULE pad = GetModuleHandleA("libScePad.prx");
+                if (!pad) continue;
+                using Listen = void (*)(void (*)(float, bool), void (*)(float));
+                const auto listen = reinterpret_cast<Listen>(GetProcAddress(pad, "0lpVxbs1Mrs")); // PadSetForceListener
+                if (listen && g_smooth) listen(&PlainForce, &PlainSteering);
+                else g_smooth = false;
+                std::fprintf(stderr, "[wheel] FEAT-RT-177: a MOZA base's force, %s\n", g_smooth ? "smoothed here" : "as it comes");
+                return;
+            }
+        }).detach();
+    }
     std::thread([exe_base] {
         // The loader fills the game's table while this looks: one part was there and the other not, and the smooth force stayed off
         // for a whole drive (FIX-GT7-790). So it looks on until it has both, and a few times more for the rest of them.

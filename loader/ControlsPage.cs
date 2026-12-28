@@ -1103,11 +1103,13 @@ namespace RyGT
         DateTime listenUntil;
         readonly List<string> keyQueue = new List<string>();
 
+        readonly string root;
         static readonly string[] StickKeys = { "_x_minus", "_x_plus", "_y_minus", "_y_plus" };
         static readonly string[] StickKeyNames = { "Left", "Right", "Up", "Down" };
 
         public ControlsPage(string root, GameInfo game, Func<string, string, int, int> readInt, Action<string, string, object> write, Action openPorts, bool rig = false, Control programs = null)
         {
+            this.root = root;
             this.rig = rig;
             this.programs = programs;
             this.readInt = readInt;
@@ -1910,8 +1912,10 @@ namespace RyGT
             to.Controls.Add(Note("Only for a wheel whose force stops now and then, such as the Simagic Alpha Mini: starts it again 20 times a second. On other wheels the force can feel rougher with it."));
             to.Controls.Add(new Heading("Compatibility"));
             present = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, Width = 150, DropDownWidth = 260 };
-            present.Items.AddRange(Wheel.PresentNames);
-            present.SelectedIndex = Math.Max(0, Math.Min(Wheel.PresentNames.Length - 1, wheel.Present));
+            bool moza = game.TitleId == GameInfo.GT7.TitleId && Gt7Update173.Installed(root);
+            if (!moza && wheel.Present == Wheel.PresentMoza) { wheel.Present = 0; Try(() => wheel.Save()); } // from 1.73 back to 1.71: no wheel at all otherwise
+            present.Items.AddRange(Wheel.PresentNamesFor(moza));
+            present.SelectedIndex = Math.Max(0, Math.Min(present.Items.Count - 1, wheel.Present));
             presentNote = Note("");
             present.SelectedIndexChanged += delegate { if (wheel.Present == present.SelectedIndex) return; wheel.Present = present.SelectedIndex; SaveWheel(); };
             to.Controls.Add(new SettingRow("Game sees", present));
@@ -1935,6 +1939,7 @@ namespace RyGT
                 : "Set for you when you pick your wheel." + (suits == 0 ? " The game gives a Fanatec base its finest force, so every make without a profile of its own gets this one."
                                                              : " The game's button layout is then your wheel's own.");
             if (wheel.Present == 2) note += " " + Wheel.T300ModeHint;
+            if (wheel.Present == Wheel.PresentMoza) note = "The game drives your wheel as a MOZA base. It works with any wheel that has force feedback. Changes count at the next game start.";
             if (presentNote.Text != note) presentNote.Text = note;
         }
 

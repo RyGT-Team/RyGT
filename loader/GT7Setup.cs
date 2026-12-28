@@ -336,6 +336,15 @@ namespace RyGT
         internal const string Stamp = "GT7-01.73-" + Prepared;
         const int Code = 0x4000, Split = 0x5238000, Page = 0x4000, CodeSize = 0x5237540;
 
+        /// GT7 was set up from 1.73 in this folder.
+        internal static bool Installed(string root)
+        {
+            string path = Path.Combine(GameInfo.GT7.OwnFolder(root, "convert"), "offline-patch.txt");
+            if (!File.Exists(path)) return false;
+            string stamp = File.ReadAllText(path).Trim();
+            return stamp == Stamp || stamp.StartsWith(Stamp + "-names171", StringComparison.Ordinal);
+        }
+
         internal static bool Candidate(string update)
         {
             return update == "01.73" || update == "1.73" || update == "13.37";

@@ -49,8 +49,11 @@ namespace RyGT
 
         // FEAT-RT-031: the models the game can be told it has (wheel settings "Present"); the game
         // uses that model's own force feedback driver and button layout.
-        public static readonly string[] PresentNames = { "Fanatec direct drive", "Logitech G29", "Thrustmaster T300RS (experimental)" };
-        internal static readonly string[] PresentIds = { "0eb7:0e05", "046d:c24f", "044f:b66d" };
+        public static readonly string[] PresentNames = { "Fanatec direct drive", "Logitech G29", "Thrustmaster T300RS (experimental)", "MOZA (experimental)" };
+        internal static readonly string[] PresentIds = { "0eb7:0e05", "046d:c24f", "044f:b66d", "346e:0004" };
+        // FEAT-RT-177: only GT7 1.73 has it, so it is offered there alone.
+        internal const int PresentMoza = 3;
+        internal static string[] PresentNamesFor(bool moza) { return moza ? PresentNames : PresentNames.Take(PresentMoza).ToArray(); }
         internal const string T300ModeHint = "For the T300RS profile, keep the physical wheel in PS3/PC mode.";
 
         // FEAT-RT-176: the model that suits the picked wheel. A Logitech and a T300RS are what they are, so the game's buttons

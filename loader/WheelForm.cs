@@ -195,7 +195,7 @@ namespace RyGT
             settings.SetColumnSpan(gameWheelMode, 2);
             settings.Controls.Add(new Label { Text = "Game sees the wheel as (its force feedback driver)", AutoSize = true, Margin = new Padding(0, 6, 8, 0) });
             presentAs = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 180, FlatStyle = FlatStyle.Flat };
-            presentAs.Items.AddRange(Wheel.PresentNames);
+            presentAs.Items.AddRange(Wheel.PresentNamesFor(false));
             presentAs.SelectedIndex = 0;
             settings.Controls.Add(presentAs);
             var t300Hint = new Label { Text = Wheel.T300ModeHint, AutoSize = true, Margin = new Padding(0, 4, 0, 0) };
@@ -579,7 +579,7 @@ namespace RyGT
             {
                 int index = Array.FindIndex(Wheel.PresentIds, id => string.Equals(id, text.Trim(), StringComparison.OrdinalIgnoreCase));
                 if (index < 0 && text.Trim().StartsWith("0eb7", StringComparison.OrdinalIgnoreCase)) index = 0;
-                if (index >= 0) presentAs.SelectedIndex = index;
+                if (index >= 0 && index < presentAs.Items.Count) presentAs.SelectedIndex = index;
             }
         }
 

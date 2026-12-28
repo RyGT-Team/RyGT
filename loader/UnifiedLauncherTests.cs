@@ -1366,6 +1366,14 @@ namespace RyGT
             Check(gt7.Present == 2, "A T300RS is one to the game");
             gt7.Choose("044f:b696");
             Check(gt7.Present == 0, "Another Thrustmaster is not");
+            // FEAT-RT-177: MOZA is the player's own choice, and only 1.73 has it
+            gt7.Choose("346e:0002");
+            Check(gt7.Present == 0, "A MOZA is a Fanatec base to the game until the player says otherwise");
+            gt7.Present = Wheel.PresentMoza;
+            gt7.Save();
+            Check(new Wheel(folder, GameInfo.GT7).Present == Wheel.PresentMoza, "The MOZA setting is saved");
+            Check(Wheel.PresentNamesFor(false).Length == Wheel.PresentMoza && Wheel.PresentNamesFor(true).Length == Wheel.PresentIds.Length, "MOZA is offered only where the game has it");
+            Check(!Gt7Update173.Installed(folder), "A folder without a set up GT7 is not 1.73");
             gt7.Choose("046d:c24f");
             gt7.Present = 0;
             gt7.Save();

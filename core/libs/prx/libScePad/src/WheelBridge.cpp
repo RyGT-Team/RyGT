@@ -42,9 +42,16 @@ std::atomic<bool> wheelOpened{false};
 // Lock to lock in degrees that the game asked the wheel for (per car), 0 until it does.
 std::atomic<int> gameRange{0};
 
+// FEAT-RT-177: a force without a make's commands (PlayConstantForce), and when the game last read the wheel for it.
+std::atomic<bool> plainForce{false};
+std::atomic<std::uint64_t> plainRead{0};
+constexpr std::uint64_t PlainIdleTimeoutMs = 500;
+std::atomic<void (*)(float, bool)> forceListener{nullptr};
+std::atomic<void (*)(float)> steeringListener{nullptr};
+
 // f8 81 <range low> <range high>, sent by both the G29 and the Fanatec drivers: the steering lock
 // the game wants for this car, in degrees.
-void SetGameRange(int range) {
+void ReportedRange(int range) {
     if (range >= 40 && range <= 1080 && gameRange.exchange(range) != range) {
         PAD_WHEEL_LOG("Pad: game set the wheel range to %d degrees", range);
     }
@@ -145,7 +152,7 @@ void FanatecReport(const std::uint8_t* report, std::size_t length) {
         if (news) LogFanatec(r, stop ? " (stop)" : "");
     } else {
         LogFanatec(r, first == 0xf8 ? " (extended)" : " (not handled)");
-        if (first == 0xf8 && c[1] == 0x81) SetGameRange(c[2] | (c[3] << 8));
+        if (first == 0xf8 && c[1] == 0x81) ReportedRange(c[2] | (c[3] << 8));
     }
     static int updates = 0;
     if (++updates % (Pad::WheelLog() ? 500 : 2000) == 0) {
@@ -252,6 +259,12 @@ void wheelThread() {
             }
             input.SetForces(T300Forces(now), false);
         }
+        // FEAT-RT-177: no force stays on the wheel when the game has stopped reading it.
+        if (plainForce.load() && T300Time() - plainRead.load() > PlainIdleTimeoutMs) {
+            WheelForces none;
+            none.active = true;
+            input.SetForces(none);
+        }
         input.Update();
         ready.store(true);
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
@@ -314,6 +327,25 @@ void SetWheelOpened(bool opened) {
     wheelOpened.store(opened);
 }
 
+void SetGameRange(int degrees) {
+    if (gameRange.exchange(degrees) != degrees) PAD_WHEEL_LOG("Pad: game set the wheel range to %d degrees", degrees);
+}
+
+void PlayConstantForce(float force, bool playing) {
+    if (!playing && !plainForce.load()) return; // the startup spring stays until the first force
+    if (!plainForce.exchange(true)) plainRead.store(T300Time());
+    if (const auto listener = forceListener.load()) listener(force, playing);
+    WheelForces forces;
+    forces.active = true;
+    forces.constant = playing ? static_cast<int>(std::clamp(force, -1.0f, 1.0f) * 32767.0f) : 0;
+    if (WheelInput* input = wheel.load()) input->SetForces(forces, playing);
+}
+
+void ConstantForceRead(float degrees) {
+    plainRead.store(T300Time());
+    if (const auto listener = steeringListener.load()) listener(degrees);
+}
+
 void KeepT300ForceFeedbackAlive() {
     std::lock_guard lock(forceMutex);
     if (wheelOpened.load() && t300Device >= 0) t300LastActivity = T300Time();
@@ -345,7 +377,7 @@ void WheelReport(const std::uint8_t* report, std::size_t length) {
         const std::uint8_t first = c[0];
         if (first == 0xf8) {
             LogCommand(c, c[1] == 0x81 ? " (wheel range)" : c[1] == 0x12 ? " (leds)" : " (extended)");
-            if (c[1] == 0x81) SetGameRange(c[2] | (c[3] << 8));
+            if (c[1] == 0x81) ReportedRange(c[2] | (c[3] << 8));
             continue;
         }
         if (first == 0xf5) { autocenter = false; LogCommand(c, " (autocenter off)"); continue; }
@@ -547,6 +579,11 @@ bool Readable(const void* address, std::size_t size) {
     return true;
 }
 
+}
+
+extern "C" void PadSetForceListener_nid_postfix(void (*force)(float, bool), void (*steering)(float)) {
+    forceListener.store(force);
+    steeringListener.store(steering);
 }
 
 extern "C" void PadStopWheelForces_nid_postfix() {

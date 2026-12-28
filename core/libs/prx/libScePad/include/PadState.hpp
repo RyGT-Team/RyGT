@@ -101,6 +101,11 @@ void WheelReport(const std::uint8_t* report, std::size_t length);
 // A Fanatec wheel's configuration (feature report 0x31), as the title's Fanatec SDK reads it.
 // Returns false when the wheel is not presented as a Fanatec wheel.
 bool WheelFeatureReport(int reportId, std::uint8_t* report, std::size_t length);
+// FEAT-RT-177: the rotation the game wants for this car, and a constant force of -1..1 without a report of a make.
+// ConstantForceRead: the game has read the wheel, `degrees` from the middle. When it stops reading, the force ends.
+void SetGameRange(int degrees);
+void PlayConstantForce(float force, bool playing);
+void ConstantForceRead(float degrees);
 // Waits up to the given time for the wheel thread's first sample; false if it is not ready.
 bool WaitForWheel(int milliseconds);
 
@@ -132,6 +137,8 @@ struct WheelSettings {
     // FEAT-RT-031: native T300RS identity presented to the guest's Thrustmaster SDK.
     bool IsT300() const { return vendor == 0x044f && product == 0xb66d; }
     bool IsFanatec() const { return vendor == 0x0eb7; }
+    // FEAT-RT-177: GT7 1.73's own MOZA library (MozaBridge.cpp); the wheel is then not on scePad at all.
+    bool IsMoza() const { return vendor == 0x346e; }
     int capability = 0;          // steering-wheel capability bits reported to the game
     int ffbGain = 100;           // force feedback strength in percent
     bool ffbInvert = false;      // reverse the direction of the title's constant forces
@@ -173,6 +180,10 @@ extern "C" int PadSetRaceViewFov_nid_postfix(float percent);
 // FIX-RT-156: closes the wheels so no force outlives the game; the renderer calls it before it
 // ends the process with TerminateProcess, which runs no cleanup. Waits at most 100 ms.
 extern "C" void PadStopWheelForces_nid_postfix();
+// FEAT-RT-177: the function of GT7's MOZA library with this NID, or null (libMozaSDK-PS4.prx asks).
+extern "C" const void* PadMozaFunction_nid_postfix(const char* nid);
+// FEAT-RT-177: tells the renderer, which plays the force smoothly, of every PlayConstantForce and ConstantForceRead.
+extern "C" void PadSetForceListener_nid_postfix(void (*force)(float force, bool playing), void (*steering)(float degrees));
 
 // DIAG-RT-039: a wheel log line, on stderr while RYGT_WHEEL_LOG is on (APS5_LOG_* from General.hpp).
 #define PAD_WHEEL_LOG(fmt, ...) (Pad::WheelLog() ? APS5_LOG_ERR(fmt, __VA_ARGS__) : APS5_LOG_OUT(fmt, __VA_ARGS__))

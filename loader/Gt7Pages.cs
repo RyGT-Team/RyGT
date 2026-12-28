@@ -1216,12 +1216,7 @@ namespace RyGT
         }
 
 
-        bool Installed173()
-        {
-            if (!File.Exists(OfflineStampPath)) return false;
-            string stamp = File.ReadAllText(OfflineStampPath).Trim();
-            return stamp == Gt7Update173.Stamp || stamp.StartsWith(Gt7Update173.Stamp + "-names171", StringComparison.Ordinal);
-        }
+        bool Installed173() { return Gt7Update173.Installed(root); }
 
         string OfflinePatchPath { get { return Path.Combine(root, "patches", GameLayout.TitleId + ".xml"); } }
 
