@@ -88,6 +88,9 @@ public:
     /// From nothing up to the full force in 0.3 s (FIX-GT7-790: after the wheel was gone).
     void FadeIn() { alive = reading = 0.0f; }
 
+    /// 0..1: the share of the force that is left, 0 once the game no longer reads the wheel.
+    float Reading() const { return reading; }
+
     ForceSettings settings;
 
 private:

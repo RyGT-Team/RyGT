@@ -22,7 +22,7 @@ release here and `Version.cs` disagree.
     switch that takes the game's forces away, is now "Gamepad stands in for the wheel": only shown where it is on, with what
     it does, to turn it off.
 * FEAT-RT-177: "Game sees" on GT7's Rig page has MOZA (experimental) with GT7 1.73: the game drives the wheel through its own
-  MOZA support, with any wheel that has force feedback. Its waves and its stream of vibrations are not played.
+  MOZA support, with any wheel that has force feedback. Its stream of vibrations is not played.
 * FEAT-RT-173: both games' Graphics pages have the same Picture card: texture sharpness, shadow resolution, wet road
   reflections, car reflections and spectators, and in GT7 shadow distance. New are lower steps for weak graphics cards
   (shadows 512, car reflections 64 and 128, wet road reflections off or at half size, in GT7 shadows at half the distance),

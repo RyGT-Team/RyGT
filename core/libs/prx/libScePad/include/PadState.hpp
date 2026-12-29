@@ -106,6 +106,14 @@ bool WheelFeatureReport(int reportId, std::uint8_t* report, std::size_t length);
 void SetGameRange(int degrees);
 void PlayConstantForce(float force, bool playing);
 void ConstantForceRead(float degrees);
+// A wave on top of that force, at most one: only the renderer plays it. `shape`: 0 square, 1 sine, 2 triangle, 3 and 4 a sawtooth up
+// and down; `size` 0..1 around `offset`, `phase` 0..1 of a wave, `period` in ms.
+struct ForceWave {
+    int shape;
+    float size, offset, phase;
+    int period;
+};
+void PlayWave(const ForceWave& wave, bool playing);
 // Waits up to the given time for the wheel thread's first sample; false if it is not ready.
 bool WaitForWheel(int milliseconds);
 
@@ -182,8 +190,9 @@ extern "C" int PadSetRaceViewFov_nid_postfix(float percent);
 extern "C" void PadStopWheelForces_nid_postfix();
 // FEAT-RT-177: the function of GT7's MOZA library with this NID, or null (libMozaSDK-PS4.prx asks).
 extern "C" const void* PadMozaFunction_nid_postfix(const char* nid);
-// FEAT-RT-177: tells the renderer, which plays the force smoothly, of every PlayConstantForce and ConstantForceRead.
-extern "C" void PadSetForceListener_nid_postfix(void (*force)(float force, bool playing), void (*steering)(float degrees));
+// FEAT-RT-177: tells the renderer, which plays the force smoothly, of every PlayConstantForce, ConstantForceRead and PlayWave.
+extern "C" void PadSetForceListener_nid_postfix(void (*force)(float force, bool playing), void (*steering)(float degrees),
+                                                void (*wave)(const Pad::ForceWave& wave, bool playing));
 
 // DIAG-RT-039: a wheel log line, on stderr while RYGT_WHEEL_LOG is on (APS5_LOG_* from General.hpp).
 #define PAD_WHEEL_LOG(fmt, ...) (Pad::WheelLog() ? APS5_LOG_ERR(fmt, __VA_ARGS__) : APS5_LOG_OUT(fmt, __VA_ARGS__))

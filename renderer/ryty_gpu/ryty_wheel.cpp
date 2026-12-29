@@ -74,7 +74,8 @@ double Seconds() {
 
 struct Record { // 32 bytes
     s64 time;
-    u32 kind; ///< 0: the clock's rate, 1: force report, 3: wheel read, 7: force played (s32 of 10000, 1 if from here), 8: effect made
+    u32 kind; ///< 0: the clock's rate, 1: force report, 3: wheel read, 7: force played (s32 of 10000, 1 if from here), 8: effect made,
+              ///< 10: force of a MOZA base (floats: force, playing), 11: its wave (floats: shape, size, offset, period; size -1: ended), 12: its degrees
     u32 thread;
     u8 bytes[16];
 };
@@ -517,6 +518,32 @@ bool HookDevices(HMODULE dinput, REFIID iid) {
 }
 
 /// Sets the force 500 times a second.
+/// FEAT-RT-177: the wave GT7 plays on a MOZA base on top of the constant force, as libScePad's Pad::ForceWave.
+struct ForceWave {
+    int shape;
+    float size, offset, phase;
+    int period;
+};
+ForceWave g_wave{};        ///< with g_shaper_mutex
+bool g_wave_plays = false; ///< with g_shaper_mutex
+double g_wave_since = 0.0; ///< when it began, with g_shaper_mutex
+
+/// Call with g_shaper_mutex held.
+float Wave(double time) {
+    if (!g_wave_plays || g_wave.period <= 0) return 0.0f;
+    const double turns = (time - g_wave_since) * 1000.0 / g_wave.period + g_wave.phase;
+    const float at = float(turns - std::floor(turns));
+    float value = 0.0f;
+    switch (g_wave.shape) {
+    case 0: value = at < 0.5f ? 1.0f : -1.0f; break;
+    case 1: value = std::sin(at * 6.2831853f); break;
+    case 2: value = at < 0.25f ? at * 4.0f : at < 0.75f ? 2.0f - at * 4.0f : at * 4.0f - 4.0f; break;
+    case 3: value = at * 2.0f - 1.0f; break;
+    case 4: value = 1.0f - at * 2.0f; break;
+    }
+    return g_wave.offset + g_wave.size * value;
+}
+
 void Play() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     SetThreadDescription(GetCurrentThread(), L"RyGT wheel force");
@@ -536,7 +563,9 @@ void Play() {
         float force;
         {
             std::scoped_lock lock{g_shaper_mutex};
-            force = g_shaper.Output(Seconds());
+            const double now = Seconds();
+            force = g_shaper.Output(now);
+            if (const float wave = Wave(now); wave != 0.0f) force = std::clamp(force + wave * g_shaper.Reading() * g_shaper.settings.gain, -1.0f, 1.0f);
         }
         if (!g_reports || Seconds() - g_refused < 1.0) continue;
         const s32 magnitude = s32(std::lround(force * 10000.0f));
@@ -615,11 +644,22 @@ bool g_fanatec = true; ///< the game is told it has a Fanatec wheel (Present)
 bool g_moza = false;   ///< FEAT-RT-177: or a MOZA base, whose force comes from libScePad's MozaBridge without reports
 
 void PlainForce(float force, bool playing) {
+    const float said[2]{force, playing ? 1.0f : 0.0f};
+    Trace(10, said, sizeof(said));
     std::scoped_lock lock{g_shaper_mutex};
     g_shaper.Force(Seconds(), std::clamp(force, -1.0f, 1.0f), playing);
     g_reports = true;
 }
+void PlainWave(const ForceWave& wave, bool playing) {
+    const float said[4]{float(wave.shape), playing ? wave.size : -1.0f, wave.offset, float(wave.period)};
+    Trace(11, said, sizeof(said));
+    std::scoped_lock lock{g_shaper_mutex};
+    if (playing && !g_wave_plays) g_wave_since = Seconds();
+    g_wave = wave;
+    g_wave_plays = playing;
+}
 void PlainSteering(float degrees) {
+    Trace(12, &degrees, sizeof(degrees));
     std::scoped_lock lock{g_shaper_mutex};
     g_shaper.Steering(Seconds(), degrees);
 }
@@ -700,9 +740,9 @@ void Start(u8* exe_base) {
             for (u32 i = 0; i < 6000; ++i, Sleep(10)) {
                 const HMODULE pad = GetModuleHandleA("libScePad.prx");
                 if (!pad) continue;
-                using Listen = void (*)(void (*)(float, bool), void (*)(float));
+                using Listen = void (*)(void (*)(float, bool), void (*)(float), void (*)(const ForceWave&, bool));
                 const auto listen = reinterpret_cast<Listen>(GetProcAddress(pad, "0lpVxbs1Mrs")); // PadSetForceListener
-                if (listen && g_smooth) listen(&PlainForce, &PlainSteering);
+                if (listen && g_smooth) listen(&PlainForce, &PlainSteering, &PlainWave);
                 else g_smooth = false;
                 std::fprintf(stderr, "[wheel] FEAT-RT-177: a MOZA base's force, %s\n", g_smooth ? "smoothed here" : "as it comes");
                 return;

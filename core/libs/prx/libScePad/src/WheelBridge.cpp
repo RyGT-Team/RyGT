@@ -48,6 +48,7 @@ std::atomic<std::uint64_t> plainRead{0};
 constexpr std::uint64_t PlainIdleTimeoutMs = 500;
 std::atomic<void (*)(float, bool)> forceListener{nullptr};
 std::atomic<void (*)(float)> steeringListener{nullptr};
+std::atomic<void (*)(const Pad::ForceWave&, bool)> waveListener{nullptr};
 
 // f8 81 <range low> <range high>, sent by both the G29 and the Fanatec drivers: the steering lock
 // the game wants for this car, in degrees.
@@ -346,6 +347,10 @@ void ConstantForceRead(float degrees) {
     if (const auto listener = steeringListener.load()) listener(degrees);
 }
 
+void PlayWave(const ForceWave& wave, bool playing) {
+    if (const auto listener = waveListener.load()) listener(wave, playing);
+}
+
 void KeepT300ForceFeedbackAlive() {
     std::lock_guard lock(forceMutex);
     if (wheelOpened.load() && t300Device >= 0) t300LastActivity = T300Time();
@@ -581,9 +586,10 @@ bool Readable(const void* address, std::size_t size) {
 
 }
 
-extern "C" void PadSetForceListener_nid_postfix(void (*force)(float, bool), void (*steering)(float)) {
+extern "C" void PadSetForceListener_nid_postfix(void (*force)(float, bool), void (*steering)(float), void (*wave)(const Pad::ForceWave&, bool)) {
     forceListener.store(force);
     steeringListener.store(steering);
+    waveListener.store(wave);
 }
 
 extern "C" void PadStopWheelForces_nid_postfix() {

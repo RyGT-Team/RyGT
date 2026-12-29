@@ -6,7 +6,7 @@
 // (PadMozaFunction) and keeps its own for the rest, so without this setting nothing changes: the SDK does not start and GT7 finds
 // no MOZA wheel. GT7 1.71 and GT Sport never call it.
 //
-// Not played: GT7's waves (effect types 3 to 7, see WaveUsed) and the stream of 2000 samples a second it makes of the car's sounds.
+// Not played: the stream of 2000 samples a second GT7 makes of the car's sounds, and springs, dampers and the like, which it doesn't use.
 #include "prx/libScePad/include/MozaBridge.hpp"
 
 #include <algorithm>
@@ -25,7 +25,8 @@
 namespace {
 
 constexpr int Ok = 0, Failed = 1;
-constexpr int Constant = 1; // the effect types: 1 constant, 2 ramp, 3-7 waves, 8-11 spring and the like
+constexpr int Constant = 1, FirstWave = 3, LastWave = 7; // the effect types, numbered as in the USB standard for forces (PID):
+// 1 constant, 2 ramp, 3 square, 4 sine, 5 triangle, 6 sawtooth up, 7 sawtooth down, 8 spring, 9 damper, 10 inertia, 11 friction
 constexpr int LeastRange = 90, MostRange = 2700; // as GT7 limits it itself
 
 struct Effect {
@@ -33,6 +34,7 @@ struct Effect {
     bool playing = false;
     float gain = 1.0f;
     float level = 0.0f;
+    Pad::ForceWave wave{};
 };
 std::mutex mozaMutex;
 std::array<Effect, 32> effects; // the id is the place + 1
@@ -52,6 +54,19 @@ void Play() {
         playing = true;
     }
     Pad::PlayConstantForce(std::clamp(sum * strength, -1.0f, 1.0f), playing);
+}
+
+// Call with mozaMutex held. GT7 plays one wave at a time.
+void PlayWaves() {
+    for (const auto& effect : effects) {
+        if (effect.type < FirstWave || effect.type > LastWave || !effect.playing) continue;
+        Pad::ForceWave wave = effect.wave;
+        wave.size *= effect.gain * strength;
+        wave.offset *= effect.gain * strength;
+        Pad::PlayWave(wave, true);
+        return;
+    }
+    Pad::PlayWave({}, false);
 }
 
 float Clean(float value, float least, float most) { return std::isfinite(value) ? std::clamp(value, least, most) : 0.0f; }
@@ -119,6 +134,7 @@ int APS5_VABI SetStrength(float value) {
     strength = Clean(value, 0.0f, 1.0f);
     APS5_LOG_ERR("Pad: MOZA: the game sets the strength to %d%%", static_cast<int>(std::lround(strength * 100.0f)));
     Play();
+    PlayWaves();
     return Ok;
 }
 
@@ -127,6 +143,7 @@ int APS5_VABI StopAll() {
     std::lock_guard lock(mozaMutex);
     for (auto& effect : effects) effect.playing = false;
     Play();
+    PlayWaves();
     return Ok;
 }
 int APS5_VABI Accept() { return Ok; }
@@ -151,6 +168,7 @@ int APS5_VABI Destroy(int id) {
     if (effect == nullptr) return Failed;
     *effect = {};
     Play();
+    PlayWaves();
     return Ok;
 }
 
@@ -185,13 +203,34 @@ int APS5_VABI Stop(int id) {
     Effect* const effect = Find(id & 0xff);
     if (effect == nullptr) return Failed;
     effect->playing = false;
-    if (effect->type == Constant) Play();
+    effect->type == Constant ? Play() : PlayWaves();
     return Ok;
 }
 
-int APS5_VABI WaveUsed(int id) {
+#pragma pack(push, 1)
+struct Wave { // passed on the stack
+    float size;   // 0..1
+    float offset; // -1..1
+    std::uint16_t phase;  // hundredths of a degree
+    std::uint32_t period; // ms
+};
+#pragma pack(pop)
+static_assert(sizeof(Wave) == 14);
+
+int APS5_VABI PlayWave(int id, Wave wave) {
+    std::lock_guard lock(mozaMutex);
+    Effect* const effect = Find(id & 0xff);
+    if (effect == nullptr || effect->type < FirstWave || effect->type > LastWave) return Failed;
+    effect->wave = {effect->type - FirstWave, Clean(wave.size, 0.0f, 1.0f), Clean(wave.offset, -1.0f, 1.0f),
+                    static_cast<float>(wave.phase % 36000) / 36000.0f, static_cast<int>(std::clamp<std::uint32_t>(wave.period, 1, 32767))};
+    effect->playing = true;
+    PlayWaves();
+    return Ok;
+}
+
+int APS5_VABI OtherUsed(int id) {
     static std::atomic<int> told{0};
-    if (told.fetch_add(1) < 3) APS5_LOG_ERR("Pad: MOZA: the game plays a wave or a condition (effect %d); only the constant force is played", id & 0xff);
+    if (told.fetch_add(1) < 3) APS5_LOG_ERR("Pad: MOZA: the game plays effect %d, a ramp or a condition; only the constant force and waves are played", id & 0xff);
     return Ok;
 }
 
@@ -220,16 +259,16 @@ const Function functions[] = {
     {"mXNthcfsxQo", Address(&Destroy)},
     {"+XRGP7Uu5Vk", Address(&SetCommon)},
     {"WS1yxSOr3Qc", Address(&PlayConstant)},
-    {"MGE6xdAIBkU", Address(&WaveUsed)}, // a ramp; then the five waves and the four conditions
-    {"kCisyrvhCEw", Address(&WaveUsed)},
-    {"kyKOqzPkQDA", Address(&WaveUsed)},
-    {"u8jgSER6nFE", Address(&WaveUsed)},
-    {"r07kleKF+mg", Address(&WaveUsed)},
-    {"XVSHybf8TFQ", Address(&WaveUsed)},
-    {"rFhYtMY5g4E", Address(&WaveUsed)},
-    {"D1MXMJw+QbA", Address(&WaveUsed)},
-    {"QXd5QsGfhbM", Address(&WaveUsed)},
-    {"mvMzjgp1bto", Address(&WaveUsed)},
+    {"MGE6xdAIBkU", Address(&OtherUsed)}, // a ramp; then the five waves and the four conditions
+    {"kCisyrvhCEw", Address(&PlayWave)},
+    {"kyKOqzPkQDA", Address(&PlayWave)},
+    {"u8jgSER6nFE", Address(&PlayWave)},
+    {"r07kleKF+mg", Address(&PlayWave)},
+    {"XVSHybf8TFQ", Address(&PlayWave)},
+    {"rFhYtMY5g4E", Address(&OtherUsed)},
+    {"D1MXMJw+QbA", Address(&OtherUsed)},
+    {"QXd5QsGfhbM", Address(&OtherUsed)},
+    {"mvMzjgp1bto", Address(&OtherUsed)},
     {"bTe2P0yZi6g", Address(&Stop)}, // one for each type
     {"d1U8ykcY3tg", Address(&Stop)},
     {"S-UzQwKrHI8", Address(&Stop)},
