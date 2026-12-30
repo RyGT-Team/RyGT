@@ -680,6 +680,10 @@ bool Swapchain::AcquireNextImage() {
     case vk::Result::eErrorUnknown:
         needs_recreation = true;
         break;
+    case vk::Result::eErrorDeviceLost:
+        instance.LogDeviceFault(); // FIX-SGT-543 (RyGT #289): the game stopped here without a report
+        UNREACHABLE_MSG("Device lost during swapchain acquire");
+        break;
     default:
         LOG_CRITICAL(Render_Vulkan, "Swapchain acquire returned unknown result {}",
                      vk::to_string(result));
@@ -823,6 +827,9 @@ bool Swapchain::Present(u64 anti_lag_frame) {
                result == static_cast<vk::Result>(VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT)) {
         needs_recreation = true;
     } else {
+        if (result == vk::Result::eErrorDeviceLost) {
+            instance.LogDeviceFault(); // FIX-SGT-543
+        }
         ASSERT_MSG(result == vk::Result::eSuccess, "Swapchain presentation failed: {}",
                    vk::to_string(result));
     }

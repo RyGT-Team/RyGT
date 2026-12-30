@@ -18,13 +18,9 @@ void MemoryBarrier(EmitContext& ctx, spv::Scope scope) {
 } // Anonymous namespace
 
 void EmitBarrier(EmitContext& ctx) {
-    // FIX-188: Intel Arc only (#65). NVIDIA also runs 32-wide subgroups and needs the execution
-    // barrier: without it compute shaders sharing LDS turned races red.
-    if (ctx.sw_stage == Shader::SwStage::Compute && ctx.profile.subgroup_size < 64 &&
-        ctx.profile.intel_arc_workarounds) {
-        MemoryBarrier(ctx, spv::Scope::Workgroup);
-        return;
-    }
+    // FIX-SGT-558: on Intel Arc too. A 64-wide wavefront is two 32-wide subgroups there, as on
+    // NVIDIA, and FIX-188's memory barrier alone doesn't make them wait for each other: one read
+    // shared memory the other had yet to write (RyGT #188, grass stretched over GT7's track).
     const auto execution{spv::Scope::Workgroup};
     spv::Scope memory;
     spv::MemorySemanticsMask memory_semantics;

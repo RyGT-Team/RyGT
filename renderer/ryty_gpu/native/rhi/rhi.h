@@ -95,6 +95,7 @@ struct ImageDesc {
     u32 samples = 1;
     u32 usage = ImageUsageNone;
     std::string_view name;
+    bool render_target = false; ///< made to be drawn to, not only able to be (FIX-SGT-542)
 };
 
 enum class ViewDim : u8 { D1, D1Array, D2, D2Array, D3, Cube, CubeArray };

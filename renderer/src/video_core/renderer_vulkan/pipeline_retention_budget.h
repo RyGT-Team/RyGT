@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <optional>
 
 namespace Vulkan {
 // Saturating subtraction also handles devices with a budget below the reserve.
@@ -32,12 +34,55 @@ constexpr bool SystemRamUnderPressure(std::uint64_t available, std::uint64_t tot
 // free physical memory comes back while commit keeps growing, and with a small page file the
 // commit limit is what ends the game. Pressure when the commit left falls below an eighth of the
 // limit, between 2 and 4 GB. Unknown limits (0) never count as pressure.
-constexpr bool SystemCommitUnderPressure(std::uint64_t available, std::uint64_t limit) {
+constexpr std::uint64_t SystemCommitReserve(std::uint64_t limit) {
     constexpr std::uint64_t GiB = 1ull << 30;
-    if (limit == 0) return false;
-    const std::uint64_t reserve = std::clamp<std::uint64_t>(limit / 8, 2 * GiB, 4 * GiB);
-    return available < reserve;
+    return std::clamp<std::uint64_t>(limit / 8, 2 * GiB, 4 * GiB);
 }
+constexpr bool SystemCommitUnderPressure(std::uint64_t available, std::uint64_t limit) {
+    return limit != 0 && available < SystemCommitReserve(limit);
+}
+// FIX-SGT-524: half of that is left: nothing is spared any more.
+constexpr bool SystemCommitNearlyGone(std::uint64_t available, std::uint64_t limit) {
+    return limit != 0 && available < SystemCommitReserve(limit) / 2;
+}
+
+// FIX-SGT-524: the time a race is paused does not count as time a pipeline went unused. What was drawn when the pause began is
+// drawn again when it ends; retired meanwhile, it was built anew while its draws were skipped.
+class PausedRace {
+public:
+    using Time = std::chrono::steady_clock::time_point;
+    /// The last use before which a pipeline is idle. A pause only counts once the session's race has run.
+    constexpr Time Cutoff(Time now, std::chrono::steady_clock::duration idle, bool in_race, bool running) {
+        if (!in_race) {
+            *this = {};
+            return now - idle;
+        }
+        if (!began) began = now;
+        if (running) {
+            if (paused) end = now;
+            paused = false;
+            ran = true;
+        } else if (ran && !paused) {
+            // A pause soon after the last one: what was spared then has not all been drawn again.
+            begin = held && now - end < idle ? begin + (now - end) : now;
+            paused = held = true;
+        }
+        if (!held) return now - idle;
+        const Time spared = paused ? begin - idle : begin - idle + (now - end);
+        if (!paused && now - end >= idle) held = false;
+        return std::min(spared, now - idle);
+    }
+
+    /// What was used since the race's session began stays: a lap needs it again, later than any idle time.
+    constexpr Time SinceRace(Time cutoff) const {
+        return began ? std::min(cutoff, *began) : cutoff;
+    }
+
+private:
+    std::optional<Time> began;
+    Time begin{}, end{};
+    bool ran{}, paused{}, held{};
+};
 // 16 GB with a 4 GB page file (20 GB limit): 2.5 GB reserve. 32 GB with 27 GB (62.5 GB): 4 GB.
 static_assert(SystemCommitUnderPressure(2ull << 30, 20ull << 30));
 static_assert(!SystemCommitUnderPressure(3ull << 30, 20ull << 30));

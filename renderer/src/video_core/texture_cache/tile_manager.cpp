@@ -215,7 +215,7 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, GetTilingPipeline(info, false));
 
-    const bool intel = instance.IsIntel(); // FIX-188: Intel Arc (#65) clamps
+    const bool intel = instance.Intel().tiles; // FIX-188: Intel Arc (#65) clamps
     const u64 tiled_avail =
         in_buffer->SizeBytes() > in_offset ? in_buffer->SizeBytes() - in_offset : 0;
     const vk::DescriptorBufferInfo tiled_buffer_info{
@@ -324,7 +324,7 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, GetTilingPipeline(info, true));
 
-    const bool intel = instance.IsIntel(); // FIX-188: Intel Arc (#65) clamps
+    const bool intel = instance.Intel().tiles; // FIX-188: Intel Arc (#65) clamps
     const u64 tiled_avail =
         out_buffer->SizeBytes() > out_offset ? out_buffer->SizeBytes() - out_offset : 0;
     const vk::DescriptorBufferInfo tiled_buffer_info{

@@ -99,7 +99,8 @@ struct HwVertexRuntimeInfo {
     bool emulate_depth_negative_one_to_one{};
     bool clip_disable{};
     // PERF-SGT-126: AMD-307's two position copies go to this location and the next, right after
-    // the exports, instead of 30/31 (0 keeps 30/31). In former padding: the size is unchanged.
+    // the exports, instead of OrderCheckRefLocation (0: there). In former padding: the size is
+    // unchanged.
     u8 order_location{};
     u32 user_clip_plane_mask{};
     /// FIX-SGT-124: the vertex shader adds this times w to its depth (z += k * w), for a viewport
@@ -244,6 +245,25 @@ struct PsColorBuffer {
     bool operator==(const PsColorBuffer& other) const = default;
 };
 
+/// AMD-307: locations of the two position copies for the vertex order check where they don't go
+/// right after a plain vertex shader's exports (PERF-SGT-126): after tessellation or a geometry
+/// shader. FIX-SGT-554: they were 30 and 31. Vulkan counts every component below the highest
+/// location, and the built-ins with them, against a stage's limit (128 on AMD: 32 locations), so
+/// tessellation, geometry and pixel shaders with them were over it. Here 16 components are left for
+/// built-ins.
+inline constexpr u32 OrderCheckRefLocation = 26;
+inline constexpr u32 OrderCheckVertexLocation = OrderCheckRefLocation + 1;
+
+/// HwFragmentRuntimeInfo::vertex_order_check for a draw whose last stage before the rasterizer has
+/// `exports` parameters, at most two locations further on (clip distances, layer). `compact`: the
+/// location right after a plain vertex shader's exports, 0: not used.
+constexpr u8 FragmentOrderCheck(u32 exports, u8 compact) {
+    if (compact != 0) {
+        return exports + 2 <= 30 ? static_cast<u8>(compact + 2) : u8{0};
+    }
+    return exports + 2 <= OrderCheckRefLocation ? u8{1} : u8{0};
+}
+
 struct HwFragmentRuntimeInfo {
     struct PsInput {
         u8 param_index;
@@ -315,13 +335,13 @@ struct HwFragmentRuntimeInfo {
     bool quad_sample_mask{false};
     // Runtime specialization: AMD candidate, actual rasterization sample count is one.
     bool single_sample_barycentric{false};
-    // AMD-307: the pipeline's vertex exports leave locations 30/31 free for the vertex order
-    // check (set only where the device profile enables the check; formerly padding).
-    // PERF-SGT-126: 0 off, 1 on at locations 30/31, 2 + L on at L/L+1 (the copies right after the
-    // exports). The same byte as before, so the struct keeps its stored size.
+    // AMD-307: the pipeline's vertex exports leave OrderCheckRefLocation and the next free for the
+    // vertex order check (set only where the device profile enables the check; formerly padding).
+    // PERF-SGT-126: 0 off, 1 on at OrderCheckRefLocation, 2 + L on at L/L+1 (the copies right after
+    // the exports). The same byte as before, so the struct keeps its stored size.
     u8 vertex_order_check{0};
     u32 OrderLocation() const noexcept {
-        return vertex_order_check >= 2 ? vertex_order_check - 2u : 30u;
+        return vertex_order_check >= 2 ? vertex_order_check - 2u : OrderCheckRefLocation;
     }
 
     bool operator==(const HwFragmentRuntimeInfo& other) const noexcept {

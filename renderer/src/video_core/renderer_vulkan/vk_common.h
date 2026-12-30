@@ -24,6 +24,11 @@
 
 VK_DEFINE_HANDLE(VmaAllocator)
 namespace Vulkan {
+/// FIX-SGT-542: what AMD's driver keeps in video memory first when it is full (AMD-VRAM-003). VMA takes the
+/// priority of an allocation with memory of its own, and of a pool, from its create info, where one left out is
+/// 0, the first to go: large render targets went before textures. Set one in every create info.
+constexpr float NormalMemoryPriority = 0.5f; ///< Vulkan's default, and VMA's for its shared blocks
+constexpr float TargetMemoryPriority = 1.0f; ///< drawn to every frame
 vk::DeviceSize TrimEmptyVmaBlocks(VmaAllocator allocator);
 vk::DeviceSize EmptyVmaBytesFreed();
 }

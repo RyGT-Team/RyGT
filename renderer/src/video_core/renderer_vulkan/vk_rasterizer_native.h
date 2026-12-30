@@ -75,6 +75,7 @@
 #include "video_core/renderer_vulkan/frame_copy.h"
 #include "video_core/renderer_vulkan/second_queue.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/vertex_bind_memory.h"
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/image_info.h"
@@ -543,7 +544,7 @@ private:
         std::vector<vk::DescriptorPool> pools; ///< for pipelines without push descriptors
         u64 serial = 0;                        ///< diagnosis: tells the lists apart
     };
-    struct Stream {
+    struct Stream : VertexBindMemory { ///< OPT-005, FIX-SGT-538
         std::unique_ptr<BindPart> bind = std::make_unique<BindPart>(); ///< never null (PERF-GT7-422)
         std::unique_ptr<Native::Rhi::CommandList> wrapped_list;
         Native::Rhi::CommandList* list = nullptr;
@@ -560,19 +561,6 @@ private:
         /// FEAT-SGT-022: binding_commands is to be forgotten at the next PushBindings (set by a
         /// shader-object bind; the binder may be using binding_commands meanwhile).
         bool binding_commands_stale = false;
-        /// OPT-005: the vertex input layout, vertex buffers and index buffer last recorded in
-        /// this list (the same ones are not recorded again).
-        bool vertex_state_known = false;
-        boost::container::static_vector<vk::VertexInputBindingDescription2EXT, 32> input_bindings;
-        boost::container::static_vector<vk::VertexInputAttributeDescription2EXT, 32> attributes;
-        boost::container::static_vector<vk::Buffer, 32> vertex_buffers;
-        boost::container::static_vector<vk::DeviceSize, 32> vertex_offsets;
-        boost::container::static_vector<vk::DeviceSize, 32> vertex_sizes;
-        boost::container::static_vector<vk::DeviceSize, 32> vertex_strides;
-        u32 vertex_layout = 0; ///< FEAT-SGT-090: input_bindings and attributes are this one (0: ?)
-        vk::Buffer index_buffer{};
-        u64 index_offset = 0;
-        vk::IndexType index_type = vk::IndexType::eUint32;
         std::shared_ptr<WritebackPlan> open_writeback; ///< PERF-GT7-833: of the round's jobs so far, still to be recorded
         ImageUses<0> written; ///< since the last barrier
         /// PERF-GT7-043: `foreign` says something else than a dispatch wrote them.
@@ -880,6 +868,29 @@ private:
         u64 color_frame = ~u64{0};
         u64 depth_fill = 0; ///< the write clock of the last fill of the game's depth they have followed
     } smooth_mirror;
+    /// FIX-SGT-562: colours with the depth's samples, on graphics cards that cannot mix them.
+    struct RaisedPictures {
+        struct Set {
+            std::array<vk::Format, 8> formats{}; ///< eUndefined: the game's own picture is drawn into
+            u32 width = 0, height = 0, samples = 0;
+            std::array<std::unique_ptr<Native::Rhi::Image>, 8> images{};
+            std::array<vk::UniqueImageView, 8> views{};
+        };
+        struct Seed {
+            vk::Format format;
+            vk::SampleCountFlagBits samples;
+            vk::UniquePipeline pipeline; ///< copies the game's picture into every sample
+        };
+        std::vector<Set> sets; ///< kept: a pass names its set by number
+        vk::UniqueDescriptorSetLayout set_layout;
+        vk::UniquePipelineLayout layout;
+        std::vector<Seed> seeds;
+    } raised_pictures;
+    static constexpr u16 RaisedFlag = 0x100; ///< in RenderState::smooth, beside the samples
+    vk::Pipeline RaisedSeed(vk::Format format, vk::SampleCountFlagBits samples);
+    u16 RaisedSetFor(const std::array<vk::Format, 8>& formats, u32 width, u32 height, u32 samples);
+    u16 PrepareRaised(Targets& targets, const GraphicsPipeline& pipeline);
+    void AttachRaised(const RenderState& state, std::span<vk::RenderingAttachmentInfo> colors) noexcept;
     bool MakeSmoothMirror(u32 samples);
     void SeedSmoothMirror(vk::ImageView game);
     /// After a draw of the game's that made a level of the mirror: made anew, softer.
@@ -1908,8 +1919,9 @@ private:
         /// Why the result may change though no picture over the bound ones does (MemoCounters: it
         /// may not).
         Native::MemoCounter unfit = Native::MemoCounters;
-        bool quiet = true; ///< no picture found in its memo had anything pending
-        u64 bound = 0;     ///< the stage's pictures that are in b.sampled now, a bit each
+        bool quiet = true;      ///< no picture found in its memo had anything pending
+        bool strict_gen = false; ///< PERF-SGT-559: a lookup range extended past its picture
+        u64 bound = 0;          ///< the stage's pictures that are in b.sampled now, a bit each
         u64 generation = 0, unmap_generation = 0, sampler_state = 0; ///< as the bind began
     };
     void BindTextures(const Shader::Info& stage, const AmdGpu::Regs& regs,
@@ -2139,7 +2151,7 @@ private:
     void FillVertexState(const VertexRecord& record, VertexIndexState& v);
     /// RecordVertexIndex from a record (the one FindVertexRecord gave this draw).
     void BindVertexRecord(const VertexRecord& record, const VertexIndexState& indices);
-    void RecordIndexBuffer(const VertexIndexState& v, bool known);
+    void RecordIndexBuffer(const VertexIndexState& v);
     /// The V#s FindVertexRecord read for this draw (null: none).
     const AmdGpu::Buffer* RawVertexSharps();
     bool OwnsSource(VertexSource& source); ///< finds a source's region or mirror
@@ -2969,6 +2981,7 @@ private:
         bool exact = false;  ///< PERF-SGT-500: the depth grid's, to the byte; the others' are whole blocks (PERF-GT7-399)
         bool shared = false; ///< and work that is not the grid's has used it
         u64 written = 0;     ///< and the last picture in which the grid wrote there
+        u64 asked = 0;       ///< PERF-SGT-525: the last picture in which a job wanted to write there
     };
     std::vector<AsyncRange> async_ranges;
     /// PERF-GT7-854 (SHADGT_VR_EXACT_USES=0: by the blocks above; SUGO in the headset +3.1 % +-1.0, Suzuka in rain +0.5 % +-0.5): the bytes the graphics work of a frame uses there. GT7 keeps
@@ -3211,6 +3224,7 @@ private:
         u32 frame = 0;         ///< last used (low half)
         u32 capacity = 0;
         u8 images = 0, samplers = 0, entries = 0;
+        bool strict_gen = false; ///< PERF-SGT-559: holds only while registry->Generation() == generation
         // data: the border colour table's address (NoBorder: no sampler reads it), a view or
         // sampler each, the pictures, a heap slot each, the pictures' numbers. One that moves has
         // no view and is none of the pictures; its slot says how many of those come before it.

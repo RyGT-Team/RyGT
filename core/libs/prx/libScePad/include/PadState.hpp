@@ -81,6 +81,8 @@ namespace Pad {
 void StartWheel();
 void ApplyWheel(PadInputState& state);
 WheelState ReadWheel();
+// FEAT-RT-176: whether an H-shifter is connected and mapped.
+bool WheelHasShifter();
 // The wheel position (-32768..32767) as the game expects it: scaled from the configured rotation
 // to the lock the game set for the current car (if any), and clamped at that lock.
 int SteeringForGame(int steering);
@@ -111,6 +113,22 @@ struct WheelSettings {
     // forces), or a Logitech G29 (046d:c24f).
     unsigned vendor = 0x0eb7;
     unsigned product = 0x0e05;
+    // FEAT-RT-176: the devices the player picked as the wheel ("Device"), the pedals ("Pedals") and the shifter
+    // ("Shifter"), by their own USB IDs; vendor 0 is none, and RyGT then finds them itself.
+    struct UsbId {
+        unsigned vendor = 0;
+        unsigned product = 0;
+        bool Is(unsigned usbVendor, unsigned usbProduct) const {
+            return vendor != 0 && usbVendor == vendor && usbProduct == product;
+        }
+    };
+    UsbId device;
+    UsbId pedals;
+    UsbId shifter;
+    // Picked as pedals or shifter only. With both on the wheel base, the base is still the wheel.
+    bool IsPart(unsigned usbVendor, unsigned usbProduct) const {
+        return !device.Is(usbVendor, usbProduct) && (pedals.Is(usbVendor, usbProduct) || shifter.Is(usbVendor, usbProduct));
+    }
     // FEAT-RT-031: native T300RS identity presented to the guest's Thrustmaster SDK.
     bool IsT300() const { return vendor == 0x044f && product == 0xb66d; }
     bool IsFanatec() const { return vendor == 0x0eb7; }
@@ -121,6 +139,9 @@ struct WheelSettings {
     int ffbDamping = 10;
     // Extra strength for quick changes in the title's force (kerbs, bumps), 0-200 percent.
     int ffbDetail = 0;
+    // FEAT-RT-176: starts the constant force again 20 times a second. Some wheels stop an endless
+    // force by themselves; on others each start can be felt, so it is off by default.
+    bool ffbRestart = false;
     // The player's own pad reports itself as the steering wheel too, as a G29 does on a PS4;
     // the title only turns on its wheel mode (and force feedback) for such a pad. Off by
     // default: in that mode the paddles do not shift yet.

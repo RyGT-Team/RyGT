@@ -44,7 +44,7 @@ void NativeRenderer::InitSecondQueue() {
         return; // (no such queue: said as the device was made. None beside SHADGT_VR_PARTICLE_QUEUE=4, a test)
     }
     const char* const ruled_out = !r.scheduler.CommandThreadRing() || !RingEnabled() ? "the lists need the command thread"
-                                  : r.instance.IsIntel()        ? "Intel GPUs record into the main command buffer"
+                                  : r.instance.Intel().list        ? "Intel GPUs record into the main command buffer"
                                   : !Common::BindlessOn()       ? "it needs bindless"
                                   : ParallelRecordingRequested() ? "SHADGT_PARALLEL_RECORDING is on"
                                   : GridVramMode() != 0         ? "SHADGT_GT7_GRID_VRAM keeps the grid with the main queue"

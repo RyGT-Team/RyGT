@@ -649,7 +649,7 @@ u64 Scheduler::SubmitExecution(SubmitInfo& info) {
     }
 #endif
 
-    if (instance.IsIntel()) {
+    if (instance.Intel().session) {
         EndSession(); // FIX-188: Intel Arc (#65)
     }
 
@@ -663,7 +663,7 @@ u64 Scheduler::SubmitExecution(SubmitInfo& info) {
 #ifndef NDEBUG
     const auto callback_end = std::chrono::steady_clock::now();
 #endif
-    if (!instance.IsIntel()) {
+    if (!instance.Intel().session) {
         EndSession();
     }
 

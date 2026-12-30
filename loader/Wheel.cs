@@ -22,7 +22,10 @@ namespace RyGT
         {
             public int Instance;
             public string Name;
-            public bool IsWheel;
+            public string Id = "";   // its USB vendor:product, "36e6:400d"
+            public bool Listed;      // on RyGT's or SDL's list of wheels
+            public bool Chosen;      // FEAT-RT-176: the player picked it as the wheel
+            public bool IsWheel { get { return Listed || Chosen; } }
             public bool Haptic;
             public int[] Axes = new int[0];
             public HashSet<int> Buttons = new HashSet<int>();
@@ -38,16 +41,33 @@ namespace RyGT
             public string Source;        // "JOYAXIS:1", "JOYBUTTON:13", "JOYHAT:UP" or null
             public string DeviceName;    // null: the wheel
             public string OwnedLine;     // the ini line this row loaded; null: no line
+            public bool Automatic;       // not the player's own mapping: what the game finds by itself (Effective)
             public bool Invert;
         }
 
         public readonly Row[] Rows = BuildRows();
 
         // FEAT-RT-031: the models the game can be told it has (wheel settings "Present"); the game
-        // uses that model's own force feedback driver.
-        public static readonly string[] PresentNames = { "Fanatec direct drive (recommended)", "Logitech G29", "Thrustmaster T300RS (experimental)" };
+        // uses that model's own force feedback driver and button layout.
+        public static readonly string[] PresentNames = { "Fanatec direct drive", "Logitech G29", "Thrustmaster T300RS (experimental)" };
         internal static readonly string[] PresentIds = { "0eb7:0e05", "046d:c24f", "044f:b66d" };
         internal const string T300ModeHint = "For the T300RS profile, keep the physical wheel in PS3/PC mode.";
+
+        // FEAT-RT-176: the model that suits the picked wheel. A Logitech and a T300RS are what they are, so the game's buttons
+        // are theirs (RyGT #424). Every other wheel is a Fanatec direct drive base, which gets the game's finest force
+        // (16 bits; 8 for the G29). libScePad's and SDL's lists of these wheels.
+        static readonly int[] LogitechWheels =
+        {
+            0xc24f, 0xc260, 0xc261, 0xc262, 0xc266, 0xc267, 0xc268, 0xc269, 0xc26d, 0xc26e, 0xc272, 0xc294, 0xc298, 0xc299, 0xc29a, 0xc29b
+        };
+        static readonly int[] T300Wheels = { 0xb66d, 0xb66e, 0xb66f };
+
+        internal static int PresentFor(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return 0;
+            int product = int.Parse(id.Substring(5), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
+            return id.StartsWith("046d:") && LogitechWheels.Contains(product) ? 1 : id.StartsWith("044f:") && T300Wheels.Contains(product) ? 2 : 0;
+        }
 
         // FEAT-RT-056: an H-shifter is a set of discrete joystick inputs, not pad buttons. The
         // launcher writes GearN = JOYBUTTON:<n> @ <device> (or JOYHAT:<direction> @ <device>) in
@@ -120,8 +140,111 @@ namespace RyGT
         }
 
         // ryty-wheel.ini's settings.
-        public int Rotation = 900, Gain = 100, Damping = 10, Detail = 0, Smoothing = 50, Present;
-        public bool InvertForces, PadIsWheel;
+        public int Rotation = 900, Gain = 100, Damping = 10, Detail = 0, Smoothing = 50, PedalDeadzone = 2, Present;
+        public bool InvertForces, PadIsWheel, RestartForce;
+
+        /// FEAT-RT-176: what a device can be picked as; also the settings' names in ryty-wheel.ini.
+        public enum Role { Device, Pedals, Shifter }
+        readonly string[] choices = { "", "", "" };
+        bool loading; // the file's own "Present" counts
+
+        /// The device the player picked, as its USB vendor:product; "" is automatic. Any wheel with force feedback in
+        /// Windows works this way, without its name in RyGT's list.
+        public string ChoiceOf(Role role) { return choices[(int)role]; }
+        public string Choice { get { return ChoiceOf(Role.Device); } }
+
+        static readonly string[] PedalActions = { "Throttle", "Brake", "Clutch" }; // the order the game finds them in
+        static bool IsPedal(string action) { return Array.IndexOf(PedalActions, action) >= 0; }
+        static bool IsGear(string action) { return Array.IndexOf(GearActions, action) >= 0; }
+
+        /// Picked as pedals or shifter only (WheelSettings::IsPart).
+        bool IsPart(Device device)
+        {
+            return device.Id.Length > 0 && device.Id != Choice && (device.Id == ChoiceOf(Role.Pedals) || device.Id == ChoiceOf(Role.Shifter));
+        }
+
+        Device Picked(Role role)
+        {
+            var id = ChoiceOf(role);
+            return id.Length == 0 ? null : Devices.FirstOrDefault(d => d.Id == id);
+        }
+
+        /// "0x36E6/0x400D" and "36e6:400d" both give "36e6:400d"; anything else gives "".
+        public static string CleanId(string text)
+        {
+            var parts = (text ?? "").Trim().ToLowerInvariant().Replace("0x", "").Split(':', '/');
+            ushort vendor, product;
+            if (parts.Length != 2 ||
+                !ushort.TryParse(parts[0].Trim(), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out vendor) ||
+                !ushort.TryParse(parts[1].Trim(), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out product) || vendor == 0) return "";
+            return vendor.ToString("x4", CultureInfo.InvariantCulture) + ":" + product.ToString("x4", CultureInfo.InvariantCulture);
+        }
+
+        public void Choose(string id) { Choose(Role.Device, id); }
+
+        /// Picks a device. Pedals or gears mapped to another one are cleared, so that the pick counts at once.
+        public void Choose(Role role, string id)
+        {
+            lock (Gate)
+            {
+                choices[(int)role] = CleanId(id);
+                foreach (var device in devices.Values) device.Chosen = Choice.Length > 0 && device.Id == Choice;
+                if (role == Role.Device && !loading)
+                {
+                    var now = Primary();
+                    if (Choice.Length > 0 || now != null) Present = PresentFor(Choice.Length > 0 ? Choice : now.Id);
+                }
+                var picked = role == Role.Device ? null : Picked(role);
+                if (picked == null) return;
+                foreach (var row in Rows)
+                {
+                    if (!(role == Role.Pedals ? IsPedal(row.Action) : IsGear(row.Action)) || row.Source == null) continue;
+                    var on = Resolve(row);
+                    if (on != null && on.Id == picked.Id) continue;
+                    row.Source = null;
+                    row.DeviceName = null;
+                    row.Invert = false;
+                }
+            }
+        }
+
+        /// The row as the game uses it: the player's own mapping, or for the steering and the pedals what the game finds by
+        /// itself (WheelInput::addDefaults), so that the page shows it. Take Gate.
+        public Row Effective(Row row)
+        {
+            if (row == null || row.Source != null) return row;
+            var primary = Primary();
+            Device on = null;
+            int axis = -1;
+            if (row.Action == "Steering")
+            {
+                if (primary != null && primary.Axes.Length > 0) { on = primary; axis = 0; }
+            }
+            else if (IsPedal(row.Action))
+            {
+                var picked = Picked(Role.Pedals);
+                var from = picked != null ? new List<Device> { picked }
+                    : primary == null ? new List<Device>()
+                    : new[] { primary }.Concat(deviceOrder.Select(id => devices[id]).Where(d => d != primary)).ToList();
+                int wanted = Array.IndexOf(PedalActions, row.Action);
+                foreach (var device in from)
+                {
+                    for (int i = device == primary ? 1 : 0; i < device.Rest.Length && on == null; ++i)
+                    {
+                        if (Math.Abs(device.Rest[i]) <= 30000 || wanted-- > 0) continue;
+                        on = device;
+                        axis = i;
+                    }
+                }
+            }
+            if (on == null) return row;
+            var source = "JOYAXIS:" + axis;
+            if (Rows.Any(r => r.Source == source && Resolve(r) == on)) return row; // the player gave that axis another job
+            return new Row
+            {
+                Action = row.Action, Label = row.Label, Analog = row.Analog, Source = source, DeviceName = on == primary ? null : on.Name, Automatic = true
+            };
+        }
 
         readonly string inputPath, wheelPath, probePath;
         readonly Dictionary<int, Device> devices = new Dictionary<int, Device>();
@@ -248,7 +371,7 @@ namespace RyGT
             }
         }
 
-        void OnProbeLine(string line)
+        internal void OnProbeLine(string line)
         {
             var parts = line.Split(new[] { ' ' }, 10);
             lock (Gate)
@@ -264,10 +387,12 @@ namespace RyGT
                     var device = new Device
                     {
                         Instance = int.Parse(parts[1], CultureInfo.InvariantCulture),
-                        IsWheel = parts[4] == "1",
+                        Id = CleanId(parts[2] + ":" + parts[3]),
+                        Listed = parts[4] == "1",
                         Haptic = parts.Length >= 10 && parts[5] == "1",
                         Name = parts[parts.Length - 1]
                     };
+                    device.Chosen = Choice.Length > 0 && device.Id == Choice;
                     devices[device.Instance] = device;
                     deviceOrder.Add(device.Instance);
                 }
@@ -284,14 +409,16 @@ namespace RyGT
             }
         }
 
-        // Preference rank for listing and name resolution, WheelInput::primary's order: a haptic
-        // wheel first, then other wheels, then devices with axes, then the rest.
-        static int Rank(Device d)
+        // Preference rank for listing and name resolution, WheelInput::primary's order: the player's
+        // choice first, then a haptic wheel, then other wheels, then devices with axes, then the rest.
+        int Rank(Device d)
         {
-            if (d.IsWheel && d.Haptic) return 0;
-            if (d.IsWheel) return 1;
-            if (d.Axes.Length > 0) return 2;
-            return 3;
+            if (d.Chosen) return -2;
+            // A picked shifter with force feedback after picked pedals: those may be plugged into the base.
+            if (d.IsWheel && d.Haptic) return !IsPart(d) ? -1 : d.Id != ChoiceOf(Role.Shifter) ? 0 : 1;
+            if (d.IsWheel) return 2;
+            if (d.Axes.Length > 0) return 3;
+            return 4;
         }
 
         // deviceOrder with the haptic wheel first, probe order kept within a rank (take Gate).
@@ -304,15 +431,26 @@ namespace RyGT
         /// The devices the probe found, the haptic wheel first (take Gate).
         public List<Device> Devices { get { return PriorityOrder().Select(id => devices[id]).ToList(); } }
 
-        /// The device libScePad uses when a line names none: the first wheel that opens a haptic
+        /// The device libScePad uses when a line names none: the player's choice, else the first wheel that opens a haptic
         /// device (WheelInput::primary's order), else the first wheel, else the first device with axes.
         public Device Primary()
         {
             var order = PriorityOrder();
-            foreach (var id in order) if (devices[id].IsWheel && devices[id].Haptic) return devices[id];
+            foreach (var id in order) if (devices[id].Chosen) return devices[id];
+            foreach (var id in order) if (devices[id].IsWheel && devices[id].Haptic) return devices[id]; // (a picked shifter or pedals last)
             foreach (var id in order) if (devices[id].IsWheel) return devices[id];
             foreach (var id in order) if (devices[id].Axes.Length > 0) return devices[id];
             return null;
+        }
+
+        /// The device a role's part of the page is about: the wheel, the one with the throttle, or the shifter (take Gate).
+        public Device DeviceOf(Role role)
+        {
+            if (role == Role.Device) return Primary();
+            var picked = Picked(role);
+            if (picked != null) return picked;
+            var row = Effective(RowOf(role == Role.Pedals ? "Throttle" : "Gear1"));
+            return row.Source != null ? Resolve(row) : null;
         }
 
         Device Resolve(Row row)
@@ -329,6 +467,7 @@ namespace RyGT
         public int Live(Row row)
         {
             int value = 0;
+            row = Effective(row);
             var device = row.Source != null ? Resolve(row) : null;
             if (device != null)
             {
@@ -348,6 +487,10 @@ namespace RyGT
                         int deflection = row.Action == "RightStickRight" || row.Action == "RightStickDown" ? travel : -travel;
                         value = Math.Max(0, Math.Min(32767, deflection)) * 1000 / 32767;
                     }
+                    else if (IsPedal(row.Action) && index < device.Rest.Length)
+                    {
+                        value = PedalTravel(device.Axes[index], device.Rest[index], row.Invert);
+                    }
                     else
                     {
                         value = (device.Axes[index] + 32768) * 1000 / 65535;
@@ -364,6 +507,17 @@ namespace RyGT
                 }
             }
             return Math.Max(0, Math.Min(1000, value));
+        }
+
+        /// A resting position this close to the middle is a centred axis to the game (CentredRestLimit in WheelInput.cpp).
+        const int CentredRest = 8000;
+
+        /// How far the game sees a pedal pressed, 0 to 1000 (pedalAmount in WheelInput.cpp): from where it rests, high or low.
+        int PedalTravel(int value, int rest, bool invert)
+        {
+            double amount = rest > 8000 || (rest >= -8000 && invert) ? (rest - value) / (rest + 32768.0) : (value - rest) / (32767.0 - rest);
+            double start = PedalDeadzone / 100.0;
+            return (int)(1000 * Math.Max(0, Math.Min(1, (amount - start) / (0.97 - start))));
         }
 
         /// A d-pad direction, which an axis drives past a threshold (the consumer's JOYAXIS rule).
@@ -396,7 +550,37 @@ namespace RyGT
 
         public int SecondsLeft { get { return detecting == null ? 0 : Math.Max(0, (int)Math.Ceiling((detectUntil - DateTime.Now).TotalSeconds)); } }
 
+        // FEAT-RT-176: detecting the pedals or the gears one after the other: those still to come, and what was found.
+        readonly Queue<Row> toDetect = new Queue<Row>();
+        readonly HashSet<string> found = new HashSet<string>();
+
+        /// Detects every pedal, or every gear, in turn. One that is not there is passed over after its time.
+        public void DetectAll(Role role)
+        {
+            CancelDetect();
+            foreach (var action in role == Role.Pedals ? PedalActions : GearActions) toDetect.Enqueue(RowOf(action));
+            DetectNext();
+        }
+
+        void DetectNext()
+        {
+            if (toDetect.Count > 0) Begin(toDetect.Dequeue());
+        }
+
         public void StartDetect(Row row)
+        {
+            CancelDetect();
+            Begin(row);
+        }
+
+        /// The devices to look at: only the picked pedals for a pedal, only the picked shifter for a gear.
+        bool Listens(Device device)
+        {
+            var picked = IsPedal(detecting.Action) ? Picked(Role.Pedals) : IsGear(detecting.Action) ? Picked(Role.Shifter) : null;
+            return picked == null || picked == device;
+        }
+
+        void Begin(Row row)
         {
             lock (Gate)
             {
@@ -412,6 +596,7 @@ namespace RyGT
                 detectUntil = DateTime.Now.AddSeconds(10);
                 Status = row.Analog
                     ? "Now " + (row.Action == "Steering" ? "turn the wheel well to the right" : "press the " + row.Label.ToLowerInvariant() + " all the way") + "."
+                    : IsGear(row.Action) ? "Now put the shifter in " + row.Label.Replace("H-shifter ", "") + "."
                     : "Now press the button, move the stick or press the hat for " + row.Label + ".";
             }
         }
@@ -420,6 +605,8 @@ namespace RyGT
         {
             lock (Gate)
             {
+                toDetect.Clear();
+                found.Clear();
                 if (detecting == null) return;
                 detecting = null;
                 Status = "";
@@ -434,21 +621,28 @@ namespace RyGT
             {
                 Status = "Nothing detected for " + detecting.Label + ".";
                 detecting = null;
+                DetectNext();
                 return true;
             }
             foreach (var id in deviceOrder)
             {
                 var device = devices[id];
                 int[] start;
-                if (!baseAxes.TryGetValue(id, out start)) continue;
+                if (!baseAxes.TryGetValue(id, out start) || !Listens(device)) continue;
                 if (detecting.Analog)
                 {
                     for (int axis = 0; axis < Math.Min(start.Length, device.Axes.Length); ++axis)
                     {
                         int moved = device.Axes[axis] - start[axis];
-                        if (Math.Abs(moved) < 20000) continue;
+                        if (Math.Abs(moved) < 20000 || found.Contains(id + " JOYAXIS:" + axis)) continue; // (the last pedal, let go)
                         var row = detecting;
+                        bool pedal = IsPedal(row.Action);
+                        // FIX-RT-178: a Logitech's pedals read the middle until one is touched, then all jump up to where they rest.
+                        if (pedal && moved > 0 && Math.Abs(start[axis]) <= CentredRest && PresentFor(device.Id) == 1) continue;
+                        int rest = axis < device.Rest.Length ? device.Rest[axis] : start[axis];
                         Assign(device, "JOYAXIS:" + axis);
+                        // The game reads a pedal that rests in the middle upwards, unless it is reversed.
+                        if (pedal && moved < 0 && Math.Abs(rest) <= CentredRest) row.Invert = true;
                         // Steering was turned right: if that lowered the axis, the game needs it reversed.
                         if (row.Action == "Steering" && moved < 0) row.Invert = true;
                         return true;
@@ -503,6 +697,8 @@ namespace RyGT
             row.DeviceName = primary != null && primary.Instance == device.Instance ? null : device.Name;
             row.Invert = false;
             Status = row.Label + ": " + Describe(row) + ".";
+            found.Add(device.Instance + " " + source);
+            DetectNext();
         }
 
         static int HatBit(string direction)
@@ -524,6 +720,7 @@ namespace RyGT
             var text = Short(row);
             if (row.Invert && row.Source.StartsWith("JOYAXIS")) text += " (inverted)";
             if (row.DeviceName != null) text += " on " + row.DeviceName;
+            if (row.Automatic) text += " (automatic)";
             return text;
         }
 
@@ -613,6 +810,12 @@ namespace RyGT
             if (settings.TryGetValue("ffbdetail", out text) && int.TryParse(text, out value)) Detail = Math.Max(0, Math.Min(200, value));
             if (settings.TryGetValue("ffbsmoothing", out text) && int.TryParse(text, out value)) Smoothing = Math.Max(0, Math.Min(100, value));
             if (settings.TryGetValue("padiswheel", out text)) PadIsWheel = text == "1";
+            if (settings.TryGetValue("ffbrestart", out text)) RestartForce = text == "1";
+            if (settings.TryGetValue("pedaldeadzone", out text) && int.TryParse(text, out value)) PedalDeadzone = Math.Max(0, Math.Min(20, value));
+            loading = true;
+            foreach (Role role in Enum.GetValues(typeof(Role)))
+                if (settings.TryGetValue(role.ToString().ToLowerInvariant(), out text)) Choose(role, text);
+            loading = false;
             if (settings.TryGetValue("present", out text))
             {
                 int index = Array.FindIndex(PresentIds, id => string.Equals(id, text.Trim(), StringComparison.OrdinalIgnoreCase));
@@ -700,7 +903,10 @@ namespace RyGT
                 if (added.Count > 0)
                 {
                     while (kept.Count > 0 && kept[kept.Count - 1].Trim().Length == 0) kept.RemoveAt(kept.Count - 1);
-                    if (kept.Count > 0) kept.Add("");
+                    // Straight after the lines written before (Detect all saves pedal by pedal).
+                    string last = null;
+                    bool afterOwn = headerKept && kept.Count > 0 && IsManagedWheelBinding(ActionOf(kept[kept.Count - 1], out last), last);
+                    if (kept.Count > 0 && !afterOwn) kept.Add("");
                     if (!headerKept) kept.Add(WheelHeader);
                     kept.AddRange(added);
                 }
@@ -812,6 +1018,11 @@ namespace RyGT
                 { "FfbDetail", Detail.ToString(CultureInfo.InvariantCulture) },
                 { "FfbSmoothing", Smoothing.ToString(CultureInfo.InvariantCulture) },
                 { "PadIsWheel", PadIsWheel ? "1" : "0" },
+                { "FfbRestart", RestartForce ? "1" : "0" },
+                { "PedalDeadzone", PedalDeadzone.ToString(CultureInfo.InvariantCulture) },
+                { "Device", Choice },
+                { "Pedals", ChoiceOf(Role.Pedals) },
+                { "Shifter", ChoiceOf(Role.Shifter) },
                 { "Present", PresentIds[Math.Max(0, Math.Min(PresentIds.Length - 1, Present))] },
             };
             var settingsSource = SettingsSource(wheelPath);

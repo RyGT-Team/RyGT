@@ -17,7 +17,8 @@ public:
         float rcas_attenuation{0.25f};
     };
 
-    void Create(vk::Device device, VmaAllocator allocator, u32 num_images);
+    /// `float16`: the GPU takes 16-bit floats in shaders (FIX-SGT-552).
+    void Create(vk::Device device, VmaAllocator allocator, u32 num_images, bool float16);
 
     vk::ImageView Render(vk::CommandBuffer cmdbuf, vk::ImageView input, vk::Extent2D input_size,
                          vk::Extent2D output_size, Settings settings, bool hdr);

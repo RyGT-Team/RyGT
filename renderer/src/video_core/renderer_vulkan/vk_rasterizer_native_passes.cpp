@@ -123,7 +123,7 @@ void NativeRenderer::BeginAhead() {
         const char* value = std::getenv("SHADGT_NATIVE_REUSE");
         return !(value && value[0] == '0');
     }();
-    const bool intel = r.instance.IsIntel(), parallel = ParallelRecordingRequested();
+    const bool intel = r.instance.Intel().list, parallel = ParallelRecordingRequested();
     const bool worker = Scheduler::ThreadRing() != nullptr;
     if (!reuse || intel || parallel || worker) return;
     std::scoped_lock lock{mutex};
@@ -158,7 +158,7 @@ NativeRenderer::Stream& NativeRenderer::Begin() {
     s.upload_incarnation=s.upload_incarnation && s.upload_incarnation!=UINT64_MAX ? s.upload_incarnation+1 : 0;
     UploadMemoFor(this).Clear(); // new list: old upload-buffer bindings cannot be reused
     if (Ctx().snapshot_upload_memo) Ctx().snapshot_upload_memo->Clear();
-    if (r.instance.IsIntel()) {
+    if (r.instance.Intel().list) {
         // FIX-188: Intel Arc (#65) records into the scheduler's own command buffer.
         r.scheduler.EndRendering();
         const vk::CommandBuffer direct = r.scheduler.DirectCommandBuffer();

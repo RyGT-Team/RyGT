@@ -233,10 +233,15 @@ bool PipelineCache::HullWaitBudgeted(SwStage sw_stage, const Shader::ShaderParam
     return sw_stage == SwStage::TessellationControl && HsWaitBudget().count() > 0 && shd005 &&
            !force_wait && !wait_for_shaders && regs_override == nullptr && AsyncTranslation() &&
            AsyncPipelines() && !MenusWait() && !PreservesDepthOutput() &&
-           !IsGt7OneShotShader(params.hash) && !LearnedOneOffWait(Regs());
+           !IsGt7OneShotShader(params.hash) && !LearnedOneOffWait(Regs()) &&
+           !IsGt7ThumbnailDraw(Regs()); // FIX-GT7-913
 }
 
 bool PipelineCache::SkipTranslationWait(SwStage sw_stage, const Shader::ShaderParams& params) {
+    // FIX-GT7-913
+    if (sw_stage != SwStage::Compute && !regs_override && IsGt7ThumbnailDraw(Regs())) {
+        return false;
+    }
     if (HullWaitBudgeted(sw_stage, params)) {
         auto& window = HsWindow();
         if (window.used >= HsWaitBudget()) {

@@ -538,7 +538,7 @@ VkImageView TwinOf(VkCommandBuffer cmd, VkImageView view, VkImage* image = nullp
     if (source == g_images.end()) return {};
     Source& from = source->second;
     if (!from.twin.image) {
-        const VmaAllocationCreateInfo device{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        const VmaAllocationCreateInfo device{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, .priority = Vulkan::TargetMemoryPriority};
         VmaAllocationInfo made{};
         if (vmaCreateImage(g_allocator, &from.info, &device, &from.twin.image, &from.twin.memory, &made) !=
             VK_SUCCESS) {
@@ -1326,7 +1326,7 @@ VkImageView GlassView(const VkImageViewCreateInfo& wide, const VkImageCreateInfo
         info.mipLevels = 1;
         info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-        const VmaAllocationCreateInfo device{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        const VmaAllocationCreateInfo device{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, .priority = Vulkan::TargetMemoryPriority};
         if (vmaCreateImage(g_allocator, &info, &device, &g.image, &g.memory, nullptr) != VK_SUCCESS) {
             g.image = {};
             return {};

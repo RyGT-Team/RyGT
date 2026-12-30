@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 #include <vector>
 
 #include "common/types.h"
@@ -26,6 +27,8 @@
 #include "core/loader/dwarf.h"
 
 namespace {
+
+std::span<u8> g_trampolines; // FEAT-SGT-536: the part in use
 
 struct Section {
     u8* start = nullptr;
@@ -60,6 +63,11 @@ u8* AllocateTrampolines(u8* image_base, u64 image_size, u64 size) {
 }
 
 } // namespace
+
+/// The moved game instructions, which ryty_older_cpu_install.cpp searches too.
+std::span<u8> RytyRedZoneTrampolines() {
+    return g_trampolines;
+}
 
 void RytyProtectGuestRedZones() {
     if (const char* env = std::getenv("RYTY_RED_ZONE_PATCH"); env && env[0] == '0') {
@@ -109,6 +117,7 @@ void RytyProtectGuestRedZones() {
     Core::RegisterPatchModule(code.start, code.size, trampolines, TrampolineSize);
     const auto result = Core::PatchRedZoneMemoryInstructions(
         reinterpret_cast<u64>(code.start), code.size, function_starts);
+    g_trampolines = {trampolines, static_cast<size_t>(result.trampoline_bytes)};
     DWORD ignored = 0;
     VirtualProtect(code.start, code.size, old_protect, &ignored);
     FlushInstructionCache(GetCurrentProcess(), code.start, code.size);

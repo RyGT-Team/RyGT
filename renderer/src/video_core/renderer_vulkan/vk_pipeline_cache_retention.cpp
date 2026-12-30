@@ -85,6 +85,7 @@ void PipelineCache::TrimUnusedPipelines() {
     bool commit_pressure = false; // FIX-SGT-275
     u64 ram_available = 0;
     u64 commit_available = 0;
+    bool spares_race = true; // FIX-SGT-524
 #ifdef _WIN32
     MEMORYSTATUSEX ram{};
     ram.dwLength = sizeof(ram);
@@ -93,6 +94,7 @@ void PipelineCache::TrimUnusedPipelines() {
         commit_available = ram.ullAvailPageFile; // commit left, despite the name
         ram_pressure = SystemRamUnderPressure(ram.ullAvailPhys, ram.ullTotalPhys);
         commit_pressure = SystemCommitUnderPressure(ram.ullAvailPageFile, ram.ullTotalPageFile);
+        spares_race = !ram_pressure && !SystemCommitNearlyGone(ram.ullAvailPageFile, ram.ullTotalPageFile);
     }
 #endif
     // FIX-SGT-275: RAM or commit; both mean the game is about to page or fail an allocation.
@@ -153,7 +155,13 @@ void PipelineCache::TrimUnusedPipelines() {
         const char* env = std::getenv("SHADGT_PIPELINE_IDLE_RAM_S");
         return seconds{env && *env ? std::max<long long>(1, std::strtoll(env, nullptr, 10)) : 10};
     }();
+    // FIX-SGT-524: not in a race, while memory is not nearly gone. With 3.7 GB of commit left GT7 lost 2,000 pipelines at once,
+    // 1,500 of them gave back 165 MB, and 646 were built again within two minutes, their draws skipped meanwhile. What the race
+    // has used stays then; under video memory pressure the 120 s hold as before, without the time the race is paused.
+    static PausedRace race; // (this function's thread only)
+    const auto in_race_cutoff = race.Cutoff(now, idle, RytyGtsInRace(), RytyRaceRunning() || !RytyRaceStartSignal());
     auto cutoff = now - (system_pressure ? std::min(idle, idle_ram) : idle);
+    if (spares_race && RytyGtsInRace()) cutoff = vram_pressure ? in_race_cutoff : race.SinceRace(in_race_cutoff);
     if (tour_step != 0) { // FEAT-SGT-392
         cutoff = std::max(cutoff, steady_clock::time_point{steady_clock::duration{tour_step}} - seconds{2});
     }
@@ -286,12 +294,11 @@ void PipelineCache::TrimUnusedPipelines() {
     };
     if (under_pressure || tour_step != 0) {
         trim(graphics_pipelines);
-        // FIX-GTS-521: compute pipelines stay under VRAM pressure. They are few and small, and one
-        // retired was built again while its dispatches were skipped (keep going, PERF-GTS-493):
-        // GT7's GPU culling then tested against a depth pyramid that was not built, and scenery
-        // dropped out while the pressure lasted. Under RAM (or commit, FIX-SGT-275) pressure alone
-        // they still go.
-        if (system_pressure && !vram_pressure) trim(compute_pipelines);
+        // FIX-GTS-521, FIX-SGT-524: compute pipelines stay. They are few (about 140 in a GT7 session) and small, and one retired
+        // is built again while its dispatches are skipped (keep going, PERF-GTS-493): what they write is missing, and later
+        // work goes on from it. Under VRAM pressure GT7's GPU culling tested against a depth pyramid that was not built, and
+        // scenery dropped out. Under commit pressure they still went, after 10 s unused, which a pause is enough for: one
+        // session built its 139 compute pipelines 379 times.
     }
     if (retired.empty()) return;
     if (under_pressure) stored_modules_dirty = true; // FIX-SGT-396: the trim's pipelines went

@@ -798,7 +798,7 @@ void EmitContext::DefineInputs() {
 
 u32 EmitContext::LastParamOutputLocation() const {
     // AMD-307: the highest location a parameter output of this stage takes (0 if none), using
-    // the same offsets as DefineOutputs. The order check only takes 30/31 when this is below.
+    // the same offsets as DefineOutputs. The order check is only written when this is below it.
     u32 last = 0;
     if (sw_stage == SwStage::Geometry) {
         return info.gs_copy_data.num_attrs > 0 ? info.gs_copy_data.num_attrs - 1 : 0;
@@ -1392,6 +1392,7 @@ void EmitContext::DefineSharedMemory() {
     ASSERT(info.hw_stage == HwStage::Compute);
     const u32 shared_memory_size =
         runtime_info.hw.cs.shared_memory_size + info.shared_memory_scratch_size;
+    shared_memory_checked = SharedRangeChecks() ? shared_memory_size : 0; // FEAT-SGT-540
 
     const auto make_type = [&](IR::Type type, Id element_type, u32 element_size,
                                std::string_view name) {

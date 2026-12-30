@@ -40,6 +40,10 @@
 #include "ryty_gpu/ryty_sophy.h"
 #include "ryty_gpu/ryty_vr_places.h"
 
+namespace Vulkan {
+bool RytyGt7RaceBeforeStart(); // FIX-GT7-339, ryty_game_patch.cpp
+}
+
 namespace RytySophy {
 namespace {
 
@@ -50,13 +54,23 @@ struct Version {
     u64 player_car; // int (int, void*): the index of the player's car
     u64 engine;     // [[this]] is the game's main object
     u64 engine_race, engine_service, engine_frame_list, engine_drivers; // in the main object
+    u64 engine_speed; // there: how many race steps of 1/60 s a frame makes (float), 8 in fast forward
+    // FIX-GT7-350: how the game runs a frame's race steps.
+    u64 steps;             // void (main object, int): sets how many
+    u64 tasks_begin;       // void (tasks, 0, 1)
+    u64 tasks_run;         // void (tasks*, float seconds): makes them
+    u64 engine_tasks;      // the tasks, in the main object
+    u64 step_scale;        // [this] + 0x20: how many steps 1/60 s has, 1 but for FEAT-GT7-317 (float)
 };
-constexpr Version k171{0x2364960, 0x1c9f110, 0x1f4b890, 0x6355c48, 0x2558, 0x2e7a0, 0x9c3a8, 0x364e8};
+constexpr Version k171{0x2364960, 0x1c9f110, 0x1f4b890, 0x6355c48, 0x2558, 0x2e7a0, 0x9c3a8, 0x364e8, 0x99834, 0x1ee71c0, 0x3049220, 0x3047f00, 0x2eaa8, 0x58faaf0};
 // FEAT-GT7-821: the bytes below and all other offsets in this file are the same in 1.73.
-constexpr Version k173{0x208a190, 0x1ab7aa0, 0x1d4cbf0, 0x6810688, 0x2560, 0x2e7c0, 0x9c5e8, 0x369e8};
+constexpr Version k173{0x208a190, 0x1ab7aa0, 0x1d4cbf0, 0x6810688, 0x2560, 0x2e7c0, 0x9c5e8, 0x369e8, 0x99a74, 0x1d03630, 0x31697d0, 0x31684f0, 0x2eac8, 0x5cfe620};
 const Version* g_version = &k171; // set by Install, before anything reads it
 constexpr u8 kFrameBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
 constexpr u8 kFillBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec};
+constexpr u8 kStepsBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec};
+constexpr u8 kTasksBeginBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x28};
+constexpr u8 kTasksRunBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x78};
 constexpr u8 kPlayerCarBytes[] = {0x55, 0x48, 0x89, 0xe5, 0xb8, 0xff, 0xff, 0xff, 0xff, 0x85, 0xff, 0x7e, 0x2a, 0x48, 0x8b, 0x8e};
 // In the records object ([[engine + engine_service] + 8]).
 constexpr u64 kSpecs = 0x470, kSpecsSize = kSpecSize * kMaxCars + kMaxCars; // the cars' data
@@ -72,16 +86,22 @@ constexpr u64 kEntryCommand = 0x24, kEntryPending = 0x48, kEntryLife = 0x4c, kEn
 // In a car's state.
 constexpr u64 kStatePosition = 0, kStateSpeed = 0x9c, kStateGear = 0xb0, kStateDistance = 0xb8,
               kStateEdges = 0x13c, kStateControls = 0x164, kStateOff = 0x2a4, kStateHitCar = 0x2b2,
-              kStateHitWall = 0x2b3, kStateThere = 0x2c2;
+              kStateHitWall = 0x2b3, kStatePit = 0x2b9, kStateThere = 0x2c2;
 
 constexpr double kDecision = 0.1; // Sophy decides ten times a second, as in the PS5 game
+constexpr float kDecisionSteps = 6.0f; // which is every six race steps
 
 using FrameFn = u64 PS4_SYSV_ABI (*)(u64, u64, u64, u64, u64, u64, __m128, __m128, __m128, __m128, __m128, __m128, __m128, __m128);
 using FillFn = void PS4_SYSV_ABI (*)(u64, u64, u64, float);
+using StepsFn = void PS4_SYSV_ABI (*)(u64, s32);
+using TasksBeginFn = void PS4_SYSV_ABI (*)(u64, u64, u32);
+using TasksRunFn = void PS4_SYSV_ABI (*)(u64, float);
 using PlayerCarFn = s32 PS4_SYSV_ABI (*)(s32, u64);
 
 u8* g_base = nullptr;
 FrameFn g_frame_original = nullptr;
+StepsFn g_steps_original = nullptr; // FIX-GT7-350
+double g_steps_time = 0.0;          // the seconds of the race that its last steps took
 std::string g_ps5;
 bool g_all_tracks = false;
 bool g_official_only = true; // FEAT-GT7-333
@@ -198,6 +218,40 @@ bool TrainedButNotOffered(int course) {
     }
 }
 
+// FIX-GT7-338: layouts of the Power Pack's Sophy races that are not in the list of her training. She drives them on the PS5.
+bool InPowerPackOnly(int course) {
+    switch (course) {
+    case 4:    // Daytona, Tri-Oval
+    case 122:  // Willow Springs, Big Willow
+    case 351:  // Tokyo Expressway, Central Clockwise
+    case 453:  // Sardegna, Windmills
+    case 599:  // Sardegna, Windmills reversed
+    case 1292: // Grand Valley, Highway 1
+    case 1299: // Grand Valley, South
+    case 1309: // Lake Louise, Long Track
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The lap's length from its centre line. On some tracks the line's first point carries it (and is really at 0), on others
+// the last, which is the first again. FIX-GT7-352: on others still both are at 0 (Watkins Glen's short course), and
+// the last part, from the point with the largest distance to the first one, is missing: 37 m at Watkins Glen. The
+// cars that start behind that part braked and turned into the wall before it.
+float LapLength(const TrackLine& centre) {
+    float length = 0.0f;
+    for (size_t i = 0; i < centre.size(); ++i) {
+        const auto& a = centre[i];
+        const auto& b = centre[(i + 1) % centre.size()];
+        length = std::max(length, a[3]);
+        if (b[3] >= a[3]) continue;
+        const float part = std::hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+        if (part < 500.0f) length = std::max(length, a[3] + part - b[3]); // more: a course that is no lap
+    }
+    return length;
+}
+
 // The race's track: a centre line and two edges, each point with its distance along the track.
 bool ReadTrack(u64 course, Track& track) {
     if (!Readable(course, 0x70)) return false;
@@ -217,10 +271,7 @@ bool ReadTrack(u64 course, Track& track) {
         if (side == 1) track.left = std::move(line), left = true;
     }
     if (!right || !left) return false;
-    // The lap's length is the centre line's largest distance: on some tracks the first point carries it (and is
-    // really at 0), on others the last point, which is the first again, does.
-    track.length = 0.0f;
-    for (const auto& point : track.centre) track.length = std::max(track.length, point[3]);
+    track.length = LapLength(track.centre);
     for (TrackLine* line : {&track.right, &track.left, &track.centre}) {
         if ((*line)[0][3] > (*line)[1][3]) (*line)[0][3] = 0.0f;
         const auto& a = line->front();
@@ -230,11 +281,62 @@ bool ReadTrack(u64 course, Track& track) {
     return track.length > 100.0f && track.length < 100000.0f;
 }
 
+// FIX-GT7-353: she sees a track's edges but not how high a kerb is. At the chicane near the end of Tokyo Expressway's
+// South Clockwise the edges lie on the far side of the two sausage kerbs: she cut across them at 145 km/h, the first
+// threw the car into the air, and it landed in the barrier behind the second. There the edge is moved inwards for her,
+// so that the kerbs lie outside. That alone kept her off the kerbs, but she braked for it too late and hit the outer
+// wall at about 100 km/h: without the kerbs the chicane is a turn of 50 m radius. So her speed is limited there too.
+constexpr int kKerbCourse = 362;
+
+float Setting(const char* set, float otherwise, float least, float most) {
+    return set && *set ? std::clamp(std::strtof(set, nullptr), least, most) : otherwise;
+}
+
+void KeepOffKerbs(Track& track) {
+    if (track.course != kKerbCourse && track.course_other != kKerbCourse) return;
+    // Tuned in the game: at 80 km/h she uses the flat kerbs with these and stays off the sausages.
+    static const float first = Setting(std::getenv("SHADGT_GT7_SOPHY_KERB_MARGIN_RIGHT"), 0.3f, 0.0f, 5.0f);
+    static const float second = Setting(std::getenv("SHADGT_GT7_SOPHY_KERB_MARGIN"), 1.4f, 0.0f, 5.0f);
+    struct Kerb {
+        TrackLine& edge;
+        float from, to; // metres along the lap
+        float metres;
+    };
+    for (const Kerb& kerb : {Kerb{track.left, 4380.0f, 4412.0f, first}, Kerb{track.right, 4406.0f, 4440.0f, second}}) {
+        for (auto& point : kerb.edge) {
+            if (point[3] < kerb.from || point[3] > kerb.to) continue;
+            const auto away = [&](const auto& c) { return std::hypot(c[0] - point[0], c[2] - point[2]); };
+            const auto& middle = *std::min_element(track.centre.begin(), track.centre.end(),
+                                                   [&](const auto& a, const auto& b) { return away(a) < away(b); });
+            const float distance = away(middle);
+            if (distance < 1.0f) continue;
+            // the full width in the middle of the kerb, less and less towards its ends
+            const float part = std::min({1.0f, (point[3] - kerb.from) / 8.0f + 0.2f, (kerb.to - point[3]) / 8.0f + 0.2f});
+            const float move = std::min(kerb.metres * part, distance - 1.0f) / distance;
+            point[0] += (middle[0] - point[0]) * move;
+            point[2] += (middle[2] - point[2]) * move;
+        }
+    }
+}
+
+// Brakes for the chicane in her place where she is too fast for it. Speeds in m/s, the distance along the lap in metres.
+void SlowForKerbs(float distance, float speed, float& throttle, float& brake) {
+    constexpr float kFrom = 4150.0f, kTurn = 4385.0f, kEnd = 4430.0f, kBraking = 6.5f;
+    static const float most = Setting(std::getenv("SHADGT_GT7_SOPHY_KERB_SPEED"), 80.0f, 0.0f, 300.0f) / 3.6f;
+    if (most <= 0.0f || distance < kFrom || distance > kEnd) return;
+    const float allowed = std::sqrt(most * most + 2.0f * kBraking * std::max(0.0f, kTurn - distance));
+    const float over = speed - allowed;
+    throttle = std::min(throttle, std::clamp(-over / 2.0f, 0.0f, 1.0f));
+    // in the turn itself the tyres are needed for turning: only a clear excess is braked away there
+    if (const float excess = distance < kTurn ? over : over - 2.0f; excess > 0.0f) brake = std::max(brake, std::min(excess / 2.0f, 1.0f));
+}
+
 // ---- Sophy's thread ----------------------------------------------------------------------------------------
 
 struct Shared {
     std::mutex mutex;
     std::condition_variable wake;
+    std::condition_variable done; // FIX-GT7-350: a step is over
     // to the thread
     bool race_waiting = false, step_waiting = false;
     Track track;
@@ -313,7 +415,9 @@ DWORD WINAPI Thread(void*) {
                 }
                 std::fprintf(stderr, "[sophy] FEAT-GT7-464: the PS5 program and the network are loaded (%.2f s)\n", Seconds() - t);
             }
-            if (!g_all_tracks && !core.Knows(track.course) && !core.Knows(track.course_other)) {
+            // The second number can be another one (15 on Tokyo's 351), so it only counts here when the first is missing.
+            const bool power_pack = InPowerPackOnly(track.course >= 0 ? track.course : track.course_other);
+            if (!g_all_tracks && !power_pack && !core.Knows(track.course) && !core.Knows(track.course_other)) {
                 if (track.course < 0 && track.course_other < 0) {
                     std::fprintf(stderr, "[sophy] FIX-GT7-466: this race's track number could not be read: the game's own drivers\n");
                 } else {
@@ -366,6 +470,7 @@ DWORD WINAPI Thread(void*) {
             g.answer_race = race_id;
             g.answer = true;
         }
+        g.done.notify_one();
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[sophy] FEAT-GT7-464: Sophy is off: %s\n", e.what());
             std::lock_guard lock(g.mutex);
@@ -382,11 +487,14 @@ struct Racing {
     bool asked_for_race = false;
     bool driving = false;        // command entries are in use
     std::vector<int> driven;     // the cars whose entries are in use
+    std::vector<int> named;      // the cars whose names are marked
     double last_frame = 0.0, since_decision = 0.0, last_answer = 0.0;
     float last_position[3] = {};
     bool told_no_track = false;
     double number_asked = 0.0;   // FIX-GT7-466: since when the track's number is waited for
+    bool kerbs = false;          // FIX-GT7-353: the track with the kerbs she does not see
     bool specs_there = false;    // the cars' data was filled with the cars in place
+    bool told_bad = false;       // FIX-GT7-340
 };
 Racing r;
 
@@ -440,12 +548,48 @@ void MarkName(int car, bool on) {
     }
 }
 
+// FIX-GT7-340: neither infinite nor "not a number". By its bits, whatever the compiler assumes about floats.
+bool Finite(const u8* value) {
+    u32 bits;
+    std::memcpy(&bits, value, sizeof(bits));
+    return (bits & 0x7f800000u) != 0x7f800000u;
+}
+
+// FIX-GT7-340: one line a race on which value of which car went bad, from what the game's records say now.
+void TellBad(int car, const u8* command, const u8* states) {
+    if (r.told_bad) return;
+    r.told_bad = true;
+    float c[3];
+    std::memcpy(c, command, sizeof(c));
+    std::fprintf(stderr, "[sophy] FIX-GT7-340: car %d got no valid command (%g %g %g), the game drives it. Bad values (car:field):", car,
+                 c[0], c[1], c[2]);
+    // The fields of a state that are floats and that she reads.
+    constexpr struct { u64 from, to; } kFloats[]{{0x0, 0xac}, {0xb8, 0xbc}, {0x134, 0x174}, {0x180, 0x194}, {0x1a4, 0x1f4}};
+    int told = 0;
+    for (int i = 0; i < kMaxCars; ++i) {
+        const u8* state = states + kStatesHead + kStateStride * i;
+        if (!state[kStateThere]) continue;
+        for (const auto& range : kFloats) {
+            for (u64 at = range.from; at < range.to; at += 4) {
+                if (!Finite(state + at) && told++ < 24) std::fprintf(stderr, " %d:%llx", i, static_cast<unsigned long long>(at));
+            }
+        }
+    }
+    std::fprintf(stderr, " (%d in all)\n", told);
+}
+
+void SignName(int car) {
+    MarkName(car, true);
+    if (std::find(r.named.begin(), r.named.end(), car) == r.named.end()) r.named.push_back(car);
+}
+
 // Gives the cars back to the game's own drivers.
 void Release() {
+    for (int car : r.named) MarkName(car, false);
+    r.named.clear();
     if (!r.driving) return;
     r.driving = false;
     g_driven_count.store(0, std::memory_order_relaxed);
-    for (int car : r.driven) MarkName(car, false);
     if (!Readable(r.records, kCommandsOn + 1)) return;
     for (int car : r.driven) {
         ClearEntry(r.records, car);
@@ -463,11 +607,67 @@ void NewRace(u64 race, u64 course, u64 records) {
     r.asked_for_race = false;
     r.told_no_track = false;
     r.number_asked = 0.0;
+    r.kerbs = false;
     r.specs_there = false;
+    r.told_bad = false;
     r.since_decision = 0.0;
     std::lock_guard lock(g.mutex);
     ++g.race_id;
     g.race_ready = g.race_failed = g.answer = g.race_waiting = g.step_waiting = false;
+}
+
+// Gives the cars the commands of one decision.
+void Command(u64 records, int player, double now, const std::vector<int>& answer_drive, const u8* commands) {
+    const u8* states = reinterpret_cast<const u8*>(records + kStates);
+    // Sophy's commands: the entry's command with "from outside" set, kept until the next one.
+    for (size_t i = 0; i < answer_drive.size(); ++i) {
+        const int car = answer_drive[i];
+        if (car == player) continue;
+        u8* entry = reinterpret_cast<u8*>(records + kEntries + car * kEntryStride);
+        // FIX-GT7-339: a car in the pits is the game's too (0: on the track, 4: parked in practice or qualifying). She
+        // held the throttle of the parked ones down and turned their wheels until the game sent them out.
+        if (states[kStatesHead + kStateStride * car + kStatePit] != 0) {
+            if (std::erase(r.driven, car)) {
+                ClearEntry(records, car);
+                *reinterpret_cast<u8*>(records + kActive + car * kEntryStride + kActiveOn) = 0;
+            }
+            SignName(car);
+            continue;
+        }
+        u8 command[kCommandSize];
+        std::memcpy(command, commands + kCommandSize * i, kCommandSize);
+        // FIX-GT7-340: one car with a bad value in its data can spoil the commands of all. The game takes them as they
+        // are; such a car goes back to its own driver until she has a valid one again.
+        if (!Finite(command) || !Finite(command + 4) || !Finite(command + 8)) {
+            TellBad(car, command, states);
+            if (std::erase(r.driven, car)) {
+                ClearEntry(records, car);
+                *reinterpret_cast<u8*>(records + kActive + car * kEntryStride + kActiveOn) = 0;
+            }
+            MarkName(car, false);
+            continue;
+        }
+        if (r.kerbs) {
+            const u8* state = states + kStatesHead + kStateStride * car;
+            float place[2], pedals[2]; // throttle, brake
+            std::memcpy(&place[0], state + kStateDistance, 4);
+            std::memcpy(&place[1], state + kStateSpeed, 4);
+            std::memcpy(pedals, command, sizeof(pedals));
+            SlowForKerbs(place[0], place[1] / 3.6f, pedals[0], pedals[1]);
+            std::memcpy(command, pedals, sizeof(pedals));
+        }
+        command[0x1d] = 1;
+        std::memcpy(entry + kEntryCommand, command, kCommandSize);
+        std::memset(entry + kEntryLife, 0, 4);
+        entry[kEntryKeep] = 1;
+        entry[kEntryPending] = 1;
+        if (std::find(r.driven.begin(), r.driven.end(), car) == r.driven.end()) r.driven.push_back(car);
+        SignName(car); // again with every answer: a restart of the race writes the names anew
+    }
+    *reinterpret_cast<u8*>(records + kCommandsOn) = 1;
+    g_driven_count.store(int(r.driven.size()), std::memory_order_relaxed);
+    r.driving = true;
+    r.last_answer = now;
 }
 
 void OnFrame() {
@@ -510,8 +710,17 @@ void OnFrame() {
         return;
     }
     const double now = Seconds();
-    const double passed = std::clamp(now - r.last_frame, 1.0 / 500.0, 0.1);
+    double passed = std::clamp(now - r.last_frame, 1.0 / 500.0, 0.1);
     r.last_frame = now;
+    // FIX-GT7-350: fast forward (practice and qualifying) makes eight race steps a frame. Ten decisions a real second
+    // were one in 0.8 s of the race there: her cars hit the walls and shuffled. Now they go by the race's time, this
+    // comes after every six steps (StepsHook), and the game waits for her, so she drives as she does at normal speed.
+    float* const speed = reinterpret_cast<float*>(engine + g_version->engine_speed);
+    const bool fast = r.driving && *speed > 1.0f;
+    if (fast) {
+        if (!g_steps_original) *speed = std::min(*speed, kDecisionSteps); // then a frame makes six at most
+        passed = g_steps_original ? std::max(g_steps_time, 1.0 / 500.0) : *speed / 60.0;
+    }
     // The records, as the PS5 game fills them every frame.
     const auto player_car = reinterpret_cast<PlayerCarFn>(Game(g_version->player_car));
     const s32 player = player_car(At<s32>(grid + 0xd0), At<u64>(race + 0x540));
@@ -560,6 +769,8 @@ void OnFrame() {
         }
         track.course = numbers.a;
         track.course_other = numbers.b;
+        KeepOffKerbs(track);
+        r.kerbs = track.course == kKerbCourse || track.course_other == kKerbCourse;
         r.asked_for_race = true;
         std::lock_guard lock(g.mutex);
         g.track = std::move(track);
@@ -570,26 +781,20 @@ void OnFrame() {
     if (!ready) return;
 
     const u8* states = reinterpret_cast<const u8*>(records + kStates);
-    if (answer) {
-        // Sophy's commands: the entry's command with "from outside" set, kept until the next one.
-        for (size_t i = 0; i < answer_drive.size(); ++i) {
-            const int car = answer_drive[i];
-            if (car == player) continue;
-            u8* entry = reinterpret_cast<u8*>(records + kEntries + car * kEntryStride);
-            u8 command[kCommandSize];
-            std::memcpy(command, commands + kCommandSize * i, kCommandSize);
-            command[0x1d] = 1;
-            std::memcpy(entry + kEntryCommand, command, kCommandSize);
-            std::memset(entry + kEntryLife, 0, 4);
-            entry[kEntryKeep] = 1;
-            entry[kEntryPending] = 1;
-            if (std::find(r.driven.begin(), r.driven.end(), car) == r.driven.end()) r.driven.push_back(car);
-            MarkName(car, true); // again with every answer: a restart of the race writes the names anew
+    // FIX-GT7-339: before the countdown the cars are the game's, as on the PS5. She was given them as soon as the race was
+    // loaded, and revved and steered them on the grid while the cameras still showed it. The names have her sign already.
+    if (Vulkan::RytyGt7RaceBeforeStart()) {
+        if (r.driving) Release(); // the race was started again
+        r.since_decision += passed;
+        if (r.since_decision < kDecision || player < 0) return;
+        r.since_decision = 0.0;
+        for (int c = 0; c < kMaxCars; ++c) {
+            if (c != player && states[kStatesHead + kStateStride * c + kStateThere]) SignName(c);
         }
-        *reinterpret_cast<u8*>(records + kCommandsOn) = 1;
-        g_driven_count.store(int(r.driven.size()), std::memory_order_relaxed);
-        r.driving = true;
-        r.last_answer = now;
+        return;
+    }
+    if (answer) {
+        Command(records, player, now, answer_drive, commands);
     } else if (r.driving && now - r.last_answer > 0.5) {
         Release(); // Sophy fell silent: better the game's driver than an old command
     }
@@ -618,13 +823,53 @@ void OnFrame() {
         NewRace(race, course, records);
         return;
     }
-    std::lock_guard lock(g.mutex);
+    std::unique_lock lock(g.mutex);
     std::memcpy(g.states.data(), states, kStatesSize);
     std::memcpy(g.specs.data(), reinterpret_cast<const void*>(records + kSpecs), kSpecsSize);
     g.cars = cars;
     g.drive = std::move(drive);
     g.step_waiting = true;
     g.wake.notify_one();
+    if (!fast) return;
+    // Some milliseconds; an answer that takes longer is used in a later frame, as at normal speed.
+    if (!g.done.wait_for(lock, std::chrono::milliseconds(50), [] { return g.answer || g.race_failed; }) || !g.answer) return;
+    g.answer = false;
+    Command(records, player, now, g.answer_drive, g.commands);
+}
+
+// FIX-GT7-350: the steps of a fast-forwarded frame, cut where a decision of Sophy's is due. OnFrame runs once more
+// after the last of them, on this same thread. The game itself makes steps in a loop like this one when it looks for a
+// place in a replay. Their number follows the time that passed, so a lower frame rate does not slow the race down.
+void PS4_SYSV_ABI StepsHook(u64 engine, s32 steps) {
+    static double last = 0.0, owed = 0.0;
+    static int since = 0; // steps since the last decision
+    const float speed = At<float>(engine + g_version->engine_speed);
+    if (!r.driving || !(speed > 1.0f)) {
+        last = 0.0;
+        since = 0;
+        g_steps_original(engine, steps);
+        return;
+    }
+    const u64 scale_at = Ptr(Game(g_version->step_scale));
+    const float scale = scale_at ? std::clamp(At<float>(scale_at + 0x20), 0.25f, 8.0f) : 1.0f;
+    const int decision = std::max(1, static_cast<int>(std::lround(kDecisionSteps * scale)));
+    const double now = Seconds();
+    owed = last == 0.0 ? steps : owed + std::min(now - last, 0.05) * 60.0 * scale * speed; // full speed down to 20 fps
+    last = now;
+    int left = static_cast<int>(owed);
+    owed -= left;
+    const u64 tasks = engine + g_version->engine_tasks;
+    for (;;) {
+        const int due = std::min(left, decision - since);
+        g_steps_original(engine, due);
+        g_steps_time = due * kDecision / decision;
+        since = (since + due) % decision;
+        left -= due;
+        if (left == 0) return; // the game makes these itself
+        reinterpret_cast<TasksBeginFn>(Game(g_version->tasks_begin))(At<u64>(tasks), 0, 1);
+        reinterpret_cast<TasksRunFn>(Game(g_version->tasks_run))(tasks, 1.0f / 60.0f);
+        OnFrame();
+    }
 }
 
 u64 PS4_SYSV_ABI FrameHook(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, __m128 x0, __m128 x1, __m128 x2, __m128 x3,
@@ -678,6 +923,12 @@ void Install(u8* exe_base) {
     g_frame_original = reinterpret_cast<FrameFn>(
         Native::HookEntry(code, exe_base, g_version->frame, kFrameBytes, reinterpret_cast<void*>(&FrameHook),
                           "FEAT-GT7-464 race frame"));
+    if (g_frame_original && matches(g_version->steps, kStepsBytes) &&
+        matches(g_version->tasks_begin, kTasksBeginBytes) && matches(g_version->tasks_run, kTasksRunBytes)) {
+        g_steps_original = reinterpret_cast<StepsFn>(
+            Native::HookEntry(code, exe_base, g_version->steps, kFrameBytes, reinterpret_cast<void*>(&StepsHook),
+                              "FIX-GT7-350 race steps"));
+    }
     if (g_frame_original) std::fprintf(stderr, "[sophy] FEAT-GT7-464: Sophy will drive the computer cars (PS5 game in %s)\n", ps5);
 }
 

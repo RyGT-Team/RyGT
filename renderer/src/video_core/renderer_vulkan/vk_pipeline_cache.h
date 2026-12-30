@@ -470,6 +470,7 @@ public:
     /// its build is done (draws that write memory, and some translations, still wait: see the .cpp).
     /// Waits come back during an offline pause, after the finish and in GT Sport's replays.
     static bool RaceNeverWaits();
+    static bool IsGt7ThumbnailDraw(const AmdGpu::Regs& regs); // FIX-GT7-913
     /// FIX-SGT-048: pipelines of skipped draws into a picture then read are built first.
     static bool SkippedReadFirst();
     /// FIX-SGT-048: while one lives on a thread, the pipeline lookups there that skip a draw move
@@ -885,7 +886,7 @@ private:
     /// DIAG-GTS-515: why a draw waits for its pipeline instead of being skipped (MenuWaits).
     u32 WaitReason();
     /// FIX-GTS-517: a one-off draw's bounded wait hands its build back (skipped_build).
-    static bool OneOffBounded();
+    bool OneOffBounded() const; // FIX-GT7-913
     struct MenuWaitTally; ///< DIAG-GTS-515
     struct AsyncStats {
         u64 deferred{};

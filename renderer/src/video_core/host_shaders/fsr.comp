@@ -37,22 +37,46 @@ layout (push_constant) uniform const_buffer
 #define A_GPU 1
 #define A_GLSL 1
 
+// FIX-SGT-552: FSR_FLOAT32 for a GPU without 16-bit floats in shaders (NVIDIA Pascal and older).
+#if !FSR_FLOAT32
 #define A_HALF
+#endif
 #include "fsr/ffx_a.h"
+#if FSR_FLOAT32
+#define AH1 AF1
+#define AH3 AF3
+#define AH4 AF4
+#define ASW2 ASU2
+#define FsrEasuRH FsrEasuRF
+#define FsrEasuGH FsrEasuGF
+#define FsrEasuBH FsrEasuBF
+#define FsrEasuH FsrEasuF
+#define FsrRcasLoadH FsrRcasLoadF
+#define FsrRcasInputH FsrRcasInputF
+#define FsrRcasH FsrRcasF
+#endif
 
 layout (set = 0, binding = 0) uniform texture2D InputTexture;
 layout (set = 0, binding = 1, rgba16f) uniform image2D OutputTexture;
 layout (set = 0, binding = 2) uniform sampler InputSampler;
 
 #if SAMPLE_EASU
+#if FSR_FLOAT32
+#define FSR_EASU_F 1
+#else
 #define FSR_EASU_H 1
+#endif
 AH4 FsrEasuRH(AF2 p) { AH4 res = AH4(textureGather(sampler2D(InputTexture, InputSampler), p, 0)); return res; }
 AH4 FsrEasuGH(AF2 p) { AH4 res = AH4(textureGather(sampler2D(InputTexture, InputSampler), p, 1)); return res; }
 AH4 FsrEasuBH(AF2 p) { AH4 res = AH4(textureGather(sampler2D(InputTexture, InputSampler), p, 2)); return res; }
 #endif// SAMPLE_EASU
 
 #if SAMPLE_RCAS
+#if FSR_FLOAT32
+#define FSR_RCAS_F
+#else
 #define FSR_RCAS_H
+#endif
 AH4 FsrRcasLoadH(ASW2 p) { return AH4(texelFetch(sampler2D(InputTexture, InputSampler), ASU2(p), 0)); }
 void FsrRcasInputH(inout AH1 r, inout AH1 g, inout AH1 b) { }
 #endif// SAMPLE_RCAS

@@ -86,7 +86,7 @@ def sha(path):
 def write_packaged_defaults(stage):
     config_path = stage / DEFAULTS / 'user/custom_configs/CUSA03220.json'
     config = json.loads(config_path.read_text(encoding='utf-8-sig'))
-    config.setdefault('GPU', {})['precompile_shaders'] = True
+    config.setdefault('GPU', {})['precompile_shaders'] = False  # FIX-RT-179
     config.setdefault('Vulkan', {})['pipeline_cache_enabled'] = True
     config_path.write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
 

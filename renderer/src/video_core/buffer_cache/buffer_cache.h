@@ -599,6 +599,11 @@ private:
     RangeMap<u64> gpu_write_seqs;
     std::mutex cpu_change_mutex;
     std::unordered_map<VAddr, u64> cpu_change_seqs; // per 4 KB page
+    // PERF-SGT-557: skip per-page hashing in NoteCpuChange() in native mode until at least one GPU
+    // write is recorded in BufferCache (native mode tracks GPU writes in NativeRenderer, avoiding
+    // ~160 ms CPU stutter spikes and ~30 MB hash-table bloat on large guest unmaps).
+    bool native_mode{false};
+    std::atomic<bool> has_gpu_writes{false};
     std::atomic<u64> write_seq{1};
     u64 writebacks_cpu_newer{};
     void NoteCpuChange(VAddr address, u64 size);

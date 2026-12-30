@@ -1149,7 +1149,11 @@ namespace RyGT
         {
             LogFor(GameKind.GTSport, ExeNames.Migrate(root, info)); // FEAT-RT-082: GTSport.exe takes its new name
             if (!File.Exists(Exe)) { MessageBox.Show(this, "Press Set up first."); return; }
-            try { ApplyNativeRendererDefault(); ApplyExperimentalRenderScale(); ResolveVulkanDevice(); }
+            try
+            {
+                ApplyNativeRendererDefault(); ApplyExperimentalRenderScale(); ResolveVulkanDevice();
+                DefaultSetting("GPU", "precompile_shaders", false); // FIX-RT-179
+            }
             catch (Exception e) { MessageBox.Show(this, e.Message); return; }
             // Without its data index GT Sport closes right after the splash screen.
             string dataIndex = GameFile("gt.idx");

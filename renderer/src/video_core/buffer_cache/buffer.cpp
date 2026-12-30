@@ -107,6 +107,7 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
             .preferredFlags = MemoryUsagePreferredVmaFlags(mem_type),
             .pool = VK_NULL_HANDLE,
             .pUserData = nullptr,
+            .priority = Vulkan::NormalMemoryPriority, // FIX-SGT-542
         };
 
         const VkBufferCreateInfo buffer_ci_unsafe = static_cast<VkBufferCreateInfo>(buffer_ci);

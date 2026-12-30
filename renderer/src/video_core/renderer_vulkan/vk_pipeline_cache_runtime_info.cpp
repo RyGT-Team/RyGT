@@ -186,7 +186,8 @@ bool PipelineCache::ReadsVertexValues(const AmdGpu::ShaderProgram& program) {
 // a pipeline, 0 ms with the copies here; 1172 -> 447 ms of compiling a pipeline). Only for a
 // plain vertex shader feeding the pixel shader (no geometry or tessellation stage), where the
 // pixel shader's input locations are the export indices (no clip distance emulation on AMD).
-// Both shaders take the location from the same register. SHADGT_ORDER_COMPACT=0 keeps 30/31.
+// Both shaders take the location from the same register. SHADGT_ORDER_COMPACT=0: at
+// OrderCheckRefLocation.
 static u8 CompactOrderLocation(const AmdGpu::Regs& regs) {
     static const bool compact = [] {
         const char* env = std::getenv("SHADGT_ORDER_COMPACT");
@@ -505,18 +506,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
               !regs.stage_enable.IsStageEnabled(static_cast<u32>(HwStage::Local))) ||
              lowers_user_clip_planes) &&
             profile.needs_clip_distance_emulation;
-        // AMD-307: the vertex order check takes locations 30/31. The stage feeding the
+        // AMD-307: the vertex order check takes OrderCheckRefLocation and the next (FIX-SGT-554),
+        // or the two right after a plain vertex shader's exports. The stage feeding the
         // rasterizer exports NumExports() parameters, at most two locations further on (clip
-        // distances, layer), so the pixel shader reads the check only when those stay below 30;
+        // distances, layer), so the pixel shader reads the check only when those stay below it;
         // the vertex side checks its own outputs the same way and then always writes it.
         info.hw.fs.vertex_order_check =
-            profile.vertex_order_check && !IsTessEmulatedDraw() &&
-            regs.vs_output_config.NumExports() + 2 <= 30; // OrderCheckRefLocation
-        if (info.hw.fs.vertex_order_check) {
-            if (const u8 location = CompactOrderLocation(regs); location != 0) {
-                info.hw.fs.vertex_order_check = static_cast<u8>(location + 2); // PERF-SGT-126
-            }
-        }
+            profile.vertex_order_check && !IsTessEmulatedDraw()
+                ? Shader::FragmentOrderCheck(regs.vs_output_config.NumExports(),
+                                             CompactOrderLocation(regs)) // PERF-SGT-126
+                : u8{0};
         break;
     }
     case HwStage::Compute: {

@@ -7,7 +7,9 @@
 namespace Shader::Backend::SPIRV {
 
 Id Decorate(EmitContext& ctx, IR::Inst* inst, Id op) {
-    if (!RelaxedFloat()) { // PERF-SGT-263
+    const bool joined = ctx.sw_stage == SwStage::Fragment && JoinedPixelMath() &&
+                        !ctx.info.stores.GetAny(IR::Attribute::Depth); // PERF-SGT-548
+    if (!RelaxedFloat() && !joined) { // PERF-SGT-263
         ctx.Decorate(op, spv::Decoration::NoContraction);
     }
     return op;

@@ -3553,6 +3553,20 @@ const ArcadeSite kPrepareTourSites[] = {
     {"gt7/menu/system/projects.swift", "Finalize", 35, 1, 2, 0, MakeTourSceneRelease, 0, 0, 12, 3, 9, 38},
 };
 
+// FEAT-GT7-341: any button skips the cameras that show the grid before a race (the Power Pack's).
+// GridIntroductionRootEvent.onKeyPress ends them on F1 in the game's debug build only:
+//   <here> if (GetVersionBuild() == "debug" && keyEvent.keysym == 65470) { <skip> }
+// The jump added goes past that check. The skip stays the game's own, with its exception for
+// introductions of the type RollingLong. SHADGT_GT7_SKIP_GRID_SHOWCASE=0 turns it off.
+void MakeGridSkip(AdhocCode& code, const ArcadeSite& site) {
+    code.JumpToOriginal(13, site.after);
+}
+
+const ArcadeSite kGridSkipSites[] = {
+    {"gt7/menu/component/race_common/events/GridIntroductionRootEvent.swift", "onKeyPress", 105, 10, 6, 57,
+     MakeGridSkip, 0, 67, 0, 0, 0},
+};
+
 // Copies a script file, changing the symbol indices and jumps that the added code moves.
 class ArcadeScriptPatch {
 public:
@@ -3833,11 +3847,12 @@ struct ScriptCopy {
     bool loaded;
 };
 bool g_arcade_memory = false;
+bool g_grid_skip = false; // FEAT-GT7-341
 bool g_prepare_tour = false; // FEAT-SGT-127: on once its load hooks are in (InstallPrepareTour)
 std::vector<ScriptCopy> g_script_copies;
 
 bool AnyScriptPatch() {
-    return g_arcade_memory || g_prepare_tour;
+    return g_arcade_memory || g_grid_skip || g_prepare_tour;
 }
 
 void PS4_SYSV_ABI MakeScriptStreamHook(void** out, void* in, void* iv) {
@@ -3895,6 +3910,16 @@ u64 ReadScriptCopy(ScriptCopy& copy, u8* to, u64 size) {
                 data.swap(changed);
             } else if (patch.Placed() != 0) {
                 std::fprintf(stderr, "[patch] FIX-GT7-060: Arcade's scripts differ, not applied\n");
+            }
+        }
+        if (g_grid_skip) {
+            ArcadeScriptPatch patch{data, kGridSkipSites};
+            std::vector<u8> changed;
+            if (patch.Run(changed)) {
+                std::fprintf(stderr, "[patch] FEAT-GT7-341 any button skips the grid's introduction\n");
+                data.swap(changed);
+            } else if (patch.Seen()) {
+                std::fprintf(stderr, "[patch] FEAT-GT7-341: the grid introduction's script differs, not applied\n");
             }
         }
         if (g_prepare_tour) {
@@ -3967,6 +3992,8 @@ void InstallGt7ScriptDump(u8* base) {
         return;
     }
     g_arcade_memory = !(memory && memory[0] == '0');
+    const char* grid_skip = std::getenv("SHADGT_GT7_SKIP_GRID_SHOWCASE"); // FEAT-GT7-341
+    g_grid_skip = !(grid_skip && grid_skip[0] == '0');
     // FEAT-SGT-127: wanted with the preparation's capture; InstallPrepareTour keeps it only if its
     // load hooks go in. FEAT-SGT-322: SHADGT_PREPARE_SHADERS=auto, the hooks and the script's code go
     // in too, and the store decides later whether the tour runs (kPrepareOffFile).
@@ -3994,6 +4021,7 @@ void InstallGt7ScriptDump(u8* base) {
     if (!stubs) {
         std::fprintf(stderr, "[patch] DIAG-GT7-043: no memory near the game's code for the hooks\n");
         g_arcade_memory = false;
+        g_grid_skip = false;
         g_prepare_tour = false;
         return;
     }
@@ -6062,6 +6090,7 @@ std::atomic<bool> g_gt7_race_hook_installed{false};
 std::atomic<u64> g_gt7_org_race_ms{0};
 std::atomic<u64> g_gt7_org_race_calls{0}; // FEAT-GT7-300
 std::atomic<bool> g_gt7_race_on_track{false}; // FEAT-GT7-300: GAME-006's race, pauses included
+std::atomic<bool> g_gt7_race_before_start{false}; // FIX-GT7-339
 
 // GAME-006: the race runs, from its start countdown (3-2-1, or a rolling start's start) to its
 // finish: the time the player drives. Both games keep it in the race's context P (the race
@@ -6430,6 +6459,8 @@ void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
         const bool running = open && (t.requested != 0 || t.started != 0) && t.type != 3 && !paused;
         g_gt7_race_on_track.store(open && (t.requested != 0 || t.started != 0) && t.type != 3,
                                   std::memory_order_relaxed);
+        // FIX-GT7-339: phase 2 is a finished race, whose other cars may still be on their last lap.
+        g_gt7_race_before_start.store(!t.requested && !t.started && t.phase != 2, std::memory_order_relaxed);
         g_gt7_race_paused.store(open && paused && t.type != 3 && (t.requested || t.started),
                                 std::memory_order_relaxed);
         g_gt7_offline_race.store(open && (t.requested || t.started) && t.type != 3 && !online,
@@ -8524,6 +8555,136 @@ void InstallGt7NoSpectators(u8* base) {
     std::fprintf(stderr, "[patch] GT7 no spectators: unsupported executable, not applied\n");
 }
 
+// FEAT-GT7-349: GT7's units of measurement, chosen by the player. The game keeps seven numbers (speed,
+// power, torque, fuel use, temperature, size, weight) that every page and the HUD ask for the value and its
+// label. Only the game's language sets them (eboot 1.71 0x33ab400, 1.73 0x34d0490), at the end of the
+// function that takes a new language. That last jump now goes to a stub: the game's own function first,
+// then the chosen units over it. The scripts' own setters (MUnit::SetUnitOf...) leave a chosen unit alone.
+// Units that are not chosen stay as the language has them.
+// SHADGT_GT7_UNITS=speed:mph;power:kw;... (the Display page's Units).
+struct Gt7UnitChoice {
+    std::string_view kind, name;
+    u8 field, value; ///< the number's place among the seven, and what it becomes
+};
+constexpr Gt7UnitChoice kGt7UnitChoices[] = {
+    {"speed", "kmh", 0, 0},      {"speed", "mph", 0, 1},      {"power", "ps", 1, 0},
+    {"power", "hp", 1, 1},       {"power", "kw", 1, 2},       {"torque", "kgfm", 2, 0},
+    {"torque", "ftlb", 2, 1},    {"torque", "nm", 2, 2},      {"fuel", "kml", 3, 0},
+    {"fuel", "mpg_us", 3, 1},    {"fuel", "mpg_uk", 3, 2},    {"fuel", "l100km", 3, 3},
+    {"temperature", "c", 4, 1},  {"temperature", "f", 4, 2},  {"size", "mm", 5, 0},
+    {"size", "in", 5, 1},        {"weight", "kg", 6, 0},      {"weight", "lbs", 6, 1},
+};
+
+void InstallGt7Units(u8* base) {
+    const char* env = std::getenv("SHADGT_GT7_UNITS");
+    if (!env || !env[0] || !Common::IsGt7()) return;
+    std::array<int, 7> chosen;
+    chosen.fill(-1);
+    bool any = false;
+    for (std::string_view rest{env}; !rest.empty();) {
+        const std::string_view entry = rest.substr(0, rest.find(';'));
+        rest.remove_prefix(std::min(rest.size(), entry.size() + 1));
+        const size_t colon = entry.find(':');
+        const auto* const found = std::ranges::find_if(kGt7UnitChoices, [&](const Gt7UnitChoice& unit) {
+            return colon != entry.npos && entry.substr(0, colon) == unit.kind && entry.substr(colon + 1) == unit.name;
+        });
+        if (found == std::end(kGt7UnitChoices)) {
+            std::fprintf(stderr, "[patch] FEAT-GT7-349: unknown unit \"%.*s\"\n", static_cast<int>(entry.size()),
+                         entry.data());
+            continue;
+        }
+        chosen[found->field] = found->value;
+        any = true;
+    }
+    if (!any) return;
+
+    const bool v173 = Gt7Is173();
+    const u32 language_jump = v173 ? 0x34e05a4 : 0x33bb514; // jmp to the function below
+    const u32 by_language = v173 ? 0x34e0490 : 0x33bb400;   // void(int language): sets all seven
+    const u32 units = v173 ? 0x5d67298 : 0x5963668;         // the seven numbers
+    const u32 setters = v173 ? 0x1902ec0 : 0x1a61bb0;       // four setters, 16 bytes each
+    const u32 hp_labels = v173 ? 0x5919000 : 0x54f6310;     // const char*[27], one a language
+    const auto relative = [](u64 to, u64 after) {
+        std::array<u8, 4> bytes;
+        const s32 distance = static_cast<s32>(static_cast<s64>(to) - static_cast<s64>(after));
+        std::memcpy(bytes.data(), &distance, 4);
+        return bytes;
+    };
+    const auto append = [](std::vector<u8>& code, const auto& bytes) {
+        code.insert(code.end(), std::begin(bytes), std::end(bytes));
+    };
+
+    // The setters: mov rax, [rsi]; mov eax, [rax]; mov [unit], eax; ret. In this order.
+    constexpr u8 kSetterFields[] = {1, 4, 2, 0};
+    std::vector<Patch> patches;
+    for (u32 i = 0; i < std::size(kSetterFields); ++i) {
+        const u8 field = kSetterFields[i];
+        const u32 rva = setters + 16 * i;
+        std::vector<u8> original{0x48, 0x8b, 0x06, 0x8b, 0x00, 0x89, 0x05};
+        append(original, relative(units + 4 * field, rva + 11));
+        original.push_back(0xc3);
+        if (chosen[field] < 0) continue;
+        std::vector<u8> kept = original;
+        std::fill(kept.begin() + 5, kept.begin() + 11, u8{0x90});
+        patches.push_back({rva, original, kept, "FEAT-GT7-349 a script's unit setter"});
+    }
+    std::vector<u8> jump{0xe9};
+    append(jump, relative(by_language, language_jump + 5));
+    constexpr u8 kByLanguage[] = {0x83, 0xff, 0x01, 0x75, 0x22, 0xc5, 0xf8, 0x57, 0xc0};
+    const auto matches = [&](u32 rva, std::span<const u8> bytes) {
+        return ReadableRange(base + rva, bytes.size()) && std::memcmp(base + rva, bytes.data(), bytes.size()) == 0;
+    };
+    if (!matches(language_jump, jump) || !matches(by_language, kByLanguage) ||
+        !std::ranges::all_of(patches, [&](const Patch& patch) { return matches(patch.rva, patch.original); })) {
+        std::fprintf(stderr, "[patch] FEAT-GT7-349 units: unsupported executable, not applied\n");
+        return;
+    }
+
+    u8* const stub = AllocNear(base);
+    if (!stub) {
+        std::fprintf(stderr, "[patch] FEAT-GT7-349: no memory near the game's code, not applied\n");
+        return;
+    }
+    const auto address = [](const u8* at) { return reinterpret_cast<u64>(at); };
+    std::vector<u8> code{0x48, 0x83, 0xec, 0x08, 0xe8}; // sub rsp, 8; call by_language
+    append(code, relative(address(base + by_language), address(stub) + code.size() + 4));
+    append(code, std::array<u8, 4>{0x48, 0x83, 0xc4, 0x08}); // add rsp, 8
+    for (u32 field = 0; field < chosen.size(); ++field) {
+        if (chosen[field] < 0) continue;
+        append(code, std::array<u8, 2>{0xc7, 0x05}); // mov dword [unit], value
+        append(code, relative(address(base + units + 4 * field), address(stub) + code.size() + 8));
+        append(code, std::array<u8, 4>{static_cast<u8>(chosen[field]), 0, 0, 0});
+    }
+    code.push_back(0xc3);
+    std::memcpy(stub, code.data(), code.size());
+    DWORD previous = 0;
+    if (!VirtualProtect(stub, 0x1000, PAGE_EXECUTE_READ, &previous)) {
+        std::fprintf(stderr, "[patch] FEAT-GT7-349: stub not executable, not applied\n");
+        VirtualFree(stub, 0, MEM_RELEASE);
+        return;
+    }
+    FlushInstructionCache(GetCurrentProcess(), stub, code.size());
+    std::vector<u8> to_stub{0xe9};
+    append(to_stub, relative(address(stub), address(base + language_jump + 5)));
+    if (!Apply(base, Patch{language_jump, jump, to_stub, "FEAT-GT7-349 the chosen units"})) return;
+    for (const Patch& patch : patches) Apply(base, patch);
+
+    // The game has no label for HP in four of its languages, whose own unit is another: the first one's.
+    if (chosen[1] == 1 && ReadableRange(base + hp_labels, 27 * 8)) {
+        const auto label = [&](u32 language) {
+            std::vector<u8> bytes(8);
+            std::memcpy(bytes.data(), base + hp_labels + 8 * language, 8);
+            return bytes;
+        };
+        for (u32 language = 20; language < 24; ++language) {
+            const char* text = nullptr;
+            std::memcpy(&text, label(language).data(), 8);
+            if (!ReadableRange(text, 1) || text[0] != '\0') continue;
+            Apply(base, Patch{hp_labels + 8 * language, label(language), label(0), "FEAT-GT7-349 the label HP"});
+        }
+    }
+}
+
 // PERF-GT7-113: GT7's file cipher. The game decrypts what it reads (ChaCha20: 20 rounds, a 32-bit
 // block counter in state word 12, 16 state words at +8 of the cipher object) one 64-byte block at
 // a time and XORs the keystream one byte at a time: while a race loads its file thread (FexpR)
@@ -9730,6 +9891,7 @@ struct Sites {
     std::array<u8, 7> reward_destroy_code; // lea rax, [vtable] at reward_destroy + 6
     u32 reward_stage;                   // mov rax, [rsi + 0x10]
     u32 reward_setter;
+    u32 crop_draw;                      // MCaptureBox's draw (CropPage)
 };
 constexpr Sites kSites[] = {
     {   // 1.71
@@ -9750,6 +9912,7 @@ constexpr Sites kSites[] = {
         .reward_destroy = 0xbb7260,
         .reward_destroy_code = {0x48, 0x8d, 0x05, 0xc3, 0x41, 0x57, 0x04},
         .reward_stage = 0xbb7719, .reward_setter = 0x10e1240,
+        .crop_draw = 0x193db00,
     },
     {   // 1.73
         .scene_size = 0x5d63230, .first_flip_size = 0x67ac37c, .projection_aspect = 0x41cf640,
@@ -9769,6 +9932,7 @@ constexpr Sites kSites[] = {
         .reward_destroy = 0xc29c00,
         .reward_destroy_code = {0x48, 0x8d, 0x05, 0x73, 0x7c, 0x90, 0x04},
         .reward_stage = 0xc2a0b9, .reward_setter = 0x11a03b0,
+        .crop_draw = 0x17dd5c0,
     },
 };
 const Sites* at = &kSites[0];
@@ -9918,6 +10082,47 @@ void Install(Native::NearCode& code, u8* base) {
 }
 } // namespace Rewards
 
+// FIX-GT7-364: the page that crops a photo (profile photo and cover photo): on Done the game copies the frame's
+// part of the screen (MCaptureBox) into a JPEG. In the wide menus the interface, so the photo itself,
+// is in the HUD's pictures and the screen holds only the scene behind it: the JPEG showed the world
+// map. While the frame is drawn the menus take their 16:9 layout, as Rewards does, where the screen
+// holds the whole page. SHADGT_GT7_CROP_PAGE_16_9=0: off.
+namespace CropPage {
+constexpr u64 kHoldMs = 1000; // the copy is written after the frame's last draw
+using Draw = void(PS4_SYSV_ABI*)(void*, void*);
+Draw draw_original;
+std::atomic<u64> last_draw{};
+
+void PS4_SYSV_ABI DrawFrame(void* widget, void* context) {
+    last_draw.store(GetTickCount64(), std::memory_order_release);
+    draw_original(widget, context);
+}
+
+bool Open() {
+    const u64 at = last_draw.load(std::memory_order_acquire);
+    return at != 0 && GetTickCount64() - at < kHoldMs;
+}
+
+void Install(Native::NearCode& code, u8* base) {
+    const char* opt = std::getenv("SHADGT_GT7_CROP_PAGE_16_9");
+    if (opt && opt[0] == '0') {
+        return;
+    }
+    const u32 draw = at->crop_draw;
+    constexpr u8 entry[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
+    // sub rsp, 0xd8 after two more pushes: the draw, not another function that starts the same.
+    constexpr u8 frame[]{0x41, 0x56, 0x53, 0x48, 0x81, 0xec, 0xd8, 0x00, 0x00, 0x00};
+    if (!ReadableRange(base + draw, sizeof(entry) + sizeof(frame)) ||
+        std::memcmp(base + draw + sizeof(entry), frame, sizeof(frame)) != 0) {
+        std::fputs("[native] GT7 crop page: original bytes differ, not applied\n", stderr);
+        return;
+    }
+    draw_original = reinterpret_cast<Draw>(
+        Native::HookEntry(code, base, draw - Native::kEbootToExe, entry,
+                          reinterpret_cast<void*>(&DrawFrame), "GT7 crop page"));
+}
+} // namespace CropPage
+
 u32 PackedExtent(u32 w, u32 h) { return (h << 16) | w; }
 
 // FIX-SGT-238: a race project's whole-screen interfaces take the menus' layout, as Rewards does:
@@ -9971,7 +10176,7 @@ bool TrackRequested() {
         return false;
     }
     if (!Vulkan::RytyGtsInRace()) {
-        return WideMenusOn();
+        return WideMenusOn() && !CropPage::Open();
     }
     // FIX-GT7-274: org_race's gate opens while the Race Difficulty Selection menu is still
     // fading out (~3 s before GT7 opens a track session). Switching to the reduced track
@@ -10271,6 +10476,7 @@ void Install(u8* base) {
         if (configure_original) {
             dlss_layout = dlss;
             Rewards::Install(near_code, base);
+            CropPage::Install(near_code, base);
             std::fprintf(stderr, "[native] GT7 frame layout: installed, menu %ux%u, track %ux%u\n",
                          menu_width, menu_height, wide_width, height);
             return;
@@ -11082,6 +11288,7 @@ void RytyApplyGamePatches() {
     InstallDebugSettingsTab(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7SkipIntro(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7NoSpectators(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+    InstallGt7Units(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallExperimentalSceneViewport(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMenuSnapshotSessionGuard(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallIdleKeyboardClose(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
@@ -11214,6 +11421,11 @@ u64 RytyGt7RaceFrames() {
 // race module's last frame (RytyGt7RaceFrames).
 bool RytyGt7RaceOnTrack() {
     return g_gt7_race_on_track.load(std::memory_order_relaxed);
+}
+// FIX-GT7-339: a race's session is there, its countdown is not (the loading, the showing of the grid). False too where
+// no hook reads the race's state.
+bool RytyGt7RaceBeforeStart() {
+    return RytyRaceStartSignal() && g_gt7_race_before_start.load(std::memory_order_relaxed);
 }
 bool RytyGt7RaceHookInstalled() {
     return g_gt7_race_hook_installed.load(std::memory_order_relaxed);

@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -306,6 +307,11 @@ static bool EmitDirectLoadGroup(EmitContext& ctx, IR::Block::iterator head,
 void Traverse(EmitContext& ctx, const IR::Program& program) {
     IR::Block* current_block{};
     std::unordered_set<const IR::Inst*> emitted; // PERF-GTS-473: emitted ahead of their place
+    // FEAT-SGT-539: the rounds each loop has run, by its merge label. Set back to zero where the loop is left: its
+    // header is run again every round.
+    std::unordered_map<u32, Id> loop_rounds;
+    const u32 loop_cap = ctx.hw_stage == HwStage::Fragment ? LoopCap() : 0;
+    bool first_block = true;
     for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
         switch (node.type) {
         case IR::AbstractSyntaxNode::Type::Block: {
@@ -315,6 +321,15 @@ void Traverse(EmitContext& ctx, const IR::Program& program) {
             }
             current_block = node.data.block;
             ctx.AddLabel(label);
+            if (std::exchange(first_block, false) && loop_cap != 0) {
+                for (const IR::AbstractSyntaxNode& loop : program.syntax_list) {
+                    if (loop.type == IR::AbstractSyntaxNode::Type::Loop) {
+                        loop_rounds.emplace(loop.data.loop.merge->Definition<Id>().value,
+                                            ctx.DefineVar<false>(ctx.U32[1], spv::StorageClass::Function,
+                                                                 ctx.u32_zero_value));
+                    }
+                }
+            }
             auto& insts = node.data.block->Instructions();
             emitted.clear();
             for (auto it = insts.begin(); it != insts.end(); ++it) {
@@ -349,7 +364,12 @@ void Traverse(EmitContext& ctx, const IR::Program& program) {
         case IR::AbstractSyntaxNode::Type::Break: {
             const Id break_label{node.data.break_node.merge->Definition<Id>()};
             const Id skip_label{node.data.break_node.skip->Definition<Id>()};
-            ctx.OpBranchConditional(ctx.Def(node.data.break_node.cond), break_label, skip_label);
+            const Id cond{ctx.Def(node.data.break_node.cond)};
+            if (const auto it = loop_rounds.find(break_label.value); it != loop_rounds.end()) {
+                const Id rounds{ctx.OpLoad(ctx.U32[1], it->second)};
+                ctx.OpStore(it->second, ctx.OpSelect(ctx.U32[1], cond, ctx.u32_zero_value, rounds));
+            }
+            ctx.OpBranchConditional(cond, break_label, skip_label);
             break;
         }
         case IR::AbstractSyntaxNode::Type::EndIf:
@@ -361,6 +381,12 @@ void Traverse(EmitContext& ctx, const IR::Program& program) {
             Id cond{ctx.Def(node.data.repeat.cond)};
             const Id loop_header_label{node.data.repeat.loop_header->Definition<Id>()};
             const Id merge_label{node.data.repeat.merge->Definition<Id>()};
+            if (const auto it = loop_rounds.find(merge_label.value); it != loop_rounds.end()) {
+                const Id rounds{ctx.OpIAdd(ctx.U32[1], ctx.OpLoad(ctx.U32[1], it->second), ctx.ConstU32(1u))};
+                cond = ctx.OpLogicalAnd(ctx.U1[1], cond,
+                                        ctx.OpULessThan(ctx.U1[1], rounds, ctx.ConstU32(loop_cap)));
+                ctx.OpStore(it->second, ctx.OpSelect(ctx.U32[1], cond, rounds, ctx.u32_zero_value));
+            }
             ctx.OpBranchConditional(cond, loop_header_label, merge_label);
             break;
         }

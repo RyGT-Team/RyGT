@@ -1606,12 +1606,8 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
         else RecordVertexIndex(indices);
     }
     if (other_indices) {
-        if (is_indexed && (s.index_buffer != indices.index_buffer || s.index_offset != indices.index_offset ||
-                           s.index_type != indices.index_type)) {
+        if (is_indexed && s.TakeIndices(indices.index_buffer, indices.index_offset, indices.index_type)) { // FIX-SGT-538
             CmdBuf{s.cmd}.bindIndexBuffer(indices.index_buffer, indices.index_offset, indices.index_type);
-            s.index_buffer = indices.index_buffer;
-            s.index_offset = indices.index_offset;
-            s.index_type = indices.index_type;
         }
         last.index_base = index_base;
         last.num_indices = regs.num_indices;
@@ -1750,7 +1746,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
         }
     } stream_unwind_guard{*this};
-    if (ParallelRecordingRequested() && !parallel_sidecar_init_failed.load(std::memory_order_relaxed) && RytyGtsInRace() && !r.instance.IsIntel() && !FindParallelRuntime(this)) {
+    if (ParallelRecordingRequested() && !parallel_sidecar_init_failed.load(std::memory_order_relaxed) && RytyGtsInRace() && !r.instance.Intel().list && !FindParallelRuntime(this)) {
         try {
             auto sidecar=std::make_unique<ParallelRuntime>();
             sidecar->ahead_context=FindAheadBlocking(this);

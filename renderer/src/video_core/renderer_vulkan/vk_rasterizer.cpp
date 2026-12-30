@@ -37,11 +37,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 #endif
         runtime.FlushBarriers();
     };
-    if (instance.IsIntel()) {
+    if (instance.Intel().session) {
         scheduler.SetSessionCallback(end_session);
     }
     scheduler.SetSubmitCallback([this, end_session](Vulkan::SubmitInfo& info) {
-        if (!instance.IsIntel()) {
+        if (!instance.Intel().session) {
             end_session();
         }
         buffer_cache.SubmitPendingArenaBinds(info);

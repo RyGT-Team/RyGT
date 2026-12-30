@@ -1424,12 +1424,24 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
         };
         // FEAT-SGT-087: a record hears of changes over the picture's own memory only, so what was
         // looked up for it must lie within (and the picture be indexed whole).
+        // PERF-SGT-559 (SHADGT_PICTURE_SET_EXTENDED=0: off): a T# whose lookup range extends past
+        // its picture (or exceeds MaxIndexedSize) can still be recorded in a PictureSet, marked
+        // strict_gen so any registry generation change invalidates the set immediately.
+        static constinit Common::ReadOnce<bool> extended_sets_once;
+        const bool extended_sets = extended_sets_once([] {
+            const char* env = std::getenv("SHADGT_PICTURE_SET_EXTENDED");
+            return !(env && env[0] == '0');
+        });
         const auto note_memo = [&](const TextureMemo& m) {
             const auto& info = m.entry->info;
             if (m.range_begin < info.guest_address ||
                 m.range_end > info.guest_address + std::max<u64>(info.guest_size, 1) ||
                 info.guest_size > Native::ImageRegistry::MaxIndexedSize) {
-                note->unfit = Native::MemoSetUnfitRange;
+                if (extended_sets) {
+                    note->strict_gen = true;
+                } else {
+                    note->unfit = Native::MemoSetUnfitRange;
+                }
             }
             if (m.entry->id.value == 0) [[unlikely]] { // PERF-GTS-535: recorded from the next bind on
                 Native::PictureIds::Give(m.entry->id.value, registry->Generation());
@@ -3219,6 +3231,7 @@ u64 NativeRenderer::SamplerState() const {
 
 bool NativeRenderer::PicturesHold(PictureSet& set) {
     if (set.unmap_generation != unmap_generation.load(std::memory_order_acquire)) return false;
+    if (set.strict_gen) return registry->Generation() == set.generation; // PERF-SGT-559
     const u64 now = registry->NotedGeneration();
     if (now == set.generation) return true;
     Native::MemoCount(Native::MemoSetAsked, set.entries);
@@ -3513,6 +3526,7 @@ void NativeRenderer::RecordPictureSet(PictureSets& sets, PictureSet* set, const 
     set->images = u8(images);
     set->samplers = u8(samplers);
     set->entries = u8(entries);
+    set->strict_gen = note.strict_gen;
     const bool border = std::ranges::any_of(stage.samplers, [&](const auto& sampler) {
         return ReadBindingSampler(sampler, stage, copy_literal_samplers).border_color_type.Value() ==
                AmdGpu::BorderColor::Custom;

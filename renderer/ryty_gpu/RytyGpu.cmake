@@ -201,6 +201,8 @@ ryty_add_library(ryty_gpu libSceVideoOut
         ryty_gpu/ryty_dlssg.cpp
         # FIX-074: shadGT's static red-zone patching, applied to the converted game code.
         ryty_gpu/ryty_red_zone.cpp
+        ryty_gpu/ryty_older_cpu.cpp
+        ryty_gpu/ryty_older_cpu_install.cpp
         ryty_gpu/ryty_game_patch.cpp
         # GTS-010: Scapes and photo mode PJXR pictures exported as PNG to Photos.
         ryty_gpu/gts_photo_export.cpp
@@ -242,6 +244,7 @@ ryty_add_library(ryty_gpu libSceVideoOut
         src/video_core/renderer_vulkan/vk_rasterizer_native_draw.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_temporal.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_smooth_mirror.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_raised.cpp
         src/video_core/renderer_vulkan/smooth_mirror.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_prepared.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_dispatch.cpp

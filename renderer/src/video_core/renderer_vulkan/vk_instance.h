@@ -306,6 +306,12 @@ public:
         return vertex_input_dynamic_state;
     }
 
+    /// FIX-SGT-552: whether a shader may declare Float16: shaderFloat16, or AMD's extension
+    /// (AMD-302).
+    bool TakesFloat16Shaders() const {
+        return vk12_features.shaderFloat16 || amd_gpu_shader_half_float;
+    }
+
     /// Returns true when VK_KHR_fragment_shader_barycentric is supported.
     bool IsFragmentShaderBarycentricSupported() const {
         return fragment_shader_barycentric;
@@ -569,6 +575,35 @@ public:
         return properties.vendorID;
     }
 
+    /// NVIDIA's driver needs clip distances emulated. FEAT-SGT-563: asked of the real card, also
+    /// while it is taken for another one.
+    bool NeedsClipDistanceEmulation() const {
+        return IsNvidiaDriver();
+    }
+
+    /// FEAT-SGT-563: whether the real card runs on NVIDIA's driver, whatever it is taken for: for
+    /// that driver's own faults.
+    bool IsNvidiaDriver() const {
+        return nvidia_driver;
+    }
+
+    /// FIX-188: what the renderer does on Intel alone, by part. FEAT-SGT-563: with
+    /// SHADGT_SIMULATE_GPU=arc a part is left out by naming it in SHADGT_SIMULATE_SKIP ("intel-list").
+    struct IntelParts {
+        bool list{};    ///< native work goes into the scheduler's own command buffer
+        bool session{}; ///< the session ends before the submit callback
+        bool sync{};    ///< the command thread is waited for before sparse binds
+        bool cached{};  ///< guest memory is imported as cached host memory
+        bool stream{};  ///< twice the stream rings
+        bool rebind{};  ///< a dispatch binds its pipeline every time
+        bool float64{}; ///< no 64-bit floats in the renderer's own dispatches
+        bool shaders{}; ///< translations for Arc, 32-wide compute
+        bool tiles{};   ///< tiling buffers are clamped
+        bool staging{}; ///< device-local staging as on integrated cards
+    };
+    const IntelParts& Intel() const {
+        return intel_parts;
+    }
     /// Returns true if the GPU vendor is Intel (FIX-188: #65's Intel Arc changes apply)
     bool IsIntel() const {
         return properties.vendorID == 0x8086;
@@ -785,6 +820,7 @@ public:
     [[nodiscard]] bool IsFormatSupported(vk::Format format, vk::FormatFeatureFlags2 flags) const;
 
 private:
+    void WriteDeviceFault() const; ///< LogDeviceFault's report (FIX-SGT-543)
     /// Creates the logical device opportunistically enabling extensions
     bool CreateDevice();
 
@@ -841,6 +877,7 @@ private:
     vk::Queue async_compute_queue{};
     vk::Queue second_queue{}; ///< PERF-SGT-496
     bool custom_border_color{};
+    bool amd_gpu_shader_half_float{}; ///< AMD-302
     bool fragment_shader_barycentric{};
     bool amd_shader_explicit_vertex_parameter{};
     u32 amd_vertex_order{}; ///< AMD-311
@@ -900,6 +937,8 @@ private:
     bool note_fault_draws{}; ///< DIAG-243: SHADGT_DEVICE_FAULT=1
     bool quad_control{};       ///< AMD-306
     bool vertex_order_check{}; ///< AMD-307
+    bool nvidia_driver{}; ///< FEAT-SGT-563
+    IntelParts intel_parts{};
     bool supports_memory_budget{};
     bool supports_block_texel_view{};
     u64 total_memory_budget{};
@@ -910,9 +949,9 @@ private:
 enum class StoreGpuFamily { Other, AmdRdna3, AmdRdna4, AmdLegacy };
 StoreGpuFamily GetStoreGpuFamily();
 
-/// FIX-SGT-139: shared memory barriers in 64-thread compute shaders are on by default for Radeon
-/// RX 7000 and RX 9000 cards on AMD's driver (RyGT #92: sky and background flicker in GT7 without
-/// them on an RX 9050). Their translations get a store of their own (cache_storage.cpp).
+/// FIX-SGT-558: Intel's stores made before had shared memory barriers that didn't wait.
+bool IntelShadersInStoreVersion();
+
 /// FIX-SGT-143 (RyGT #86): extra per-vertex attributes hull and domain shaders declare between
 /// them. On AMD's driver a hull shader with 16 attributes per control point (GT7's lamp lenses)
 /// had the end of the last patch of each 16-patch group overwritten: six tessellation-factor-like
@@ -929,15 +968,18 @@ inline u32 TessAttrPad() {
     return pad;
 }
 
-/// FIX-SGT-410: RDNA3 and RDNA4 GPUs (RX 7000/9000, RDNA3 integrated) on Mesa's RADV driver, as on
-/// Linux and under Proton. GetStoreGpuFamily() covers AMD's own driver only.
-bool IsRadvRdna3OrNewer();
+/// FEAT-SGT-541: shared memory barriers in compute shaders of up to 64 threads are on by default on every
+/// GPU (before: NVIDIA, KosmicKrisp, and RDNA3/RDNA4 since FIX-SGT-139 and 410, for RyGT #92's flicker in
+/// GT7). Whether this GPU's stores say so in their version: NVIDIA's and KosmicKrisp's always had the
+/// barriers and never did, so those stay in use (cache_storage.cpp).
+bool LdsBarriersInStoreVersion();
 
-inline bool AmdLdsBarriersByDefault() {
-    const StoreGpuFamily family = GetStoreGpuFamily();
-    return family == StoreGpuFamily::AmdRdna3 || family == StoreGpuFamily::AmdRdna4 ||
-           IsRadvRdna3OrNewer(); // FIX-SGT-410
-}
+/// FIX-SGT-554: AMD-307's vertex order check is on.
+bool VertexOrderCheckInStoreVersion();
+
+/// FIX-SGT-552: pixel shaders can't read one vertex's inputs here (NVIDIA before Turing, some
+/// Intel).
+bool NoVertexInputReads();
 
 /// FIX-SGT-145: hand-made pixel shader interpolation (AMD-315) is on by default for Radeon RX 7000
 /// and RX 9000 cards too (RyGT #108: flat, single-colour triangles on GT Sport's grass, asphalt and

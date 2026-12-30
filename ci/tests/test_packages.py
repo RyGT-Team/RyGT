@@ -163,7 +163,7 @@ class PackageTests(unittest.TestCase):
                     # FIX-RT-072: the player's settings and shadNet's keys are never shipped live, only as defaults.
                     self.assertFalse({'user/custom_configs/CUSA03220.json', 'server/shadnet/shadnet.cfg'} & names)
                     config = json.loads(z.read(prefix + pkg.DEFAULTS + 'user/custom_configs/CUSA03220.json'))
-                    self.assertTrue(config['GPU']['precompile_shaders'])
+                    self.assertFalse(config['GPU']['precompile_shaders'])  # FIX-RT-179
                     self.assertTrue(config['Vulkan']['pipeline_cache_enabled'])
                     info = json.loads(z.read(prefix + 'BUILD_INFO.txt'))
                     self.assertEqual(info['commit'], SHA)

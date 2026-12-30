@@ -578,6 +578,11 @@ bool NativeRenderer::ApplyRewrite(Native::ImageEntry& entry, bool copied_next) {
             const bool d16 = format == vk::Format::eD16Unorm || format == vk::Format::eD16UnormS8Uint;
             if (!d16 && lo == hi) {
                 depth_value = std::bit_cast<float>(lo);
+                // FIX-SGT-567: memory the game now uses for something else is no depth: any number.
+                // A device without VK_EXT_depth_range_unrestricted (Arc A series) takes 0 to 1 only.
+                if (!r.instance.IsDepthRangeUnrestrictedSupported()) {
+                    depth_value = *depth_value > 0.0f ? std::min(*depth_value, 1.0f) : 0.0f;
+                }
             } else if (d16 && lo == hi && (lo >> 16) == (lo & 0xffffu)) {
                 depth_value = float(lo & 0xffffu) / 65535.0f;
             }
@@ -971,7 +976,7 @@ void NativeRenderer::CheckCubeJob(const ComputePipeline& pipeline, const AmdGpu:
     }
     GlobalBarrier();
     const CmdBuf cmdbuf{s.cmd};
-    s.pipelines.Compute(pipeline.Handle(), r.instance.IsIntel(), [&] {
+    s.pipelines.Compute(pipeline.Handle(), r.instance.Intel().rebind, [&] {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.Handle());
     });
     PushBindings(pipeline, vk::PipelineBindPoint::eCompute, b);
@@ -1558,7 +1563,7 @@ void NativeRenderer::DispatchDirect() {
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         Shader::LastComputeBindProgram().store(cs.pgm_hash, std::memory_order_relaxed);
 #endif
-        if (r.instance.IsIntel() || !r.GetPipelineCache().GetProfile().support_float64) {
+        if (r.instance.Intel().float64 || !r.GetPipelineCache().GetProfile().support_float64) {
             static std::mutex seen_mutex;
             static std::unordered_set<u64> seen;
             std::scoped_lock seen_lock{seen_mutex};
@@ -1584,7 +1589,7 @@ void NativeRenderer::DispatchDirect() {
             RingHold& operator=(const RingHold&) = delete;
         } ring_hold{in_async && !PerFrameShadow::lane ? r.scheduler.CommandThreadRing() : nullptr};
         // FIX-188: Intel Arc (#65) binds the pipeline every time (tile work runs between).
-        s.pipelines.Compute(pipeline->Handle(), r.instance.IsIntel(), [&] {
+        s.pipelines.Compute(pipeline->Handle(), r.instance.Intel().rebind, [&] {
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
         });
         // CPU guest bytes may differ from the GPU descriptor; label accordingly.
@@ -1873,7 +1878,7 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     }
     const CmdBuf cmdbuf{s.cmd};
     // FIX-188: Intel Arc (#65) binds the pipeline every time (tile work runs between).
-    s.pipelines.Compute(pipeline->Handle(), r.instance.IsIntel(), [&] {
+    s.pipelines.Compute(pipeline->Handle(), r.instance.Intel().rebind, [&] {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
     });
     PushBindings(*pipeline, vk::PipelineBindPoint::eCompute, b);

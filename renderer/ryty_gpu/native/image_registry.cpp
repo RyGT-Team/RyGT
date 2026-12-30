@@ -122,7 +122,7 @@ Rhi::ImageDesc DescOf(const VideoCore::ImageInfo& info, bool render_target, bool
             desc.usage |= Rhi::ImageUsageStorage; // compute shaders write pictures too
         }
     }
-    (void)render_target;
+    desc.render_target = render_target;
     return desc;
 }
 

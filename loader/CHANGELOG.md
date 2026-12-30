@@ -9,6 +9,25 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* The Rig page is now called "Wheel & Pedals", in the menu and on the page: not everyone knew what a rig is.
+* FIX-RT-178: Detect switches "Invert" on by itself for a pedal that reads the middle of its range at first and goes down
+  when pressed, as reported with Logitech G25 pedals. Until now that had to be done by hand. The jump such Logitech pedals
+  make at the first touch is no longer taken for a pedal. Other pedals are detected as before.
+* FIX-RT-179: "Precompile shaders on the splash screen" is off by default for GT Sport too, as it is for GT7. A saved
+  setting stays, and earlier packages came with it on for GT Sport. On an AMD graphics card, both games' Shaders pages advise against it for now: it may be why some
+  crashes come sooner at later starts.
+* FEAT-RT-176: the wheel, the pedals and the shifter are on the Rig page, which GT Sport now has too; Controls keeps the
+  controller and the keyboard, and GT7's belts, seat, SimHub and Simucube settings are on the Rig page's last tab.
+  * "My wheel is", "My pedals are" and "My shifter is": pick the device from a list of what is connected, when it gets no
+    force feedback (RyGT does not know it), when the force goes to another device, or when the wrong pedals are used.
+    Automatic, as before, is the default. Saved for each game.
+  * Detect all asks for each pedal, or each gear, in turn. What the game maps by itself is shown, marked as automatic.
+    What to press or turn now is shown larger, in yellow, on the Controls page too.
+  * The pedals' deadzone has a slider, and "Fix a force that drops out" starts the force again for wheels that stop it.
+  * "Game sees" is set when you pick your wheel: Logitech G29 for a Logitech, T300RS for a T300RS, and the Fanatec base for
+    every other wheel. You can still change it. "Pad reports as the wheel", a test
+    switch that takes the game's forces away, is now "Gamepad stands in for the wheel": only shown where it is on, with what
+    it does, to turn it off.
 * FEAT-RT-173: both games' Graphics pages have the same Picture card: texture sharpness, shadow resolution, wet road
   reflections, car reflections and spectators, and in GT7 shadow distance. New are lower steps for weak graphics cards
   (shadows 512, car reflections 64 and 128, wet road reflections off or at half size, in GT7 shadows at half the distance),
@@ -17,6 +36,8 @@ release here and `Version.cs` disagree.
   the start. Off by default. It is the Advanced page's `SHADGT_GT7_POWER_PACK`, so one switched on there shows as on.
 * FEAT-SGT-513: GT7's Graphics page has a Car reflections option: Game default (256), High (512) and Ultra (1024),
   for sharper reflections on the cars and in rear-view mirrors in PS4 Pro mode; it warns that Ultra is expensive (SHADGT_GT7_CUBE_PIXELS).
+* FEAT-GT7-349: GT7's Display page has Units: a list each for speed and distance, weight, power, torque, fuel economy,
+  temperature and car dimensions, so they no longer depend on the game language (SHADGT_GT7_UNITS).
 * FEAT-SGT-511: GT7's Graphics page has a Wet road reflections option: Game default and 4x to 64x. The lights of
   far lamps on a wet road no longer come and go as the car moves; from 16x the reflections are sharper too
   (SHADGT_GT7_WET_MIRROR_SMOOTH).

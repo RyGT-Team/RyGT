@@ -56,6 +56,28 @@ namespace RyGT
             return Marshal.GetDelegateForFunctionPointer(address, typeof(T)) as T;
         }
 
+        /// FIX-RT-179: whether the game runs on an AMD card: the device chosen on the Display page or, with
+        /// Automatic, the only kind there is beside integrated graphics.
+        internal static bool PlaysOnRadeon(IList<VulkanDevice> devices, string uuid, int index)
+        {
+            Func<VulkanDevice, string, bool> named = (device, word) => device.Name.IndexOf(word, StringComparison.OrdinalIgnoreCase) >= 0;
+            Func<VulkanDevice, bool> radeon = device => named(device, "Radeon") || named(device, "AMD ");
+            if (uuid.Length == 0 && index < 0)
+            {
+                bool found = false;
+                foreach (var device in devices)
+                {
+                    if (named(device, "NVIDIA") || named(device, "GeForce") || named(device, "Arc")) return false;
+                    found |= radeon(device);
+                }
+                return found;
+            }
+            foreach (var device in devices)
+                if (uuid.Length != 0 ? string.Equals(device.Uuid, uuid, StringComparison.OrdinalIgnoreCase) : device.Index == index)
+                    return radeon(device);
+            return false;
+        }
+
         public static List<VulkanDevice> Enumerate()
         {
             IntPtr instance = IntPtr.Zero, application = IntPtr.Zero, devices = IntPtr.Zero;

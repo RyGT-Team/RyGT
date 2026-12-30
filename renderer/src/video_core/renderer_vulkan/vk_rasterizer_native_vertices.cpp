@@ -548,8 +548,7 @@ void NativeRenderer::RecordVertexIndex(const VertexIndexState& v) {
     const bool dynamic_input = r.instance.IsVertexInputDynamicState();
     // OPT-005: what the list already has is not recorded again (vertex input state and vertex
     // and index bindings outlive pipeline binds; the list's other pipelines are compute).
-    const bool known = s.vertex_state_known;
-    s.vertex_state_known = true;
+    const bool known = s.Know(); // FIX-SGT-538
     if (dynamic_input) {
         if (!known || !std::ranges::equal(s.input_bindings, v.input_bindings) ||
             !std::ranges::equal(s.attributes, v.attributes)) {
@@ -579,19 +578,13 @@ void NativeRenderer::RecordVertexIndex(const VertexIndexState& v) {
             s.vertex_strides.assign(v.strides.begin(), v.strides.end());
         }
     }
-    RecordIndexBuffer(v, known);
+    RecordIndexBuffer(v);
 }
 
-void NativeRenderer::RecordIndexBuffer(const VertexIndexState& v, bool known) {
+void NativeRenderer::RecordIndexBuffer(const VertexIndexState& v) {
     Stream& s = Ctx().stream;
-    if (v.index_buffer) {
-        if (!known || s.index_buffer != v.index_buffer || s.index_offset != v.index_offset ||
-            s.index_type != v.index_type) {
-            s.cmd.bindIndexBuffer(v.index_buffer, v.index_offset, v.index_type);
-            s.index_buffer = v.index_buffer;
-            s.index_offset = v.index_offset;
-            s.index_type = v.index_type;
-        }
+    if (v.index_buffer && s.TakeIndices(v.index_buffer, v.index_offset, v.index_type)) {
+        s.cmd.bindIndexBuffer(v.index_buffer, v.index_offset, v.index_type);
     }
 }
 
@@ -1052,8 +1045,7 @@ void NativeRenderer::BindVertexRecord(const VertexRecord& record, const VertexIn
     Stream& s = Ctx().stream;
     const VertexRecords& c = *Ctx().vertex_records;
     // OPT-005: what the list already has is not recorded again.
-    const bool known = s.vertex_state_known;
-    s.vertex_state_known = true;
+    const bool known = s.Know(); // FIX-SGT-538
     if (!known || s.vertex_layout != record.layout) {
         const VertexLayout& layout = *c.layouts[record.layout - 1];
         if (!known || !std::ranges::equal(s.input_bindings, layout.bindings) ||
@@ -1086,7 +1078,7 @@ void NativeRenderer::BindVertexRecord(const VertexRecord& record, const VertexIn
             s.cmd.bindVertexBuffers(0, count, s.vertex_buffers.data(), s.vertex_offsets.data());
         }
     }
-    RecordIndexBuffer(indices, known);
+    RecordIndexBuffer(indices);
 }
 
 void NativeRenderer::VertexRecordsFrame() {

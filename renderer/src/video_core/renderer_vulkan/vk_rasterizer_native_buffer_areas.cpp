@@ -661,6 +661,9 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
                                stamp != 0 && AreaStamp(kind >= BufferArea::OpenView) != stamp);
             continue;
         }
+        // PERF-SGT-525: told to the compute lanes as by the full bind. These were not (1,025 of 1,028 that meet a place the jobs write to), and
+        // a job could write there while the card still drew from it. (A copy is the draw's own.)
+        if (out.mode != 0 && base != 0 && !out.copy) NoteGraphicsUse(base, out.size);
         // Written down as BindBuffers and TableBuffer do (a row that binds nothing is zeros already).
         b.table_next[table_set] = entry + 4;
         if (at < b.push.buf_offsets.size()) b.push.buf_offsets[at] = 0;

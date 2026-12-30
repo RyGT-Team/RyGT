@@ -1106,7 +1106,7 @@ std::unique_ptr<Buffer> VulkanDevice::CreateBuffer(const BufferDesc& asked) {
         .usage = usage,
     });
     Vulkan::ShareBuffer(buffer_ci); // PERF-SGT-496
-    VmaAllocationCreateInfo alloc_ci{};
+    VmaAllocationCreateInfo alloc_ci{.priority = Vulkan::NormalMemoryPriority}; // FIX-SGT-542
     switch (desc.memory) {
     case MemoryKind::DeviceLocal:
         // FIX-SGT-291 (VRAM-SHARED-001): on a unified-memory GPU the device-local heaps are a
@@ -1244,6 +1244,7 @@ VmaPool VulkanDevice::UploadReserve(const VkBufferCreateInfo& buffer_ci,
         pool_ci.blockSize = BlockBytes;
         pool_ci.minBlockCount = static_cast<size_t>(blocks);
         pool_ci.maxBlockCount = static_cast<size_t>(blocks);
+        pool_ci.priority = Vulkan::NormalMemoryPriority; // FIX-SGT-542
         const auto start = std::chrono::steady_clock::now();
         if (vmaCreatePool(allocator, &pool_ci, &upload_reserve) != VK_SUCCESS) {
             upload_reserve = VK_NULL_HANDLE;
@@ -1523,7 +1524,9 @@ std::unique_ptr<Image> VulkanDevice::CreateImageFrom(const VkImageCreateInfo& im
     VmaAllocationCreateInfo alloc_ci{
         .usage = Vulkan::GpuMemoryIsShared() && !depth_target && !pure_target
                      ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
-                     : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+                     : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+        .priority = depth_target || pure_target || desc.render_target ? Vulkan::TargetMemoryPriority
+                                                                      : Vulkan::NormalMemoryPriority}; // FIX-SGT-542
     alloc_ci.pool = Vulkan::SmallImageAllocationPool(allocator, image_ci, alloc_ci);
     VkImage image{};
     VmaAllocation allocation{};

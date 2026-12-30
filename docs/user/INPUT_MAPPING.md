@@ -102,22 +102,34 @@ Handbrake = JOYAXIS:2@Handbrake
 Handbrake = JOYBUTTON:24@Shifter
 ```
 
+### Picking your wheel, pedals and shifter
+
+RyGT gives force feedback to the wheels it knows. If yours only steers, or the force goes to another device (a shifter with motors, for example), pick your wheel base in the launcher: **Wheel & Pedals > Wheel > My wheel is**. The choice is saved in `<serial>.ryty-wheel.ini` on your PC, for each game, and counts from the next start of the game. It needs a wheel whose Windows driver offers DirectInput force feedback; the launcher says so when it does not.
+
+**Wheel & Pedals > Pedals** and **Wheel & Pedals > Shifter** have the same list. Picked pedals are used alone, whatever else is connected; without a pick RyGT looks on the wheel first and then on other devices. Pedals and shifters need no force feedback. **Detect all** asks for each pedal, or each gear, in turn and saves them in `ryty-input.ini`. A picked shifter or pedal set is not taken for the wheel, and with the wheel picked too it gets no centering spring.
+
+A wheel whose force stops now and then (its own software ends an endless force): turn on **Wheel & Pedals > Wheel > Fix a force that drops out**. It is off by default, because on other wheels the force can feel rougher with it.
+
 ### ryty-wheel.ini
 
 Optional, beside the game executable, with `Key = Value` lines:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
+| `Device` | (empty) | The wheel you use, by its own USB vendor:product, for example `36e6:400d`. Empty: RyGT looks for it itself. The launcher writes it when you pick your wheel (FEAT-RT-176). |
+| `Pedals` | (empty) | The pedals you use, in the same way. The throttle, brake and clutch that you have not mapped come from this device alone while it is connected. |
+| `Shifter` | (empty) | The shifter you use, in the same way. Its gears are set in `ryty-input.ini`. |
 | `Rotation` | 900 | Lock-to-lock degrees, as set in the wheel's own software. |
 | `PedalMax` | 65535 | Pedal value reported at full press. |
 | `PedalDeadzone` | 2 | Percent of pedal travel ignored at the released end (0-20), so a noisy pedal rests at 0. |
 | `AngleUnit` | `deg` | Unit of the reported steering angle (`deg` or `rad`). |
-| `Present` | `0eb7:0e05` | USB vendor:product the wheel is presented as: `0eb7:0e05` a Fanatec direct-drive base, `046d:c24f` a Logitech G29. |
+| `Present` | `0eb7:0e05` | USB vendor:product the wheel is presented as: `0eb7:0e05` a Fanatec direct-drive base, `046d:c24f` a Logitech G29, `044f:b66d` a Thrustmaster T300RS. The launcher sets it when you pick your wheel: a Logitech and a T300RS are themselves, every other wheel is a Fanatec base. |
 | `Capability` | 0 | Steering-wheel capability bits reported to the game. |
 | `FfbGain` | 100 | Force feedback strength in percent (0-200). |
 | `FfbInvert` | 0 | 1 reverses the direction of constant forces. |
 | `FfbDamping` | 10 | Damping against the wheel's speed, in percent (0-100), added to the constant force; raise it if the wheel oscillates on straights or when parked. |
 | `FfbDetail` | 0 | Extra force for quick changes such as kerbs and bumps, in percent (0-200); the steady force is unchanged. |
+| `FfbRestart` | 0 | 1 starts the constant force again 20 times a second, for wheels that stop an endless force by themselves. |
 | `FfbSmoothing` | 50 | GT7 only: joins the steps in the game's force, in percent (0-100). 50 runs to each new force over one step of the game, about a hundredth of a second; 0 plays the forces as they come. |
 | `PadIsWheel` | 0 | 1 makes player 1's pad report itself as the steering wheel too. Leave it at 0: with it on, GT Sport sends no driving forces through logiWheel and ignores the wheel in a race. |
 

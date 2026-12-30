@@ -265,11 +265,17 @@ void DataBase::Open() {
                         parts += fmt::format(", {}={}", name, env[0]);
                     }
                 }
-                // FIX-SGT-139: RX 7000/9000 stores made before were translated without the
-                // shared memory barriers that are now on by default there.
+                // FIX-SGT-139, FEAT-SGT-541: stores made before were translated without the shared
+                // memory barriers that are now on by default (RX 7000/9000 first, then every GPU).
                 if (const char* env = std::getenv("SHADGT_LDS_BARRIERS");
-                    !(env && *env) && Vulkan::AmdLdsBarriersByDefault()) {
+                    !(env && *env) && Vulkan::LdsBarriersInStoreVersion()) {
                     parts += ", lds barriers";
+                }
+                if (Vulkan::IntelShadersInStoreVersion()) { // FIX-SGT-558
+                    parts += ", intel barriers wait, corners by hand"; // and FIX-SGT-564
+                }
+                if (Vulkan::VertexOrderCheckInStoreVersion()) { // FIX-SGT-554
+                    parts += ", order check at 26";
                 }
                 // PERF-SGT-151: AMD's older compiler interpolates by hand only the attributes
                 // read with V_INTERP_MOV; stores made with every attribute by hand stay apart.
@@ -339,12 +345,26 @@ void DataBase::Open() {
                 if (Shader::RelaxedFloat()) {
                     parts += ", relaxed float";
                 }
+                if (Vulkan::NoVertexInputReads()) { // FIX-SGT-552
+                    parts += ", raw inputs interpolated";
+                }
+                if (Shader::JoinedPixelMath()) { // PERF-SGT-548
+                    parts += ", joined pixel math";
+                }
                 if (Shader::JoinedMad()) { // PERF-SGT-479
                     // FIX-GT7-912
                     parts += Common::IsGt7() ? ", joined mad v2" : ", joined mad";
                 }
-                if (Shader::InterpByAttribute()) {
-                    parts += ", interp by attribute (switch)";
+                // PERF-SGT-547: NVIDIA only; AMD's stores keep their name.
+                if (Shader::InterpByAttribute() &&
+                    Vulkan::GetStoreGpuFamily() == Vulkan::StoreGpuFamily::Other) {
+                    parts += ", interp by GPU";
+                }
+                if (const u32 cap = Shader::LoopCap(); cap != 0) { // FEAT-SGT-539
+                    parts += fmt::format(", loop cap {}", cap);
+                }
+                if (Shader::SharedRangeChecks()) { // FEAT-SGT-540
+                    parts += ", shared range checks";
                 }
                 // PERF-SGT-257: fragment reads without the direct path (read in place by
                 // descriptor) are translations of their own.

@@ -41,11 +41,6 @@ struct VectorIds {
     std::array<Id, 4> ids;
 };
 
-/// AMD-307: locations of the position copies for the vertex order check (Profile::
-/// vertex_order_check); parameters use the locations below them.
-inline constexpr u32 OrderCheckRefLocation = 30;
-inline constexpr u32 OrderCheckVertexLocation = 31;
-
 class EmitContext final : public Sirit::Module {
 public:
     explicit EmitContext(const Profile& profile, const RuntimeInfo& runtime_info, Info& info,
@@ -308,6 +303,7 @@ public:
     Id image_u32{};
     Id image_f32{};
 
+    u32 shared_memory_checked{}; ///< FEAT-SGT-540: its size in bytes when accesses are checked, else 0
     Id shared_memory_u16{};
     Id shared_memory_u32{};
     Id shared_memory_u64{};

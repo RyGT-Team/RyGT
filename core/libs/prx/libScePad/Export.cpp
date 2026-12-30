@@ -58,6 +58,14 @@ bool IsWheelHandle(int handle) {
     return handle == PAD_HANDLE && Pad::Wheel().padIsWheel && Pad::ReadWheel().connected;
 }
 
+// FEAT-RT-176: a G29's bit for "a shifter is connected", in the capability byte of its extended information. logiWheel
+// (GT Sport 1.69 and GT7 1.73) hands it to the game, which takes the gear only with it.
+constexpr std::uint8_t CapabilityShifter = 0x04;
+
+bool HasG29Shifter() {
+    return !Pad::Wheel().IsFanatec() && !Pad::Wheel().IsT300() && Pad::WheelHasShifter();
+}
+
 void FillControllerInformation(PadControllerInformation* info, int slot, int handle) {
  info->touchPadInfo.pixelDensity = 44.86f;
  info->touchPadInfo.resolution.x = 1920;
@@ -160,6 +168,10 @@ int APS5_VABI scePadDeviceClassParseData(int handle, const PadData* data, PadDev
  class_data->classData.steeringWheel.accelerator = pedal(wheel.throttle);
  class_data->classData.steeringWheel.brake = pedal(wheel.brake);
  class_data->classData.steeringWheel.clutch = pedal(wheel.clutch);
+ // FEAT-RT-176 (RyGT #424): the H-shifter's gear, one bit for each as a G29 gives it (reverse is the highest). A Fanatec
+ // wheel has it in the device-unique block (scePadReadStateExt); the T300RS profile has no shifter yet. The games look at it only when the
+ // wheel says that it has a shifter: see CapabilityShifter.
+ if (!settings.IsFanatec() && !settings.IsT300()) class_data->classData.steeringWheel.gear = wheel.gear;
  // Every few seconds, what the title receives (to check ranges against how the car responds).
  static auto nextReport = std::chrono::steady_clock::time_point{};
  const auto now = std::chrono::steady_clock::now();
@@ -236,6 +248,8 @@ int APS5_VABI scePadGetExtControllerInformation(int handle, void* info) {
   std::memcpy(bytes + 0x1c, &vendor, 2);
   std::memcpy(bytes + 0x1e, &product, 2);
   bytes[0x20] = static_cast<std::uint8_t>(Pad::Wheel().capability);
+  // FEAT-RT-176: only with one mapped, so that nothing changes for a wheel with paddles alone.
+  if (HasG29Shifter()) bytes[0x20] |= CapabilityShifter;
   const std::int32_t angle = Pad::Wheel().rotation;
   std::memcpy(bytes + 0x24, &angle, sizeof(angle));
  }
@@ -365,6 +379,9 @@ int APS5_VABI scePadReadStateExt(int handle, PadData* data) {
   data->device_unique_data[8] = wheel.gear; // 0 is neutral
   data->device_unique_data[10] = static_cast<std::uint8_t>(0xff - (handbrake >> 8));
  }
+ // FEAT-RT-176: logiWheel passes the shifter on only for a state with a device-unique block. The last byte of the block
+ // holds a G29's extra buttons; none are pressed.
+ if (HasG29Shifter()) data->device_unique_data_len = 12;
  data->orientation_w = 1.0f;
  data->acceleration_y = 1.0f;
  data->connected = wheel.connected;

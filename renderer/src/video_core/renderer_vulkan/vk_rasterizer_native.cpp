@@ -1063,7 +1063,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
             SetThreadPriorityBoost(GetCurrentThread(), TRUE);
 #endif
         });
-    if(AheadRequested() && ParallelRecordingRequested() && !r.instance.IsIntel()) {
+    if(AheadRequested() && ParallelRecordingRequested() && !r.instance.Intel().list) {
         try {auto context=std::make_shared<AheadContext>(r.instance.GetDevice());std::scoped_lock guard{ahead_context_mutex};ahead_contexts.emplace(this,context);}
         catch(...) {LOG_WARNING(Render_Vulkan,"PARALLEL-PRODUCER-DESC setup failed; using original descriptors");}
     }

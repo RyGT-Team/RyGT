@@ -700,6 +700,11 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
     one_off_never_drawn = false;   // FIX-SGT-307
     one_off_kept_shadow = false;   // FIX-GT7-153
     one_off_kept_shadow_first = false;
+    // FIX-GT7-913
+    if (PipelineCache::IsGt7ThumbnailDraw(regs)) {
+        one_off_photo_output = true;
+        return true;
+    }
     bool target_recent = false; // FIX-GT7-153: the frame window as drawn_lately read it, last call
     OneOffHit described{};
     // FIX-GT7-131: a colour target counts as drawn lately only through a picture of its own memory

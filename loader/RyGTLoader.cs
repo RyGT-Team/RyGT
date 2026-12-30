@@ -2771,7 +2771,7 @@ namespace RyGT
             pathBoxes.Clear();
             log = null;
             setup = addDlss = downloadDlss = null;
-            controls = null;
+            controls = rig = null;
             uiHiresBox = null;
             rendererCombo = null;
             showAdvanced = null;
@@ -2780,7 +2780,7 @@ namespace RyGT
             CustomEnvironment.ExeName = info.ExeName;
             pageNames = !ready ? new[] { "Game", "About" }
                       : target == GameKind.GT7 ? new[] { "Game", "Display", "Graphics", "Shaders", "Controls", "Rig", "Account", "Trophies", "Online", "Advanced", "About" }
-                      : new[] { "Game", "Display", "Graphics", "Shaders", "Controls", "Advanced", "About" };
+                      : new[] { "Game", "Display", "Graphics", "Shaders", "Controls", "Rig", "Advanced", "About" };
 
             // The sidebar: the game's logo, or its title as text.
             var logoImage = LoadLogo();
@@ -2804,7 +2804,7 @@ namespace RyGT
             foreach (var name in pageNames)
             {
                 string page = name;
-                var item = new SidebarItem(page) { Width = 224 };
+                var item = new SidebarItem(page == "Rig" ? ControlsPage.RigTitle : page) { Width = 224 };
                 item.Click += delegate { ShowSettings(page); };
                 sidebarParts.Add(item);
                 pageItems[page] = item;
@@ -2830,7 +2830,7 @@ namespace RyGT
                 else
                     BuildGtsPages(graphicsPage, pro, upscaling, frameGen);
                 BuildShadersPage(shadersPage);
-                if (target == GameKind.GT7) BuildRigPage(); // FEAT-GT7-793
+                BuildRigPage(); // FEAT-GT7-793, FEAT-RT-176
             }
             BuildAboutPage(ready);
             if (ready) BuildAdvancedPage();
@@ -2988,7 +2988,7 @@ namespace RyGT
                 try { there = File.Exists(Path.Combine(folder, file)); } catch { }
                 if (!there) return "Not found in this folder: " + file + ". Sophy stays off.";
             }
-            return "All three files are there: Sophy drives the computer cars on the tracks it knows.";
+            return "All three files are there: Sophy drives the computer cars on the tracks she knows and those of the Power Pack.";
         }
 
         void AddSophyFolder(TableLayoutPanel files, bool ready)
@@ -3056,6 +3056,26 @@ namespace RyGT
             try { s.Save(); } catch { }
         }
 
+        // FIX-RT-179: players with AMD cards report crashes that come sooner at later starts, until the shader caches are
+        // cleared; driveclub-recomp leaves the precompile out on AMD for that. Take the line out if it turns out not to help.
+        const string RadeonPrecompileAdvice = "Not recommended on AMD graphics cards for now: it may make the game crash sooner the next times you start it. With it off, expect more stutter while new shaders compile.";
+
+        /// The advice above, under the precompile option, where the game runs on an AMD card.
+        void AddRadeonPrecompileAdvice(TableLayoutPanel shaders)
+        {
+            bool radeon = false;
+            try
+            {
+                radeon = VulkanDevices.PlaysOnRadeon(VulkanDevices.Enumerate(), ReadStringSetting("Vulkan", "device_uuid", ""),
+                                                     ReadIntSetting("Vulkan", "gpu_id", -1));
+            }
+            catch { } // no device list: no advice
+            if (!radeon) return;
+            var advice = Hint(RadeonPrecompileAdvice);
+            advice.ForeColor = Dark.AccentText;
+            shaders.Controls.Add(advice);
+        }
+
         /// Shaders: when they are built (both games), and GT Sport's shader storage and options.
         void BuildShadersPage(TableLayoutPanel shadersPage)
         {
@@ -3075,7 +3095,9 @@ namespace RyGT
                 storage.Controls.Add(hddStreaming);
                 storage.Controls.Add(Hint("For game data on a hard drive. May help sequential loads; restart required."));
                 shaders = Section(shadersPage, "Compiling");
-                AddOption(shaders, "Precompile shaders on the splash screen", "GPU", "precompile_shaders", true);
+                // FIX-RT-179: off unless checked, as GT7's (PlayGts writes it, the renderer's own default is off too).
+                AddOption(shaders, "Precompile shaders on the splash screen", "GPU", "precompile_shaders", false);
+                AddRadeonPrecompileAdvice(shaders);
                 // FEAT-GTS-445 (from RyGT7's PERF-GT7-111/117; RyGT-Team/rygt7#3): shader pre-translation
                 // (SHADGT_MANIFEST_RECORD / SHADGT_MANIFEST_PRETRANSLATE). FIX-RT-157: off unless checked, as
                 // GT7's (FEAT-GTS-285 had it on): checked, the renderer also records (FIX-SGT-364).
@@ -3100,6 +3122,7 @@ namespace RyGT
                 // object sets, and GT7 runs without shader objects.
                 AddOption(shaders, "Precompile shaders on the splash screen", "GPU", "precompile_shaders", false);
                 shaders.Controls.Add(Hint("The splash screen waits until every stored shader is built: up to 15 minutes after a driver or ryGT update."));
+                AddRadeonPrecompileAdvice(shaders);
                 // FEAT-SGT-400: the preparation tour (SHADGT_PREPARE_SHADERS). On, the launcher sets auto and
                 // the renderer runs it with a new shader store only (FEAT-SGT-322); off sets nothing. Off by
                 // default: with its code in the game, the load of a race hangs now and then.
@@ -3859,8 +3882,8 @@ namespace RyGT
         ControlsPage controls;
 
 
-        /// FEAT-RT-062: the Controls page, the same for both games (it was GT7's): the controller, keyboard
-        /// and wheel drawn, with the HD rumble and the adaptive triggers; the controller ports open from it.
+        /// FEAT-RT-062: the Controls page, the same for both games (it was GT7's): the controller and
+        /// keyboard drawn, with the HD rumble and the adaptive triggers; the controller ports open from it.
         /// It saves as you change things. Its Input settings are the ones both games share
         /// (SharedControls); the wheel is still the game's own (<serial>.ryty-wheel.ini).
         void BuildControlsPage()
@@ -3896,10 +3919,11 @@ namespace RyGT
         }
 
 
-        /// For --snapshot: the Controls page's tab (0 controller, 1 keyboard, 2 wheel).
-        public void ShowControlsTab(int index)
+        /// For --snapshot: the Controls page's tab (0 controller, 1 keyboard), or the Rig page's (0 wheel, 1 pedals, 2 shifter, 3 GT7's).
+        public void ShowControlsTab(int index, bool onRig = false)
         {
-            if (controls != null) controls.ShowTab(index);
+            var page = onRig ? rig : controls;
+            if (page != null) page.ShowTab(index);
         }
 
 
@@ -4601,6 +4625,7 @@ namespace RyGT
             AddOption(options, "Show the splash screen while the game starts", "General", "show_splash", false);
             AddOption(options, "Show the game on Discord (Rich Presence)", "General", "discord_rpc_enabled", true);
             if (!gts) AddLanguageSetting(options); // FEAT-RT-032
+            if (!gts) AddUnitSettings(Section(page, "Units")); // FEAT-GT7-349
             if (gts)
             {
                 AddOption(options, "Fast flips (improves frame pacing)", "GPU", "fast_flips", false);
@@ -5069,7 +5094,7 @@ namespace RyGT
                 // Renders the window's contents to a PNG (for checking the layout); a third argument
                 // picks the view: home, settings or controls, or a settings page (game, display,
                 // graphics, shaders, advanced, about; GT7 also account and online), or GT7's Controls
-                // page's keyboard or wheel tab.
+                // page's keyboard tab or the Rig page's wheel, pedals, shifter or extras tab.
                 using (var form = new LoaderForm(forced, null))
                 {
                     form.StartPosition = FormStartPosition.Manual;
@@ -5079,9 +5104,10 @@ namespace RyGT
                     if (args.Length == 3)
                     {
                         int known = Array.IndexOf(new[] { "home", "settings", "controls" }, args[2]);
-                        int tab = Array.IndexOf(new[] { "keyboard", "wheel" }, args[2]);
+                        int rigTab = Array.IndexOf(new[] { "wheel", "pedals", "shifter", "extras" }, args[2]);
                         if (known >= 0) form.ShowPage(known);
-                        else if (tab >= 0) { form.ShowPage(2); form.ShowControlsTab(tab + 1); }
+                        else if (args[2] == "keyboard") { form.ShowPage(2); form.ShowControlsTab(1); }
+                        else if (rigTab >= 0) { form.ShowSettings("Rig", false); form.ShowControlsTab(rigTab, true); }
                         else form.ShowSettings(char.ToUpperInvariant(args[2][0]) + args[2].Substring(1), false);
                     }
                     Application.DoEvents();

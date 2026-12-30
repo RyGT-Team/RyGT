@@ -38,6 +38,7 @@ bool NativeRenderer::MakeSmoothMirror(u32 samples) {
         desc.samples = samples;
         desc.usage = rhi_usage;
         desc.name = "smooth wet mirror";
+        desc.render_target = true; // FIX-SGT-542
         image = Native::Rhi::CreateVulkanImage(*device, static_cast<const VkImageCreateInfo&>(image_ci), desc);
         if (!image) {
             return false;
@@ -191,6 +192,11 @@ void NativeRenderer::SeedSmoothMirror(vk::ImageView game) {
 }
 
 [[gnu::noinline]] u16 NativeRenderer::PrepareSmoothMirror(Targets& targets, const GraphicsPipeline& pipeline) noexcept {
+    if (!r.instance.IsMixedDepthSamplesSupported()) { // FIX-SGT-562
+        if (const u16 raised = PrepareRaised(targets, pipeline)) {
+            return raised;
+        }
+    }
     const u32 samples = SmoothMirror::Samples(r.instance);
     if (samples == 1) {
         return 0;
@@ -331,6 +337,10 @@ void NativeRenderer::SeedSmoothMirror(vk::ImageView game) {
                                                           vk::RenderingAttachmentInfo& depth,
                                                           vk::RenderingAttachmentInfo& stencil) noexcept {
     if (state.smooth == 0) {
+        return;
+    }
+    if (state.raised != 0) { // FIX-SGT-562 (`color` is the first of the pass's)
+        AttachRaised(state, {&color, state.num_color_attachments});
         return;
     }
     const auto swap = [](vk::RenderingAttachmentInfo& to, vk::ImageView ours, vk::ResolveModeFlagBits mode) {

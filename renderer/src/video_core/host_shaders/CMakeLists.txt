@@ -51,6 +51,8 @@ add_host_shader(native_test.comp native_test_comp)
 add_host_shader(native_region_writeback.comp native_region_writeback_comp)
 add_host_shader(fsr.comp fsr_easu_comp SAMPLE_EASU=1)
 add_host_shader(fsr.comp fsr_rcas_comp SAMPLE_RCAS=1)
+add_host_shader(fsr.comp fsr_easu_f32_comp SAMPLE_EASU=1 FSR_FLOAT32=1) # FIX-SGT-552
+add_host_shader(fsr.comp fsr_rcas_f32_comp SAMPLE_RCAS=1 FSR_FLOAT32=1)
 add_host_shader(post_process.frag post_process_frag)
 add_host_shader(post_process.frag post_process_map_frag GT7_HDR_MAPS=1) # FIX-GT7-302
 add_host_shader(menu_edges.comp menu_edges_comp) # FEAT-SGT-235

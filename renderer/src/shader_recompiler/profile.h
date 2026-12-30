@@ -52,16 +52,51 @@ inline bool RelaxedFloat() {
     return on;
 }
 
-/// PERF-SGT-264 (off by default again since PERF-SGT-270; SHADGT_INTERP_BY_ATTRIBUTE=1 turns it on): where pixel inputs are interpolated by hand
-/// (NVIDIA by default), only the attributes the program also reads with V_INTERP_MOV are; the
-/// others use the GPU's interpolation, as AMD's older compiler already does (PERF-SGT-151).
-/// About 13% of a median GT7 pixel shader's value operations were hand interpolation.
+/// PERF-SGT-548 (SHADGT_JOINED_PIXEL_MATH=1 or 0; unset: joined_pixel_math_default): pixel shaders
+/// without NoContraction, so the driver may join a multiply and an add into one operation. Last
+/// bits may differ. Pixel shaders that write a depth keep it, as every other stage does: places and
+/// depths have to agree between shaders. The preserve modes stay, unlike with relaxed float (joined
+/// maths without them drew GT7's tyres black, FIX-SGT-289); where that is on, this changes nothing.
+/// Own shader store.
+inline std::atomic<bool> joined_pixel_math_default{false};
+inline bool JoinedPixelMath() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_JOINED_PIXEL_MATH");
+        if (env && (env[0] == '0' || env[0] == '1')) {
+            return env[0] == '1';
+        }
+        return joined_pixel_math_default.load(std::memory_order_relaxed);
+    }();
+    return on && !RelaxedFloat();
+}
+
+/// PERF-SGT-264, 547 (on by default; SHADGT_INTERP_BY_ATTRIBUTE=0 turns it off): where pixel inputs
+/// are interpolated by hand (NVIDIA by default), GpuInterpolationPass gives those back to the GPU
+/// that it interpolates the same. About 13% of a median GT7 pixel shader's value operations were
+/// hand interpolation. Off by default from PERF-SGT-270 to 547: it went by V_INTERP_MOV alone, and
+/// GT Sport's loading screen had artifacts. Own shader store.
 inline bool InterpByAttribute() {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_INTERP_BY_ATTRIBUTE");
-        return env && env[0] == '1'; // PERF-SGT-270: off by default (GT Sport loading-screen artifacts)
+        return !(env && env[0] == '0');
     }();
     return on;
+}
+
+/// FEAT-SGT-539 (SHADGT_LOOP_CAP=N, 0: off; 4096 by default): the most rounds a loop of a pixel shader runs each time
+/// it is entered. A loop whose end comes from bad data otherwise runs until Windows resets the GPU. After
+/// driveclub-recomp's DC_LOOP_CAP. Own shader store.
+inline u32 LoopCap() {
+    const char* env = std::getenv("SHADGT_LOOP_CAP");
+    return env && *env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 4096u;
+}
+
+/// FEAT-SGT-540 (on by default; SHADGT_SHARED_RANGE_CHECKS=0: off): a compute shader's reads of shared memory past its
+/// end give zero and its writes there are dropped, as on the PS4; Vulkan leaves both undefined. Atomics are not
+/// checked. From driveclub-recomp. Own shader store.
+inline bool SharedRangeChecks() {
+    const char* env = std::getenv("SHADGT_SHARED_RANGE_CHECKS");
+    return !(env && env[0] == '0');
 }
 
 struct Profile {
@@ -128,8 +163,13 @@ struct Profile {
     /// PERF-SGT-151: AMD's older compiler interpolates by hand only the attributes the program
     /// also reads with V_INTERP_MOV (SHADGT_MANUAL_INTERP_ALL=1: every attribute).
     bool manual_interp_mov_only{};
+    /// PERF-SGT-547: inputs interpolated by hand go back to the GPU where that gives the same
+    /// (GpuInterpolationPass).
+    bool gpu_interpolation{};
+    /// FIX-SGT-552: no reads of one vertex's inputs (NVIDIA before Turing): SnapWholeInputsPass.
+    bool snap_whole_inputs{};
     bool needs_lds_barriers{};
-    /// FIX-188: #65's Intel Arc translation (memory-only compute barriers, 64-bit shared memory
+    /// FIX-188: #65's Intel Arc translation (32-wide compute, 64-bit shared memory
     /// as two 32-bit halves); other GPUs keep the translation they had before it.
     bool intel_arc_workarounds{};
     bool needs_buffer_offsets{};

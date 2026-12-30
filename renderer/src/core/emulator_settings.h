@@ -430,7 +430,7 @@ struct GPUSettings {
     // ryGT: NVIDIA DLSS frame generation through Streamline (dlss\sl.*.dll); replaces the AMD one.
     Setting<bool> dlssg_enabled{false};
     // ryGT: builds every stored shader pipeline while the splash screen shows (PERF-098).
-    Setting<bool> precompile_shaders{true};
+    Setting<bool> precompile_shaders{false}; // FIX-RT-179: off unless the player turns it on
     // ryGT: pauses the game while a new shader pipeline compiles, instead of drawing on without
     // the objects that need it (PERF-100).
     Setting<bool> compile_freeze{true};

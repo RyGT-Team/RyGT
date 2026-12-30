@@ -417,6 +417,11 @@ WheelState ReadWheel() {
     return {};
 }
 
+bool WheelHasShifter() {
+    const WheelInput* input = wheel.load();
+    return input != nullptr && input->HasShifter();
+}
+
 int SteeringForGame(int steering) {
     const auto& settings = Wheel();
     const int range = gameRange.load();
@@ -485,6 +490,7 @@ const WheelSettings& Wheel() {
             else if (key == "padiswheel") result.padIsWheel = std::atoi(value.c_str()) != 0;
             else if (key == "carlock") result.carLock = std::atoi(value.c_str()) != 0;
             else if (key == "ffbinvert") result.ffbInvert = std::atoi(value.c_str()) != 0;
+            else if (key == "ffbrestart") result.ffbRestart = std::atoi(value.c_str()) != 0;  // FEAT-RT-176
             else if (key == "ffbdamping") result.ffbDamping = std::clamp(std::atoi(value.c_str()), 0, 100);
             else if (key == "ffbdetail") result.ffbDetail = std::clamp(std::atoi(value.c_str()), 0, 200);
             else if (key == "capability") result.capability = static_cast<int>(std::strtol(value.c_str(), nullptr, 0));
@@ -493,6 +499,13 @@ const WheelSettings& Wheel() {
                 if (colon != std::string::npos) {
                     result.vendor = static_cast<unsigned>(std::strtoul(value.substr(0, colon).c_str(), nullptr, 16));
                     result.product = static_cast<unsigned>(std::strtoul(value.substr(colon + 1).c_str(), nullptr, 16));
+                }
+            } else if (key == "device" || key == "pedals" || key == "shifter") {  // FEAT-RT-176; empty: RyGT looks for it itself
+                const auto colon = value.find(':');
+                if (colon != std::string::npos) {
+                    auto& id = key == "device" ? result.device : key == "pedals" ? result.pedals : result.shifter;
+                    id.vendor = static_cast<unsigned>(std::strtoul(value.substr(0, colon).c_str(), nullptr, 16));
+                    id.product = static_cast<unsigned>(std::strtoul(value.substr(colon + 1).c_str(), nullptr, 16));
                 }
             } else {
                 const auto utf8Path = path.u8string();
@@ -505,6 +518,13 @@ const WheelSettings& Wheel() {
         APS5_LOG_ERR("Pad: pedal deadzone %d%%", result.pedalDeadzone);
         PAD_WHEEL_LOG("Pad: wheel settings: rotation %d, pedal max %u, angle in %s, present as %04x:%04x, capability 0x%x",
             result.rotation, result.pedalMax, result.angleRadians ? "radians" : "degrees", result.vendor, result.product, result.capability);
+        const auto picked = [](const char* what, const WheelSettings::UsbId& id) {
+            if (id.vendor != 0) APS5_LOG_ERR("Pad: the player's %s: %04x:%04x", what, id.vendor, id.product);
+        };
+        picked("wheel", result.device);
+        picked("pedals", result.pedals);
+        picked("shifter", result.shifter);
+        if (result.ffbRestart) APS5_LOG_ERR("Pad: %s", "the constant force is started again 20 times a second (FfbRestart)");
         const auto settingsPath = path.u8string();
         PAD_WHEEL_LOG("Pad: wheel settings: car lock %d, pad is wheel %d, from %s%s", result.carLock ? 1 : 0, result.padIsWheel ? 1 : 0,
             reinterpret_cast<const char*>(settingsPath.c_str()), file.is_open() ? "" : " (not found, defaults)");

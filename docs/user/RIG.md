@@ -1,7 +1,7 @@
 # GT7 with a sim rig (game updates 1.71 and 1.73)
 
 GT7 in RyGT gives its data to the programs that run belt tensioners, motion, haptic seats, fans, shakers and
-force feedback pedals. The switches are on the launcher's **Rig** page (choose GT7 first); all are off at first and
+force feedback pedals. The switches are on the launcher's **Wheel & Pedals** page (choose GT7 first); all are off at first and
 apply at the next game start.
 
 **The first time:** turn the effects down in each program, sit in the seat (or stand clear of it) and keep the

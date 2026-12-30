@@ -31,7 +31,7 @@ u64 RoundAllocationSize(u64 size) {
 
 // FIX-188: Intel Arc (#65) gets larger device-local blocks, against ring wraps.
 u64 RingBlockSize(const Instance& instance, MemoryType type) {
-    if (instance.IsIntel() && type == MemoryType::DeviceLocal) {
+    if (instance.Intel().staging && type == MemoryType::DeviceLocal) {
         return StagingBufferPool::DEV_LOCAL_STAGING_MIBS * 1_MB;
     }
     return BLOCK_SIZE;

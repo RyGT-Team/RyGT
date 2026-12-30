@@ -819,7 +819,7 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
                                             alias};
     u32 memory_type_index = static_cast<u32>(std::countr_zero(ptr_props.memoryTypeBits));
     const auto& mem_props = instance.GetMemoryProperties();
-    for (u32 i = 0; instance.IsIntel() && i < mem_props.memoryTypeCount; ++i) { // FIX-188
+    for (u32 i = 0; instance.Intel().cached && i < mem_props.memoryTypeCount; ++i) { // FIX-188
         if ((ptr_props.memoryTypeBits & (1u << i)) &&
             (mem_props.memoryTypes[i].propertyFlags & vk::MemoryPropertyFlagBits::eHostCached)) {
             memory_type_index = i;
@@ -1137,7 +1137,7 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
                                             alias};
     memory_type_index = static_cast<u32>(std::countr_zero(ptr_props.memoryTypeBits));
     // FIX-188: Intel Arc (#65) imports into cached host memory (uncached stalls the CPU).
-    for (u32 i = 0; instance.IsIntel() && i < mem_props.memoryTypeCount; ++i) {
+    for (u32 i = 0; instance.Intel().cached && i < mem_props.memoryTypeCount; ++i) {
         if ((ptr_props.memoryTypeBits & (1u << i)) &&
             (mem_props.memoryTypes[i].propertyFlags & vk::MemoryPropertyFlagBits::eHostCached)) {
             memory_type_index = i;

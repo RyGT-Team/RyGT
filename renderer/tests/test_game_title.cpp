@@ -41,6 +41,7 @@ static_assert(GameTitleOf(L"", "", "") == GameTitle::GtSport);
 static_assert(VideoCore::TitleDefaultsOf(GameTitle::GtSport).bindless); // PERF-GTS-533
 static_assert(VideoCore::TitleDefaultsOf(GameTitle::GtSport).recognise_draws); // PERF-GTS-534
 static_assert(!VideoCore::TitleDefaultsOf(GameTitle::GtSport).joined_mad);
+static_assert(VideoCore::TitleDefaultsOf(GameTitle::GtSport).joined_pixel_math); // PERF-SGT-548
 static_assert(!VideoCore::TitleDefaultsOf(GameTitle::GtSport).draw_markers); // PERF-GTS-534
 static_assert(!VideoCore::TitleDefaultsOf(GameTitle::GtSport).compute_queues);
 static_assert(VideoCore::TitleDefaultsOf(GameTitle::GtSport).prepared_draws); // where bindless is off
@@ -53,6 +54,7 @@ static_assert(VideoCore::TitleDefaultsOf(GameTitle::GtSport).so_blend_on_nvidia)
 static_assert(VideoCore::TitleDefaultsOf(GameTitle::Gt7).bindless); // PERF-GT7-318
 static_assert(VideoCore::TitleDefaultsOf(GameTitle::Gt7).recognise_draws); // PERF-GT7-318
 static_assert(VideoCore::TitleDefaultsOf(GameTitle::Gt7).joined_mad); // PERF-GT7-318
+static_assert(!VideoCore::TitleDefaultsOf(GameTitle::Gt7).joined_pixel_math); // PERF-SGT-548
 static_assert(VideoCore::TitleDefaultsOf(GameTitle::Gt7).draw_markers); // PERF-GT7-318
 static_assert(VideoCore::TitleDefaultsOf(GameTitle::Gt7).compute_queues); // PERF-GT7-329
 static_assert(!VideoCore::TitleDefaultsOf(GameTitle::Gt7).prepared_draws);

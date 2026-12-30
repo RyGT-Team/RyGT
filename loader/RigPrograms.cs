@@ -261,9 +261,29 @@ namespace RyGT
                 RigPrograms.Announce(state.RootOf(GameKind.GT7), SettingsOf(GameKind.GT7).Env, delegate { });
         }
 
+        /// FEAT-RT-176: the Rig page, for both games: the wheel, the pedals and the shifter, which were on the Controls page,
+        /// and for GT7 the programs that take its data. Controls keeps the controller and the keyboard.
         void BuildRigPage()
         {
-            var page = NewPage("Rig", "Rig", "Belt tensioners, motion, haptic seats, wind, shakers and pedals: GT7's data for the programs that run them. " +
+            Panel programs = null;
+            if (target == GameKind.GT7)
+            {
+                BuildRigPrograms();
+                programs = pages["Rig"];
+                pagesHost.Controls.Remove(programs);
+            }
+            var host = new Panel { Dock = DockStyle.Fill, BackColor = Dark.Panel, Visible = false, Padding = new Padding(46, 34, 46, 24) };
+            rig = new ControlsPage(root, info, (section, key, fallback) => fallback, (section, key, value) => { }, delegate { }, true, programs) { Dock = DockStyle.Fill };
+            host.Controls.Add(rig);
+            pagesHost.Controls.Add(host);
+            pages["Rig"] = host;
+        }
+
+        ControlsPage rig;
+
+        void BuildRigPrograms()
+        {
+            var page = NewPage("Rig", "Only for Gran Turismo 7", "Belt tensioners, motion, haptic seats, wind, shakers and pedals: GT7's data for the programs that run them. " +
                 "The first time, start with the effects low and a hand near the emergency stop. Changes apply at the next game start.");
 
             var belts = Section(page, "Belt tensioner and motion: Qubic Manager");

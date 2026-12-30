@@ -249,6 +249,7 @@ Native::MadeImage NativeRenderer::MakeImage(const VideoCore::ImageInfo& info, bo
     desc.layers = image_ci.arrayLayers;
     desc.samples = static_cast<u32>(image_ci.samples);
     desc.usage = RhiUsage(usage);
+    desc.render_target = render_target; // FIX-SGT-542
     made.image = Native::Rhi::CreateVulkanImage(
         *device, static_cast<const VkImageCreateInfo&>(image_ci), desc);
     if (!made.image && far_shadow > 1) { // no room for the larger one

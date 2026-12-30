@@ -198,7 +198,7 @@ static constexpr size_t GDS_BUFFER_SIZE = 64_KB;
 static constexpr size_t STREAM_BUFFER_SIZE = 128_MB;
 // FIX-188: Intel Arc (#65) gets twice the stream rings, against ring wraps in heavy frames.
 static size_t StreamBufferSize(const Vulkan::Instance& instance) {
-    return instance.IsIntel() ? 2 * STREAM_BUFFER_SIZE : STREAM_BUFFER_SIZE;
+    return instance.Intel().stream ? 2 * STREAM_BUFFER_SIZE : STREAM_BUFFER_SIZE;
 }
 
 // PERF-094: the stream ring (small read-only buffers copied for each draw) is in system memory,
@@ -273,7 +273,8 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
 #ifdef RYTY_GPU
     // Native disables the buffer-stage worker and has its own timeline-owned uploads.
     // Keep the old full-size rings available on demand, rather than allocating unused ones.
-    lazy_stage_rings = Vulkan::NativeModeRequested();
+    native_mode = Vulkan::NativeModeRequested();
+    lazy_stage_rings = native_mode;
 #endif
     if (!lazy_stage_rings) {
         GetStreamBuffer();
@@ -1270,7 +1271,8 @@ bool BufferCache::FreshGpuWrite(VAddr start, VAddr end) {
 }
 
 void BufferCache::NoteCpuChange(VAddr address, u64 size) {
-    if (!WriterOrderEnabled()) {
+    // PERF-SGT-557: skip per-page hashing in native mode while BufferCache has no GPU writes.
+    if (!WriterOrderEnabled() || (native_mode && !has_gpu_writes.load(std::memory_order_acquire))) {
         return;
     }
     const u64 seq = NextWriteSeq();
@@ -1288,6 +1290,7 @@ void BufferCache::NoteGpuWriteSeq(VAddr address, u64 size) {
     if (!WriterOrderEnabled() || size == 0) {
         return;
     }
+    has_gpu_writes.store(true, std::memory_order_release); // PERF-SGT-557
     const u64 seq = NextWriteSeq();
     gpu_write_seqs.Subtract(address, size);
     gpu_write_seqs.Add(address, size, seq);
@@ -4230,7 +4233,7 @@ void BufferCache::ReleaseUnmappedArenaMemory(VAddr address, u64 size) {
 }
 
 void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
-    if (instance.IsIntel()) {
+    if (instance.Intel().sync) {
         scheduler.SyncCommandThread(); // FIX-188: Intel Arc (#65)
     }
     std::scoped_lock buffer_lock{mutex}; // PERF-067

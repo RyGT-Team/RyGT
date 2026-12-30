@@ -494,6 +494,20 @@ int RendererHandlesFault(EXCEPTION_POINTERS* info) {
     return handler != nullptr ? handler(info) : 0;
 }
 
+// FEAT-SGT-536: on a processor without BMI1, LZCNT or MOVBE the renderer replaced the game's uses of
+// them when it loaded; the few it could not replace raise this error, and it carries them out.
+bool RendererHandlesIllegalInstruction(EXCEPTION_POINTERS* info) {
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return false;
+    using IllegalFunction = int (*)(void*);
+    static IllegalFunction handler = nullptr;
+    if (handler == nullptr) {
+        if (HMODULE renderer = GetModuleHandleA("libSceVideoOut.prx")) {
+            handler = reinterpret_cast<IllegalFunction>(reinterpret_cast<void*>(GetProcAddress(renderer, "RytyGpuHandleIllegalInstruction")));
+        }
+    }
+    return handler != nullptr && handler(info) == 1;
+}
+
 // APS5_TRACE_THROW=1 reports each C++ exception thrown by Ryty's (GCC-built) libraries as it is
 // raised: its type, its message when it is a standard exception, and the code addresses on the
 // stack. An exception that escapes into guest frames cannot be unwound (STATUS_BAD_FUNCTION_TABLE),
@@ -586,6 +600,8 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
     }
     if (HandleBreak(info)) return EXCEPTION_CONTINUE_EXECUTION;
     if (HandleWatch(info)) return EXCEPTION_CONTINUE_EXECUTION;
+    // Before SSE4a, whose check asks Windows about the page: this one can come often.
+    if (RendererHandlesIllegalInstruction(info)) return EXCEPTION_CONTINUE_EXECUTION;
     if (HandleSse4a(info)) return EXCEPTION_CONTINUE_EXECUTION;
     const auto* record = info->ExceptionRecord;
     if (!IsFatal(record->ExceptionCode)) return EXCEPTION_CONTINUE_SEARCH;

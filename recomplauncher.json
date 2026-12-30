@@ -3,6 +3,7 @@
   "format": 1,
   "name": "RyGT",
   "repo": "RyGT-Team/RyGT",
+  "handles_discord_presence": true,
   "start": {"program": ["RyGTLauncher.exe"]},
   "inputs": [
     {
@@ -729,11 +730,12 @@
       "label": "GT Sport Precompile Shaders on the Splash Screen",
       "group": "GT Sport: Shaders",
       "in": "gts",
+      "help": "Not recommended on AMD graphics cards for now: it may make later starts crash sooner.",
       "choices": [
         {"label": "Off", "set": {"GPU/precompile_shaders": "false"}},
         {"label": "On", "set": {"GPU/precompile_shaders": "true"}}
       ],
-      "defaults": {"GPU/precompile_shaders": "true"}
+      "defaults": {"GPU/precompile_shaders": "false"}
     },
     {
       "id": "gts_pretranslate",
@@ -1421,7 +1423,7 @@
       "label": "GT7 Precompile Shaders on the Splash Screen",
       "group": "GT7: Shaders",
       "in": "gt7",
-      "help": "The splash screen waits until every stored shader is built: up to 15 minutes after a driver or RyGT update.",
+      "help": "The splash screen waits until every stored shader is built: up to 15 minutes after a driver or RyGT update. Not recommended on AMD graphics cards for now: it may make later starts crash sooner.",
       "choices": [
         {"label": "Off", "set": {"GPU/precompile_shaders": "false"}},
         {"label": "On", "set": {"GPU/precompile_shaders": "true"}}

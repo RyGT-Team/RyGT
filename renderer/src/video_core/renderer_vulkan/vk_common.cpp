@@ -76,7 +76,8 @@ VmaPool SmallImageAllocationPool(VmaAllocator allocator, const VkImageCreateInfo
         footprint <= (1ULL << 20) ? 4ULL << 20 : 8ULL << 20;
     auto& pool = small_image_pools[allocator][{type, block_size}];
     if (!pool) {
-        const VmaPoolCreateInfo info{.memoryTypeIndex = type, .blockSize = block_size};
+        const VmaPoolCreateInfo info{.memoryTypeIndex = type, .blockSize = block_size,
+            .priority = NormalMemoryPriority}; // FIX-SGT-542
         if (vmaCreatePool(allocator, &info, &pool) != VK_SUCCESS) return VK_NULL_HANDLE;
         vmaSetPoolName(allocator, pool, block_size == (1ULL << 20) ? "Tiny images" :
             block_size == (4ULL << 20) ? "Small images" : "Medium images");

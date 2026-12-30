@@ -753,11 +753,18 @@ GraphicsPipeline::GraphicsPipeline(
     // takes the game's positions (every 2-sample shader is translated so where the GPU takes
     // them: vk_pipeline_cache.cpp). The dynamic state list and the fragment library key follow.
     const u32 raster_samples = static_cast<u32>(sdata.multisampling.rasterizationSamples);
+    // PERF-SGT-547: a Sample input is one too: its pipeline is as with InterpolateAtSample.
+    const bool sample_inputs =
+        fragment_stage &&
+        std::ranges::any_of(fragment_stage->fs_interpolation, [](const auto& input) {
+            return input.auxiliary == Shader::Qualifier::Sample;
+        });
     const bool interpolates_at_sample =
         fragment_stage && !fs_info.single_sample_barycentric && !fs_info.PixelRate() &&
         !fs_info.SampleTable() && !profile.supports_amd_shader_explicit_vertex_parameter &&
         (fragment_stage->attribute_flags_known
-             ? fragment_stage->loads.GetAny(Shader::IR::Attribute::BaryCoordSmoothSample)
+             ? sample_inputs ||
+                   fragment_stage->loads.GetAny(Shader::IR::Attribute::BaryCoordSmoothSample)
              : fs_info.addr_flags.persp_sample_ena != 0);
     const bool sample_locations =
         instance.TakesSampleLocations(raster_samples) && !interpolates_at_sample;
@@ -776,7 +783,7 @@ GraphicsPipeline::GraphicsPipeline(
     per_pixel_fallback = fragment_stage && fs_info.PerPixelFallback();
     const bool reads_sample =
         fragment_stage && (fragment_stage->attribute_flags_known
-                               ? fragment_stage->loads.GetAny(
+                               ? sample_inputs || fragment_stage->loads.GetAny(
                                      Shader::IR::Attribute::BaryCoordSmoothSample)
                                : fs_info.addr_flags.persp_sample_ena != 0);
     pixel_rate_shading = !fragment_stage || !fs_info.PixelRate() || per_pixel_fallback ? 0

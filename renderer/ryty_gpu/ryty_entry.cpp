@@ -1081,6 +1081,8 @@ extern "C" __declspec(dllexport) void RytyGpuMapMemory(u64 address, u64 size) {
 
 void RytyProtectGuestRedZones(); // ryty_red_zone.cpp
 void RytyApplyGamePatches();     // ryty_game_patch.cpp (GTS-001)
+void RytyOlderCpuFindInGame();   // ryty_older_cpu_install.cpp (FEAT-SGT-536)
+void RytyOlderCpuApply();
 
 // Whether the process is a game converted by Ryty (its code has Ryty's guest-TLS section), and
 // not a tool or test harness that loaded this library (NAT-012).
@@ -1122,9 +1124,11 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
         }
         if (HostIsConvertedGame()) {
             RytyProtectGuestRedZones();
+            RytyOlderCpuFindInGame();
             RytyApplyGamePatches();
             // NAT-002: hook points for the native renderer (SHADGT_NATIVE_HOOKS=1).
             Native::InstallGtsHooks(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+            RytyOlderCpuApply();
         }
     }
     return TRUE;

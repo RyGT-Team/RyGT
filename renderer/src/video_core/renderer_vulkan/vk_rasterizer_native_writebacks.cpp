@@ -9,7 +9,23 @@ namespace Vulkan {
 
 namespace {
 
-constexpr u32 SpliceAfter = 512; ///< commands per list before it is run and submitted
+/// Commands per list before it is run and submitted. FEAT-SGT-544 (SHADGT_BATCH_COMMANDS=16..4096, 512 by
+/// default): RyGT #289's hang seems to come where the GPU switches between the game and other programs, which
+/// it does more readily between submissions: smaller ones, to see whether the hang gets rarer.
+static u32 SpliceAfter() {
+    static const u32 commands = [] {
+        constexpr u32 Default = 512;
+        const char* env = std::getenv("SHADGT_BATCH_COMMANDS");
+        if (!env || !*env) return Default;
+        char* end = nullptr;
+        const auto value = std::strtoul(env, &end, 10);
+        const u32 taken = *end || value < 16 || value > 4096 ? Default : static_cast<u32>(value);
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-544: the GPU gets its work after {} commands (SHADGT_BATCH_COMMANDS={})",
+                    taken, env);
+        return taken;
+    }();
+    return commands;
+}
 } // namespace
 
 
@@ -846,7 +862,7 @@ void NativeRenderer::ChunkFlushCheck() {
     if (in_async) {
         return; // FEAT-GT7-300: submitted when its guest submission ends
     }
-    if (Ctx().stream.commands >= SpliceAfter) {
+    if (Ctx().stream.commands >= SpliceAfter()) {
         Splice();
         r.scheduler.Flush();
         return;

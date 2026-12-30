@@ -48,6 +48,7 @@ struct RedZonePatchResult {
     u64 inplace_cpu_patch_instruction_count{};
     u64 uncovered_inplace_cpu_patch_instruction_count{};
     u64 uncovered_unsupported_cpu_patch_instruction_count{};
+    u64 trampoline_bytes{}; // used of the module's area so far (FEAT-SGT-536)
 
     RedZonePatchResult& operator+=(const RedZonePatchResult& other) {
         function_count += other.function_count;

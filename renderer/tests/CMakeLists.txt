@@ -186,6 +186,21 @@ target_include_directories(shadps4_depth_attachment_test PRIVATE ${CMAKE_SOURCE_
 target_link_libraries(shadps4_depth_attachment_test PRIVATE GTest::gtest_main fmt::fmt Vulkan::Headers)
 gtest_discover_tests(shadps4_depth_attachment_test)
 
+# FIX-SGT-543: a lost GPU is reported once, and no thread ends the game before the report is written.
+find_package(Threads REQUIRED)
+add_executable(shadgt_report_once_test test_report_once.cpp)
+target_include_directories(shadgt_report_once_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_report_once_test PRIVATE cxx_std_20)
+target_link_libraries(shadgt_report_once_test PRIVATE GTest::gtest_main Threads::Threads)
+gtest_discover_tests(shadgt_report_once_test)
+
+# FIX-SGT-538: a new command list keeps nothing of the vertex and index buffers bound in the last.
+add_executable(shadgt_vertex_bind_memory_test test_vertex_bind_memory.cpp)
+target_include_directories(shadgt_vertex_bind_memory_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_vertex_bind_memory_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_vertex_bind_memory_test PRIVATE GTest::gtest_main Boost::headers Vulkan::Headers)
+gtest_discover_tests(shadgt_vertex_bind_memory_test)
+
 add_executable(shadgt_upload_chunk_trim_test test_upload_chunk_trim.cpp)
 target_include_directories(shadgt_upload_chunk_trim_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(shadgt_upload_chunk_trim_test PRIVATE GTest::gtest_main)
@@ -893,6 +908,7 @@ set(GCN_TEST_SOURCES
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/ir_passes.h
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/constant_propagation_pass.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/dead_code_elimination_pass.cpp
+    ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/gpu_interpolation_pass.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/shader_info_collection_pass.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/resource_discover_pass.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp
@@ -947,6 +963,11 @@ set(GCN_TEST_SOURCES
     test_color_export.cpp
     test_tess_lds_shader.cpp
     test_bindless_reads.cpp
+    test_shader_guards.cpp
+    test_joined_pixel_math.cpp
+    test_gpu_interpolation.cpp
+    test_older_nvidia.cpp
+    test_order_check_slots.cpp
     test_srt_walker_registry.cpp
     test_seen_plan.cpp
     test_descriptor_guards.cpp
@@ -960,6 +981,9 @@ add_executable(shadps4_gcn_test ${GCN_TEST_SOURCES})
 add_test(NAME bindless_reads_switched COMMAND shadps4_gcn_test --gtest_filter=BindlessReads.*)
 set_tests_properties(bindless_reads_switched PROPERTIES ENVIRONMENT
     "SHADGT_BINDLESS=1;SHADGT_JOINED_MAD=1")
+add_test(NAME joined_pixel_math_switched COMMAND shadps4_gcn_test --gtest_filter=JoinedPixelMath.*)
+set_tests_properties(joined_pixel_math_switched PROPERTIES ENVIRONMENT
+    "SHADGT_RELAXED_FLOAT=0;SHADGT_JOINED_PIXEL_MATH=1") # PERF-SGT-548
 
 foreach(t ${TEST_TARGETS})
     target_include_directories(${t} PRIVATE

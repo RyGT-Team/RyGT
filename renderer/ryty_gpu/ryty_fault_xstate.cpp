@@ -2,7 +2,7 @@
 // FIX-SGT-121 / FIX-SGT-194: the guest's AVX registers across a write fault.
 //
 // Ryty's exception handler (libc, built without AVX) offers each access fault to the renderer
-// first, through this export. The renderer is built for x86-64-v3: its handler and the page
+// first, through this export. The renderer is built with AVX: its handler and the page
 // tracking behind it run AVX code, which leaves the upper 128 bits of YMM0-15 zeroed or clobbered
 // (vzeroupper, VEX-128 instructions). FIX-SGT-121: this function saves the AVX and AVX-512 state
 // (XCR0 bits 2, 5, 6 and 7) with XSAVE before any AVX code runs and restores it after. It is
@@ -29,6 +29,7 @@
 #include "ryty_gpu/fault_xstate_check.h"
 
 extern "C" int RytyGpuHandleWriteFaultBody(void* exception_pointers);
+extern "C" int RytyGpuHandleIllegalInstructionBody(void* exception_pointers); // FEAT-SGT-536
 extern "C" void RytyGpuLogFaultStore(void* exception_pointers, int result,
                                      const RytyFaultXState::CheckResult* check,
                                      unsigned long long in_use);
@@ -133,11 +134,11 @@ void NoteOmitted(const EXCEPTION_POINTERS* pointers, const RytyFaultXState::Chec
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((target("xsave")))
 #endif
-int CallKeepingAvxState(void* exception_pointers, unsigned long long mask) {
+int CallKeepingAvxState(int (*body)(void*), void* exception_pointers, unsigned long long mask) {
     FaultAreas& areas = t_areas;
     const unsigned level = areas.depth;
     if (level >= Levels) {
-        return RytyGpuHandleWriteFaultBody(exception_pointers);
+        return body(exception_pointers);
     }
     const std::uintptr_t first =
         (reinterpret_cast<std::uintptr_t>(areas.bytes) + 63) & ~std::uintptr_t{63};
@@ -149,7 +150,7 @@ int CallKeepingAvxState(void* exception_pointers, unsigned long long mask) {
     }
     areas.depth = level + 1;
     _xsave64(area, mask);
-    const int result = RytyGpuHandleWriteFaultBody(exception_pointers);
+    const int result = body(exception_pointers);
     // From here on AVX code may run again until the XRSTOR.
     auto* pointers = static_cast<EXCEPTION_POINTERS*>(exception_pointers);
     if (pointers != nullptr && pointers->ExceptionRecord != nullptr &&
@@ -179,5 +180,15 @@ extern "C" __declspec(dllexport) int RytyGpuHandleWriteFault(void* exception_poi
     if (mask == 0 || !g_area_fits) {
         return RytyGpuHandleWriteFaultBody(exception_pointers);
     }
-    return CallKeepingAvxState(exception_pointers, mask);
+    return CallKeepingAvxState(RytyGpuHandleWriteFaultBody, exception_pointers, mask);
+}
+
+// FEAT-SGT-536: Ryty's exception handler offers illegal-instruction errors here before it reports
+// them. 1: the instruction was carried out and the game can go on.
+extern "C" __declspec(dllexport) int RytyGpuHandleIllegalInstruction(void* exception_pointers) {
+    const unsigned long long mask = g_saved_components;
+    if (mask == 0 || !g_area_fits) {
+        return RytyGpuHandleIllegalInstructionBody(exception_pointers);
+    }
+    return CallKeepingAvxState(RytyGpuHandleIllegalInstructionBody, exception_pointers, mask);
 }

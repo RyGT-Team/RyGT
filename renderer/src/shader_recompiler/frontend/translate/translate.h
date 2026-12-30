@@ -368,6 +368,8 @@ private:
     template <typename T = IR::U64>
     [[nodiscard]] T GetSrc64(const InstOperand& operand);
     [[nodiscard]] IR::F32 GetSrcMix(const InstOperand& operand);
+    /// FIX-SGT-552: the 16 bits of `value` as a half float, also on a GPU without 16-bit floats.
+    [[nodiscard]] IR::U32 HalfBits(const IR::F32& value);
     template <typename T = IR::U32, bool is_signed = false>
     [[nodiscard]] pk_type<T> GetSrcPk(const InstOperand& operand);
     void SetDst(const InstOperand& operand, const IR::U32F32& value);
@@ -400,6 +402,8 @@ private:
     std::unordered_map<u32, IR::VectorReg> vgpr_map;
     std::array<IR::Attribute, MaxInterpVgpr> vgpr_to_interp{};
     u64 interp_mov_attrs{}; ///< PERF-SGT-151: bit n: attribute n is read with V_INTERP_MOV_F32
+    u64 interp_read_attrs{};  ///< FIX-SGT-552: and with V_INTERP_P2_F32
+    u64 interp_delta_attrs{}; ///< FIX-SGT-552: V_INTERP_MOV_F32 reads its P10 or P20
     bool ManualInterpolation(u32 attr_index) const;
     FetchShaderData fetch_data{};
     bool opcode_missing = false;

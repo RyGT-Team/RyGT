@@ -35,6 +35,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include "common/game_title.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_wheel.h"
 #include "ryty_gpu/ryty_wheel_force.h"
@@ -610,6 +611,8 @@ void Guard() {
     }
 }
 
+bool g_fanatec = true; ///< the game is told it has a Fanatec wheel (Present)
+
 /// The wheel's settings, from the file libScePad reads (the launcher's wheel page).
 ForceSettings Settings() {
     ForceSettings result;
@@ -618,7 +621,8 @@ ForceSettings Settings() {
     std::string folder = path;
     folder.resize(folder.find_last_of("\\/") + 1);
     std::ifstream file;
-    for (const char* const name : {"CUSA24769.ryty-wheel.ini", "ryty-wheel.ini"}) {
+    // FEAT-RT-176: the running game's own file; GT Sport was given GT7's.
+    for (const std::string& name : {std::string(Common::CurrentGameSerial()) + ".ryty-wheel.ini", std::string("ryty-wheel.ini")}) {
         file.open(folder + name);
         if (file) break;
         file.clear();
@@ -633,6 +637,7 @@ ForceSettings Settings() {
         for (const char c : line.substr(0, equals))
             if (!std::isspace(u8(c))) key += char(std::tolower(u8(c)));
         const int value = std::atoi(line.c_str() + equals + 1);
+        if (key == "present") g_fanatec = (std::strtoul(line.c_str() + equals + 1, nullptr, 16) & 0xffff) == 0x0eb7;
         if (key == "ffbgain") result.gain = float(std::clamp(value, 0, 200)) / 100.0f;
         else if (key == "ffbinvert") invert = value != 0;
         else if (key == "ffbdamping") result.damping = float(std::clamp(value, 0, 100)) / 100.0f;
@@ -671,7 +676,8 @@ void Start(u8* exe_base) {
             std::fprintf(stderr, "[wheel] dry: not proven (%d %d), so the wheel stays without force\n", narrow, wide);
         }
     }
-    g_smooth = smooth && narrow && wide;
+    // FEAT-RT-176: Report reads a Fanatec wheel's commands. For a G29 or a T300RS the force stays with libScePad, which knows theirs.
+    g_smooth = smooth && g_fanatec && narrow && wide;
     if (g_smooth) std::thread(Play).detach();
     if (narrow || wide) std::thread(Guard).detach();
     std::thread([exe_base] {

@@ -147,6 +147,7 @@ bool WheelInput::IsWheel(int deviceIndex) {
     if (SDL_JoystickGetDeviceType(deviceIndex) == SDL_JOYSTICK_TYPE_WHEEL) return true;
     const std::uint16_t vendor = SDL_JoystickGetDeviceVendor(deviceIndex);
     const std::uint16_t product = SDL_JoystickGetDeviceProduct(deviceIndex);
+    if (Pad::Wheel().device.Is(vendor, product)) return true;  // FEAT-RT-176: the player says so
     return vendor == VendorMoza || vendor == VendorFanatec || isLogitechWheel(vendor, product) ||
            (vendor == VendorSimagic && contains(SimagicEvoWheels, product)) ||
            (vendor == VendorPxn && contains(PxnWheels, product)) ||  // FIX-RT-167
@@ -157,7 +158,8 @@ bool WheelInput::IsWheel(int deviceIndex) {
 void WheelInput::open(int deviceIndex) {
     const bool isWheel = IsWheel(deviceIndex);
     const bool isGameController = SDL_IsGameController(deviceIndex) == SDL_TRUE;
-    if (!isWheel && isGameController) return;
+    const bool isPart = Pad::Wheel().IsPart(SDL_JoystickGetDeviceVendor(deviceIndex), SDL_JoystickGetDeviceProduct(deviceIndex));
+    if (!isWheel && !isPart && isGameController) return;
     const SDL_JoystickID instanceId = SDL_JoystickGetDeviceInstanceID(deviceIndex);
     if (std::any_of(devices.begin(), devices.end(), [instanceId](const auto& device) { return device->instanceId == instanceId; })) return;
     SDL_Joystick* joystick = SDL_JoystickOpen(deviceIndex);
@@ -190,6 +192,9 @@ void WheelInput::open(int deviceIndex) {
 
 void WheelInput::startSpring(Device& device) {
     if (!device.wheel) return;
+    // FEAT-RT-176: with the wheel picked too, the pedals and the shifter (a wheel maker's own count as wheels) get no
+    // centering spring and stay free for the program that drives them.
+    if (Pad::Wheel().device.vendor != 0 && Pad::Wheel().IsPart(device.vendor, device.product)) return;
     const int isHaptic = SDL_JoystickIsHaptic(device.joystick);
     if (isHaptic != SDL_TRUE) {
         if (isHaptic < 0) {
@@ -266,8 +271,20 @@ void WheelInput::close(SDL_JoystickID instanceId) {
 }
 
 WheelInput::Device* WheelInput::primary() const {
-    // A wheel maker's pedals and shifters share its USB vendor, so a wheel with force feedback
-    // (the base) comes first.
+    // FEAT-RT-176: the player's own choice comes first. Without it: a wheel maker's pedals and shifters
+    // share its USB vendor, so a wheel with force feedback (the base) comes first, and one that is
+    // not the picked pedals or shifter before one that is. The pedals may be plugged into the base, so
+    // a picked shifter with force feedback comes last.
+    const auto& settings = Pad::Wheel();
+    for (const auto& device : devices) {
+        if (settings.device.Is(device->vendor, device->product)) return device.get();
+    }
+    for (const auto& device : devices) {
+        if (device->wheel && device->haptic != nullptr && !settings.IsPart(device->vendor, device->product)) return device.get();
+    }
+    for (const auto& device : devices) {
+        if (device->wheel && device->haptic != nullptr && !settings.shifter.Is(device->vendor, device->product)) return device.get();
+    }
     for (const auto& device : devices) {
         if (device->wheel && device->haptic != nullptr) return device.get();
     }
@@ -350,9 +367,16 @@ void WheelInput::addDefaults(Device& wheel, std::vector<ActiveBinding>& out) con
             if (axis != skipAxis && std::abs(static_cast<int>(device.rest[axis])) > 30000) pedals.emplace_back(&device, axis);
         }
     };
-    collect(wheel, 0);
-    for (const auto& device : devices) {
-        if (device.get() != &wheel) collect(*device, -1);
+    // FEAT-RT-176: from the picked pedals alone while they are connected.
+    const auto& picked = Pad::Wheel().pedals;
+    const auto chosen = std::find_if(devices.begin(), devices.end(), [&picked](const auto& device) { return picked.Is(device->vendor, device->product); });
+    if (chosen != devices.end()) {
+        collect(**chosen, chosen->get() == &wheel ? 0 : -1);
+    } else {
+        collect(wheel, 0);
+        for (const auto& device : devices) {
+            if (device.get() != &wheel) collect(*device, -1);
+        }
     }
     if (pedals.size() > 0) add(*pedals[0].first, {InputControl::Throttle, PadButton::None, pedals[0].second});
     if (pedals.size() > 1) add(*pedals[1].first, {InputControl::Brake, PadButton::None, pedals[1].second});
@@ -375,6 +399,7 @@ void WheelInput::rebuild() {
         }
         if (device != nullptr) active.push_back({binding, device});
     }
+    shifter.store(std::any_of(active.begin(), active.end(), [](const ActiveBinding& entry) { return Pad::isGear(entry.binding.control); }));
     if (wheel != nullptr) addDefaults(*wheel, active);
 
     const auto describe = [this](Pad::InputControl control, const char* label) {
@@ -636,6 +661,10 @@ void WheelInput::Apply(PadInputState& state) const {
     state.touchRight = state.touchRight || sample.touchRight;
 }
 
+bool WheelInput::HasShifter() const {
+    return shifter.load();
+}
+
 bool WheelInput::HasGameControllerWheel() const {
     return gameControllerWheel.load();
 }
@@ -777,6 +806,14 @@ void WheelInput::playForces(Device& device, const WheelForces& wanted, int steer
         if (id < 0 && device.constantEffect < 0) PAD_WHEEL_LOG("Pad: wheel refused a constant force: %s", SDL_GetError());
         device.constantEffect = id;
         device.played.constant = constant;
+    }
+    // FEAT-RT-176: for wheels that stop an endless force by themselves. In GT7 the renderer sets this
+    // same effect's strength, so starting it here works there too.
+    if (settings.ffbRestart && device.constantEffect >= 0 && now - device.constantStartedAt >= std::chrono::milliseconds(50)) {
+        device.constantStartedAt = now;
+        if (SDL_HapticRunEffect(device.haptic, device.constantEffect, 1) != 0) {
+            PAD_WHEEL_LOG("Pad: could not start the constant force again: %s", SDL_GetError());
+        }
     }
     const auto condition = [&](Uint16 type, unsigned feature, int& id, int coefficient, int center, int& playedCoefficient, int* playedCenter, int limit) {
         if ((device.hapticFeatures & feature) == 0) return;

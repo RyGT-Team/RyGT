@@ -2224,6 +2224,7 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
             patched_spans.emplace_back(site_span.patch_start, site_span.continuation);
         }
     }
+    result.trampoline_bytes = module->trampoline_gen.getSize();
     return result;
 }
 

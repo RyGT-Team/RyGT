@@ -67,6 +67,8 @@ public:
     void Apply(PadInputState& state) const;
     WheelState State() const;
     bool HasGameControllerWheel() const;
+    // FEAT-RT-176: a connected device has a gear of an H-shifter mapped.
+    bool HasShifter() const;
     SDL_JoystickID AttachedWheel() const;
     // Called from any thread; the forces are played on the wheel by the next Update.
     void SetForces(const WheelForces& forces);
@@ -97,6 +99,7 @@ private:
         int gameSpringEffect = -1;
         int damperEffect = -1;
         int frictionEffect = -1;
+        std::chrono::steady_clock::time_point constantStartedAt{};  // FEAT-RT-176 (FfbRestart)
         WheelForces played;
         float slowConstant = 0.0f;  // the title's constant force, smoothed (for the detail boost)
         // Damping: the steering a moment ago, its speed (units per second, smoothed) and how the
@@ -154,6 +157,7 @@ private:
     WheelForces forces{};
     std::chrono::steady_clock::time_point lastDriveCommand{}, nextCheck{};
     std::atomic<bool> gameControllerWheel{false};
+    std::atomic<bool> shifter{false};
     int springStrength = 30;
 };
 
