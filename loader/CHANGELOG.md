@@ -22,7 +22,15 @@ release here and `Version.cs` disagree.
     switch that takes the game's forces away, is now "Gamepad stands in for the wheel": only shown where it is on, with what
     it does, to turn it off.
 * FEAT-RT-177: "Game sees" on GT7's Rig page has MOZA (experimental) with GT7 1.73: the game drives the wheel through its own
-  MOZA support, with any wheel that has force feedback. Its stream of vibrations is not played.
+  MOZA support, with any wheel that has force feedback. Its stream of vibrations, and its spring, damper and friction
+  effects, are played; without a spring from the game the wheel keeps its centering spring. The vibration stream is
+  read as 32-bit floats only; any chunk that is not valid floats is silent. The vibration stream has a gain of 2 by
+  default, so its small samples are felt without flooding the wheel; FfbVibration tunes it in ryty-wheel.ini and as
+  Vibration on GT7's Rig page, in percent (0-400, default 200 = gain 2; 0 turns it off). The wheel's Strength,
+  Damping, Road detail, Smoothing and Vibration sliders move in 1 % steps for finer tuning. The 2000 Hz stream is separate from the force effects: stopping all
+  effects or pausing does not stop it, and continuing resumes the force; the log shows its scale and each start and stop.
+  FfbGain does not scale the MOZA centering spring, so it stays at RTY_WHEEL_SPRING (30 % by default) at FfbGain 200.
+  FfbGain does not raise the damping above 100 %, so FfbDamping 10 is not doubled at FfbGain 200.
 * FEAT-RT-173: both games' Graphics pages have the same Picture card: texture sharpness, shadow resolution, wet road
   reflections, car reflections and spectators, and in GT7 shadow distance. New are lower steps for weak graphics cards
   (shadows 512, car reflections 64 and 128, wet road reflections off or at half size, in GT7 shadows at half the distance),

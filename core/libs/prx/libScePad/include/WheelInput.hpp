@@ -73,6 +73,10 @@ public:
     // Called from any thread; the forces are played on the wheel by the next Update.
     void SetForces(const WheelForces& forces);
     void SetForces(const WheelForces& forces, bool drivingCommand);
+    // FEAT-RT-178: the forces last asked for (the in-game wheel overlay shows them).
+    WheelForces RequestedForces() const;
+    // FEAT-RT-178: the force levels last set on the wheel's haptic; false without one.
+    bool PlayedForces(WheelForces& out) const;
 
 private:
     struct Device {
@@ -101,6 +105,8 @@ private:
         int frictionEffect = -1;
         std::chrono::steady_clock::time_point constantStartedAt{};  // FEAT-RT-176 (FfbRestart)
         WheelForces played;
+        // FEAT-RT-178: the levels actually set on the effects (after FfbGain, detail and damping).
+        WheelForces applied;
         float slowConstant = 0.0f;  // the title's constant force, smoothed (for the detail boost)
         // Damping: the steering a moment ago, its speed (units per second, smoothed) and how the
         // title's centering force relates to the steering (its sign gives the damping direction).
@@ -153,7 +159,7 @@ private:
     std::vector<ActiveBinding> active;
     Sample sample{};
     mutable std::mutex sampleMutex;
-    std::mutex forcesMutex;
+    mutable std::mutex forcesMutex;
     WheelForces forces{};
     std::chrono::steady_clock::time_point lastDriveCommand{}, nextCheck{};
     std::atomic<bool> gameControllerWheel{false};

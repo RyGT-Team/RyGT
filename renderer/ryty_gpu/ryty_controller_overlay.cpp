@@ -18,6 +18,7 @@
 #include "imgui/renderer/imgui_core.h"
 #include "input/controller.h"
 #include "ryty_gpu/ryty_input_bridge.h"
+#include "ryty_gpu/ryty_wheel_overlay.h"
 
 namespace Ryty {
 namespace {
@@ -566,6 +567,11 @@ void DrawControllerOverlay() {
         if (ImGui::Button("All automatic", {170.0f * s, 0.0f})) {
             SetControllerPortChoice(0, "");
             SetControllerPortChoice(1, "");
+        }
+        ImGui::SameLine();
+        bool wheel_overlay = WheelOverlayOpen();
+        if (ImGui::Checkbox("Wheel & FFB overlay (F1)", &wheel_overlay)) {
+            ToggleWheelOverlay();
         }
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();

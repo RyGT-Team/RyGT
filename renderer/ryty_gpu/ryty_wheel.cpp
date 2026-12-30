@@ -75,7 +75,8 @@ double Seconds() {
 struct Record { // 32 bytes
     s64 time;
     u32 kind; ///< 0: the clock's rate, 1: force report, 3: wheel read, 7: force played (s32 of 10000, 1 if from here), 8: effect made,
-              ///< 10: force of a MOZA base (floats: force, playing), 11: its wave (floats: shape, size, offset, period; size -1: ended), 12: its degrees
+              ///< 10: force of a MOZA base (floats: force, playing), 11: its wave (floats: shape, size, offset, period; size -1: ended),
+              ///< 12: its degrees, 13: its vibration chunk (floats: frequency, samples, playing)
     u32 thread;
     u8 bytes[16];
 };
@@ -96,6 +97,8 @@ std::mutex g_shaper_mutex;
 ForceShaper g_shaper{ForceSettings{}};
 std::atomic<bool> g_smooth{};   ///< this file plays the constant force
 std::atomic<bool> g_reports{};  ///< the game has sent one
+std::atomic<bool> g_game_playing{}; ///< FEAT-RT-178: the force the game asks for, before FfbGain
+std::atomic<float> g_game_force{};
 struct Slot {
     int level{};
     bool playing{};
@@ -121,7 +124,10 @@ void Report(const u8* r, u64 length) {
     int sum = 0;
     bool playing = false;
     for (const Slot& s : g_slots) sum += s.level, playing |= s.playing;
-    g_shaper.Force(Seconds(), float(std::clamp(sum, -32767, 32767)) / 32767.0f, playing);
+    const float force = float(std::clamp(sum, -32767, 32767)) / 32767.0f;
+    g_game_force.store(force, std::memory_order_relaxed);
+    g_game_playing.store(playing, std::memory_order_relaxed);
+    g_shaper.Force(Seconds(), force, playing);
     g_reports = true;
 }
 
@@ -296,6 +302,11 @@ std::atomic<bool> g_running{};             ///< it has been started
 std::atomic<bool> g_busy{};                ///< our thread is setting it
 std::atomic<bool> g_lost{};                ///< another program has the wheel (FIX-GT7-790)
 std::atomic<double> g_refused{-10.0};      ///< when the wheel last refused a force from here: SDL2 then has it, and gets the wheel back
+// FEAT-RT-178: what the Play thread last set on the wheel, for the in-game Wheel & FFB window.
+std::atomic<bool> g_out_playing{};
+std::atomic<float> g_out_shaper{}, g_out_wave{}, g_out_vibration{}, g_out_force{};
+std::atomic<int> g_out_magnitude{};
+std::atomic<int> g_cfg_gain{100}, g_cfg_damping{10}, g_cfg_detail{0}, g_cfg_smoothing{50};
 
 bool Patch(void** slot, void* to) {
     DWORD old = 0;
@@ -544,9 +555,46 @@ float Wave(double time) {
     return g_wave.offset + g_wave.size * value;
 }
 
+/// FEAT-RT-177: the vibration stream GT7 plays on a MOZA base (Pad::PlayVibration): samples of -1..1 at its frequency.
+constexpr int VibCapacity = 8192;       // samples kept, a power of two
+std::array<float, VibCapacity> g_vib{}; ///< with g_shaper_mutex
+float g_vib_last = 0.0f;                ///< the last value played, held in a small gap, with g_shaper_mutex
+double g_vib_base = 0.0;                ///< index of g_vib's oldest sample, with g_shaper_mutex
+double g_vib_end = 0.0;                 ///< index of the next sample, with g_shaper_mutex
+double g_vib_play = 0.0;                ///< index being played, with g_shaper_mutex
+double g_vib_heard = 0.0;               ///< when the last chunk came, with g_shaper_mutex
+double g_vib_time = 0.0;                ///< when the last tick was, with g_shaper_mutex
+int g_vib_frequency = 0;                ///< with g_shaper_mutex
+bool g_vib_plays = false;               ///< with g_shaper_mutex
+
+/// Call with g_shaper_mutex held. Plays the samples in order at the stream's rate, averaging those of one tick (2 ms).
+float Vibration(double time) {
+    if (!g_vib_plays || g_vib_frequency <= 0) return 0.0f;
+    const double dt = std::clamp(time - g_vib_time, 0.0, 0.02);
+    g_vib_time = time;
+    if (time - g_vib_heard > 0.15) { // the game has stopped sending samples
+        g_vib_last = 0.0f;
+        g_vib_play = g_vib_end;
+        return 0.0f;
+    }
+    const double want = g_vib_play + dt * g_vib_frequency;
+    const double from = std::max(g_vib_play, g_vib_base);
+    const double to = std::min(want, g_vib_end);
+    double sum = 0.0;
+    int count = 0;
+    for (double i = std::floor(from); i < to; i += 1.0) {
+        sum += g_vib[static_cast<size_t>(static_cast<s64>(i)) & (VibCapacity - 1)];
+        ++count;
+    }
+    if (count > 0) g_vib_last = float(sum / count);
+    g_vib_play = std::clamp(want, g_vib_base, g_vib_end);
+    return g_vib_last;
+}
+
 void Play() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     SetThreadDescription(GetCurrentThread(), L"RyGT wheel force");
+    g_out_playing.store(true, std::memory_order_relaxed);
     const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     s32 played = 0x7fffffff;
     IDirectInputEffect* before = nullptr;
@@ -564,11 +612,20 @@ void Play() {
         {
             std::scoped_lock lock{g_shaper_mutex};
             const double now = Seconds();
-            force = g_shaper.Output(now);
-            if (const float wave = Wave(now); wave != 0.0f) force = std::clamp(force + wave * g_shaper.Reading() * g_shaper.settings.gain, -1.0f, 1.0f);
+            const float shaper = g_shaper.Output(now);
+            const float wave = Wave(now);
+            const float vibration = Vibration(now);
+            const float scale = g_shaper.Reading() * g_shaper.settings.gain;
+            force = std::clamp(shaper + (wave + vibration) * scale, -1.0f, 1.0f);
+            // FEAT-RT-178: for the in-game Wheel & FFB window.
+            g_out_shaper.store(shaper, std::memory_order_relaxed);
+            g_out_wave.store(wave * scale, std::memory_order_relaxed);
+            g_out_vibration.store(vibration * scale, std::memory_order_relaxed);
+            g_out_force.store(force, std::memory_order_relaxed);
         }
         if (!g_reports || Seconds() - g_refused < 1.0) continue;
         const s32 magnitude = s32(std::lround(force * 10000.0f));
+        g_out_magnitude.store(magnitude, std::memory_order_relaxed);
         IDirectInputEffect* effect;
         {
             std::scoped_lock lock{g_effect_mutex};
@@ -646,8 +703,11 @@ bool g_moza = false;   ///< FEAT-RT-177: or a MOZA base, whose force comes from 
 void PlainForce(float force, bool playing) {
     const float said[2]{force, playing ? 1.0f : 0.0f};
     Trace(10, said, sizeof(said));
+    const float value = std::clamp(force, -1.0f, 1.0f);
+    g_game_force.store(value, std::memory_order_relaxed);
+    g_game_playing.store(playing, std::memory_order_relaxed);
     std::scoped_lock lock{g_shaper_mutex};
-    g_shaper.Force(Seconds(), std::clamp(force, -1.0f, 1.0f), playing);
+    g_shaper.Force(Seconds(), value, playing);
     g_reports = true;
 }
 void PlainWave(const ForceWave& wave, bool playing) {
@@ -662,6 +722,34 @@ void PlainSteering(float degrees) {
     Trace(12, &degrees, sizeof(degrees));
     std::scoped_lock lock{g_shaper_mutex};
     g_shaper.Steering(Seconds(), degrees);
+}
+void PlainVibration(const float* samples, int count, int frequency, bool playing) {
+    const float said[4]{float(frequency), float(count), playing ? 1.0f : 0.0f, 0.0f};
+    Trace(13, said, sizeof(said));
+    std::scoped_lock lock{g_shaper_mutex};
+    if (!playing || samples == nullptr || count <= 0 || frequency <= 0) {
+        g_vib_plays = false;
+        g_vib_frequency = 0;
+        g_vib_base = g_vib_end = g_vib_play = 0.0;
+        g_vib_last = 0.0f;
+        return;
+    }
+    const double now = Seconds();
+    if (!g_vib_plays || g_vib_frequency != frequency) {
+        g_vib_plays = true;
+        g_vib_frequency = frequency;
+        g_vib_base = g_vib_end = g_vib_play = 0.0;
+        g_vib_last = 0.0f;
+        g_vib_time = now;
+        std::fprintf(stderr, "[wheel] FEAT-RT-177: the vibration stream is played at %d Hz\n", frequency);
+    }
+    g_vib_heard = now;
+    for (int i = 0; i < count; ++i) {
+        g_vib[static_cast<size_t>(static_cast<s64>(g_vib_end)) & (VibCapacity - 1)] = samples[i];
+        g_vib_end += 1.0;
+    }
+    if (g_vib_end - g_vib_base > VibCapacity) g_vib_base = g_vib_end - VibCapacity;
+    if (g_vib_play < g_vib_base) g_vib_play = g_vib_base;
 }
 
 /// The wheel's settings, from the file libScePad reads (the launcher's wheel page).
@@ -719,6 +807,10 @@ void Start(u8* exe_base) {
         Trace(0, &rate, 8);
     }
     g_shaper.settings = Settings();
+    g_cfg_gain.store(static_cast<int>(std::lround(std::fabs(g_shaper.settings.gain) * 100.0f)));
+    g_cfg_damping.store(static_cast<int>(std::lround(g_shaper.settings.damping * 100.0f)));
+    g_cfg_detail.store(static_cast<int>(std::lround(g_shaper.settings.detail * 100.0f)));
+    g_cfg_smoothing.store(static_cast<int>(std::lround(g_shaper.settings.smoothing * 100.0f)));
     const HMODULE dinput = LoadLibraryExA("dinput8.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     const bool narrow = dinput && HookDevices<0, IDirectInput8A>(dinput, IID_IDirectInput8A);
     const bool wide = dinput && HookDevices<1, IDirectInput8W>(dinput, IID_IDirectInput8W);
@@ -744,6 +836,10 @@ void Start(u8* exe_base) {
                 const auto listen = reinterpret_cast<Listen>(GetProcAddress(pad, "0lpVxbs1Mrs")); // PadSetForceListener
                 if (listen && g_smooth) listen(&PlainForce, &PlainSteering, &PlainWave);
                 else g_smooth = false;
+                // FEAT-RT-177: the vibration stream of GT7's MOZA driver, if this libScePad plays it.
+                using ListenVibration = void (*)(void (*)(const float*, int, int, bool));
+                if (const auto listenVibration = reinterpret_cast<ListenVibration>(GetProcAddress(pad, "58dlM2KP5HQ"))) // PadSetVibrationListener
+                    listenVibration(&PlainVibration);
                 std::fprintf(stderr, "[wheel] FEAT-RT-177: a MOZA base's force, %s\n", g_smooth ? "smoothed here" : "as it comes");
                 return;
             }
@@ -772,6 +868,38 @@ void Start(u8* exe_base) {
         g_smooth = false;
         std::fprintf(stderr, "[wheel] the game's wheel functions were not found: the force stays as it is\n");
     }).detach();
+}
+
+// FEAT-RT-178: libScePad's live wheel and force feedback snapshot (PadWheelTelemetry, NID from
+// the name, as the other exports of libScePad: E1A7Zf0tCCc).
+bool ReadPadTelemetry(PadTelemetry& out) {
+    using Fetch = void (*)(PadTelemetry*);
+    static Fetch fetch = nullptr;
+    if (fetch == nullptr) {
+        const HMODULE pad = GetModuleHandleA("libScePad.prx");
+        if (pad == nullptr) return false;
+        fetch = reinterpret_cast<Fetch>(GetProcAddress(pad, "E1A7Zf0tCCc"));
+        if (fetch == nullptr) return false;
+    }
+    fetch(&out);
+    return true;
+}
+
+OutputTelemetry Output() {
+    OutputTelemetry out;
+    out.playing = g_out_playing.load(std::memory_order_relaxed);
+    out.shaper = g_out_shaper.load(std::memory_order_relaxed);
+    out.wave = g_out_wave.load(std::memory_order_relaxed);
+    out.vibration = g_out_vibration.load(std::memory_order_relaxed);
+    out.force = g_out_force.load(std::memory_order_relaxed);
+    out.magnitude = g_out_magnitude.load(std::memory_order_relaxed);
+    out.gamePlaying = g_game_playing.load(std::memory_order_relaxed);
+    out.gameForce = g_game_force.load(std::memory_order_relaxed);
+    out.gainPercent = g_cfg_gain.load(std::memory_order_relaxed);
+    out.dampingPercent = g_cfg_damping.load(std::memory_order_relaxed);
+    out.detailPercent = g_cfg_detail.load(std::memory_order_relaxed);
+    out.smoothingPercent = g_cfg_smoothing.load(std::memory_order_relaxed);
+    return out;
 }
 
 } // namespace RytyWheel

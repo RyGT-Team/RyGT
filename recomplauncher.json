@@ -786,7 +786,7 @@
       "label": "GT Sport Wheel Force Feedback Strength (%)",
       "group": "GT Sport: Wheel",
       "in": "gts_wheel",
-      "slider": {"key": "FfbGain", "min": 0, "max": 200, "step": 5, "format": "%d"},
+      "slider": {"key": "FfbGain", "min": 0, "max": 200, "step": 1, "format": "%d"},
       "defaults": {"FfbGain": "100"}
     },
     {
@@ -794,7 +794,7 @@
       "label": "GT Sport Wheel Damping (%)",
       "group": "GT Sport: Wheel",
       "in": "gts_wheel",
-      "slider": {"key": "FfbDamping", "min": 0, "max": 100, "step": 5, "format": "%d"},
+      "slider": {"key": "FfbDamping", "min": 0, "max": 100, "step": 1, "format": "%d"},
       "defaults": {"FfbDamping": "10"}
     },
     {
@@ -802,7 +802,7 @@
       "label": "GT Sport Wheel Road Detail (%)",
       "group": "GT Sport: Wheel",
       "in": "gts_wheel",
-      "slider": {"key": "FfbDetail", "min": 0, "max": 200, "step": 5, "format": "%d"},
+      "slider": {"key": "FfbDetail", "min": 0, "max": 200, "step": 1, "format": "%d"},
       "defaults": {"FfbDetail": "0"}
     },
     {
@@ -1479,7 +1479,7 @@
       "label": "GT7 Wheel Force Feedback Strength (%)",
       "group": "GT7: Wheel",
       "in": "gt7_wheel",
-      "slider": {"key": "FfbGain", "min": 0, "max": 200, "step": 5, "format": "%d"},
+      "slider": {"key": "FfbGain", "min": 0, "max": 200, "step": 1, "format": "%d"},
       "defaults": {"FfbGain": "100"}
     },
     {
@@ -1487,7 +1487,7 @@
       "label": "GT7 Wheel Damping (%)",
       "group": "GT7: Wheel",
       "in": "gt7_wheel",
-      "slider": {"key": "FfbDamping", "min": 0, "max": 100, "step": 5, "format": "%d"},
+      "slider": {"key": "FfbDamping", "min": 0, "max": 100, "step": 1, "format": "%d"},
       "defaults": {"FfbDamping": "10"}
     },
     {
@@ -1495,8 +1495,16 @@
       "label": "GT7 Wheel Road Detail (%)",
       "group": "GT7: Wheel",
       "in": "gt7_wheel",
-      "slider": {"key": "FfbDetail", "min": 0, "max": 200, "step": 5, "format": "%d"},
+      "slider": {"key": "FfbDetail", "min": 0, "max": 200, "step": 1, "format": "%d"},
       "defaults": {"FfbDetail": "0"}
+    },
+    {
+      "id": "gt7_wheel_vibration",
+      "label": "GT7 Wheel Vibration (%, MOZA with GT7 1.73)",
+      "group": "GT7: Wheel",
+      "in": "gt7_wheel",
+      "slider": {"key": "FfbVibration", "min": 0, "max": 400, "step": 1, "format": "%d"},
+      "defaults": {"FfbVibration": "200"}
     },
     {
       "id": "gt7_wheel_invert",

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -49,6 +50,16 @@ constexpr std::uint64_t PlainIdleTimeoutMs = 500;
 std::atomic<void (*)(float, bool)> forceListener{nullptr};
 std::atomic<void (*)(float)> steeringListener{nullptr};
 std::atomic<void (*)(const Pad::ForceWave&, bool)> waveListener{nullptr};
+std::atomic<void (*)(const float*, int, int, bool)> vibrationListener{nullptr};
+// FEAT-RT-177: the forces of GT7's own MOZA driver (MozaBridge.cpp): a constant force and the
+// spring, damper, inertia and friction conditions. They reach the wheel through WheelInput.
+std::mutex mozaForceMutex;
+struct MozaForceState {
+    bool playing = false;
+    float constant = 0.0f;
+    Pad::ForceCondition conditions[8]{};
+    int conditionCount = 0;
+} mozaForces;
 
 // f8 81 <range low> <range high>, sent by both the G29 and the Fanatec drivers: the steering lock
 // the game wants for this car, in degrees.
@@ -332,14 +343,80 @@ void SetGameRange(int degrees) {
     if (gameRange.exchange(degrees) != degrees) PAD_WHEEL_LOG("Pad: game set the wheel range to %d degrees", degrees);
 }
 
+namespace {
+bool SameCondition(const Pad::ForceCondition& a, const Pad::ForceCondition& b) {
+    return a.type == b.type && a.offset == b.offset && a.positiveCoefficient == b.positiveCoefficient &&
+           a.negativeCoefficient == b.negativeCoefficient && a.positiveSaturation == b.positiveSaturation &&
+           a.negativeSaturation == b.negativeSaturation && a.deadBand == b.deadBand;
+}
+// FEAT-RT-177: the conditions GT7's MOZA driver plays, as the wheel's own spring, damper and
+// friction effects. GT7 sends no spring in this mode, so the wheel falls back to its startup
+// spring (RTY_WHEEL_SPRING, 30 % by default) to keep a centering force. WheelInput multiplies
+// every condition by FfbGain; the fallback spring is RyGT's own, so the gain is taken back out
+// of it and the centering force stays at RTY_WHEEL_SPRING (30 % at FfbGain 200, not 60 %).
+WheelForces MozaWheelForces() {
+    std::lock_guard lock{mozaForceMutex};
+    WheelForces forces;
+    forces.active = true;
+    forces.constant = mozaForces.playing ? static_cast<int>(std::clamp(mozaForces.constant, -1.0f, 1.0f) * 32767.0f) : 0;
+    forces.springLimit = 0xFFFF;
+    int spring = 0;
+    for (int i = 0; i < mozaForces.conditionCount; ++i) {
+        const Pad::ForceCondition& c = mozaForces.conditions[i];
+        const auto level = [](float value, int top) { return static_cast<int>(std::clamp(value, -1.0f, 1.0f) * top); };
+        const int coefficient = std::max(std::abs(level(c.positiveCoefficient, 32767)), std::abs(level(c.negativeCoefficient, 32767)));
+        if (c.type == 0) { // spring
+            spring = std::max(spring, coefficient);
+            forces.springCenter = level(c.offset, 32767);
+            const int saturation = std::max(std::abs(level(c.positiveSaturation, 65535)), std::abs(level(c.negativeSaturation, 65535)));
+            if (saturation > 0) forces.springLimit = std::min(saturation, 65535);
+        } else if (c.type == 1) { // damper
+            forces.damper = std::max(forces.damper, coefficient);
+        } else if (c.type == 3) { // friction
+            forces.friction = std::max(forces.friction, coefficient);
+        }
+    }
+    const int gain = std::clamp(Pad::Wheel().ffbGain, 0, 200);
+    const int fallback = gain > 0 ? std::min(32767, FallbackSpring() * 100 / gain) : 0;
+    forces.spring = spring > 0 ? spring : fallback;
+    return forces;
+}
+void PushMozaForces(bool driving) {
+    const WheelForces forces = MozaWheelForces();
+    if (WheelInput* input = wheel.load()) input->SetForces(forces, driving);
+}
+}
+
 void PlayConstantForce(float force, bool playing) {
     if (!playing && !plainForce.load()) return; // the startup spring stays until the first force
     if (!plainForce.exchange(true)) plainRead.store(T300Time());
     if (const auto listener = forceListener.load()) listener(force, playing);
-    WheelForces forces;
-    forces.active = true;
-    forces.constant = playing ? static_cast<int>(std::clamp(force, -1.0f, 1.0f) * 32767.0f) : 0;
-    if (WheelInput* input = wheel.load()) input->SetForces(forces, playing);
+    {
+        std::lock_guard lock{mozaForceMutex};
+        mozaForces.playing = playing;
+        mozaForces.constant = playing ? std::clamp(force, -1.0f, 1.0f) : 0.0f;
+    }
+    PushMozaForces(playing);
+}
+
+void PlayConditions(const ForceCondition* conditions, int count) {
+    if (conditions == nullptr) count = 0;
+    count = std::clamp(count, 0, 8);
+    bool changed = false;
+    {
+        std::lock_guard lock{mozaForceMutex};
+        changed = count != mozaForces.conditionCount;
+        for (int i = 0; i < count && !changed; ++i) changed = !SameCondition(mozaForces.conditions[i], conditions[i]);
+        if (changed) {
+            mozaForces.conditionCount = count;
+            for (int i = 0; i < count; ++i) mozaForces.conditions[i] = conditions[i];
+        }
+    }
+    if (changed && plainForce.load()) PushMozaForces(false);
+}
+
+void PlayVibration(const float* samples, int count, int frequency, bool playing) {
+    if (const auto listener = vibrationListener.load()) listener(samples, count, frequency, playing);
 }
 
 void ConstantForceRead(float degrees) {
@@ -530,6 +607,7 @@ const WheelSettings& Wheel() {
             else if (key == "ffbrestart") result.ffbRestart = std::atoi(value.c_str()) != 0;  // FEAT-RT-176
             else if (key == "ffbdamping") result.ffbDamping = std::clamp(std::atoi(value.c_str()), 0, 100);
             else if (key == "ffbdetail") result.ffbDetail = std::clamp(std::atoi(value.c_str()), 0, 200);
+            else if (key == "ffbvibration") result.ffbVibration = std::clamp(std::atoi(value.c_str()), 0, 400);
             else if (key == "capability") result.capability = static_cast<int>(std::strtol(value.c_str(), nullptr, 0));
             else if (key == "present") {
                 const auto colon = value.find(':');
@@ -550,8 +628,8 @@ const WheelSettings& Wheel() {
                     reinterpret_cast<const char*>(utf8Path.c_str()));
             }
         }
-        PAD_WHEEL_LOG("Pad: force feedback: gain %d%%, damping %d%%, detail %d%%%s", result.ffbGain, result.ffbDamping, result.ffbDetail,
-            result.ffbInvert ? ", reversed" : "");
+        PAD_WHEEL_LOG("Pad: force feedback: gain %d%%, damping %d%%, detail %d%%, vibration %d%%%s", result.ffbGain, result.ffbDamping,
+            result.ffbDetail, result.ffbVibration, result.ffbInvert ? ", reversed" : "");
         APS5_LOG_ERR("Pad: pedal deadzone %d%%", result.pedalDeadzone);
         PAD_WHEEL_LOG("Pad: wheel settings: rotation %d, pedal max %u, angle in %s, present as %04x:%04x, capability 0x%x",
             result.rotation, result.pedalMax, result.angleRadians ? "radians" : "degrees", result.vendor, result.product, result.capability);
@@ -590,6 +668,57 @@ extern "C" void PadSetForceListener_nid_postfix(void (*force)(float, bool), void
     forceListener.store(force);
     steeringListener.store(steering);
     waveListener.store(wave);
+}
+
+extern "C" void PadSetVibrationListener_nid_postfix(void (*vibration)(const float*, int, int, bool)) {
+    vibrationListener.store(vibration);
+}
+
+// FEAT-RT-178: the in-game Wheel & FFB window reads the wheel, its settings, the game's forces
+// and what goes to the wheel through WheelInput (WheelForces) in one snapshot.
+extern "C" void PadWheelTelemetry_nid_postfix(WheelTelemetry* out) {
+    if (out == nullptr) return;
+    WheelTelemetry t{};
+    const auto& settings = Pad::Wheel();
+    const WheelState state = Pad::ReadWheel();
+    t.connected = state.connected ? 1 : 0;
+    t.steering = state.steering;
+    t.steeringGame = Pad::SteeringForGame(state.steering);
+    t.rotation = settings.rotation;
+    t.gameRange = Pad::GameRange();
+    t.throttle = state.throttle;
+    t.brake = state.brake;
+    t.clutch = state.clutch;
+    t.handbrake = state.handbrake;
+    t.gear = state.gear;
+    t.buttons = static_cast<int>(state.buttons);
+    t.vendor = static_cast<int>(settings.vendor);
+    t.product = static_cast<int>(settings.product);
+    t.moza = settings.IsMoza() ? 1 : 0;
+    t.fanatec = settings.IsFanatec() ? 1 : 0;
+    t.t300 = settings.IsT300() ? 1 : 0;
+    t.ffbGain = settings.ffbGain;
+    t.ffbDamping = settings.ffbDamping;
+    t.ffbDetail = settings.ffbDetail;
+    t.ffbVibration = settings.ffbVibration;
+    Pad::FillMozaTelemetry(t);
+    if (const WheelInput* input = wheel.load()) {
+        const WheelForces forces = input->RequestedForces();
+        t.forcesActive = forces.active ? 1 : 0;
+        t.forceConstant = forces.constant;
+        t.forceSpring = forces.spring;
+        t.forceDamper = forces.damper;
+        t.forceFriction = forces.friction;
+        WheelForces played;
+        if (input->PlayedForces(played)) {
+            t.playedActive = 1;
+            t.playedConstant = played.constant;
+            t.playedSpring = played.spring;
+            t.playedDamper = played.damper;
+            t.playedFriction = played.friction;
+        }
+    }
+    *out = t;
 }
 
 extern "C" void PadStopWheelForces_nid_postfix() {

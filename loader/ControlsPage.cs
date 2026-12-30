@@ -1899,13 +1899,16 @@ namespace RyGT
             to.Controls.Add(new SettingRow("Rotation", WheelSlider(90, 2880, 10, (char)0xB0 + "", () => wheel.Rotation, v => wheel.Rotation = v)));
             to.Controls.Add(Note("Degrees, as set in your wheel's software."));
             to.Controls.Add(new Heading("Force feedback"));
-            to.Controls.Add(new SettingRow("Strength", WheelSlider(0, 200, 5, "%", () => wheel.Gain, v => wheel.Gain = v)));
-            to.Controls.Add(new SettingRow("Damping", WheelSlider(0, 100, 5, "%", () => wheel.Damping, v => wheel.Damping = v)));
-            to.Controls.Add(new SettingRow("Road detail", WheelSlider(0, 200, 5, "%", () => wheel.Detail, v => wheel.Detail = v)));
+            to.Controls.Add(new SettingRow("Strength", WheelSlider(0, 200, 1, "%", () => wheel.Gain, v => wheel.Gain = v)));
+            to.Controls.Add(new SettingRow("Damping", WheelSlider(0, 100, 1, "%", () => wheel.Damping, v => wheel.Damping = v)));
+            to.Controls.Add(new SettingRow("Road detail", WheelSlider(0, 200, 1, "%", () => wheel.Detail, v => wheel.Detail = v)));
             if (game.TitleId == GameInfo.GT7.TitleId) // FEAT-GT7-450: the renderer plays GT7's force
             {
-                to.Controls.Add(new SettingRow("Smoothing", WheelSlider(0, 100, 5, "%", () => wheel.Smoothing, v => wheel.Smoothing = v)));
+                to.Controls.Add(new SettingRow("Smoothing", WheelSlider(0, 100, 1, "%", () => wheel.Smoothing, v => wheel.Smoothing = v)));
                 to.Controls.Add(Note("Joins the steps in the game's force. Higher is smoother but a little later: 50% adds about a hundredth of a second."));
+                // FEAT-RT-177: the MOZA bridge's vibration stream gain; 200% is the tuned default.
+                to.Controls.Add(new SettingRow("Vibration", WheelSlider(0, 400, 1, "%", () => wheel.Vibration, v => wheel.Vibration = v)));
+                to.Controls.Add(Note("MOZA with GT7 1.73: strength of the game's vibration stream. 200% is the default; 0 turns it off."));
             }
             to.Controls.Add(WheelSwitch("Reverse the force direction", () => wheel.InvertForces, on => wheel.InvertForces = on));
             to.Controls.Add(WheelSwitch("Fix a force that drops out", () => wheel.RestartForce, on => wheel.RestartForce = on));

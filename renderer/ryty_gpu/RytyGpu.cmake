@@ -167,6 +167,8 @@ ryty_add_library(ryty_gpu libSceVideoOut
         ryty_gpu/ryty_fault_xstate.cpp
         ryty_gpu/ryty_input_bridge.cpp
         ryty_gpu/ryty_controller_overlay.cpp
+        # FEAT-RT-178: the in-game Wheel & FFB window.
+        ryty_gpu/ryty_wheel_overlay.cpp
         ryty_gpu/ryty_camera_overlay.cpp
         ryty_gpu/ryty_camera_settings.cpp
         ryty_gpu/ryty_camera_runtime.cpp

@@ -82,7 +82,9 @@ public:
         // A force the game has ended runs out along its line; only the damping needs the fade then.
         const float there = time - read < 0.25 ? 1.0f : 0.0f;
         reading += std::clamp(there - reading, -dt / 0.15f, dt / 0.3f);
-        return std::clamp((road * reading + damping * alive) * settings.gain, -1.0f, 1.0f);
+        // FfbGain below 100 % lowers the damping; above it does not raise it, so FfbGain 200 does not double the damping.
+        const float dampGain = std::clamp(settings.gain, -1.0f, 1.0f);
+        return std::clamp(road * reading * settings.gain + damping * alive * dampGain, -1.0f, 1.0f);
     }
 
     /// From nothing up to the full force in 0.3 s (FIX-GT7-790: after the wheel was gone).
