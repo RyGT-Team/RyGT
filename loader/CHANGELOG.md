@@ -9,6 +9,8 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* PERF-SGT-590: GT Sport's list "Renderer" no longer has the old renderer, which is gone; a saved choice of it becomes the
+  native one at the next start.
 * FEAT-GT7-1311: the Display page's list "Renderer" has Native (Multithreaded), which draws the long parts of a picture with
   three processor threads instead of one (`SHADGT_RECORDERS=3`); GT7 has this list now, too. NVIDIA cards only, not in a
   headset, in GT Sport in races and experimental: no gain there so far. One thread stays the default in both games; the

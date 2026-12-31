@@ -50,8 +50,11 @@ Check(RenderResolution.SavedMode(false,get,new Size(5120,1440))==RenderResolutio
 settings["native_resolution"]=RenderResolution.Auto;
 Check(RenderResolution.SavedMode(true,get,new Size(5120,1440))==RenderResolution.Auto,"Auto stays dynamic after GT Sport writes its scene height");
 settings["native_resolution"]="game";
-settings["native_renderer"]=false;
+settings["native_renderer"]=false; // PERF-SGT-590: not asked any more
+Check(RenderResolution.SavedMode(true,get,new Size(5120,1440))=="3840x1080","a profile of the old renderer counts as the native one's");
+settings.Remove("native_renderer"); settings["ui_hires"]=false;
 Check(RenderResolution.SavedMode(true,get,new Size(5120,1440))=="game","inactive legacy GT Sport wide profile");
+settings.Remove("ui_hires");
 settings["native_resolution"]=RenderResolution.UltrawideWindow;
 Check(RenderResolution.SavedMode(false,get,new Size(5120,1440))=="5120x1440","legacy GT7 native 32:9");
 Check(RenderResolution.NativeSize("3840x2160", new Size(1280,720)) == new Size(3840,2160), "fixed scene independent of window");
@@ -111,8 +114,7 @@ foreach (string upscaler in new[] {"dlss_enabled","fsr_enabled"}) {
     profile.Remove(upscaler);
 }
 profile["native_renderer"]=false;
-Check(RenderResolution.Refusal(true,saved,uhd,fhd,"off").Contains("Native renderer"),"old renderer with a fixed scene");
-Check(RenderResolution.SportFillRefusal(saved).Contains("Native renderer"),"GT Sport cannot keep its menus 16:9 on the old renderer");
+Check(RenderResolution.Refusal(true,saved,uhd,fhd,"off")==null,"PERF-SGT-590: a saved old renderer refuses nothing any more");
 // FIX-RT-049: the saved shape, the real screen's shape, and what each game is handed.
 profile.Clear();
 bool tallRenderer=false;
@@ -121,7 +123,6 @@ bool gt7TallMenus=true;
 Func<bool,string,string,string,Size,RenderResolution.ScenePlan> plan=(g,preset,mode,pro,output)=>RenderResolution.Plan(g,preset,mode,pro,output,saved,name=>name=="RYGT_TALL_SCREEN"?tallRenderer:name=="RYGT_GT7_TALL_MENUS"?gt7TallMenus:name=="RYGT_TALL_SCENE"&&tallScene);
 Func<RenderResolution.ScenePlan,string> told=p=>String.Join(" ",new[]{p.Scene.HasValue?p.Scene.Value.Width+"x"+p.Scene.Value.Height:"game",p.Aspect,p.Kind,p.Wide?"wide":"",p.Tall?"tall":"",p.FromShape?"shape":"",p.SportPicture?"picture":"",p.Refusal!=null?"refused":""}.Where(s=>s!=""));
 Size wide1080 = new Size(2560,1080), wide1600 = new Size(3840,1600), superwide = new Size(5120,1440), tall = new Size(1920,1200);
-Check(RenderResolution.SportFillRefusal(saved)==null,"GT Sport fills with the native renderer by default");
 Check(RenderResolution.SavedShape(saved,"game")=="16:9" && !RenderResolution.SavedStretch(saved,"game") && told(plan(false,null,"game","off",wide1440))=="game 16:9" && told(plan(true,null,"game","off",wide1440))=="game 16:9","no saved shape is 16:9 in both games, and Native is the default");
 profile["aspect_ratio"]="auto";
 Check(RenderResolution.SavedShape(saved,"game")=="auto","a shape saved before 0.3.20 counts with the game's own render resolution");
@@ -149,9 +150,6 @@ Check(told(plan(false,null,"game","4k",superwide))=="game 21:9 stretched" && tol
 Check(told(plan(false,null,"2560x1440","off",wide1440))=="2560x1440 auto stretched","GT7 stretches a fixed 16:9 scene");
 Check(told(plan(true,null,"2560x1440","off",wide1440))=="2560x1440 auto refused" && plan(true,null,"2560x1440","off",wide1440).Refusal.Contains("Shape rendering to Native"),"GT Sport's stretch beside a fixed scene is refused with the way out");
 Check(told(plan(true,null,"game","off",fhd))=="game 16:9" && told(plan(true,null,"game","off",tall))=="game 16:9","GT Sport's wide shape does nothing on a screen that is not wider");
-profile["native_renderer"]=false;
-Check(plan(true,null,"game","off",wide1440).Refusal.Contains("Native renderer") && plan(false,null,"game","off",wide1440).Refusal==null,"GT Sport's stretch needs the native renderer");
-profile.Remove("native_renderer");
 // Native: the scene at the screen's shape, at the render resolution's height. The same for both games.
 profile["screen_stretch"]=false;
 Check(!RenderResolution.SavedStretch(saved,"game"),"the key wins over the older rule");
@@ -173,9 +171,6 @@ foreach (bool g in new[] {false,true}) {
 Check(plan(false,null,"game","1080p",wide1440).Refusal.Contains("base PS4") && plan(false,null,"game","1080p",wide1440).Refusal.Contains("Stretched"),"GT7's native wide scene needs base mode, and says the way out");
 Check(told(plan(true,null,"game","1080p",wide1440))=="2576x1080 2576:1080 wide shape","GT Sport's native wide scene on a Pro 1080p TV");
 Check(told(plan(false,null,"game","4k",wide1440))=="game auto stretched" && told(plan(true,null,"game","4k",wide1440))=="game 16:9","Pro 4K TV with Native: the game sets the scene");
-profile["native_renderer"]=false;
-Check(plan(true,null,"game","off",wide1440).Refusal.Contains("Native renderer") && plan(true,null,"game","off",wide1440).Refusal.Contains("Screen shape to 16:9"),"GT Sport's native shape needs the native renderer");
-profile.Remove("native_renderer");
 profile["screen_stretch"]=true;
 Check(told(plan(false,null,"game","off",wide1440))=="game auto stretched" && told(plan(true,null,"game","off",wide1440))=="game auto stretched picture","Stretched chosen on the page");
 // Taller shapes: from the 16:9 scene in both games, whatever Shape rendering says.
@@ -194,9 +189,6 @@ foreach (bool stretch in new[] {false,true}) {
     Check(plan(true,null,"2560x1440","off",tall).Refusal.Contains("taller screen"),"GT Sport's 16:10 beside a fixed scene is refused");
     Check(told(plan(false,null,"2560x1440","off",tall))==(stretch?"2560x1440 auto taller":"2560x1600 2560:1600 tall shape"),"GT7's 16:10 beside a fixed scene");
 }
-profile["native_renderer"]=false;
-Check(plan(true,null,"game","off",tall).Refusal.Contains("Native renderer"),"GT Sport's 16:10 picture needs the native renderer");
-profile.Remove("native_renderer");
 tallRenderer=false;
 profile["screen_aspect"]="auto";
 Check(told(plan(true,null,"game","off",tall))=="game auto taller-ui" && told(plan(false,null,"game","off",tall))=="game auto taller","Match follows a taller screen");
@@ -233,8 +225,8 @@ tallRenderer=false;
 Check(RenderResolution.SupportsTallScene(new Size(1920,1200)) && RenderResolution.SupportsTallScene(new Size(1920,1440)) && !RenderResolution.SupportsTallScene(new Size(1920,1080)) && !RenderResolution.SupportsTallScene(new Size(1080,1920)) && !RenderResolution.SupportsTallScene(new Size(3840,2400)),"taller scene limits");
 Check(RenderResolution.IsTallOutput(tall) && !RenderResolution.IsTallOutput(fhd) && !RenderResolution.IsTallOutput(wide1440),"taller screens");
 profile.Clear();
-profile.Remove("native_renderer"); profile["experimental_render_scale"]=true;
-Check(RenderResolution.Refusal(true,saved,uhd,fhd,"off").Contains("Native renderer"),"experimental scale with a fixed scene");
+profile["experimental_render_scale"]=true;
+Check(RenderResolution.Refusal(true,saved,uhd,fhd,"off").Contains("experimental viewport scaling"),"experimental scale with a fixed scene");
 Check(RenderResolution.IsGameDefault(fhd,"off") && !RenderResolution.IsGameDefault(fhd,"1080p") && !RenderResolution.IsGameDefault(uhd,"off") && RenderResolution.IsGameDefault(null,"1080p"),"game default sizes");
 string dir=Path.Combine(Path.GetTempPath(),"RyGT-render-scale-"+Guid.NewGuid());Directory.CreateDirectory(dir);
 try { byte[] pe=new byte[512];Action<int,int> put=(at,n)=>Array.Copy(BitConverter.GetBytes(n),0,pe,at,4);put(0x3c,0x80);pe[0x86]=3;int table=0x98;int[] rvas={0x1988ad3,0x1988ab0,0x1988ab9};string[] signatures={"48b98007000038040000","8b0d72ea2301","8b0d6dea2301"};for(int i=0;i<3;i++){int at=table+i*40,raw=400+i*32;put(at+12,rvas[i]);put(at+16,signatures[i].Length/2);put(at+20,raw);for(int j=0;j<signatures[i].Length/2;j++)pe[raw+j]=Convert.ToByte(signatures[i].Substring(j*2,2),16);}File.WriteAllBytes(Path.Combine(dir,"GTSport.exe"),pe);

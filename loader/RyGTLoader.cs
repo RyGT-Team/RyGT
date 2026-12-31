@@ -2805,7 +2805,6 @@ namespace RyGT
             setup = addDlss = downloadDlss = null;
             controls = rig = null;
             uiHiresBox = null;
-            rendererCombo = null;
             showAdvanced = null;
             bool ready = RootReady(target);
             SwitchWalker.Game = target;
@@ -4560,7 +4559,7 @@ namespace RyGT
 
         static bool SceneDlssAvailable(string root, Func<string, object> setting, string enabled)
         {
-            return enabled != "0" && !Equals(setting("native_renderer"), false) &&
+            return enabled != "0" &&
                 !Equals(setting("hdr_allowed"), true) &&
                 App0Layout.FileContains(Path.Combine(root, "dlss", "ryGT_dlss.dll"), "RygtDlss_EvaluateTemporal\0") &&
                 File.Exists(Path.Combine(root, "dlss", "nvngx_dlss.dll")) &&
@@ -4571,7 +4570,7 @@ namespace RyGT
         // conditions as DLSS's and AMD's FidelityFX library next to the game.
         static bool SceneFsrAvailable(string root, Func<string, object> setting, string enabled)
         {
-            return enabled != "0" && !Equals(setting("native_renderer"), false) &&
+            return enabled != "0" &&
                 !Equals(setting("hdr_allowed"), true) &&
                 File.Exists(Path.Combine(root, "amd_fidelityfx_vk.dll")) &&
                 App0Layout.FileContains(Path.Combine(root, SwitchWalker.RendererFile), "RYGT_FSR_GUEST_OUTPUT\0") &&
@@ -5027,7 +5026,7 @@ namespace RyGT
                                   ReadSetting("GPU", "fsr3_enabled", true);
                 string chosenMode = nativeModes[native.SelectedIndex];
                 bool layoutPreview = dlssLayoutInstalled && (SavedProMode() == "off" || (!gts && SavedProMode() == "1080p")) &&
-                    (previewDlss || previewFsr) && ReadSetting("GPU", "native_renderer", true) &&
+                    (previewDlss || previewFsr) &&
                     !ReadSetting("GPU", "hdr_allowed", false) &&
                     Environment.GetEnvironmentVariable("RYGT_DLSS_GUEST_OUTPUT") != "0";
                 var current = ReadGpuSettings(root, info);
@@ -5082,7 +5081,6 @@ namespace RyGT
                 legacyWide = false;
                 if (gts && (plan.Wide || plan.Tall)) {
                     if (uiHiresBox != null) uiHiresBox.Checked = true;
-                    if (rendererCombo != null) rendererCombo.SelectedIndex = 1;
                 }
             };
             EventHandler shapeChanged = delegate {
