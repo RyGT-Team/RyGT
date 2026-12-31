@@ -1924,7 +1924,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     // buffer obtain returns a 1 GB dummy buffer without any other work: the recorder's cost per
     // draw if buffer memory needed no CPU work at all (the direct renderer's model).
     static const bool ceil_nobuffers = [] {
-        const char* env = std::getenv("SHADGT_CEIL_NOBUFFERS");
+        const char* env = Common::DiagEnv("SHADGT_CEIL_NOBUFFERS");
         return env && env[0] == '1';
     }();
     if (ceil_nobuffers && t_ceil_draw && !is_written && size <= 1_GB && !is_texel_buffer) {
@@ -2179,7 +2179,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr device_addr, u
     // obtains inside the region skip every synchronization and use the arena as it is: the frame
     // rate if that memory were read in place.
     static const std::pair<VAddr, VAddr> ceil_region = [] {
-        const char* env = std::getenv("SHADGT_CEIL_REGION");
+        const char* env = Common::DiagEnv("SHADGT_CEIL_REGION");
         if (!env) {
             return std::pair<VAddr, VAddr>{0, 0};
         }
@@ -2240,7 +2240,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr device_addr, u
     // EXP-124 (SHADGT_CEIL_STREAMFAST=1, measurement only): small read-only ranges are copied
     // into the stream ring with no other bookkeeping (no image or GPU-write checks).
     static const bool ceil_stream = [] {
-        const char* env = std::getenv("SHADGT_CEIL_STREAMFAST");
+        const char* env = Common::DiagEnv("SHADGT_CEIL_STREAMFAST");
         return env && env[0] == '1';
     }();
     if (ceil_stream && !is_written && size <= STREAM_THRESHOLD && !read_capture) {
@@ -2331,7 +2331,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr device_addr, u
         // EXP-118 (SHADGT_CEIL_NOSYNC=1, measurement only, rendering goes wrong): a range is
         // synchronized once and never again, for the frame rate without arena synchronization.
         static const bool ceil_nosync = [] {
-            const char* env = std::getenv("SHADGT_CEIL_NOSYNC");
+            const char* env = Common::DiagEnv("SHADGT_CEIL_NOSYNC");
             return env && env[0] == '1';
         }();
         if (ceil_nosync && !is_written && m.address == device_addr && m.size == size &&
@@ -2371,7 +2371,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr device_addr, u
     }
     // P1 (SHADGT_PROTO_IMPORT=1): once, 200 s in, on a read range of 64 KB or more.
     static const bool proto_import = [] {
-        const char* env = std::getenv("SHADGT_PROTO_IMPORT");
+        const char* env = Common::DiagEnv("SHADGT_PROTO_IMPORT");
         return env && (env[0] == '1' || env[0] == '2' || env[0] == '3');
     }();
     if (proto_import && !is_written && size >= 64_KB) {
@@ -2379,7 +2379,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr device_addr, u
         static bool done = false;
         if (!done && std::chrono::steady_clock::now() - start > std::chrono::seconds{200}) {
             done = true;
-            const char* mode = std::getenv("SHADGT_PROTO_IMPORT");
+            const char* mode = Common::DiagEnv("SHADGT_PROTO_IMPORT");
             if (mode && mode[0] == '3') {
                 scheduler.Finish();
                 ProtoAliasTest(instance, scheduler, device_addr);
@@ -2400,7 +2400,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr device_addr, u
     // synchronized once per graphics submission, not again in its later upload epochs: the frame
     // rate if those reads cost nothing after the first.
     static const bool once_per_submit = [] {
-        const char* env = std::getenv("SHADGT_CEIL_ONCE_PER_SUBMIT");
+        const char* env = Common::DiagEnv("SHADGT_CEIL_ONCE_PER_SUBMIT");
         return env && env[0] == '1';
     }();
     if (once_per_submit && !is_written && !is_texel_buffer && !memo_skip_sync) {
@@ -3878,7 +3878,7 @@ bool BufferCache::SynchronizeMemoryFromImage(VAddr device_addr, u32 size) {
         quiet.generation == generation && quiet.export_state == export_state) {
         // DIAG-070: SHADGT_VERIFY_QUIET=1 checks the images anyway and logs disagreements.
         static const bool verify_quiet = [] {
-            const char* env = std::getenv("SHADGT_VERIFY_QUIET");
+            const char* env = Common::DiagEnv("SHADGT_VERIFY_QUIET");
             return env && env[0] == '1';
         }();
         if (verify_quiet) {

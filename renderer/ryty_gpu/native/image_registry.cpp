@@ -862,7 +862,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
         // (diagnosis) SHADGT_NATIVE_ZERO_NEW_TARGETS=1: a new target starts as zeros instead.
         // =<hex lo>-<hex hi>: only targets starting in that range.
         static const std::pair<VAddr, VAddr> zero_range = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_ZERO_NEW_TARGETS");
+            const char* env = Common::DiagEnv("SHADGT_NATIVE_ZERO_NEW_TARGETS");
             if (!env || !*env) {
                 return std::pair<VAddr, VAddr>{};
             }
@@ -1329,7 +1329,7 @@ void ImageRegistry::LinkTarget(ImageEntry& target) {
             }();
             // (diagnosis) SHADGT_NATIVE_TARGET_PARTS_ONLY=<hex address>: only that whole.
             static const VAddr parts_only = [] {
-                const char* env = std::getenv("SHADGT_NATIVE_TARGET_PARTS_ONLY");
+                const char* env = Common::DiagEnv("SHADGT_NATIVE_TARGET_PARTS_ONLY");
                 return env && *env ? VAddr(std::strtoull(env, nullptr, 16)) : VAddr{0};
             }();
             if ((parts_mode == '2' && whole->info.resources.layers <= 1) ||

@@ -363,7 +363,7 @@ void ConvertPositionToClipSpace(EmitContext& ctx) {
 static bool DiagConstantOutput(u64 hash) {
     static const std::vector<u64> hashes = [] {
         std::vector<u64> list;
-        const char* env = std::getenv("SHADGT_DIAG_FS_CONST");
+        const char* env = Common::DiagEnv("SHADGT_DIAG_FS_CONST");
         for (const char* at = env ? env : ""; *at;) {
             char* end = nullptr;
             const u64 value = std::strtoull(at, &end, 16);

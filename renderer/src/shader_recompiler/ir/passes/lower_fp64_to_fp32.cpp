@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstdlib>
+#include "common/diagnostics.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/ir_emitter.h"
@@ -167,7 +168,7 @@ void LowerFp64ToFp32(IR::Program& program) {
     // (RyGT #124). They become the 32-bit floats the lowered instructions take.
     // SHADGT_FP64_IMMEDIATES=0: left as before.
     static const bool lower_immediates = [] {
-        const char* env = std::getenv("SHADGT_FP64_IMMEDIATES");
+        const char* env = Common::DiagEnv("SHADGT_FP64_IMMEDIATES");
         return !(env && env[0] == '0');
     }();
     if (!lower_immediates) {

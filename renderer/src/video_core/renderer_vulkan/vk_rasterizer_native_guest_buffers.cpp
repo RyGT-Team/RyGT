@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's guest buffers, snapshots and per-frame ranges, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "common/prefetch.h"
 #include "ryty_gpu/ryty_vr_in_place.h"
 #include "common/read_once.h"
@@ -233,7 +234,7 @@ thread_local bool g_inplace_diag_snapshot = false;
 bool InPlaceDiagOn() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_DIAG_INPLACE_BYTES");
+        const char* env = Common::DiagEnv("SHADGT_DIAG_INPLACE_BYTES");
         return env && env[0] == '1';
     });
     return on;

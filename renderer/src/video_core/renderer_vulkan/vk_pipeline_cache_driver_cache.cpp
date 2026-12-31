@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: PipelineCache's construction, destruction and the driver cache, moved from vk_pipeline_cache.cpp.
+#include "common/diagnostics.h"
 #include "common/bindless_switch.h"
 #include "video_core/shader_store_prune.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
@@ -93,7 +94,7 @@ static u64 DiagTesDumpAddress(const Instance& instance) {
 }
 u64 DiagLdsReadCountersAddress(const Instance& instance) {
     static const u64 address = [&]() -> u64 {
-        const char* env = std::getenv("SHADGT_DIAG_LDS_READS");
+        const char* env = Common::DiagEnv("SHADGT_DIAG_LDS_READS");
         if (!(env && env[0] == '1')) return 0;
         const vk::Device device = instance.GetDevice();
         constexpr vk::DeviceSize size = 64 * 8;
@@ -282,7 +283,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         // FIX-SGT-193: SHADGT_FLOAT64=0 translates as for a GPU without 64-bit floats (Intel Arc
         // A-series), to check that path on another GPU.
         .support_float64 = instance.IsShaderFloat64Supported() && [] {
-            const char* env = std::getenv("SHADGT_FLOAT64");
+            const char* env = Common::DiagEnv("SHADGT_FLOAT64");
             return !(env && env[0] == '0');
         }(),
         .supports_denorm_behavior_independence =
@@ -504,7 +505,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         g_capture_dir = cache_dir / fmt::format("{}.capture", serial);
         g_programs_dir = cache_dir / fmt::format("{}-programs", serial); // FEAT-GTS-470
         const auto manifest_on = [](const char* name) {
-            const char* env = std::getenv(name);
+            const char* env = Common::DiagEnv(name);
             return env && env[0] == '1';
         };
         // FEAT-GTS-478: pre-translation is on unless SHADGT_MANIFEST_PRETRANSLATE=0: a manifest
@@ -515,7 +516,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             try { MergeManifestFolders(); }
             catch (const std::exception& e) { LOG_WARNING(Render_Vulkan, "FEAT-GTS-470: manifest merge stopped: {}", e.what()); }
         }
-        const char* verify = std::getenv("SHADGT_MANIFEST_VERIFY");
+        const char* verify = Common::DiagEnv("SHADGT_MANIFEST_VERIFY");
         if (verify && verify[0] == '1') {
             try {
                 verify_thread = std::jthread([this](std::stop_token stop) {

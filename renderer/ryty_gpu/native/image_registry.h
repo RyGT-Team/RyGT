@@ -9,6 +9,7 @@
 // frame's jobs; render targets start empty and are GPU-only.
 
 #pragma once
+#include "common/diagnostics.h"
 #include "common/recorders_switch.h"
 #include "common/read_once.h"
 #include "common/vr_switch.h"
@@ -877,8 +878,8 @@ inline std::array<std::atomic<u64>, MemoCounters> g_memo_counts{};
 inline bool MemoCountsOn() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* v = std::getenv("SHADGT_MEMO_COUNTS");
-        return (v && v[0] == '1') || std::getenv("SHADGT_SEEN_AB") != nullptr;
+        const char* v = Common::DiagEnv("SHADGT_MEMO_COUNTS");
+        return (v && v[0] == '1') || Common::DiagEnv("SHADGT_SEEN_AB") != nullptr;
     });
     return on;
 }
@@ -886,7 +887,7 @@ inline bool MemoCountsOn() {
 inline bool RangeMemosOn() {
     READ_ONCE(bool, env_once);
     const bool env = env_once([] {
-        const char* v = std::getenv("SHADGT_RANGE_MEMOS");
+        const char* v = Common::DiagEnv("SHADGT_RANGE_MEMOS");
         return v && *v ? v[0] != '0' : !Common::VrAsked();
     });
     return env && g_range_memos.load(std::memory_order_relaxed);
@@ -899,7 +900,7 @@ inline std::atomic<bool> g_direct_tables_verify{false}; ///< the fifth phase: bo
 inline bool DirectTablesOn() {
     READ_ONCE(bool, env_once);
     const bool env = env_once([] {
-        const char* v = std::getenv("SHADGT_DIRECT_TABLES");
+        const char* v = Common::DiagEnv("SHADGT_DIRECT_TABLES");
         return !(v && v[0] == '0');
     });
     return env && g_direct_tables.load(std::memory_order_relaxed);
@@ -911,7 +912,7 @@ inline std::atomic<bool> g_keep_slots{true};
 inline bool KeepSlotsOn() {
     READ_ONCE(bool, env_once);
     const bool env = env_once([] {
-        const char* v = std::getenv("SHADGT_KEEP_SLOTS");
+        const char* v = Common::DiagEnv("SHADGT_KEEP_SLOTS");
         return !(v && v[0] == '0');
     });
     return env && g_keep_slots.load(std::memory_order_relaxed);
@@ -925,7 +926,7 @@ inline std::atomic<bool> g_picture_sets_verify{false}; ///< the fifth phase: bot
 inline bool PictureSetsOn() {
     READ_ONCE(bool, env_once);
     const bool env = env_once([] {
-        const char* v = std::getenv("SHADGT_PICTURE_SETS");
+        const char* v = Common::DiagEnv("SHADGT_PICTURE_SETS");
         return !(v && v[0] == '0');
     });
     return env && g_picture_sets.load(std::memory_order_relaxed);
@@ -977,7 +978,7 @@ inline bool RepeatDrawsEverywhere() {
 /// SHADGT_KEEP_CHECK=<n>: every n-th of either is done in full instead and compared (0: none).
 inline u32 KeepCheckEvery() {
     static const u32 every = [] {
-        const char* v = std::getenv("SHADGT_KEEP_CHECK");
+        const char* v = Common::DiagEnv("SHADGT_KEEP_CHECK");
         return v ? u32(std::strtoul(v, nullptr, 10)) : 0u;
     }();
     return every;
@@ -987,8 +988,8 @@ inline u32 KeepCheckEvery() {
 inline bool KeepTurnsOn() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* v = std::getenv("SHADGT_KEEP_AB");
-        return v && v[0] == '1' && !std::getenv("SHADGT_SEEN_AB");
+        const char* v = Common::DiagEnv("SHADGT_KEEP_AB");
+        return v && v[0] == '1' && !Common::DiagEnv("SHADGT_SEEN_AB");
     });
     return on;
 }

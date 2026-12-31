@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's images, views and samplers, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -314,7 +315,7 @@ Native::MadeImage NativeRenderer::MakeImage(const VideoCore::ImageInfo& info, bo
 template <class Stats>
 static void DiagNameView(Stats& stats, const Native::ImageEntry& entry, vk::ImageView view) {
     static const bool on = [] {
-        const char* env = std::getenv("SHADGT_DIAG_DESCRIPTOR_REUSE");
+        const char* env = Common::DiagEnv("SHADGT_DIAG_DESCRIPTOR_REUSE");
         return env && env[0] == '1';
     }();
     if (!on) return;
@@ -507,7 +508,7 @@ static float TemporalSamplerBias(const AmdGpu::Sampler& sampler, bool is_depth,
         return sharper;
     }
     static const bool bias_explicit = [] {
-        const char* env = std::getenv("SHADGT_DLSS_BIAS_EXPLICIT_LOD");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_BIAS_EXPLICIT_LOD");
         return env && env[0] == '1';
     }();
     if (explicit_lod && !bias_explicit) {
@@ -638,7 +639,7 @@ u32 NativeRenderer::SamplerLimit() const {
         constexpr u32 Budget = 4000;
         const u32 reported = r.instance.GetMaxSamplerAllocationCount();
         const u32 device = SamplerRecycleOn() ? std::min(reported, Budget) : reported;
-        const char* env = std::getenv("SHADGT_TEST_SAMPLER_LIMIT");
+        const char* env = Common::DiagEnv("SHADGT_TEST_SAMPLER_LIMIT");
         const u32 test = env && *env ? u32(std::strtoul(env, nullptr, 10)) : 0;
         if (test == 0 || test >= device) {
             return device;

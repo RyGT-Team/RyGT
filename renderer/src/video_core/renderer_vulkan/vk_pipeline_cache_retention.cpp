@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: PipelineCache's pipeline owner release and trimming, moved from vk_pipeline_cache.cpp.
+#include "common/diagnostics.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 #include "video_core/renderer_vulkan/stale_pipeline_builds.h" // FIX-SGT-395
 #include "common/ryty_config.h"
@@ -215,7 +216,7 @@ void PipelineCache::TrimUnusedPipelines() {
     // FIX-SGT-395: finished builds no draw took go once no draw has asked for them for
     // SHADGT_BUILT_UNCLAIMED_S (60; 0 keeps them), or for the RAM time under RAM or commit pressure.
     static const auto built_idle = [] {
-        const char* env = std::getenv("SHADGT_BUILT_UNCLAIMED_S");
+        const char* env = Common::DiagEnv("SHADGT_BUILT_UNCLAIMED_S");
         return seconds{env && *env ? std::max<long long>(0, std::strtoll(env, nullptr, 10)) : 60};
     }();
     if (built_idle.count() != 0 && PlayBuildMemory()) { // FIX-SGT-404

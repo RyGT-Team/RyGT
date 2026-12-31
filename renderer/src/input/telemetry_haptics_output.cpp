@@ -2,6 +2,7 @@
 // FEAT-GTS-436: telemetry haptics on a USB DualSense. The effects play on the controller's
 // actuators through its sound card, each scaled by the launcher's HD rumble settings (Input::Feel),
 // which can be changed while playing. Over Bluetooth there is no sound card and nothing plays.
+#include "common/diagnostics.h"
 #include "input/telemetry_haptics_output.h"
 
 #include <atomic>
@@ -112,7 +113,7 @@ void Publish(const std::uint8_t* packet) {
     std::call_once(started, [] { std::thread(Run).detach(); });
     // (diagnosis) SHADGT_HAPTICS_LOG=1: what the effects see, twice a second while driving.
     static const bool log = [] {
-        const char* env = std::getenv("SHADGT_HAPTICS_LOG");
+        const char* env = Common::DiagEnv("SHADGT_HAPTICS_LOG");
         return env && env[0] == '1';
     }();
     const auto settings = Feel::Get();

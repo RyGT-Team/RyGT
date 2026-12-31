@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: Rasterizer's write hazards, held labels and deferred fences, moved from vk_rasterizer.cpp.
+#include "common/diagnostics.h"
 #include "ryty_gpu/ryty_vr_ab.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
@@ -397,7 +398,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
     // EXP-129 (SHADGT_DIRECT_NOHOLD=1, measurement only, may render wrong): no hold.
     // =<seconds>: only after that many seconds (the race, past menus and loading).
     static const u64 no_hold_after = [] {
-        const char* env = std::getenv("SHADGT_DIRECT_NOHOLD");
+        const char* env = Common::DiagEnv("SHADGT_DIRECT_NOHOLD");
         return env && *env ? std::strtoull(env, nullptr, 10) : ~u64{0};
     }();
     static const auto hold_start = std::chrono::steady_clock::now();

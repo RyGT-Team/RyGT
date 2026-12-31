@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's GPU fills, rewrites and dispatches, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "ryty_gpu/ryty_replay_record.h"
 #include "ryty_gpu/native/cascade_side.h"
 #include "ryty_gpu/ryty_vr.h"
@@ -1448,17 +1449,17 @@ void NativeRenderer::DispatchDirect() {
 #if !defined(NDEBUG)
     const auto& diag_cs = pipeline->GetStage(Shader::SwStage::Compute);
     static const u64 capture_budget = [] {
-        const char* p=std::getenv("SHADGT_A82_GPU_CAPTURE");
+        const char* p=Common::DiagEnv("SHADGT_A82_GPU_CAPTURE");
         return p && *p ? std::min<u64>(std::strtoull(p,nullptr,0),256) : u64{0};
     }();
     static const u64 capture_from = [] {
-        const char* p=std::getenv("SHADGT_A82_GPU_CAPTURE_FROM_FRAME");
+        const char* p=Common::DiagEnv("SHADGT_A82_GPU_CAPTURE_FROM_FRAME");
         return p && *p ? std::strtoull(p,nullptr,0) : u64{0};
     }();
     static u64 captures=0;
     // PERF-GTS-389: read once. Asked at every dispatch it was 1.4% of the recorder's CPU time
     // in a race at Tokyo (8,000 dispatches a second; getenv takes a lock and walks the block).
-    static const char* const forced_descriptor=std::getenv("SHADGT_A82D2FE_DESCRIPTOR_ONLY");
+    static const char* const forced_descriptor=Common::DiagEnv("SHADGT_A82D2FE_DESCRIPTOR_ONLY");
     const bool after_race_ready=A82CaptureAfterRace();
     if (after_race_ready && capture_budget && captures < capture_budget && frame >= capture_from &&
         diag_cs.pgm_hash == 0xa82d2fe && forced_descriptor && forced_descriptor[0]=='1' &&
@@ -1542,7 +1543,7 @@ void NativeRenderer::DispatchDirect() {
             const auto rebound=b.buffers.empty()?vk::DescriptorBufferInfo{}:b.buffers[0];
             // Only replace when the entire original logical descriptor was copied.
             // This does not rely on the hash identifying a particular SPIR-V variant.
-            const char* freeze_env=std::getenv("SHADGT_A82_FREEZE_CAPTURE");
+            const char* freeze_env=Common::DiagEnv("SHADGT_A82_FREEZE_CAPTURE");
             const bool frozen=freeze_env && freeze_env[0]=='1' && !b.buffers.empty() &&
                 !diag_cs.buffers[0].is_written && descriptor.range-adjust == bytes;
             if (frozen) {
@@ -1679,7 +1680,7 @@ void NativeRenderer::DispatchDirect() {
         // CPU guest bytes may differ from the GPU descriptor; label accordingly.
 #if !defined(NDEBUG)
         static const bool capture_a82 = [] {
-            const char* p = std::getenv("SHADGT_A82_INPUT_DIAG"); return p && p[0] == '1';
+            const char* p = Common::DiagEnv("SHADGT_A82_INPUT_DIAG"); return p && p[0] == '1';
         }();
         if (capture_a82 && cs.pgm_hash == 0xa82d2fe && !cs.buffers.empty() &&
             !cs.buffers[0].IsSpecial() && !b.buffers.empty()) {
@@ -1736,7 +1737,7 @@ void NativeRenderer::DispatchDirect() {
         // Opt-in: when buffer0 is an upload chunk, its already-copied bytes are
         // the bound snapshot, unlike a second read of mutable guest memory.
         static const bool inspect_snapshot=[] {
-            const char* p=std::getenv("SHADGT_A82_INPUT_DIAG"); return p && p[0]=='1';
+            const char* p=Common::DiagEnv("SHADGT_A82_INPUT_DIAG"); return p && p[0]=='1';
         }();
         if (inspect_snapshot && cs.pgm_hash==0xa82d2fe && !b.buffers.empty()) {
             constexpr u64 wanted=336;

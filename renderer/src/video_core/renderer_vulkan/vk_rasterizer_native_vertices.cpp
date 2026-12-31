@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's vertex and index buffers, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "common/prefetch.h"
 #include "ryty_gpu/ryty_vr_ab.h"
 #include "common/read_once.h"
@@ -313,7 +314,7 @@ void NativeRenderer::CheckVertexReach(const GraphicsPipeline& pipeline, const Am
         }
     }
     static const u32 every = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_VERTEX_REACH_CHECK");
+        const char* env = Common::DiagEnv("SHADGT_NATIVE_VERTEX_REACH_CHECK");
         return env && *env ? u32(std::strtoull(env, nullptr, 10)) : 0u;
     }();
     if (every == 0 || ++reach_check_counter % every != 0) {
@@ -405,7 +406,7 @@ void NativeRenderer::CheckMirrorBind(Mirror& mirror, VAddr base, u64 size) {
     // mirror, the mirror's bytes and guest memory's bytes there are copied out side by side right
     // before the draw (the GPU's view of both at that point) and compared once the GPU is done.
     static const u32 every = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_MIRROR_CHECK");
+        const char* env = Common::DiagEnv("SHADGT_NATIVE_MIRROR_CHECK");
         return env && *env ? u32(std::strtoul(env, nullptr, 10)) : 0u;
     }();
     if (every == 0) {

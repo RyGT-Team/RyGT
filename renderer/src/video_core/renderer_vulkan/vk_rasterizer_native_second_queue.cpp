@@ -20,6 +20,7 @@
 // (AsyncRangeOk, AsyncWriteOk). A lane waits for a list that went out where the game waits for its signal (AsyncAfterSide) and
 // where the lane overwrites what the list may still read (AsyncWriteOk).
 
+#include "common/diagnostics.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -55,7 +56,7 @@ void NativeRenderer::InitSecondQueue() {
     }
     // SHADGT_ASYNC_PROGRAMS=<hex>[,...]: these programs instead; =all: every one that uses no picture.
     second.programs.assign(DepthGridJobs.begin(), DepthGridJobs.end());
-    if (const char* env = std::getenv("SHADGT_ASYNC_PROGRAMS"); env && *env) {
+    if (const char* env = Common::DiagEnv("SHADGT_ASYNC_PROGRAMS"); env && *env) {
         second.grid_only = false;
         second.programs.clear();
         for (const char* at = env; *at && std::string_view{env} != "all";) {

@@ -3,6 +3,7 @@
 // which is what the game reads. The game's rumble and light bar requests travel back the same way.
 
 #include <filesystem>
+#include "common/diagnostics.h"
 #include "common/ryty_config.h"
 #include <windows.h>
 #include <algorithm>
@@ -466,7 +467,7 @@ void ForwardInput() {
             {
                 // (diagnosis) SHADGT_ADAPTIVE_TRIGGERS_LOG=1: the trigger effects sent, at each change.
                 static const bool log = [] {
-                    const char* env = std::getenv("SHADGT_ADAPTIVE_TRIGGERS_LOG");
+                    const char* env = Common::DiagEnv("SHADGT_ADAPTIVE_TRIGGERS_LOG");
                     return env && env[0] == '1';
                 }();
                 static Input::TriggerFeedback::Effect logged_left{}, logged_right{};

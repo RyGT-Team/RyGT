@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's RecordDraw and indirect draws, moved from vk_rasterizer_native.cpp.
 #ifdef RYGT_REPLAY
+#include "common/diagnostics.h"
 #include "ryty_gpu/ryty_replay_boxes.h"
 #include "ryty_gpu/ryty_replay_record.h"
 #endif
@@ -578,7 +579,7 @@ static std::unordered_set<u64> g_gt7_scene_shaders{0xdf75f23bull, 0xabe484107e4a
 // each distinct setting (64 at most), with the pixel shader of its first draw.
 [[maybe_unused]] static void NoteSampleLocations(const AmdGpu::Regs& regs) {
     static const bool on = [] {
-        const char* env = std::getenv("SHADGT_SAMPLE_LOCS_DIAG");
+        const char* env = Common::DiagEnv("SHADGT_SAMPLE_LOCS_DIAG");
         return Libraries::Kernel::sceKernelIsNeoMode() != 0 && !(env && env[0] == '0');
     }();
     if (!on || regs.aa_config.msaa_num_samples == 0) {
@@ -2833,7 +2834,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // DIAG-152 (SHADGT_NATIVE_SKIP_PS=<hex,...>): draws with these pixel shaders are skipped.
     static const std::vector<u64> skip_ps = [] {
         std::vector<u64> hashes;
-        if (const char* env = std::getenv("SHADGT_NATIVE_SKIP_PS"); env && *env) {
+        if (const char* env = Common::DiagEnv("SHADGT_NATIVE_SKIP_PS"); env && *env) {
             const std::string list{env};
             for (size_t start = 0; start < list.size();) {
                 const size_t end = std::min(list.find(',', start), list.size());
@@ -4155,7 +4156,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // SHADGT_NATIVE_SKIP_REPEAT_BARRIERS=0 keeps them apart.
     READ_ONCE(bool, merge_feedback_once);
     const bool merge_feedback = merge_feedback_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_SKIP_REPEAT_BARRIERS");
+        const char* env = Common::DiagEnv("SHADGT_NATIVE_SKIP_REPEAT_BARRIERS");
         return !(env && env[0] == '0');
     });
     const auto feedback_merges = [&] {
@@ -4395,7 +4396,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         // the GPU (GT Sport's garage: ~45,000 in 10 s). Can draw wrong.
         READ_ONCE(bool, no_draw_barriers_once);
         const bool no_draw_barriers = no_draw_barriers_once([] {
-            const char* env = std::getenv("SHADGT_DIAG_NO_DRAW_BARRIERS");
+            const char* env = Common::DiagEnv("SHADGT_DIAG_NO_DRAW_BARRIERS");
             return env && env[0] == '1';
         });
         const bool reads_written = !no_draw_barriers && NeedsBarrierFor(b);
@@ -4524,7 +4525,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // chunks are the list's own and few: still walked.
     READ_ONCE(bool, owned_memo_on_once);
     const bool owned_memo_on = owned_memo_on_once([] {
-        const char* env = std::getenv("SHADGT_LDS_OWNED_MEMO");
+        const char* env = Common::DiagEnv("SHADGT_LDS_OWNED_MEMO");
         return !(env && env[0] == '0');
     });
     struct OwnedHandles {
@@ -5695,7 +5696,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         // (feedback_merges), nor without a ring (nothing to hook). SHADGT_NATIVE_HOLD_FEEDBACK=0
         // changes them back at once.
         static const bool hold_feedback = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_HOLD_FEEDBACK");
+            const char* env = Common::DiagEnv("SHADGT_NATIVE_HOLD_FEEDBACK");
             return !(env && env[0] == '0');
         }();
         CommandRing* const hold_ring = s.cmd.Ring();
@@ -5716,7 +5717,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // are copied after each draw into it, to name the draw that first writes a wrong colour.
 #if !defined(NDEBUG)
     static const bool pixel_trace = [] {
-        const char* env = std::getenv("SHADGT_PIXEL_TRACE");
+        const char* env = Common::DiagEnv("SHADGT_PIXEL_TRACE");
         return env && env[0] == '1';
     }();
     if (r.FrameDumpCollecting() && !g_pixel_trace.armed) {

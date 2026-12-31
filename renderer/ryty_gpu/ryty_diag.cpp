@@ -23,6 +23,7 @@
 
 #include <fmt/format.h>
 
+#include "common/diagnostics.h"
 #include "common/perf_monitor.h"
 #include "ryty_gpu/ryty_diag.h"
 #include "video_core/renderdoc.h"
@@ -1195,7 +1196,7 @@ void Init(State& s) {
         std::fputs(header.c_str(), s.frames_csv);
     }
     s.samples = std::make_unique<Sample[]>(SampleRingSize);
-    const char* counters_only = std::getenv("SHADGT_DIAG_COUNTERS_ONLY");
+    const char* counters_only = Common::DiagEnv("SHADGT_DIAG_COUNTERS_ONLY");
     if (!(counters_only && counters_only[0] == '1')) {
         std::thread{SamplerThread}.detach();
     }
@@ -1346,7 +1347,7 @@ void FrameShown() {
         // Opt-in (SHADGT_DIAG_SHOTS=1): the PNG is encoded on the GPU's completion thread, which
         // delayed the fault downloads waiting there by up to 100 ms (spikes of their own).
         static const bool shots_on = [] {
-            const char* env = std::getenv("SHADGT_DIAG_SHOTS");
+            const char* env = Common::DiagEnv("SHADGT_DIAG_SHOTS");
             return env && env[0] == '1';
         }();
         static u32 shots = 0;
@@ -1362,7 +1363,7 @@ void FrameShown() {
     // SHADGT_DIAG_TEST_HITCH=ms: busy work on this thread every 600 frames, to check that a spike
     // is caught and blamed on it.
     static const u32 test_hitch = [] {
-        const char* env = std::getenv("SHADGT_DIAG_TEST_HITCH");
+        const char* env = Common::DiagEnv("SHADGT_DIAG_TEST_HITCH");
         return env ? u32(std::atoi(env)) : 0u;
     }();
     if (test_hitch && frame % 600 == 0) {

@@ -309,7 +309,7 @@ void DataBase::Open() {
                     parts += ", invariant position";
                 }
                 // DIAG-GTS-459: translations with this run's counter address are never reused.
-                if (const char* env = std::getenv("SHADGT_DIAG_LDS_READS"); env && env[0] == '1') {
+                if (const char* env = Common::DiagEnv("SHADGT_DIAG_LDS_READS"); env && env[0] == '1') {
                     parts += fmt::format(", lds read diag {}",
                                          std::chrono::system_clock::now().time_since_epoch().count());
                 }
@@ -379,7 +379,7 @@ void DataBase::Open() {
                     parts += ", vertex in place by descriptor";
                 }
                 // DIAG-GTS-447: constant-output diagnosis shaders get a store of their own.
-                if (const char* env = std::getenv("SHADGT_DIAG_FS_CONST"); env && *env) {
+                if (const char* env = Common::DiagEnv("SHADGT_DIAG_FS_CONST"); env && *env) {
                     parts += fmt::format(", fs const {}", env);
                 }
                 // FIX-GTS-443: -1..1 depth converted in the vertex shader (opt-in).

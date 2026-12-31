@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's mirror verification, frame dumps and reports, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -6,7 +7,7 @@ namespace Vulkan {
 
 u64 NativeRenderer::MirrorVerifyBudget() {
     static const u64 budget = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_MIRROR_VERIFY");
+        const char* env = Common::DiagEnv("SHADGT_NATIVE_MIRROR_VERIFY");
         return env && *env ? std::strtoull(env, nullptr, 10) * 1_MB : u64{0};
     }();
     return budget;

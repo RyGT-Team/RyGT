@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdlib>
 
+#include "common/diagnostics.h"
 #include "common/read_once.h"
 #include "common/types.h"
 #ifdef RYTY_GPU
@@ -54,7 +55,7 @@ inline void RefuseBindless() {
 inline bool BindlessDumpOn() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* v = std::getenv("SHADGT_BINDLESS_DUMP");
+        const char* v = Common::DiagEnv("SHADGT_BINDLESS_DUMP");
         return v && v[0] == '1';
     });
     return on;

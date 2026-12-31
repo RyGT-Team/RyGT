@@ -10,6 +10,7 @@
 #include <windows.h>
 #endif
 
+#include "common/diagnostics.h"
 #include "common/alignment.h"
 #include "common/logging/log.h"
 #include "video_core/buffer_cache/proto_import.h"
@@ -261,7 +262,7 @@ void ProtoImportTest(const Vulkan::Instance& instance, Vulkan::Scheduler& schedu
         VkDeviceMemory pinned{};
         const VkResult alloc = d.vkAllocateMemory(device, &info, nullptr, &pinned);
         // SHADGT_PROTO_RESTORE=1 puts the protections back (that lost the device on 2026-10-15).
-        if (const char* env = std::getenv("SHADGT_PROTO_RESTORE"); env && env[0] == '1') {
+        if (const char* env = Common::DiagEnv("SHADGT_PROTO_RESTORE"); env && env[0] == '1') {
             for (const auto& [at, run] : saved) {
                 VirtualProtect(reinterpret_cast<void*>(at), run.first, run.second, &old);
             }

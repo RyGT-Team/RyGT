@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: Rasterizer's draws, dispatches, flushes and submission, moved from vk_rasterizer.cpp.
+#include "common/diagnostics.h"
 #include "ryty_gpu/ryty_replay_record.h"
 #include "common/read_once.h"
 #include "common/recorder_mutex.h"
@@ -26,7 +27,7 @@ namespace {
 
 bool DrawSetEnabled() {
     static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_LOG_DRAW_SET");
+        const char* env = Common::DiagEnv("SHADGT_LOG_DRAW_SET");
         return env && (env[0] == '1' || env[0] == '2');
     }();
     return enabled;
@@ -187,12 +188,12 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, bool world_hud) {
     // is drawn): the frame rate with draws costing nothing on the recorder.
     READ_ONCE(bool, ceil_skip_once);
     const bool ceil_skip = ceil_skip_once([] {
-        const char* env = std::getenv("SHADGT_CEIL_SKIPDRAW");
+        const char* env = Common::DiagEnv("SHADGT_CEIL_SKIPDRAW");
         return env && env[0] == '1';
     });
     if (ceil_skip) {
         static const auto after = [] {
-            const char* env = std::getenv("SHADGT_CEIL_AFTER");
+            const char* env = Common::DiagEnv("SHADGT_CEIL_AFTER");
             return std::chrono::steady_clock::now() + std::chrono::seconds(env ? std::atoi(env) : 0);
         }();
         if (std::chrono::steady_clock::now() >= after) {
@@ -211,7 +212,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, bool world_hud) {
     // MT-002 test (SHADGT_MT_RING_TEST=1): the draw's commands go through a second ring and are
     // put back in order as a chunk, as a worker's will be.
     static const bool ring_test = [] {
-        const char* env = std::getenv("SHADGT_MT_RING_TEST");
+        const char* env = Common::DiagEnv("SHADGT_MT_RING_TEST");
         return env && env[0] == '1';
     }();
     struct ChunkScope {
@@ -307,7 +308,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, bool world_hud) {
     // find which draws make an effect.
     static const std::vector<u64> skip_ps = [] {
         std::vector<u64> list;
-        if (const char* env = std::getenv("SHADGT_SKIP_PS")) {
+        if (const char* env = Common::DiagEnv("SHADGT_SKIP_PS")) {
             std::string text{env};
             size_t position = 0;
             while (position < text.size()) {

@@ -143,7 +143,7 @@ inline FILE* g_draw_set_file{};
 
 inline bool DrawSetPerFrame() {
     static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_LOG_DRAW_SET");
+        const char* env = Common::DiagEnv("SHADGT_LOG_DRAW_SET");
         return env && env[0] == '2';
     }();
     return enabled;

@@ -16,6 +16,7 @@
 #include <queue>
 #include <xbyak/xbyak.h>
 #include <xbyak/xbyak_util.h>
+#include "common/diagnostics.h"
 #include "common/arch.h"
 #include "common/decoder.h"
 #include "common/io_file.h"
@@ -53,7 +54,7 @@ using namespace Xbyak::util;
 // old size).
 static std::size_t SrtStorageLimit() {
     constexpr std::size_t MiB = std::size_t{1} << 20;
-    if (const char* env = std::getenv("SHADGT_SRT_STORAGE_MB"); env && *env) {
+    if (const char* env = Common::DiagEnv("SHADGT_SRT_STORAGE_MB"); env && *env) {
         if (const auto mib = std::strtoull(env, nullptr, 10); mib != 0) {
             return static_cast<std::size_t>(std::min<unsigned long long>(mib, 4095)) * MiB;
         }

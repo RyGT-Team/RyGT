@@ -1,3 +1,4 @@
+#include "common/diagnostics.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "common/read_once.h"
@@ -1216,7 +1217,7 @@ void NativeRenderer::SpliceHudStream(u64 tick) {
 
 bool NativeRenderer::HudBatchOn() {
     static const bool on = [] {
-        const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_HUD_BATCH");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_TEMPORAL_HUD_BATCH");
         return !(env && env[0] == '0');
     }();
     return on;
@@ -1467,7 +1468,7 @@ bool NativeRenderer::HudSplitNow() const {
 // without it the HUD stays at the display's size).
 u32 NativeRenderer::HudScale() const {
     static const bool wanted = [] {
-        const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_HUD_SCALE");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_TEMPORAL_HUD_SCALE");
         return !(env && env[0] == '1');
     }();
     if (!wanted || !Gt7TemporalRequested() || RytyDisplayAspect() > 0.0f) {

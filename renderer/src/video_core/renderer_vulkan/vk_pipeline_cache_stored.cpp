@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: PipelineCache's compiled modules, stored listings and pipeline recipes, moved from vk_pipeline_cache.cpp.
+#include "common/diagnostics.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 #include "video_core/shader_store_codec.h"
 #include "video_core/shader_store_policy.h"
@@ -108,7 +109,7 @@ bool TranslatedEverySession(u64 pgm_hash) {
     // again (and dumped with GPU.dump_shaders) instead of loaded from the store.
     static const std::vector<u64> retranslate = [] {
         std::vector<u64> hashes;
-        if (const char* env = std::getenv("SHADGT_RETRANSLATE"); env && *env) {
+        if (const char* env = Common::DiagEnv("SHADGT_RETRANSLATE"); env && *env) {
             const std::string list{env};
             for (size_t start = 0; start < list.size();) {
                 const size_t end = std::min(list.find(',', start), list.size());

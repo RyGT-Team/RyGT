@@ -97,7 +97,7 @@ static std::atomic<u64> g_eops_immediate{0};
 // every 250 ms), so a benchmark can turn it on after the menus. Command thread only.
 static std::atomic<u64> g_fences_early{0};
 static bool EarlyFencesActive() {
-    static const char* const flag = std::getenv("SHADGT_EARLY_FENCES_FLAG");
+    static const char* const flag = Common::DiagEnv("SHADGT_EARLY_FENCES_FLAG");
     if (!flag || !*flag) {
         return false;
     }
@@ -564,7 +564,7 @@ void Liverpool::StartDrawPipe() {
     plan_mode = seen_select ? Vulkan::Rasterizer::SeenPlanMode() : 0; // PERF-SGT-484
     plan_parts = plan_mode != 0 ? Vulkan::Rasterizer::SeenPlanParts() : 0;
     const auto asked = [](const char* name) {
-        const char* env = std::getenv(name);
+        const char* env = Common::DiagEnv(name);
         return env && env[0] == '1';
     };
     Vulkan::g_check_lookups = plan_mode >= 2 || asked("SHADGT_SEEN_STATS") || asked("SHADGT_SEEN_PLAN_VERIFY");
@@ -584,7 +584,7 @@ void Liverpool::StartDrawPipe() {
         read_ahead_states = std::make_unique<ReadAheadStates>();
         pipeline_regs_written = true;
     }
-    if (const char* env = std::getenv("SHADGT_DRAW_PIPE_VERIFY")) {
+    if (const char* env = Common::DiagEnv("SHADGT_DRAW_PIPE_VERIFY")) {
         verify_interval = static_cast<u32>(std::strtoul(env, nullptr, 10));
     }
     draw_pipe = std::make_unique<DrawPipe>([this] {
@@ -621,7 +621,7 @@ void Liverpool::StartDrawPipe() {
         early_fences_mode = env[0] - '0';
         // EXP-120 (SHADGT_EARLY_FENCES_LATE=<seconds>, measurement only): the mode starts that
         // long after start, at a graphics submission (the menus froze with it).
-        if (const char* late = std::getenv("SHADGT_EARLY_FENCES_LATE"); late && *late) {
+        if (const char* late = Common::DiagEnv("SHADGT_EARLY_FENCES_LATE"); late && *late) {
             early_fences_pending = early_fences_mode;
             early_fences_mode = 0;
             early_fences_at = std::chrono::steady_clock::now() + std::chrono::seconds(std::atoi(late));
@@ -5292,7 +5292,7 @@ u64 ibs_unseen{};
 bool TessSubmitCheckEnabled() {
     READ_ONCE(bool, enabled_once);
     const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_TESS_SUBMIT_CHECK");
+        const char* env = Common::DiagEnv("SHADGT_TESS_SUBMIT_CHECK");
         return env && *env && *env != '0';
     });
     return enabled;

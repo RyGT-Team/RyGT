@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "common/diagnostics.h"
 #include "ryty_gpu/ryty_dlss_timing.h"
 #include "ryty_gpu/ryty_dlss_layout.h"
 #include <algorithm>
@@ -28,14 +29,14 @@ namespace {
 // switch so a play can tell them apart; GT Sport's inputs are untouched.
 bool SceneMotionFixOn() {
     static const bool on = [] {
-        const char* env = std::getenv("SHADGT_DLSS_SCENE_MOTION");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_SCENE_MOTION");
         return Common::IsGt7() && !(env && env[0] == '0');
     }();
     return on;
 }
 bool SceneDepthInvertedOn() {
     static const bool on = [] {
-        const char* env = std::getenv("SHADGT_DLSS_SCENE_DEPTH_INVERTED");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_SCENE_DEPTH_INVERTED");
         return Common::IsGt7() && !(env && env[0] == '0');
     }();
     return on;

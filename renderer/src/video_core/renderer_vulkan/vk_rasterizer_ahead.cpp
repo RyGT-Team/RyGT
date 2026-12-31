@@ -4,6 +4,7 @@
 #include <map>
 #include <string>
 
+#include "common/diagnostics.h"
 #include "common/prefetch.h"
 #include "common/read_once.h"
 #include "shader_recompiler/ir/passes/srt_walk.h"
@@ -1836,7 +1837,7 @@ bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
         // Pipeline::StageShadow for why the copy found once stays the right one.
         READ_ONCE(bool, shadow_slot_once);
         const bool shadow_slot = shadow_slot_once([] {
-            const char* env = std::getenv("SHADGT_STAGE_SHADOW_SLOT");
+            const char* env = Common::DiagEnv("SHADGT_STAGE_SHADOW_SLOT");
             return !(env && env[0] == '0');
         });
         void*& slot = pipeline->StageShadow(stage);

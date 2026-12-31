@@ -136,7 +136,7 @@ inline namespace PipelineCacheShared {
 // draw skipped all the same).
 inline bool WalkerMemoEnabled() {
     static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_SRT_FULL_MEMO");
+        const char* env = Common::DiagEnv("SHADGT_SRT_FULL_MEMO");
         return !(env && env[0] == '0');
     }();
     return enabled;
@@ -1470,7 +1470,7 @@ inline std::atomic<bool> rejected_driver_cache{false};
 // each slower), e.g. on a lock in the driver.
 inline bool DiagPrecompile() {
     static const bool on = [] {
-        const char* env = std::getenv("SHADGT_DIAG_PRECOMPILE");
+        const char* env = Common::DiagEnv("SHADGT_DIAG_PRECOMPILE");
         return env && env[0] == '1';
     }();
     return on;
@@ -1870,7 +1870,7 @@ inline bool SaneTessConstants(const Shader::Info& hull, const AmdGpu::Liverpool*
         static thread_local u32 thread_sane_logged{};
         const u32 n = DrawPreparationEnabled(8) ? ++thread_sane_logged : ++sane_logged;
         if (n <= (DrawPreparationEnabled(8) ? 4u : 40u) || n % 5000 == 0) {
-            if (n % 5000 == 0 && std::getenv("SHADGT_TESS_SUBMIT_CHECK")) {
+            if (n % 5000 == 0 && Common::DiagEnv("SHADGT_TESS_SUBMIT_CHECK")) {
                 WatchIbAfterDecode(n, true, base);
             }
             const auto dump = liverpool ? liverpool->FindRecentConstDump(base, sizeof(c))
@@ -1899,7 +1899,7 @@ inline bool SaneTessConstants(const Shader::Info& hull, const AmdGpu::Liverpool*
     if (!sane) {
         static std::atomic<u32> logged{};
         if (const u32 n = ++logged; n <= 60 || n % 100 == 0) {
-            if (n <= 40 && std::getenv("SHADGT_TESS_SUBMIT_CHECK")) {
+            if (n <= 40 && Common::DiagEnv("SHADGT_TESS_SUBMIT_CHECK")) {
                 WatchIbAfterDecode(n, false, base);
             }
             auto* rasterizer = Core::Memory::Instance()->GetRasterizer();

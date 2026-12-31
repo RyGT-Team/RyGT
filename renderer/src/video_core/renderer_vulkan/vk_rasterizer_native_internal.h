@@ -274,7 +274,7 @@ enum MirrorDiagnosticReason : u32 { MirrorCandidateNew,MirrorCandidateSameFrame,
 inline bool MirrorDiagnosticEnabled() {
 #if !defined(NDEBUG)
     READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {const char* p=std::getenv("SHADGT_NATIVE_MIRROR_DIAG");return p && p[0]=='1' && !p[1];});
+    const bool enabled = enabled_once([] {const char* p=Common::DiagEnv("SHADGT_NATIVE_MIRROR_DIAG");return p && p[0]=='1' && !p[1];});
     return enabled;
 #else
     return false;
@@ -297,7 +297,7 @@ inline thread_local const NativeRenderer* descriptor_alloc_owner = nullptr;
 inline bool DescriptorAllocDiagEnabled() {
 #if !defined(NDEBUG)
     READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] { const char* e=std::getenv("SHADGT_DESC_ALLOC_DIAG"); return e && e[0]=='1'; });
+    const bool enabled = enabled_once([] { const char* e=Common::DiagEnv("SHADGT_DESC_ALLOC_DIAG"); return e && e[0]=='1'; });
     return enabled;
 #else
     return false;
@@ -333,7 +333,7 @@ inline namespace NativeRendererShared {
 inline bool A82CaptureAfterRace() {
 #if !defined(NDEBUG)
     READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] { const char* p=std::getenv("SHADGT_A82_CAPTURE_AFTER_RACE"); return p && p[0]=='1'; });
+    const bool enabled = enabled_once([] { const char* p=Common::DiagEnv("SHADGT_A82_CAPTURE_AFTER_RACE"); return p && p[0]=='1'; });
     if (!enabled) return true;
     static A82RaceGate gate;
     static std::atomic<bool> logged_race{}, logged_armed{};
@@ -1437,7 +1437,7 @@ constexpr bool CheckerboardDiagOn() {
 inline bool CheckerboardDiagOn() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_SAMPLE_LOCS_DIAG");
+        const char* env = Common::DiagEnv("SHADGT_SAMPLE_LOCS_DIAG");
         return Libraries::Kernel::sceKernelIsNeoMode() != 0 && !(env && env[0] == '0');
     });
     return on;
@@ -1687,7 +1687,7 @@ inline thread_local u64 g_bind_hash = 0;
 inline bool BindSplitDiagOn() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_DIAG_BIND_SPLIT");
+        const char* env = Common::DiagEnv("SHADGT_DIAG_BIND_SPLIT");
         return env && env[0] == '1';
     });
     return on;

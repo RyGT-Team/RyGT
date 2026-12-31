@@ -11,6 +11,7 @@
 #include <iterator>
 #include <string_view>
 
+#include "common/diagnostics.h"
 #include "common/read_once.h"
 #include "common/logging/log.h"
 #include "common/game_title.h"
@@ -183,7 +184,7 @@ inline bool TemporalWanted() {
 inline bool TemporalKeys() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_KEY");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_TEMPORAL_KEY");
         return env && env[0] == '1';
     });
     return on;
@@ -277,7 +278,7 @@ inline std::atomic<bool>& TemporalUiJitter() {
 /// (dlss_motion.comp). Switched with End while playing; SHADGT_DLSS_TEMPORAL_UI_MASK=0 starts off.
 inline std::atomic<bool>& TemporalUiMask() {
     static std::atomic<bool> on{[] {
-        const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_UI_MASK");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_TEMPORAL_UI_MASK");
         return !(env && env[0] == '0');
     }()};
     return on;
@@ -286,7 +287,7 @@ inline std::atomic<bool>& TemporalUiMask() {
 /// The two factors of SHADGT_DLSS_TEMPORAL_JITTER or _MVEC (1,1 when unset or unreadable).
 inline void TemporalFactors(const char* name, float out[2]) {
     out[0] = out[1] = 1.0f;
-    if (const char* env = std::getenv(name); env && *env) {
+    if (const char* env = Common::DiagEnv(name); env && *env) {
         char* end = nullptr;
         const float x = std::strtof(env, &end);
         if (end != env && *end == ',') {
@@ -319,11 +320,11 @@ inline std::atomic<float>& TemporalMipBias() {
 /// Called by the presenter's DLSS pass after a frame scaled with the temporal inputs.
 inline void NoteTemporalScale(vk::Extent2D render, vk::Extent2D display) {
     static const bool wanted = [] {
-        const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_MIP_BIAS");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_TEMPORAL_MIP_BIAS");
         return !(env && env[0] == '0');
     }();
     static const float extra = [] {
-        const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_MIP_EXTRA");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_TEMPORAL_MIP_EXTRA");
         const float value = env && *env ? std::strtof(env, nullptr) : -1.0f;
         return std::isfinite(value) ? std::clamp(value, -2.0f, 0.0f) : -1.0f;
     }();

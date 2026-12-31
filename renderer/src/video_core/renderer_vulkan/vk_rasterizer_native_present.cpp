@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's splices and display lookup, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -426,7 +427,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     // made of targets, is uploaded from guest memory again before its next use (=2: only those
     // from 0x200000000 to 0x208000000, GT7's per-frame memory).
     static const int reupload = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_REUPLOAD");
+        const char* env = Common::DiagEnv("SHADGT_NATIVE_REUPLOAD");
         return env && *env ? std::atoi(env) : 0;
     }();
     if (reupload) {

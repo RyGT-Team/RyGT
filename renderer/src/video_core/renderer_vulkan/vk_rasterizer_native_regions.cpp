@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's regions, mirrors and region writebacks, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "common/read_once.h"
 #include "ryty_gpu/ryty_replay_record.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
@@ -518,7 +519,7 @@ void NativeRenderer::SortRegionWrites() {
             // FIX-184 (diagnosis, SHADGT_NATIVE_MIRROR_NODROP=1): CPU-written mirrors stay (their
             // pages are copied in at the next use as usual).
             static const bool no_drop = [] {
-                const char* env = std::getenv("SHADGT_NATIVE_MIRROR_NODROP");
+                const char* env = Common::DiagEnv("SHADGT_NATIVE_MIRROR_NODROP");
                 return env && env[0] == '1';
             }();
             if (dynamic && no_drop) {
@@ -936,7 +937,7 @@ void NativeRenderer::MakePendingMirrors() {
         // FIX-185 (diagnosis, SHADGT_NATIVE_MIRROR_REGION_GAP=<KB>): no mirror within that distance
         // of a region.
         static const u64 region_gap = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_MIRROR_REGION_GAP");
+            const char* env = Common::DiagEnv("SHADGT_NATIVE_MIRROR_REGION_GAP");
             return env && *env ? std::strtoull(env, nullptr, 10) * 1024 : u64{0};
         }();
         bool region_block=false,gap_block=false;

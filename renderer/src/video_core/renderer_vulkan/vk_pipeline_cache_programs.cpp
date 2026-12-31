@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: PipelineCache's program lookup, specializations and shader patches, moved from vk_pipeline_cache.cpp.
+#include "common/diagnostics.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 
 namespace Vulkan {
@@ -503,7 +504,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
     // NEO-GT7-008 (diagnosis, SHADGT_NEO_CENSUS=1): the PS4 Pro encodings each program uses, at
     // its first use; DPP and the MIMG G16/A16/D16 bits are not translated yet.
     static const bool neo_census = [] {
-        const char* env = std::getenv("SHADGT_NEO_CENSUS");
+        const char* env = Common::DiagEnv("SHADGT_NEO_CENSUS");
         return Libraries::Kernel::sceKernelIsNeoMode() != 0 && env && env[0] == '1';
     }();
     if (neo_census && first_use) {
@@ -589,7 +590,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
     // FEAT-GTS-470 phase 1 (SHADGT_DIAG_SPEC_MISS=1): why stored permutations (from this GPU's
     // play or from another GPU's manifest) were rejected, counted when a new one is made.
     static const bool diag_spec_miss = [] {
-        const char* env = std::getenv("SHADGT_DIAG_SPEC_MISS");
+        const char* env = Common::DiagEnv("SHADGT_DIAG_SPEC_MISS");
         return env && env[0] == '1';
     }();
     std::vector<const char*> spec_miss_reasons;

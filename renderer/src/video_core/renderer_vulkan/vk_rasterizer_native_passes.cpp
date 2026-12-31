@@ -10,6 +10,7 @@
 #include <atomic>
 #include <fmt/format.h>
 
+#include "common/diagnostics.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_ab.h"
 #include "common/read_once.h"
@@ -1474,7 +1475,7 @@ void NativeRenderer::GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> 
     // SHADGT_NATIVE_SKIP_REPEAT_BARRIERS=0 records every one (and keeps a feedback draw's full
     // barrier and layout change apart, RecordDraw).
     static const bool skip_repeats = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_SKIP_REPEAT_BARRIERS");
+        const char* env = Common::DiagEnv("SHADGT_NATIVE_SKIP_REPEAT_BARRIERS");
         return !(env && env[0] == '0');
     }();
     CommandRing* const ring = s.cmd.Ring();

@@ -10,6 +10,7 @@
 #include <windows.h>
 #endif
 
+#include "common/diagnostics.h"
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/snapshot_source_lease.h"
 
@@ -121,7 +122,7 @@ inline bool Requested() {
 inline bool PrototypeCompatible() {
     static const bool compatible = [] {
         const char* inplace = std::getenv("SHADGT_PROTO_INPLACE");
-        const char* import = std::getenv("SHADGT_PROTO_IMPORT");
+        const char* import = Common::DiagEnv("SHADGT_PROTO_IMPORT");
         return !(inplace && inplace[0] == '1') &&
                !(import && (import[0] == '1' || import[0] == '2' || import[0] == '3'));
     }();

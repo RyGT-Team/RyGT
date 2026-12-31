@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's image writebacks, upload chunks and descriptor pools, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "video_core/renderer_vulkan/card_writes.h"
@@ -563,7 +564,7 @@ void NativeRenderer::FlushWritebacks() {
     // at the flush's end, the closing full barrier, which then takes in the host too. ~20 a
     // frame in GT7 races. SHADGT_NATIVE_MERGE_WRITEBACK_BARRIERS=0 records each, as before.
     static const bool merge_barriers = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_MERGE_WRITEBACK_BARRIERS");
+        const char* env = Common::DiagEnv("SHADGT_NATIVE_MERGE_WRITEBACK_BARRIERS");
         return !(env && env[0] == '0');
     }();
     const auto flush_deferred = [&](bool last = false) {
@@ -951,7 +952,7 @@ void NativeRenderer::TrimIdleChunks() {
 static char NativeNoReuse() {
     READ_ONCE(char, mode_once);
     const char mode = mode_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_NO_REUSE");
+        const char* env = Common::DiagEnv("SHADGT_NATIVE_NO_REUSE");
         return env && env[0] >= '1' && env[0] <= '3' ? env[0] : '0';
     });
     return mode;

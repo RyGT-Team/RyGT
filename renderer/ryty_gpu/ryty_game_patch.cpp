@@ -6723,7 +6723,7 @@ struct RaceTrace {
 // SHADGT_RACE_TRACE=1: the trace below (off by default).
 bool RaceTraceOn() {
     static const bool on = [] {
-        const char* env = std::getenv("SHADGT_RACE_TRACE");
+        const char* env = Common::DiagEnv("SHADGT_RACE_TRACE");
         return env && env[0] == '1';
     }();
     return on;
@@ -8253,7 +8253,7 @@ void PS4_SYSV_ABI TelemetryUpdateHookGt7(void* service, void* context) {
     Input::TriggerFeedback::Publish(packet);
     Input::TelemetryHaptics::Publish(packet);
     static const bool log = [] {
-        const char* env = std::getenv("SHADGT_ADAPTIVE_TRIGGERS_LOG");
+        const char* env = Common::DiagEnv("SHADGT_ADAPTIVE_TRIGGERS_LOG");
         return env && env[0] == '1';
     }();
     static u64 calls = 0;
@@ -9699,10 +9699,10 @@ void Install(u8* base) {
     DWORD ignored = 0;
     VirtualProtect(join, sizeof(jump), old_protect, &ignored);
     FlushInstructionCache(GetCurrentProcess(), join, sizeof(jump));
-    if (const char* verify = std::getenv("SHADGT_FAST_CIPHER_VERIFY"); verify && verify[0]) {
+    if (const char* verify = Common::DiagEnv("SHADGT_FAST_CIPHER_VERIFY"); verify && verify[0]) {
         g_verify_left = std::strtoll(verify, nullptr, 0);
     }
-    if (const char* stats = std::getenv("SHADGT_DIAG_CIPHER"); stats && stats[0] == '1') {
+    if (const char* stats = Common::DiagEnv("SHADGT_DIAG_CIPHER"); stats && stats[0] == '1') {
         g_stats = true;
     }
     std::fprintf(stderr, "[patch] PERF-GT7-113 fast file cipher applied (%s)\n",

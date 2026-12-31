@@ -1165,7 +1165,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt, FindMemo* memo)
     // DIAG-074: SHADGT_LOG_IMAGES=1 logs which cached image each large lookup resolves to, once
     // per (lookup, result) pair, to find images sampled through a different image's layout.
     static const bool log_images = [] {
-        const char* env = std::getenv("SHADGT_LOG_IMAGES");
+        const char* env = Common::DiagEnv("SHADGT_LOG_IMAGES");
         return env && env[0] == '1';
     }();
     if (log_images && info.size.width >= 256 && info.size.height >= 8) {

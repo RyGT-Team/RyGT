@@ -63,7 +63,7 @@ namespace VideoCore {
 namespace {
 u64 TracePage() {
     static const u64 page = [] {
-        const char* value = std::getenv("SHADGT_TRACE_PAGE");
+        const char* value = Common::DiagEnv("SHADGT_TRACE_PAGE");
         if (!value || !*value || *value == '-' || *value == '+' || *value == ' ') return ~u64{0};
         errno = 0;
         char* end = nullptr;
@@ -148,7 +148,7 @@ static bool ProtectMapOn() {
     static const bool on = [] {
         // Or a file protect_map.on in the game's folder (the working directory), whatever
         // started the game.
-        const char* env = std::getenv("SHADGT_PROTECT_MAP");
+        const char* env = Common::DiagEnv("SHADGT_PROTECT_MAP");
         std::error_code ec;
         return (env && env[0] == '1') || std::filesystem::exists("protect_map.on", ec);
     }();

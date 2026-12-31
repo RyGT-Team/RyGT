@@ -1,6 +1,7 @@
 // REFACTOR-SGT-308: NativeRenderer's buffer and texture bindings, long-lived sets and late binding, moved from vk_rasterizer_native.cpp.
 #include <map>
 #include <chrono>
+#include "common/diagnostics.h"
 #include "common/prefetch.h"
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
@@ -223,7 +224,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
     // Diagnostic A/B: retain shader compilation but use descriptor bindings.
     READ_ONCE(bool, descriptor_only_a82d2fe_once);
     const bool descriptor_only_a82d2fe = descriptor_only_a82d2fe_once([] {
-        const char* value = std::getenv("SHADGT_A82D2FE_DESCRIPTOR_ONLY");
+        const char* value = Common::DiagEnv("SHADGT_A82D2FE_DESCRIPTOR_ONLY");
         return value && value[0] == '1';
     });
     const bool force_descriptor = descriptor_only_a82d2fe &&
@@ -588,7 +589,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
 #if !defined(NDEBUG)
             // DIAG-204 (SHADGT_PROBE_SHADER=<hash>): that program's buffers and their first bytes.
             static const u64 probe_hash = [] {
-                const char* env = std::getenv("SHADGT_PROBE_SHADER");
+                const char* env = Common::DiagEnv("SHADGT_PROBE_SHADER");
                 return env && *env ? std::strtoull(env, nullptr, 16) : 0;
             }();
             if (probe_hash != 0 && stage.pgm_hash == probe_hash) {
@@ -981,7 +982,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     info = {found->first, aligned, bound_size + adjust};
 #ifdef RYGT_VR_DEV
                     READ_ONCE(bool, note_views_once);
-                    const bool note_views = note_views_once([&] { return std::getenv("RYGT_TEST_NO_VIEW_NOTES") == nullptr; }); // to see the check report
+                    const bool note_views = note_views_once([&] { return Common::DiagEnv("RYGT_TEST_NO_VIEW_NOTES") == nullptr; }); // to see the check report
 #else
                     constexpr bool note_views = true;
 #endif
@@ -1131,7 +1132,7 @@ size_t NativeRenderer::TextureMemoSlot(const std::array<u64, 4>& raw_sharp, u32 
 static bool QuietTextureBinds() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_QUIET_TEXTURE_BIND");
+        const char* env = Common::DiagEnv("SHADGT_QUIET_TEXTURE_BIND");
         return !(env && env[0] == '0');
     });
     return on;
@@ -1242,7 +1243,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
     // DIAG-207 (SHADGT_NULL_TEXTURES=<hash>:<hex slot mask>): that program's chosen texture slots
     // are bound empty, to see which one carries a wrong colour. Recorder-side draws only.
     static const std::pair<u64, u64> null_textures = [] {
-        const char* env = std::getenv("SHADGT_NULL_TEXTURES");
+        const char* env = Common::DiagEnv("SHADGT_NULL_TEXTURES");
         if (!env || !*env) {
             return std::pair<u64, u64>{0, 0};
         }
@@ -2195,7 +2196,7 @@ static int RecorderBinderWanted() {
         const bool asked = env && *env;
         const int mode = !asked ? 1 : env[0] == '1' || env[0] == '2' ? env[0] - '0' : 0;
         if (mode == 0) return 0;
-        const char* reuse_diag = std::getenv("SHADGT_DIAG_DESCRIPTOR_REUSE");
+        const char* reuse_diag = Common::DiagEnv("SHADGT_DIAG_DESCRIPTOR_REUSE");
         if (DescriptorAllocDiagEnabled() ||
             (reuse_diag && reuse_diag[0] == '1')) {
             if (asked) {
@@ -2473,7 +2474,7 @@ void NativeRenderer::BeginTables(std::span<const Shader::Info* const> stages, Dr
     const bool kept = b.pixel.kept;
     if (!kept && (!Common::BindlessOn() || !Native::DirectTablesOn() || binder)) return;
 #if !defined(NDEBUG)
-    static const bool frozen = std::getenv("SHADGT_A82_FREEZE_CAPTURE") != nullptr;
+    static const bool frozen = Common::DiagEnv("SHADGT_A82_FREEZE_CAPTURE") != nullptr;
     if (frozen) return; // it swaps a buffer after the bind
 #endif
     BindlessHeap* const heap = BindlessHeap::Get(r.instance.GetDevice());
@@ -4065,7 +4066,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         // DIAG-GTS-373 (SHADGT_DIAG_DESCRIPTOR_REUSE=1): what dynamic buffer offsets would buy.
         // Counts only; nothing recorded changes.
         static const bool reuse_diag = [] {
-            const char* env = std::getenv("SHADGT_DIAG_DESCRIPTOR_REUSE");
+            const char* env = Common::DiagEnv("SHADGT_DIAG_DESCRIPTOR_REUSE");
             return env && env[0] == '1';
         }();
         if (reuse_diag && cacheable && bind_point == vk::PipelineBindPoint::eGraphics) {
