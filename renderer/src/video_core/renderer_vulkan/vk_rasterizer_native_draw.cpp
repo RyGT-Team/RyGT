@@ -4407,7 +4407,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     // FIX-GT7-914
     const bool result_read = fsr_display_frame == frame && !indirect && !native_fsr_composition &&
-                             (regs.num_indices == 4 || regs.num_indices == 3) &&
+                             (regs.num_indices == 4 || regs.num_indices == 3) && !Ctx().section &&
                              BindGt7Result(*pipeline, targets, b, scene_binding, scale_guest_display);
     targets.state.smooth = PrepareSmoothMirror(targets, *pipeline); // FEAT-SGT-511
     // GFX-GT7-428: the glass of a car's mirror shows a picture 1024 texels wide: at the edge of the view, one shader
