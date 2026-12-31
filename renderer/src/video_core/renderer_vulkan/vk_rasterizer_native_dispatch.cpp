@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's GPU fills, rewrites and dispatches, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "ryty_gpu/ryty_replay_record.h"
 #include "ryty_gpu/native/cascade_side.h"
 #include "ryty_gpu/ryty_vr.h"
@@ -205,7 +206,7 @@ void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>*
     // A private region can contain GPU-only bytes that a CPU partial write must merge.
     // Remember only a complete directly imported range with no overlapping region.
     bool guest_authoritative = false;
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     static const bool remember_fills = [] {
         const char* env = std::getenv("SHADGT_NATIVE_FILL_NEW_TARGETS");
         return !(env && env[0] == '0');
@@ -487,7 +488,7 @@ bool NativeRenderer::NextCopyCovers(Native::ImageEntry& entry) {
         return Common::IsGt7() && !(env && env[0] == '0');
     }();
     const auto& info = entry.info;
-    if (!on || WholeSourcesOn() || !entry.image || !entry.sources_dirty.load(std::memory_order_relaxed) ||
+    if (!on || !entry.image || !entry.sources_dirty.load(std::memory_order_relaxed) ||
         info.props.is_depth || info.props.is_block || info.num_samples != 1 ||
         (entry.possible_depth_twin.load(std::memory_order_acquire) &&
          LiverpoolToVK::IsFormatDepthCompatible(info.pixel_format))) {
@@ -1448,17 +1449,17 @@ void NativeRenderer::DispatchDirect() {
 #if !defined(NDEBUG)
     const auto& diag_cs = pipeline->GetStage(Shader::SwStage::Compute);
     static const u64 capture_budget = [] {
-        const char* p=std::getenv("SHADGT_A82_GPU_CAPTURE");
+        const char* p=Common::DiagEnv("SHADGT_A82_GPU_CAPTURE");
         return p && *p ? std::min<u64>(std::strtoull(p,nullptr,0),256) : u64{0};
     }();
     static const u64 capture_from = [] {
-        const char* p=std::getenv("SHADGT_A82_GPU_CAPTURE_FROM_FRAME");
+        const char* p=Common::DiagEnv("SHADGT_A82_GPU_CAPTURE_FROM_FRAME");
         return p && *p ? std::strtoull(p,nullptr,0) : u64{0};
     }();
     static u64 captures=0;
     // PERF-GTS-389: read once. Asked at every dispatch it was 1.4% of the recorder's CPU time
     // in a race at Tokyo (8,000 dispatches a second; getenv takes a lock and walks the block).
-    static const char* const forced_descriptor=std::getenv("SHADGT_A82D2FE_DESCRIPTOR_ONLY");
+    static const char* const forced_descriptor=Common::DiagEnv("SHADGT_A82D2FE_DESCRIPTOR_ONLY");
     const bool after_race_ready=A82CaptureAfterRace();
     if (after_race_ready && capture_budget && captures < capture_budget && frame >= capture_from &&
         diag_cs.pgm_hash == 0xa82d2fe && forced_descriptor && forced_descriptor[0]=='1' &&
@@ -1542,7 +1543,7 @@ void NativeRenderer::DispatchDirect() {
             const auto rebound=b.buffers.empty()?vk::DescriptorBufferInfo{}:b.buffers[0];
             // Only replace when the entire original logical descriptor was copied.
             // This does not rely on the hash identifying a particular SPIR-V variant.
-            const char* freeze_env=std::getenv("SHADGT_A82_FREEZE_CAPTURE");
+            const char* freeze_env=Common::DiagEnv("SHADGT_A82_FREEZE_CAPTURE");
             const bool frozen=freeze_env && freeze_env[0]=='1' && !b.buffers.empty() &&
                 !diag_cs.buffers[0].is_written && descriptor.range-adjust == bytes;
             if (frozen) {
@@ -1679,7 +1680,7 @@ void NativeRenderer::DispatchDirect() {
         // CPU guest bytes may differ from the GPU descriptor; label accordingly.
 #if !defined(NDEBUG)
         static const bool capture_a82 = [] {
-            const char* p = std::getenv("SHADGT_A82_INPUT_DIAG"); return p && p[0] == '1';
+            const char* p = Common::DiagEnv("SHADGT_A82_INPUT_DIAG"); return p && p[0] == '1';
         }();
         if (capture_a82 && cs.pgm_hash == 0xa82d2fe && !cs.buffers.empty() &&
             !cs.buffers[0].IsSpecial() && !b.buffers.empty()) {
@@ -1736,7 +1737,7 @@ void NativeRenderer::DispatchDirect() {
         // Opt-in: when buffer0 is an upload chunk, its already-copied bytes are
         // the bound snapshot, unlike a second read of mutable guest memory.
         static const bool inspect_snapshot=[] {
-            const char* p=std::getenv("SHADGT_A82_INPUT_DIAG"); return p && p[0]=='1';
+            const char* p=Common::DiagEnv("SHADGT_A82_INPUT_DIAG"); return p && p[0]=='1';
         }();
         if (inspect_snapshot && cs.pgm_hash==0xa82d2fe && !b.buffers.empty()) {
             constexpr u64 wanted=336;
@@ -2014,9 +2015,9 @@ void NativeRenderer::ResolveDraw(const AmdGpu::Regs& regs) {
         ResolveUiDisplay(regs.color_buffers[0].Address(), true);
         ResolveUiDisplay(regs.color_buffers[1].Address(), false);
     }
-    const VideoCore::TextureCache::ImageDesc src_desc{regs.color_buffers[0],
+    const VideoCore::ImageDesc src_desc{regs.color_buffers[0],
                                                       r.liverpool->DrawCbExtent(0)};
-    const VideoCore::TextureCache::ImageDesc dst_desc{regs.color_buffers[1],
+    const VideoCore::ImageDesc dst_desc{regs.color_buffers[1],
                                                       r.liverpool->DrawCbExtent(1)};
     Native::ImageEntry* src = registry->Find(src_desc.info, true, frame);
     Native::ImageEntry* dst =

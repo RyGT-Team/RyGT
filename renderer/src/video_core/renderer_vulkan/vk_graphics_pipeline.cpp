@@ -1,3 +1,4 @@
+#include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/renderer_vulkan/shader_capture.h" // FEAT-SGT-324
 #include "video_core/renderer_vulkan/compile_cpu_batch.h"
 #include "video_core/renderer_vulkan/fragment_descriptor_policy.h"
@@ -45,7 +46,6 @@
 #include "common/bindless_switch.h"
 #include "video_core/renderer_vulkan/vk_bindless_heap.h"
 #include "video_core/renderer_vulkan/compiler_worker_budget.h"
-#include "video_core/renderer_vulkan/idle_compile_queue.h"
 #include "video_core/renderer_vulkan/shared_pipeline_policy.h"
 #include "video_core/renderer_vulkan/fragment_multisample_key.h"
 #include "video_core/renderer_vulkan/shared_creation_cache.h"
@@ -83,7 +83,7 @@ static bool ConsecutiveVertexSharps(const Shader::Gcn::FetchShaderData& fetch) {
 static bool ReadVertexSharpTable(const Shader::Gcn::FetchShaderData& fetch, const Shader::Info& info,
                                  std::array<AmdGpu::Buffer, MaxVertexBufferCount>& raw) {
 #ifdef RYTY_GPU
-    if (Shader::t_replay || Common::t_read_capture || Common::t_guest_read_log ||
+    if (Shader::t_replay || Common::t_guest_read_log ||
         !info.pinned_fetch_sharps.empty()) {
         return false;
     }
@@ -100,7 +100,8 @@ static bool ReadVertexSharpTable(const Shader::Gcn::FetchShaderData& fetch, cons
     std::memcpy(&table, info.user_data.data() + first.sgpr_base, sizeof(table));
     const VAddr start = (table & 0xFFFFFFFFFFFFull) + sizeof(u32) * first.dword_offset;
     const size_t bytes = fetch.attributes.size() * sizeof(AmdGpu::Buffer);
-    if ((start & (Common::ReadCapture::PageSize - 1)) + bytes > Common::ReadCapture::PageSize) {
+    constexpr VAddr PageSize = 4096;
+    if ((start & (PageSize - 1)) + bytes > PageSize) {
         return false;
     }
     return Core::RytyMemory::GuardedCopy(raw.data(), reinterpret_cast<const void*>(start), bytes);
@@ -114,7 +115,6 @@ std::counting_semaphore<64>& HeavyPipelineGate() {
     return semaphore;
 }
 #ifdef RYTY_GPU
-bool NativeModeRequested();
 #endif
 
 #ifdef _WIN32
@@ -382,15 +382,9 @@ static constexpr std::array LogicalStageToStageBit = {
     vk::ShaderStageFlagBits::eCompute,
 };
 
-// PERF-021: time of the last pipeline a draw needed that did not exist yet.
-static std::atomic<s64> last_pipeline_miss_ms{};
-
-// Preserve the existing ordinary/UI policy: optional optimized replacement is opt-in.
-// Tessellation never retains optimizer IR or enters LTO (previous multi-GB failures).
-// AMD-PERF-001 was reverted: RyGTS AMD-322 found that on an RX 7600 link-time data and the
-// optimized link made menu pipelines take 0.4-0.7 s and filled pipeline memory (4.4 GB), and
-// here it made loading much slower and ran out of memory. SHADGT_PIPELINE_LTO=1 still trials it.
-
+// AMD-PERF-001, SHD-001: no pipeline is linked a second time with link-time optimization. On an RX 7600 it made menu
+// pipelines take 0.4-0.7 s and filled pipeline memory (4.4 GB). On NVIDIA, 220 of 220 pixel shaders came out the same, vertex shaders 0.6 % smaller
+// (measured offline, 2026-12-25). The trial switch went with PERF-SGT-592.
 #if defined(SHADGT_DIAGNOSTICS) && defined(_WIN32)
 // DIAG-SGT-260 (diagnostics builds only): this thread's CPU ms (QueryThreadCycleTime, calibrated
 // against the clock once), so a library's driver compile shows its own work beside the wall time
@@ -415,45 +409,6 @@ static double ThreadCpuMs() {
     return double(c) / cycles_per_ms;
 }
 #endif
-static bool LinkTimeOptimization() {
-    static const bool lto = [] {
-        const char* env = std::getenv("SHADGT_PIPELINE_LTO");
-        return env && env[0] == '1';
-    }();
-    return lto;
-}
-static std::atomic<u64> lto_links{};
-static std::atomic<u64> lto_us{};
-
-static s64 SteadyMs() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-
-void GraphicsPipeline::NotePipelineMiss() {
-    last_pipeline_miss_ms.store(SteadyMs(), std::memory_order_relaxed);
-}
-
-// PERF-017: workers that link fully optimized pipelines from stage libraries, so the command
-// thread only waits for the fast link.
-class PipelineLinkWorkers {
-public:
-    static PipelineLinkWorkers& Instance() { static PipelineLinkWorkers workers; return workers; }
-    // FEAT-SGT-324: a link runs for the tour step it was queued in.
-    bool TryPush(IdleCompileQueue::Job job) {
-        return queue.TryPush(ShaderCapture::WithTourStep(std::move(job)));
-    }
-private:
-    IdleCompileQueue queue{32, [] {
-        Common::SetCurrentThreadName("shadGT:PipelineLink");
-#ifdef _WIN32
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-        SetThreadPriorityBoost(GetCurrentThread(), TRUE);
-#endif
-    }};
-};
-
 // PERF-018: shader stage libraries (pre-rasterization and fragment shader) of runtime
 // pipelines, shared by every pipeline whose stages, layout and stage state are the same. Many new
 // pipelines differ from an earlier one only in blending, targets or vertex input, so they reuse
@@ -533,20 +488,6 @@ void GraphicsPipeline::NoteSectionFacts() noexcept {
 void GraphicsPipeline::SetStageInfos(std::span<const Shader::Info*, MaxShaderStages> infos) {
     for (u32 stage = 0; stage < infos.size(); ++stage) {
         SetCanonicalStage(stage, infos[stage]);
-    }
-    // Installed before pipeline publication. Draw-stage copies change user data,
-    // not this shader metadata. Unknown legacy metadata keeps the live scan.
-    parallel_stage_summary = {};
-    for (const auto* stage : GetStages()) if (stage) {
-        parallel_stage_summary.known &= stage->attribute_flags_known && stage->resource_usage_known;
-        parallel_stage_summary.safe &= stage->fmasks.empty() && !stage->translation_failed &&
-            (stage->sw_stage == Shader::SwStage::Vertex || stage->sw_stage == Shader::SwStage::Fragment) &&
-            (!stage->has_fetch_shader || stage->sw_stage == Shader::SwStage::Vertex) &&
-            !stage->uses_patches && !stage->uses_dma && !stage->has_storage_images &&
-            !stage->uses_shader_clock &&
-            !std::ranges::any_of(stage->buffers, [](const auto& buffer) { return buffer.is_written; });
-        parallel_stage_summary.vertex_fetch |= stage->has_fetch_shader;
-        parallel_stage_summary.uses_direct |= stage->uses_direct;
     }
 }
 
@@ -1136,14 +1077,14 @@ GraphicsPipeline::GraphicsPipeline(
 
         if (key.color_buffers[i].blend_swizzled_alpha) {
             LiverpoolToVK::SetSwizzledAlphaBlend(attachments[i]);
-            static const bool logged = [] {
+            [[maybe_unused]] static const bool logged = [] {
                 LOG_INFO(Render_Vulkan, "Using dual-source swizzled source-alpha blend emulation");
                 return true;
             }();
         } else if (key.color_buffers[i].blend_swizzled_factors) {
             // Both functions match for this emulation.
             LiverpoolToVK::SetSwizzledFactorBlend(attachments[i], control.color_func);
-            static const bool logged = [] {
+            [[maybe_unused]] static const bool logged = [] {
                 LOG_INFO(Render_Vulkan, "Using dual-source swizzled factor blend emulation");
                 return true;
             }();
@@ -1475,14 +1416,12 @@ GraphicsPipeline::GraphicsPipeline(
     const auto compile_policy = amd_policy
         ? SharedPipelinePolicy::SelectAmd(
               SharedPipelineLibrariesEnabled(instance.IsGraphicsPipelineLibrarySupported(), instance.IsWholePrewarm(), preloading),
-              tessellated && (AmdWholeTessellation() || !Mr14SharedTessellationEnabled(false)))
+              tessellated && (AmdWholeTessellation() || !Mr14SharedTessellationEnabled()))
         : SharedPipelinePolicy::Select(
               SharedPipelineLibrariesEnabled(instance.IsGraphicsPipelineLibrarySupported(), instance.IsWholePrewarm(), preloading),
-              (tessellated && (Common::PerfFeatureEnabled(80) || !Mr14SharedTessellationEnabled(LinkTimeOptimization()))) ||
+              (tessellated && (Common::PerfFeatureEnabled(80) || !Mr14SharedTessellationEnabled())) ||
                   (infos[u32(Shader::SwStage::Geometry)] && WholeGeometryPipelines(instance.GetVendorID(), instance.GetDriverVersion())),
-              tessellated, LinkTimeOptimization(), is_rect_list || is_quad_list);
-    // AMD-322 / SHD-001: whether libraries keep link-time data for a second, optimized link.
-    const bool lto_relink = compile_policy.background_optimization;
+              tessellated);
     if (compile_policy.libraries) {
         // PERF-SGT-471: whole prewarm left no stage libraries for a released pipeline. Restore
         // its binary if possible. A miss or driver refusal still takes the usual fast-link path.
@@ -1566,9 +1505,6 @@ GraphicsPipeline::GraphicsPipeline(
             part_info = pipeline_info;
             part_info.pNext = &library_infos[i];
             part_info.flags = pipeline_info.flags | vk::PipelineCreateFlagBits::eLibraryKHR;
-            if (compile_policy.background_optimization) {
-                part_info.flags |= vk::PipelineCreateFlagBits::eRetainLinkTimeOptimizationInfoEXT;
-            }
             part_info.stageCount = 0;
             part_info.pStages = nullptr;
             if (i != 3) {
@@ -1733,8 +1669,6 @@ GraphicsPipeline::GraphicsPipeline(
             pre_raster_key.Add(state); // NEO-GTS-508: the pre-rasterization library's list
         }
 
-        // AMD-320: libraries with and without link-time data are different libraries.
-        pre_raster_key.Add(lto_relink);
         LibraryKey fragment_key{2};
         fragment_key.Add(part_infos[2].flags);
         // SHD-002: the fragment stage's set only.
@@ -1751,7 +1685,6 @@ GraphicsPipeline::GraphicsPipeline(
         fragment_key.Add(pipeline_rendering_ci.viewMask);
         // FIX-GT7-030: tessellated pipelines' libraries are not optimized (FIX-057): the others must
         // not draw with them.
-        fragment_key.Add(lto_relink);
         fragment_key.Add(static_cast<bool>(pipeline_info.flags &
                                            vk::PipelineCreateFlagBits::eDisableOptimization));
         for (const auto state : dynamic_states) {
@@ -1767,8 +1700,8 @@ GraphicsPipeline::GraphicsPipeline(
         auto fragment_owner = share_libraries ? library_cache.Find(device, fragment_hash) : nullptr;
         vk::Pipeline pre_raster_library = pre_raster_owner ? **pre_raster_owner : vk::Pipeline{};
         vk::Pipeline fragment_library = fragment_owner ? **fragment_owner : vk::Pipeline{};
-        bool pre_raster_reused = bool(pre_raster_library);
-        bool fragment_reused = bool(fragment_library);
+        [[maybe_unused]] bool pre_raster_reused = bool(pre_raster_library);
+        [[maybe_unused]] bool fragment_reused = bool(fragment_library);
         // Pipeline workers already provide parallelism across pipelines. A nested
         // std::async per fragment bypasses that budget and starts default-priority
         // compilers alongside the low-priority workers. Build both stages on this
@@ -1863,72 +1796,6 @@ GraphicsPipeline::GraphicsPipeline(
 #endif
         }
 #endif
-
-        if (!compile_policy.background_optimization) {
-            return; // SHD-001: the fast-linked pipeline is the one drawn with
-        }
-        auto promise = std::make_shared<std::promise<void>>();
-        library_link->optimized = promise->get_future();
-        const auto layout = *pipeline_layout;
-        const bool queued = PipelineLinkWorkers::Instance().TryPush(
-            [this, device, layout, library_handles, promise, rate_flags,
-             cache = pipeline_cache, debug_str, tessellated,
-             store_instance = &instance](bool stopping) {
-            struct Complete {
-                std::shared_ptr<std::promise<void>> promise;
-                ~Complete() { promise->set_value(); }
-            } complete{promise};
-            if (stopping) return;
-            try {
-            // Optional optimization may not create an unbounded queue or compete with
-            // required builds. Give up this replacement if no quiet period arrives.
-            const auto idle_deadline = SteadyMs() + 5000;
-            while (SteadyMs() - last_pipeline_miss_ms.load(std::memory_order_relaxed) < 3000 ||
-                   g_builds_running.load(std::memory_order_relaxed) != 0) {
-                if (SteadyMs() >= idle_deadline) return;
-                std::this_thread::sleep_for(std::chrono::milliseconds{50});
-            }
-#ifdef _WIN32
-            MEMORYSTATUSEX memory{sizeof(memory)};
-            if (!GlobalMemoryStatusEx(&memory) || memory.ullAvailPageFile < (1ULL << 30) ||
-                memory.ullAvailPhys < (1ULL << 30)) return;
-#endif
-            const vk::PipelineLibraryCreateInfoKHR libraries_info = {
-                .libraryCount = static_cast<u32>(library_handles.size()),
-                .pLibraries = library_handles.data(),
-            };
-            const vk::GraphicsPipelineCreateInfo optimized_info = {
-                .pNext = &libraries_info,
-                .flags = vk::PipelineCreateFlagBits::eLinkTimeOptimizationEXT | rate_flags,
-                .layout = layout,
-            };
-            BuildWatch watch{debug_str, "optimized link"};
-            HeavyBuildGate gate{tessellated};
-            const auto link_start = std::chrono::steady_clock::now();
-            // FIX-SGT-192: an optimized link is a full compile; stored, not in the driver cache.
-            auto [result, optimized] =
-                PipelineBinaryStore::StoresEverything(*store_instance)
-                    ? PipelineBinaryStore::CreateGraphics(*store_instance, device, cache,
-                                                          optimized_info)
-                    : device.createGraphicsPipeline(cache, optimized_info);
-            if (result == vk::Result::eSuccess) {
-                optimized_pipeline.store(optimized, std::memory_order_release);
-            }
-            // SHD-001: how much compiling the optimized links cost.
-            const u64 us = std::chrono::duration_cast<std::chrono::microseconds>(
-                               std::chrono::steady_clock::now() - link_start)
-                               .count();
-            const u64 total_us = lto_us.fetch_add(us) + us;
-            if (const u64 links = ++lto_links; links % 200 == 0) {
-                LOG_WARNING(Render_Vulkan,
-                            "SHD-001: {} optimized links done, {:.1f} s of driver compiling",
-                            links, total_us / 1e6);
-            }
-            } catch (...) {
-                LOG_WARNING(Render_Vulkan, "Shared pipeline {}: optional optimization failed; keeping fast link", debug_str);
-            }
-        });
-        if (!queued) promise->set_value();
         return;
     }
 
@@ -2454,15 +2321,8 @@ void GraphicsPipeline::BindShaderObjects(
     }
 }
 
-GraphicsPipeline::~GraphicsPipeline() {
-    // SO-008: shader objects are shared and live as long as the renderer.
-    if (library_link && library_link->optimized.valid()) {
-        library_link->optimized.wait();
-    }
-    if (const VkPipeline optimized = optimized_pipeline.exchange(VK_NULL_HANDLE)) {
-        instance.GetDevice().destroyPipeline(optimized);
-    }
-}
+// SO-008: shader objects are shared and live as long as the renderer.
+GraphicsPipeline::~GraphicsPipeline() = default;
 
 template <typename Attribute, typename Binding, typename ReadSharp>
 static void FillVertexInputs(const Shader::Gcn::FetchShaderData& fetch_shader, u32 max_stride,
@@ -2662,7 +2522,7 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
             });
             binding += num_bindings;
         }
-        for (const auto& sampler : stage->samplers) {
+        for ([[maybe_unused]] const auto& sampler : stage->samplers) {
             bindings.push_back({
                 .binding = binding++,
                 .descriptorType = vk::DescriptorType::eSampler,
@@ -2720,7 +2580,7 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
     static const bool dynamic_requested = [] {
         const char* env = std::getenv("SHADGT_DYNAMIC_BUFFER_OFFSETS");
         // PERF-GTS-407: on unless set to something else
-        return (!env || !*env || env[0] == '1') && NativeModeRequested();
+        return !env || !*env || env[0] == '1';
     }();
     if (dynamic_requested) {
         static const u32 dynamic_limit = instance.GetPhysicalDevice()
@@ -2768,8 +2628,8 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
             .pBindings = bindings.data(),
         };
         set_layout_hashes[set] =
-            XXH3_64bits(bindings.data(), bindings.size() * sizeof(bindings[0])) ^
-            (set == push_set ? 0x9E3779B97F4A7C15ULL : 0) ^ (u64(set) << 56) | 1;
+            (XXH3_64bits(bindings.data(), bindings.size() * sizeof(bindings[0])) ^
+            (set == push_set ? 0x9E3779B97F4A7C15ULL : 0) ^ (u64(set) << 56)) | 1;
         auto [layout_result, layout] = device.createDescriptorSetLayoutUnique(desc_layout_ci);
         ASSERT_MSG(layout_result == vk::Result::eSuccess,
                    "Failed to create graphics descriptor set layout: {}",

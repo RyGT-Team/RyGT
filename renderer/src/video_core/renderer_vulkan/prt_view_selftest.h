@@ -8,7 +8,7 @@ bool CheckPrtViewCases(std::string& log) {
         AmdGpu::Image sharp;
         std::memcpy(&sharp,fixture.raw.data(),sizeof(sharp));
         Shader::ImageResource resource{};
-        VideoCore::TextureCache::ImageDesc desc{sharp,resource};
+        VideoCore::ImageDesc desc{sharp,resource};
         if (desc.info.guest_size!=fixture.bytes) {
             log+=fmt::format("recorded span mismatch {} != {}\n",desc.info.guest_size,fixture.bytes);
             return false;
@@ -38,7 +38,7 @@ bool CheckPrtViewCases(std::string& log) {
     const auto& fixture=PrtRecordedCases[1];
     AmdGpu::Image sharp;std::memcpy(&sharp,fixture.raw.data(),sizeof(sharp));
     Shader::ImageResource resource{};
-    const VideoCore::TextureCache::ImageDesc original{sharp,resource};
+    const VideoCore::ImageDesc original{sharp,resource};
     const auto valid=[](u64,u64){return true;};
     u32 rejected=0;
     for(u32 mode=0;mode<12;++mode) {

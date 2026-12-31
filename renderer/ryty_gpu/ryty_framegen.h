@@ -113,8 +113,6 @@ private:
     void* swapchain_context{};
     void* framegen_context{};
     GenerationState generation_state{&framegen_context};
-    void* create_swapchain{};
-    void* destroy_swapchain{};
     PFN_vkGetSwapchainImagesKHR get_images{};
     PFN_vkAcquireNextImageKHR acquire{};
     PFN_vkQueuePresentKHR present{};

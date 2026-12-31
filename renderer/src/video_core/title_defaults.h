@@ -38,13 +38,6 @@ struct TitleDefaults {
     // beside the drawing (PERF-SGT-496, PERF-GT7-321). GT7: on, on NVIDIA with bindless (PERF-GT7-329). GT Sport: off, they
     // know GT7's programs only.
     bool compute_queues;
-    // SHADGT_NATIVE_PREPARE: game job threads prepare the draws for the recorder. GT Sport:
-    // on with the native renderer (PERF-316) where bindless is off. GT7: off (FIX-229).
-    bool prepared_draws;
-    // FIX-229 (GT7): prepared draws are refused while the hull-shader LDS emulation is on
-    // (FIX-227, on by default) unless SHADGT_NATIVE_PREPARE_FORCE=1: with eight prepare workers
-    // two of three Alsace runs lost the GPU device.
-    bool prepared_draws_refused_with_lds;
     // SHADGT_NATIVE_CHUNK_MB: the recorder's upload chunk. GT Sport: 64 MB (PERF-GTS-407).
     // GT7: 1 MB (FIX-GT7-047: about 350 lists wait while a race loads, each holding a chunk).
     u32 native_chunk_mb;
@@ -78,8 +71,6 @@ constexpr TitleDefaults TitleDefaultsOf(Common::GameTitle title) {
             .joined_pixel_math = false,
             .draw_markers = true,
             .compute_queues = true,
-            .prepared_draws = false,
-            .prepared_draws_refused_with_lds = true,
             .native_chunk_mb = 1,
             .driver_cache_max_mb = 2048,
             .driver_cache_rotate_mb = 1024,
@@ -96,8 +87,6 @@ constexpr TitleDefaults TitleDefaultsOf(Common::GameTitle title) {
             .joined_pixel_math = true,
             .draw_markers = false,
             .compute_queues = false,
-            .prepared_draws = true,
-            .prepared_draws_refused_with_lds = false,
             .native_chunk_mb = 64,
             .driver_cache_max_mb = 4096,
             .driver_cache_rotate_mb = 2048,

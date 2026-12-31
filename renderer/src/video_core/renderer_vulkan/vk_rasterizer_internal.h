@@ -40,8 +40,6 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderdoc.h"
 #include "video_core/buffer_cache/buffer.h"
-#include "video_core/buffer_cache/buffer_cache.h"
-#include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/renderer_vulkan/depth_min_offset.h"
 #include "video_core/renderer_vulkan/vk_ui_hires.h"
 #include "video_core/renderer_vulkan/depth_attachment.h"
@@ -58,16 +56,13 @@
 #include "common/elf_info.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/native/image_registry.h"
-#include "ryty_gpu/native/shadow.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
 #endif
 #include "video_core/amdgpu/draw_pipe.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
-#include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/texture_cache/image_descriptor.h"
 #include "video_core/texture_cache/image_view.h"
-#include "video_core/texture_cache/texture_cache.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_ghost.h"
 #endif
@@ -144,7 +139,7 @@ inline FILE* g_draw_set_file{};
 
 inline bool DrawSetPerFrame() {
     static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_LOG_DRAW_SET");
+        const char* env = Common::DiagEnv("SHADGT_LOG_DRAW_SET");
         return env && env[0] == '2';
     }();
     return enabled;

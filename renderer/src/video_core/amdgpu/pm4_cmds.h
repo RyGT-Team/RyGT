@@ -357,14 +357,14 @@ enum class InterruptSelect : u32 {
     IrqUndocumented = 3,
 };
 
-static u64 GetGpuClock64() {
+inline u64 GetGpuClock64() {
     auto now = std::chrono::high_resolution_clock::now();
     auto duration = now.time_since_epoch();
     auto ticks = std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
     return static_cast<u64>(ticks);
 }
 
-static u64 GetGpuPerfCounter() {
+inline u64 GetGpuPerfCounter() {
     const auto cpu_freq = Libraries::Kernel::sceKernelGetTscFrequency();
     const auto gpu_freq = Libraries::GnmDriver::sceGnmGetGpuCoreClockFrequency();
 

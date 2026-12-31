@@ -64,7 +64,7 @@ static Xbyak::Reg ZydisToXbyakRegisterOperand(const ZydisDecodedOperand& operand
     return ZydisToXbyakRegister(operand.reg.value);
 }
 
-static Xbyak::Address ZydisToXbyakMemoryOperand(const ZydisDecodedOperand& operand) {
+[[maybe_unused]] static Xbyak::Address ZydisToXbyakMemoryOperand(const ZydisDecodedOperand& operand) {
     ASSERT_MSG(operand.type == ZYDIS_OPERAND_TYPE_MEMORY, "Expected memory operand, got type: {}",
                static_cast<u32>(operand.type));
 
@@ -90,7 +90,7 @@ static Xbyak::Address ZydisToXbyakMemoryOperand(const ZydisDecodedOperand& opera
     return ptr[expression];
 }
 
-static bool FilterTcbAccess(const ZydisDecodedOperand* operands) {
+[[maybe_unused]] static bool FilterTcbAccess(const ZydisDecodedOperand* operands) {
     const auto& dst_op = operands[0];
     const auto& src_op = operands[1];
 
@@ -135,7 +135,7 @@ static void RetrieveTcbPointer(Xbyak::Reg dst, Xbyak::CodeGenerator& c, ZyanI64 
 }
 #endif
 
-static void GenerateTcbAccess(void* /* address */, const ZydisDecodedOperand* operands,
+[[maybe_unused]] static void GenerateTcbAccess(void* /* address */, const ZydisDecodedOperand* operands,
                               Xbyak::CodeGenerator& c) {
     const auto dst = ZydisToXbyakRegisterOperand(operands[0]);
 
@@ -150,7 +150,7 @@ static void GenerateTcbAccess(void* /* address */, const ZydisDecodedOperand* op
 #endif
 }
 
-static void GenerateTcbCompare(void* /* address */, const ZydisDecodedOperand* operands,
+[[maybe_unused]] static void GenerateTcbCompare(void* /* address */, const ZydisDecodedOperand* operands,
                                Xbyak::CodeGenerator& c) {
     const auto dst = ZydisToXbyakRegisterOperand(operands[0]);
 
@@ -182,7 +182,7 @@ static void GenerateTcbCompare(void* /* address */, const ZydisDecodedOperand* o
 #endif
 }
 
-static void GenerateTcbExclusiveOr(void* /* address */, const ZydisDecodedOperand* operands,
+[[maybe_unused]] static void GenerateTcbExclusiveOr(void* /* address */, const ZydisDecodedOperand* operands,
                                    Xbyak::CodeGenerator& c) {
     const auto dst = ZydisToXbyakRegisterOperand(operands[0]);
 
@@ -535,7 +535,7 @@ struct PatchInfo {
 constexpr size_t NearJumpSize = 5;
 
 #if defined(_WIN32)
-static const bool need_tcb_trampoline = true;
+[[maybe_unused]] static const bool need_tcb_trampoline = true;
 #else
 static const bool need_tcb_trampoline = false;
 #endif
@@ -909,7 +909,7 @@ static bool TryPatchJit(void* code_address) {
     return TryPatch(code, module).first;
 }
 
-static void TryPatchAot(void* code_address, u64 code_size) {
+[[maybe_unused]] static void TryPatchAot(void* code_address, u64 code_size) {
     auto* code = static_cast<u8*>(code_address);
     auto* module = GetModule(code);
     if (module == nullptr) {

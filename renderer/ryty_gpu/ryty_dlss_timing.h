@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include <SDL3/SDL_timer.h>
+#include "common/diagnostics.h"
 #include "common/logging/log.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -22,7 +23,7 @@ struct DlssTiming {
                           vk::Extent2D output, const char* kind, const char* preset,
                           Evaluate evaluate, Result success) {
         static const bool enabled = [] {
-            const char* value = std::getenv("RYGT_PROFILE_DLSS");
+            const char* value = Common::DiagEnv("RYGT_PROFILE_DLSS");
             return value && std::string_view(value) == "1";
         }();
         static thread_local unsigned frame = 0;

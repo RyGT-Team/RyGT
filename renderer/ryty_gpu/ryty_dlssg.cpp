@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/diagnostics.h"
 #include "ryty_gpu/ryty_dlss_timing.h"
 #include <windows.h>
 #include <winternl.h>
@@ -100,7 +101,7 @@ MotionFix g_motion_fix;
 
 bool MotionFixOn() {
     static const bool on = [] {
-        const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_MOTION");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_TEMPORAL_MOTION");
         return !(env && env[0] == '0');
     }();
     return on;

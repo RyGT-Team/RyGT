@@ -9,6 +9,7 @@
 // frame's jobs; render targets start empty and are GPU-only.
 
 #pragma once
+#include "common/diagnostics.h"
 #include "common/recorders_switch.h"
 #include "common/read_once.h"
 #include "common/vr_switch.h"
@@ -248,8 +249,8 @@ public:
     u64 level_frame = 0;       ///< the last of them
 #ifdef SHADGT_DIAGNOSTICS
     /// DIAG-SGT-071 (diagnostics builds only): the last frame a draw or dispatch sampled it,
-    /// through the recorder's binds or a prepared draw's commit, whatever SHADGT_ONE_OFF_LEARN
-    /// says (sampled_frame misses prepared draws and follows that switch). Read by the race
+    /// through the recorder's binds, whatever SHADGT_ONE_OFF_LEARN
+    /// says (sampled_frame follows that switch). Read by the race
     /// report of skipped one-off pictures only. Recorder thread only; last, so the fields above
     /// keep the offsets they have in Release.
     mutable u64 race_read_frame = 0;
@@ -365,7 +366,7 @@ public:
     /// The image for this layout: one already at the address with the same layout (whatever
     /// its colour format, if the texel size matches), or a new one. A texture found nowhere is
     /// queued for upload from guest memory; a render target is not. Thread-safe.
-    /// OPT-010: `create` false: none when there is none yet (game job threads look ahead).
+    /// OPT-010: `create` false: none when there is none yet.
     ImageEntry* Find(const VideoCore::ImageInfo& info, bool render_target, u64 frame,
                      bool create = true, bool exact_format = false);
     /// FIX-SGT-517: as Find, for recorders that may want the same new picture at once: one makes it, the others wait for it
@@ -375,12 +376,6 @@ public:
     /// OPT-010: whether no picture was made or dropped over any of the ranges since generation
     /// `since` (false when the log of changes no longer reaches back that far).
     bool Untouched(u64 since, std::span<const std::pair<VAddr, VAddr>> ranges);
-    /// PERF-GTS-404: as Untouched, for work that holds pictures by pointer: an eviction
-    /// counts only when it took a picture whose own range (address and size) is one of
-    /// `held`, the ranges of the pictures held. A picture made or reused over `ranges`
-    /// counts as before. `held` must have every held picture's own range.
-    bool UntouchedHolding(u64 since, std::span<const std::pair<VAddr, VAddr>> ranges,
-                          std::span<const std::pair<VAddr, VAddr>> held);
 
     /// OPT-002: changes whenever a picture is made or dropped (what Find returns may change).
     u64 Generation() const {
@@ -686,7 +681,6 @@ private:
         u64 generation = 0;
         VAddr begin = 0;
         VAddr end = 0;
-        u8 kind = 0; ///< DIAG-GTS-401: 1 a picture made, 2 pictures evicted, 3 a picture reused
     };
     Common::LeanMutex changes_mutex; // PERF-SGT-302: taken at every draw
     std::array<Change, 1024> changes{};
@@ -701,17 +695,9 @@ private:
     std::atomic<u64> noted_generation{0};
     std::mutex note_mutex;
     u64 NoteTouched();
-    /// Logs the ranges, then moves the generation on.
+    /// Logs the ranges, then moves the generation on. `kind`: 1 a picture made, 2 pictures evicted, 3 a picture reused.
     void NoteChanges(std::span<const std::pair<VAddr, VAddr>> ranges, u8 kind = 0);
 
-public:
-    /// DIAG-GTS-401: why Untouched said no: a change of that kind over the ranges, or the log
-    /// no longer reaching back to `since` (index 0).
-    std::array<std::atomic<u64>, 4> untouched_no{};
-    /// DIAG-GTS-402: where the change that last made Untouched say no began.
-    std::atomic<u64> untouched_no_begin{0};
-
-private:
     // Recorder-only scratch shared by sequential untile dispatch/copy pairs.
     std::unique_ptr<Rhi::Buffer> upload_scratch;
     std::unique_ptr<Rhi::Buffer> upload_gather_scratch;
@@ -892,8 +878,8 @@ inline std::array<std::atomic<u64>, MemoCounters> g_memo_counts{};
 inline bool MemoCountsOn() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* v = std::getenv("SHADGT_MEMO_COUNTS");
-        return (v && v[0] == '1') || std::getenv("SHADGT_SEEN_AB") != nullptr;
+        const char* v = Common::DiagEnv("SHADGT_MEMO_COUNTS");
+        return (v && v[0] == '1') || Common::DiagEnv("SHADGT_SEEN_AB") != nullptr;
     });
     return on;
 }
@@ -901,7 +887,7 @@ inline bool MemoCountsOn() {
 inline bool RangeMemosOn() {
     READ_ONCE(bool, env_once);
     const bool env = env_once([] {
-        const char* v = std::getenv("SHADGT_RANGE_MEMOS");
+        const char* v = Common::DiagEnv("SHADGT_RANGE_MEMOS");
         return v && *v ? v[0] != '0' : !Common::VrAsked();
     });
     return env && g_range_memos.load(std::memory_order_relaxed);
@@ -914,7 +900,7 @@ inline std::atomic<bool> g_direct_tables_verify{false}; ///< the fifth phase: bo
 inline bool DirectTablesOn() {
     READ_ONCE(bool, env_once);
     const bool env = env_once([] {
-        const char* v = std::getenv("SHADGT_DIRECT_TABLES");
+        const char* v = Common::DiagEnv("SHADGT_DIRECT_TABLES");
         return !(v && v[0] == '0');
     });
     return env && g_direct_tables.load(std::memory_order_relaxed);
@@ -926,7 +912,7 @@ inline std::atomic<bool> g_keep_slots{true};
 inline bool KeepSlotsOn() {
     READ_ONCE(bool, env_once);
     const bool env = env_once([] {
-        const char* v = std::getenv("SHADGT_KEEP_SLOTS");
+        const char* v = Common::DiagEnv("SHADGT_KEEP_SLOTS");
         return !(v && v[0] == '0');
     });
     return env && g_keep_slots.load(std::memory_order_relaxed);
@@ -940,7 +926,7 @@ inline std::atomic<bool> g_picture_sets_verify{false}; ///< the fifth phase: bot
 inline bool PictureSetsOn() {
     READ_ONCE(bool, env_once);
     const bool env = env_once([] {
-        const char* v = std::getenv("SHADGT_PICTURE_SETS");
+        const char* v = Common::DiagEnv("SHADGT_PICTURE_SETS");
         return !(v && v[0] == '0');
     });
     return env && g_picture_sets.load(std::memory_order_relaxed);
@@ -992,7 +978,7 @@ inline bool RepeatDrawsEverywhere() {
 /// SHADGT_KEEP_CHECK=<n>: every n-th of either is done in full instead and compared (0: none).
 inline u32 KeepCheckEvery() {
     static const u32 every = [] {
-        const char* v = std::getenv("SHADGT_KEEP_CHECK");
+        const char* v = Common::DiagEnv("SHADGT_KEEP_CHECK");
         return v ? u32(std::strtoul(v, nullptr, 10)) : 0u;
     }();
     return every;
@@ -1002,8 +988,8 @@ inline u32 KeepCheckEvery() {
 inline bool KeepTurnsOn() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* v = std::getenv("SHADGT_KEEP_AB");
-        return v && v[0] == '1' && !std::getenv("SHADGT_SEEN_AB");
+        const char* v = Common::DiagEnv("SHADGT_KEEP_AB");
+        return v && v[0] == '1' && !Common::DiagEnv("SHADGT_SEEN_AB");
     });
     return on;
 }

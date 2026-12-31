@@ -22,7 +22,7 @@ constexpr const char* QueueEmptySent = "queue empty, its signals sent before";
 /// What the next list this thread sends is sent for (nullptr: nothing special, its caller's line says it).
 void Because(const char* why) noexcept;
 /// The same for a signal of the game that sends the list itself.
-void BecauseOfSignal(bool readbacks, bool address_pending, bool held, bool spun, bool not_held, bool end_of_pipe) noexcept;
+void BecauseOfSignal(bool address_pending, bool held, bool spun, bool not_held, bool end_of_pipe) noexcept;
 /// The rasterizer's scheduler sends a list / has sent it.
 void Sending(const std::source_location& where) noexcept;
 void Sent() noexcept;

@@ -723,37 +723,33 @@ namespace RyGT
 
         CheckBox uiHiresBox;
 
-        ComboBox rendererCombo;
 
 
-        // Renderer (GPU.native_renderer): the native renderer (the default; GT Sport's command
-        // buffers recorded straight into Vulkan, faster in races) or the old renderer (shadGT's,
-        // with the direct memory renderer). SHADGT_NATIVE=1 or =0 overrides the choice.
+        // Renderer: the native renderer with one thread (the default) or several (FEAT-GT7-1311, SHADGT_RECORDERS).
+        // The old renderer, the list's third choice until PERF-SGT-590, is gone.
         void AddRendererSetting(TableLayoutPanel page, TableLayoutPanel panel)
         {
             var row = new FlowLayoutPanel { AutoSize = true, BackColor = Color.Transparent, Margin = new Padding(0, 2, 0, 4), WrapContents = false };
             var label = new Label { Text = "Renderer", AutoSize = false, Width = 110, Height = 20, BackColor = Color.Transparent, Margin = new Padding(0, 6, 8, 0) };
             var renderer = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, FlatStyle = FlatStyle.Flat };
             renderer.Name = "SportRenderer";
-            renderer.Items.AddRange(new object[] { "Old renderer", "Native renderer (default)", "Native (Multithreaded)" });
+            renderer.Items.AddRange(new object[] { "Native renderer (default)", "Native (Multithreaded)" });
             bool reading = false;
-            Action read = delegate // FEAT-GT7-1311: the third is one of the saved variables, which the Advanced page may have changed
+            Action read = delegate // FEAT-GT7-1311: the second is one of the saved variables, which the Advanced page may have changed
             {
                 reading = true;
-                try { renderer.SelectedIndex = !ReadSetting("GPU", "native_renderer", true) ? 0 : RendererThreads.Chosen(SettingsOf(GameKind.GTSport).Env) ? 2 : 1; }
+                try { renderer.SelectedIndex = RendererThreads.Chosen(SettingsOf(GameKind.GTSport).Env) ? 1 : 0; }
                 finally { reading = false; }
             };
             read();
             page.VisibleChanged += delegate { if (page.Visible) read(); };
-            rendererCombo = renderer;
             renderer.SelectedIndexChanged += delegate
             {
                 if (reading) return;
                 try
                 {
-                    WriteSetting("GPU", "native_renderer", renderer.SelectedIndex >= 1);
                     var s = SettingsOf(GameKind.GTSport);
-                    bool several = renderer.SelectedIndex == 2;
+                    bool several = renderer.SelectedIndex == 1;
                     if (several || s.Env.Any(e => e.Name == RendererThreads.Name))
                     {
                         RendererThreads.Write(s.Env, several);
@@ -825,13 +821,11 @@ namespace RyGT
         }
 
 
-        // The native renderer is the default, but the renderer itself still falls back to the old one
-        // when GPU.native_renderer is not set, so write the launcher's default before the game starts.
-        // A choice already saved (either renderer) is kept.
+        // PERF-SGT-590: the native renderer is the only one, and today's renderer does not ask. One from before, put into
+        // the folder by hand, still takes the old way without this setting; a saved "Old renderer" ends here, too.
         void ApplyNativeRendererDefault()
         {
-            bool unset = ReadSetting("GPU", "native_renderer", true) && !ReadSetting("GPU", "native_renderer", false);
-            if (unset) WriteSetting("GPU", "native_renderer", true);
+            if (!ReadSetting("GPU", "native_renderer", false)) WriteSetting("GPU", "native_renderer", true);
         }
 
 
@@ -859,7 +853,7 @@ namespace RyGT
                     var scene = RenderResolution.Calculate(output.Width, output.Height, values[preset.SelectedIndex]);
                     preview.Text = "Scene: " + scene.Width + "x" + scene.Height + " -> output " +
                         output.Width + "x" + output.Height + ". Restart required.\n" +
-                        "Works with or without an upscaler. Native renderer; restart required.\nExperimental; post-processing may differ. Off by default.";
+                        "Works with or without an upscaler. Restart required.\nExperimental; post-processing may differ. Off by default.";
                 } catch (Exception e) { preview.Text = e.Message; }
             };
             preset.SelectedIndexChanged += delegate { refreshPreview(); };
@@ -896,8 +890,6 @@ namespace RyGT
                 if (SceneDlssAvailable(root, key => gpu.ContainsKey(key) ? gpu[key] : null,
                                        Environment.GetEnvironmentVariable("RYGT_DLSS_GUEST_OUTPUT"))) return;
             }
-            if (!ReadSetting("GPU", "native_renderer", true))
-                throw new InvalidOperationException("Experimental scene resolution requires the Native renderer.");
             if (ReadSetting("GPU", "ps4_pro", false))
                 throw new InvalidOperationException("Turn off PS4 Pro mode before using experimental scene resolution.");
             bool dlss = ReadSetting("GPU", "dlss_enabled", false);

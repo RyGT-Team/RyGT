@@ -15,7 +15,7 @@
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
-#include "video_core/texture_cache/texture_cache.h"
+#include "video_core/texture_cache/image.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_dlss.h"
 #include "ryty_gpu/ryty_fsr3.h"
@@ -119,14 +119,8 @@ public:
         game_hdr.store(enable, std::memory_order_release);
     }
 
-    VideoCore::Image& RegisterVideoOutSurface(
-        const Libraries::VideoOut::BufferAttributeGroup& attribute, VAddr cpu_address) {
+    void RegisterVideoOutSurface(VAddr cpu_address) {
         vo_buffers_addr.emplace_back(cpu_address);
-        auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
-        const auto image_id = texture_cache.FindImage(desc);
-        auto& image = texture_cache.GetImage(image_id);
-        image.usage.vo_surface = 1u;
-        return image;
     }
 
     bool IsVideoOutSurface(const AmdGpu::ColorBuffer& color_buffer) const;
@@ -195,7 +189,6 @@ private:
     Swapchain swapchain;
     Runtime runtime;
     std::unique_ptr<Rasterizer> rasterizer;
-    VideoCore::TextureCache& texture_cache;
     vk::UniqueCommandPool command_pool;
     std::vector<Frame> present_frames;
     std::queue<Frame*> free_queue;

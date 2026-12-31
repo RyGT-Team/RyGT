@@ -20,7 +20,7 @@ bool CheckPrtViewGpu(std::string& log) {
             if (case_index==std::size(PrtRecordedCases)) return false;
         }
         AmdGpu::Image sharp;std::memcpy(&sharp,PrtRecordedCases[case_index].raw.data(),sizeof(sharp));
-        VideoCore::TextureCache::ImageDesc desc{sharp,resource};
+        VideoCore::ImageDesc desc{sharp,resource};
         const u32 first=desc.view_info.range.base.level;
         const u64 offset=desc.info.mips_layout[first].offset;
         void* allocation=nullptr;

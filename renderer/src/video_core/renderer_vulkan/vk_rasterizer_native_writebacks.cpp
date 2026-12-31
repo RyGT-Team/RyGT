@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's image writebacks, upload chunks and descriptor pools, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "video_core/renderer_vulkan/card_writes.h"
@@ -83,12 +84,7 @@ static bool Gt7CpuWritebackNow(const Native::ImageEntry* entry) {
 // ends, for the CPU to read (GT Sport's auto exposure), and not after every draw into it. GT7 draws
 // ~100 such pictures a frame: on its pre-race screens ~210 write-backs a frame, nearly all tiled (a
 // copy, a tiling dispatch and their barriers each) took 17% of the GPU's time in a GPU Trace.
-// SHADGT_NATIVE_WRITEBACK_EACH=1: after each draw, as before.
 bool NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
-    static const bool each = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_EACH");
-        return env && env[0] == '1';
-    }();
     // PERF-GT7-205: GT7's CPU reads back only its R16G16B16A16 float and R32 float small pictures
     // (exposure-like: 16x16, 64x32). The rest (~7k a second at Tokyo, 64 KB tiles each, most of
     // them 128x128 and 64x64 B10G11R11) were read back only by this renderer: region refreshes
@@ -124,7 +120,7 @@ bool NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
         return false;
     }
     NoteGpuWrite(frame, entry->info.guest_address, entry->info.guest_size); // PERF-GT7-885: from now on, not only once it goes back
-    if (each || entry->info.guest_size > 64_KB || GtsCpuWritebackNow(entry) || Gt7CpuWritebackNow(entry)) {
+    if (entry->info.guest_size > 64_KB || GtsCpuWritebackNow(entry) || Gt7CpuWritebackNow(entry)) {
         if (std::ranges::find(writebacks, entry) == writebacks.end()) {
             writebacks.push_back(const_cast<Native::ImageEntry*>(entry));
         }
@@ -310,7 +306,7 @@ void NativeRenderer::FlushWritebacks() {
                                 e->info.resources.layers, vk::to_string(e->info.pixel_format), e->info.guest_size >> 10);
         }
     });
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     const u64 alignment = r.instance.StorageMinAlignment();
     struct DownloadCopy { vk::Buffer destination; u64 source_offset, destination_offset, size; };
     struct LinearRegionCopy { vk::Buffer source, destination; u64 source_offset, destination_offset, size; };
@@ -351,7 +347,6 @@ void NativeRenderer::FlushWritebacks() {
             }
             if (!size || address > UINT64_MAX - size) {
                 UNREACHABLE_MSG("native image download range overflow");
-                return;
             }
             if (!chunked && (!direct || !direct->EnsureImported(address, size))) {
                 // FIX-GTS-499: the game may unmap a picture's memory while its write-back is
@@ -381,7 +376,6 @@ void NativeRenderer::FlushWritebacks() {
                 }
                 if (!unmapping && Core::RytyMemory::IsValidMapping(address, size)) {
                     UNREACHABLE_MSG("native image download import failed");
-                    return;
                 }
                 static std::atomic<u32> logged{};
                 if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -397,7 +391,6 @@ void NativeRenderer::FlushWritebacks() {
             if (!chunked && !direct_output) parts = direct->PlanLeasedParts(address, size, 4, 4);
             if (!parts) {
                 UNREACHABLE_MSG("native image download import coverage or alignment failed");
-                return;
             }
             const auto make_scatter = [&] {
                 return device->CreateBuffer({.size = size,
@@ -427,7 +420,6 @@ void NativeRenderer::FlushWritebacks() {
             }
             if (!out && !chunked) {
                 UNREACHABLE_MSG("native image download wrapper allocation failed");
-                return;
             }
             const u64 offset = direct_output ? parts->front().view_offset : 0;
             DownloadPlan plan{entry, std::move(out), std::move(*parts), offset, {}, {},
@@ -492,7 +484,6 @@ void NativeRenderer::FlushWritebacks() {
                 const u64 dst = begin - region.begin;
                 if (src % 4 || dst % 4 || (end - begin) % 4) {
                     UNREACHABLE_MSG("native image download region copy is unaligned");
-                    return;
                 }
                 plan.copies.push_back({vk::Buffer{Handle<VkBuffer_T>(region.buffer->NativeHandle())},
                                        src, dst, end - begin});
@@ -509,7 +500,6 @@ void NativeRenderer::FlushWritebacks() {
         Native::ReserveAdditional(s.imported_view_leases, lease_count);
     } catch (...) {
         UNREACHABLE_MSG("native image download preflight allocation failed");
-        return;
     }
     static const bool batched = [] {
         const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_BATCH");
@@ -535,11 +525,7 @@ void NativeRenderer::FlushWritebacks() {
     // FinishDownloads (3 barriers, the re-tiling dispatches) and one barrier, instead of those for
     // each picture (~85 a frame in GT Sport's garage, each draining the GPU: DIAG-GTS-460). A
     // picture overlapping one whose copies wait flushes them first, so overlapping pictures keep
-    // their order. SHADGT_NATIVE_WRITEBACK_COPY_EACH=1: each picture's copies at once, as before.
-    static const bool copy_each = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_COPY_EACH");
-        return env && env[0] == '1';
-    }();
+    // their order.
     struct DeferredCopies {
         vk::Buffer out;
         std::vector<DownloadCopy> scatter;
@@ -563,7 +549,7 @@ void NativeRenderer::FlushWritebacks() {
     // at the flush's end, the closing full barrier, which then takes in the host too. ~20 a
     // frame in GT7 races. SHADGT_NATIVE_MERGE_WRITEBACK_BARRIERS=0 records each, as before.
     static const bool merge_barriers = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_MERGE_WRITEBACK_BARRIERS");
+        const char* env = Common::DiagEnv("SHADGT_NATIVE_MERGE_WRITEBACK_BARRIERS");
         return !(env && env[0] == '0');
     }();
     const auto flush_deferred = [&](bool last = false) {
@@ -760,7 +746,6 @@ void NativeRenderer::FlushWritebacks() {
                 } catch (...) {
                     std::terminate(); // the command stream is already mutated
                 }
-                if (copy_each) flush_deferred();
             }
             // NAT-146: regions over the picture's memory copy it in before their next use.
             if (RegionOver(address, size)) {
@@ -849,7 +834,7 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> sa
     if (in_async) {
         return; // FEAT-GT7-300: it uses no pictures; the graphics list prepares them
     }
-    const bool init = device->PendingImageInit() & !Ctx().inits_aside; // (PERF-SGT-516)
+    const bool init = int(device->PendingImageInit()) & int(!Ctx().inits_aside); // (PERF-SGT-516)
     trace.Next(1);
     // PERF-SGT-467
     const auto stale = [&](const Native::ImageEntry* entry) {
@@ -919,15 +904,6 @@ void NativeRenderer::ChunkFlushCheck() {
     if (feed_min == 0 || Ctx().stream.commands < feed_min || (Ctx().stream.commands & 15) != 0) {
         return;
     }
-    // PERF-GTS-397: not while a parallel pass is open. With parallel recording the GPU is
-    // often idle, so this ran every 16 draws: each time the open pass was closed (they
-    // averaged 19 draws of the 64 one holds), the recorder waited for the pass workers
-    // (0.6 s in 10 s at Tokyo), ended its list, submitted and began a new one, without the
-    // command ring: 12,000 to 23,000 lists and 31,000 passes in 10 s. The list is still run
-    // at SpliceAfter commands, and here once the pass has ended.
-    if (const auto* parallel = FindParallelRuntime(this); parallel && parallel->active) {
-        return;
-    }
     const u64 tick = r.scheduler.CurrentTick();
     static const u64 ahead = [] { // one list on the card and one behind it
         const char* env = std::getenv("SHADGT_FEED_GPU_AHEAD");
@@ -960,7 +936,7 @@ void NativeRenderer::TrimIdleChunks() {
 static char NativeNoReuse() {
     READ_ONCE(char, mode_once);
     const char mode = mode_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_NO_REUSE");
+        const char* env = Common::DiagEnv("SHADGT_NATIVE_NO_REUSE");
         return env && env[0] >= '1' && env[0] <= '3' ? env[0] : '0';
     });
     return mode;
@@ -1145,45 +1121,6 @@ std::tuple<vk::Buffer, u64, u8*> NativeRenderer::Allocate(u64 size, u64 align, b
     if(backing_proven) *backing_proven=bool(s.chunk_handle) && s.chunk_mapped && size &&
         offset<=s.chunk_size && size<=s.chunk_size-offset;
     return {s.chunk_handle, offset, s.chunk_mapped + offset};
-}
-
-vk::DescriptorBufferInfo NativeRenderer::UploadFlatData(u32 stage, const u8* source, u32 size, bool* backing_proven) {
-    Native::SlowCallTrace<5> trace{t_timed, "upload-flat-data",
-        {"compare", "allocate", "copy-upload", "copy-reference", "finish"}};
-    trace.Next(0, reinterpret_cast<u64>(source), size);
-    const bool reuse_enabled = FlatUploadReuseEnabled() && !in_async;
-    auto& memo = UploadMemoFor(this);
-    const std::span<const u8> bytes{source, size};
-    FlatUploadMemo::Lookup lookup;
-    if (reuse_enabled) {
-        lookup = memo.Find(stage, bytes, [this](const void* data, size_t length) {
-            NATIVE_DIAGNOSTIC(stats.flat_upload_bytes_hashed += length);
-            return Native::Parallel::AdaptiveXXH3(data, length);
-        });
-        if (lookup.binding) {
-            if(backing_proven)*backing_proven=lookup.backing_proven;
-            NATIVE_DIAGNOSTIC(++stats.flat_upload_hits);
-            NATIVE_DIAGNOSTIC(stats.flat_upload_bytes_saved += size);
-            return *lookup.binding;
-        }
-    }
-    // This is also the uploaded count in the existing report: include bypasses.
-    NATIVE_DIAGNOSTIC(++stats.flat_upload_misses);
-    trace.Next(1);
-    bool allocated_backing=false;
-    const auto [buffer, offset, data] = Allocate(size, r.instance.StorageMinAlignment(), backing_proven?&allocated_backing:nullptr);
-    if(backing_proven)*backing_proven=allocated_backing;
-    trace.Next(2);
-    std::memcpy(data, source, size);
-    NATIVE_DIAGNOSTIC(stats.flat_upload_bytes_uploaded += size);
-    const vk::DescriptorBufferInfo binding{buffer, offset, size};
-    trace.Next(3);
-    if (reuse_enabled) {
-        memo.Store(lookup, stage, bytes, binding, allocated_backing);
-        if (lookup.slot < 128) NATIVE_DIAGNOSTIC(stats.flat_upload_reference_bytes += size);
-    }
-    trace.Next(4);
-    return binding;
 }
 
 vk::DescriptorPool NativeRenderer::TakeDescriptorPool() {

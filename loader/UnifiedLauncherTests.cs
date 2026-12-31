@@ -675,15 +675,15 @@ namespace RyGT
                 Func<string> sportSaved = () => string.Concat(Directory.GetFiles(gts, "*.RyGT.ini").Select(File.ReadAllText));
                 using (var sport = new LoaderForm(GameKind.GTSport, gts))
                 {
-                    Check(sportRenderer(sport).Items.Count == 3 && sportRenderer(sport).SelectedIndex == 1 && !sportSaved().Contains("SHADGT_RECORDERS"), "GT Sport's renderer: the native one, one thread");
+                    Check(sportRenderer(sport).Items.Count == 2 && sportRenderer(sport).SelectedIndex == 0 && !sportSaved().Contains("SHADGT_RECORDERS"), "GT Sport's renderer: the native one, one thread");
                     Check(onDisplay(sport, "SportRendererHint").Single().Text.Contains("experimental"), "GT Sport's renderer: Multithreaded is called experimental");
-                    sportRenderer(sport).SelectedIndex = 2;
+                    sportRenderer(sport).SelectedIndex = 1;
                     Check(sportSaved().Contains("env=1|SHADGT_RECORDERS=3"), "GT Sport's renderer: Multithreaded is saved");
                 }
                 using (var sport = new LoaderForm(GameKind.GTSport, gts))
                 {
-                    Check(sportRenderer(sport).SelectedIndex == 2, "GT Sport's renderer: read again");
-                    sportRenderer(sport).SelectedIndex = 0; sportRenderer(sport).SelectedIndex = 1;
+                    Check(sportRenderer(sport).SelectedIndex == 1, "GT Sport's renderer: read again");
+                    sportRenderer(sport).SelectedIndex = 0;
                     Check(!sportSaved().Contains("SHADGT_RECORDERS"), "GT Sport's renderer: back to one thread, nothing is left of it");
                 }
                 string renderer = Path.Combine(gt7, SwitchWalker.RendererFile), kept = renderer + ".kept";

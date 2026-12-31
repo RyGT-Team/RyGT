@@ -381,7 +381,7 @@ vk::ResultValue<vk::Pipeline> Create(const Instance& instance, vk::Device device
     VkPipelineBinaryHandlesInfoKHR handles{VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR};
     std::vector<VkPipelineBinaryKHR> binaries;
     bool stored = false;
-    bool captured = false;
+    [[maybe_unused]] bool captured = false;
     const VkResult counted = d.vkCreatePipelineBinariesKHR(device, &from_pipeline, nullptr, &handles);
     if (counted != VK_SUCCESS || handles.pipelineBinaryCount == 0) {
         Note(GetStats().nothing_captured, "driver gave no binaries", counted);

@@ -37,7 +37,7 @@
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/image.h"
-#include "video_core/texture_cache/texture_cache.h"
+#include "video_core/texture_cache/image_view.h"
 
 namespace Vulkan {
 // WIDE-001 (ryty_game_patch.cpp): the scene at the screen's shape, the HUD and menus 16:9 in the
@@ -667,174 +667,12 @@ struct Redirect {
 
 /// Draws that read a display buffer whose proxy holds newer draws read it in the game's
 /// coordinates: the proxy is copied into the display buffer first, and stays in use.
-template <typename Ctx>
-bool RefreshSampled(Ctx& ctx, State& state, Scheduler& scheduler, Runtime& runtime,
-                    VideoCore::TextureCache& texture_cache) {
-    bool refreshed = false;
-    for (const auto& bound : ctx.bound_textures) {
-        auto& image = texture_cache.GetImage(bound.image_id);
-        const auto found = state.proxies.find(image.info.guest_address);
-        if (found != state.proxies.end() && found->second.phase == Phase::Ui &&
-            found->second.native_stale) {
-            Resolve(scheduler, runtime, image, found->second, true);
-            refreshed = true;
-        }
-    }
-    return refreshed;
-}
-
-/// Before a compute dispatch: the same for display buffers it reads.
-template <typename Ctx>
-void BeforeDispatch(Ctx& ctx, Scheduler& scheduler, Runtime& runtime,
-                    VideoCore::TextureCache& texture_cache) {
-    if (!Enabled() || Get().stale.load(std::memory_order_relaxed) == 0) {
-        return;
-    }
-    auto& state = Get();
-    std::scoped_lock lock{state.mutex};
-    if (state.proxies.empty() || !RefreshSampled(ctx, state, scheduler, runtime, texture_cache)) {
-        return;
-    }
-    // The dispatch's image layouts were set before the copy: set them again for what it binds.
-    for (const auto& bound : ctx.bound_textures) {
-        auto& image = texture_cache.GetImage(bound.image_id);
-        if (!state.proxies.contains(image.info.guest_address)) {
-            continue;
-        }
-        runtime.Transit(&image, vk::ImageLayout::eGeneral,
-                        vk::PipelineStageFlagBits2::eComputeShader,
-                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
-        ctx.image_infos[bound.descriptor_index].imageLayout = vk::ImageLayout::eGeneral;
-    }
-    runtime.FlushBarriers();
-}
 
 /// Before a draw's targets are prepared: whether it renders into a proxy. `ctx` is the
 /// rasterizer's draw context (cb_descs, db_desc).
-template <typename Ctx>
-Redirect Prepare(Ctx& ctx, u32 num_color, bool ui_layer, const Instance& instance,
-                 Scheduler& scheduler, Runtime& runtime, VideoCore::TextureCache& texture_cache,
-                 bool external_display = false) {
-    auto& state = Get();
-    state.scale = 0.0f;
-    if (!Enabled()) {
-        return Redirect{.skip = ui_layer};
-    }
-    if (external_display) {
-        std::scoped_lock lock{state.mutex};
-        const auto id = ctx.cb_descs[0].image_id;
-        if (id) {
-            const auto found = state.proxies.find(texture_cache.GetImage(id).info.guest_address);
-            if (found != state.proxies.end()) {
-                found->second.phase = Phase::Off;
-                MarkStale(found->second, false);
-            }
-        }
-        return Redirect{.skip = ui_layer};
-    }
-    if (state.stale.load(std::memory_order_relaxed) == 0) {
-        // Most draws neither target nor read a display buffer: no lock for them.
-        bool display = false;
-        for (u32 cb = 0; cb < num_color && !display; ++cb) {
-            const auto& [image_id, desc] = ctx.cb_descs[cb];
-            display = image_id && KnownAddress(texture_cache.GetImage(image_id).info.guest_address);
-        }
-        if (!display) {
-            return Redirect{.skip = ui_layer};
-        }
-    }
-    std::scoped_lock lock{state.mutex};
-    if (state.proxies.empty()) {
-        return Redirect{.skip = ui_layer};
-    }
-    RefreshSampled(ctx, state, scheduler, runtime, texture_cache);
-    for (u32 cb = 0; cb < num_color; ++cb) {
-        const auto& [image_id, desc] = ctx.cb_descs[cb];
-        if (!image_id) {
-            continue;
-        }
-        auto& image = texture_cache.GetImage(image_id);
-        const auto found = state.proxies.find(image.info.guest_address);
-        if (found == state.proxies.end()) {
-            continue;
-        }
-        auto& proxy = found->second;
-        if (proxy.size.width == 0) {
-            return Redirect{.skip = ui_layer};
-        }
-        if (ui_layer) {
-            // HDR-UI: UI goes to the UI layer; its pipeline only fits that layer.
-            if (num_color != 1 || ctx.db_desc.first || proxy.phase == Phase::Off ||
-                !CreateImages(instance, proxy, image.info.pixel_format)) {
-                return Redirect{.skip = true};
-            }
-            if (proxy.phase == Phase::Idle) {
-                StartWithoutScene(scheduler, proxy);
-            } else if (proxy.phase == Phase::Scene) {
-                Upscale(instance, scheduler, runtime, image, desc.view_info, proxy);
-            }
-            proxy.ui_used = true;
-            return Redirect{&proxy, image_id, cb, true};
-        }
-        switch (proxy.phase) {
-        case Phase::Idle:
-            proxy.phase = Phase::Scene;
-            return {};
-        case Phase::Off:
-            return {};
-        case Phase::Scene:
-            if (num_color != 1 || ctx.db_desc.first) {
-                proxy.phase = Phase::Off;
-                return {};
-            }
-            if (!CreateImages(instance, proxy, image.info.pixel_format)) {
-                proxy.size = {};
-                proxy.phase = Phase::Off;
-                return {};
-            }
-            Upscale(instance, scheduler, runtime, image, desc.view_info, proxy);
-            break;
-        case Phase::Ui:
-            if (num_color != 1 || ctx.db_desc.first) {
-                static bool logged = false;
-                if (!logged) {
-                    logged = true;
-                    LOG_WARNING(Render_Vulkan,
-                                "UI-HIRES: a draw with {} targets and depth {} into the display "
-                                "buffer; the frame goes on without the proxy",
-                                num_color, bool(ctx.db_desc.first));
-                }
-                Resolve(scheduler, runtime, image, proxy);
-                return {};
-            }
-            break;
-        }
-        MarkStale(proxy, true);
-        return Redirect{&proxy, image_id, cb};
-    }
-    return {};
-}
 
 /// After the draw's targets are prepared: it renders into the proxy. Reads of the display buffer
 /// stay on the display buffer (Prepare copied the proxy into it).
-template <typename Ctx>
-void Apply(const Redirect& redirect, Ctx& ctx, RenderState& render_state,
-           const Instance& instance) {
-    if (!redirect.proxy) {
-        return;
-    }
-    auto& state = Get();
-    std::scoped_lock lock{state.mutex};
-    auto& proxy = *redirect.proxy;
-    const auto& desc = ctx.cb_descs[redirect.cb].desc;
-    auto& attachment = render_state.color_attachments[redirect.cb];
-    attachment.image_view = redirect.ui ? *proxy.ui_view
-                                        : View(instance, proxy, desc.view_info.format, false);
-    attachment.image_layout = vk::ImageLayout::eGeneral;
-    render_state.width = u16(proxy.size.width);
-    render_state.height = u16(proxy.size.height);
-    SetMapping(state, proxy, false);
-}
 
 struct Shown {
     vk::ImageView view;

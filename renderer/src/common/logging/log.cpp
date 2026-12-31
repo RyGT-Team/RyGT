@@ -108,7 +108,7 @@ void VLog(Class log_class, Level level, const char* file, int line, const char* 
 }
 
 template <typename T>
-static auto UpdateColorLevels(T sink) {
+[[maybe_unused]] static auto UpdateColorLevels(T sink) {
 #ifdef _WIN32
     using LogColor = std::uint16_t;
 

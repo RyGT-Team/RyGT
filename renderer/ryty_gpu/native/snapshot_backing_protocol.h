@@ -10,6 +10,7 @@
 #include <windows.h>
 #endif
 
+#include "common/diagnostics.h"
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/snapshot_source_lease.h"
 
@@ -116,16 +117,6 @@ inline bool Requested() {
         return value && value[0] == '1' && value[1] == '\0';
     });
     return requested;
-}
-
-inline bool PrototypeCompatible() {
-    static const bool compatible = [] {
-        const char* inplace = std::getenv("SHADGT_PROTO_INPLACE");
-        const char* import = std::getenv("SHADGT_PROTO_IMPORT");
-        return !(inplace && inplace[0] == '1') &&
-               !(import && (import[0] == '1' || import[0] == '2' || import[0] == '3'));
-    }();
-    return compatible;
 }
 
 struct BackingProtocol {
@@ -235,7 +226,7 @@ struct BackingProtocol {
         return protocol_initialized.load(std::memory_order_acquire) &&
                !early_unsafe.load(std::memory_order_seq_cst) &&
                !modules_changed.load(std::memory_order_seq_cst) &&
-               Requested() && PrototypeCompatible() && DriverReady() && version && state && query && mark && safe && renderer_alias &&
+               Requested() && DriverReady() && version && state && query && mark && safe && renderer_alias &&
                protection_begin && protection_end && pin && release_pin && protect_clamped && version() == 2;
     }
 

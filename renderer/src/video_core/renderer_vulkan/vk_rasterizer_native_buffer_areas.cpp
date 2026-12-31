@@ -190,7 +190,7 @@ NativeRenderer::BufferArea* NativeRenderer::MakeArea(BufferAreas& areas, u32 kin
                 made.mirror = mirror_ptrs[mirror - 1];
             } else {
                 if (!gap(mirror_begins, mirror_ends, mirror)) return nullptr;
-                auto* const direct = r.buffer_cache.GetDirectMemory();
+                auto* const direct = r.GetDirectMemory();
                 const auto found = direct ? direct->FindBuffer(base, size) : std::nullopt;
                 if (!found) return nullptr;
                 const VAddr view = base - found->second;
@@ -273,7 +273,7 @@ void NativeRenderer::LearnOpenArea(BufferAreas& areas, u32 kind, VAddr base, con
         if (kind == BufferArea::OpenDirect) return bound.mode == 1;
         if (bound.mode < 2) return false;
         // A view over all of it, not a copy or a gathered buffer.
-        auto* const direct = r.buffer_cache.GetDirectMemory();
+        auto* const direct = r.GetDirectMemory();
         auto view = direct ? direct->FindBuffer(base, bound.size) : std::nullopt;
         if (!view && direct && kind == BufferArea::OpenView) {
             view = direct->FindSpan(base, bound.size); // (the full bind just made it, if any)
@@ -368,7 +368,7 @@ bool NativeRenderer::AreasAllowed(u32 parts) const {
 #else
     static constexpr bool allowed = false; // debug builds watch every bind
 #endif
-    return allowed && (parts & Common::BufferPlans) && !Ctx().active_slots && !widen_flat && !Native::OrderedTiming::Enabled() &&
+    return allowed && (parts & Common::BufferPlans) && !widen_flat && !Native::OrderedTiming::Enabled() &&
            !r.FrameDumpCollecting() && !SceneTrace::Id() && !GpuMarkers::On() && !InPlaceSampled() && SnapshotBelow() == 0;
 }
 
@@ -441,7 +441,7 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
     const u64 flat_bytes = stage.flattened_ud_buf.size() * sizeof(u32);
     const u64 alignment = std::max<u64>(r.instance.StorageMinAlignment(), 16); // (PERF-SGT-546)
     const u64 small_bytes = SmallBufferCopyBytes();
-    const bool has_direct = plan.direct && r.buffer_cache.GetDirectMemory();
+    const bool has_direct = plan.direct && r.GetDirectMemory();
     const u32 table_set = Shader::Backend::StageSet(u32(stage.sw_stage));
     const u32 upload_epoch = VideoCore::g_upload_epoch.load(std::memory_order_acquire); // PERF-GT7-303
 
@@ -809,7 +809,7 @@ void NativeRenderer::CheckPlannedBuffer(BufferAreas& areas, DrawBindings& b, con
     } else if (!same && planned.mode >= 2 && planned.mode == bound.mode && planned.size == bound.size &&
                !planned.copy && !bound.copy && planned.handle != bound.handle && placed(planned)) {
         // The same memory by another view over it: each of the two is one that holds it now.
-        auto* const direct = r.buffer_cache.GetDirectMemory();
+        auto* const direct = r.GetDirectMemory();
         const auto view = direct ? direct->FindBuffer(base, bound.size) : std::nullopt;
         const auto span = view ? direct->FindSpan(base, bound.size) : std::nullopt;
         const auto is = [](const auto& found, const PlannedBuffer& buffer) {

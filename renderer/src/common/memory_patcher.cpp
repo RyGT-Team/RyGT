@@ -475,7 +475,6 @@ uintptr_t PatternScan(const std::string& signature) {
     const int32_t* sigPtr = patternBytes.data();
     const size_t sigSize = patternBytes.size();
 
-    uint32_t foundResults = 0;
     for (uint32_t i = 0; i < g_eboot_image_size - sigSize; ++i) {
         bool found = true;
         for (uint32_t j = 0; j < sigSize; ++j) {
@@ -486,7 +485,6 @@ uintptr_t PatternScan(const std::string& signature) {
         }
 
         if (found) {
-            foundResults++;
             return reinterpret_cast<uintptr_t>(&scanBytes[i]);
         }
     }

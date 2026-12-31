@@ -11,18 +11,6 @@
 namespace Vulkan {
 
 
-void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed,
-                                    const bool quad_triangles) const {
-    UpdateViewportScissorState();
-    UpdateDepthStencilState();
-    UpdatePrimitiveState(is_indexed, quad_triangles);
-    UpdateRasterizationState(pipeline);
-    UpdateColorBlendingState(pipeline);
-
-    auto& dynamic_state = DynState(); // NAT-101
-    dynamic_state.Commit(instance, scheduler.CommandBuffer());
-}
-
 void Rasterizer::UpdateChangedState(const GraphicsPipeline* pipeline, const bool is_indexed,
                                     const bool quad_triangles) const {
     using Versions = AmdGpu::RegVersions;
@@ -45,7 +33,6 @@ void Rasterizer::UpdateChangedState(const GraphicsPipeline* pipeline, const bool
     u32 kept = 0;
     bool plain_view = UiHires::Get().scale == 0.0f; // else they depend on more than registers
 #ifdef RYTY_GPU
-    plain_view = plain_view && !ctx->dlssNativeDraw;
 #endif
     if (plain_view && made.viewports == now[Versions::Viewport]) {
         kept |= Viewports;
@@ -206,7 +193,7 @@ void Rasterizer::UpdateViewportScissorState() const {
             const auto far_depth =
                 ReadOnlyFarDepthMax(viewport.minDepth, viewport.maxDepth, regs.depth_control);
             if (far_depth != viewport.maxDepth) {
-                static const bool logged = [&] {
+                [[maybe_unused]] static const bool logged = [&] {
                     LOG_INFO(
                         Render_Vulkan,
                         "Applying read-only far-depth precision workaround: viewport=[{}, {}], "
@@ -284,10 +271,6 @@ void Rasterizer::UpdateViewportScissorState() const {
 
     auto& dynamic_state = DynState(); // NAT-101
 #ifdef RYTY_GPU
-    if (ctx->dlssNativeDraw) {
-        temporalDlss.ScaleHud(g_prepared_frames.load(std::memory_order_relaxed),
-            ctx->dlssNativeUid, viewports, scissors);
-    }
 #endif
     dynamic_state.SetViewports(viewports);
     dynamic_state.SetScissors(scissors);
@@ -528,19 +511,6 @@ void Rasterizer::ScopeMarkerEnd(bool from_guest) {
 #endif
 }
 
-void Rasterizer::ScopedMarkerInsert(const std::string_view& str, bool from_guest) {
-#ifndef NDEBUG
-    if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled()) ||
-        (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
-        return;
-    }
-    const auto cmdbuf = scheduler.CommandBuffer();
-    cmdbuf.insertDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
-        .pLabelName = str.data(),
-    });
-#endif
-}
-
 void Rasterizer::ScopedMarkerInsertColor(const std::string_view& str, const u32 color,
                                          bool from_guest) {
 #ifndef NDEBUG
@@ -575,14 +545,7 @@ bool Rasterizer::IsGpuThreadTid(u32 tid) const {
 }
 #endif
 
-std::thread::id Rasterizer::GetGpuCommandProcessorThread() {
-    return liverpool->GetGpuCommandProcessorThread();
-}
-
 #ifdef __linux__
-u32 Rasterizer::GetGpuCommandProcessorThreadId() {
-    return liverpool->GetGpuCommandProcessorThreadId();
-}
 #endif
 
 } // namespace Vulkan

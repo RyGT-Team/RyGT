@@ -6,12 +6,12 @@ namespace Vulkan {
 
 
 // PERF-415: the recorder looked every draw's pipeline up under the exclusive lookup lock, even
-// when it was long built. Since GT7-PREP, four prepare workers look a pipeline up for each
-// prepared draw under the shared lock, and NAT-031's readers step aside while a writer waits:
+// when it was long built. Then four workers (gone since PERF-SGT-593) looked a pipeline up for each
+// draw they prepared under the shared lock, and NAT-031's readers step aside while a writer waits:
 // on GT Sport's transmission screen with a car of many draws, the recorder and the workers spent
 // most of their lookups taking, waiting for and handing over the lock (the recorder's lookups
 // ~60% of its draw recording once the command ring stopped sleeping). A pipeline already built
-// is now found as the job threads find theirs (LookupBuiltPipeline: nothing translated, built or
+// is now found by LookupBuiltPipeline (nothing translated, built or
 // waited for), under the shared lock. The full lookup still runs on a miss, while stored
 // pipelines wait to be installed, and every SHADGT_RECORDER_SHARED_LOOKUP-th lookup (default 8)
 // so its other work (read-ahead builds, PERF-034) goes on; 0 or 1: every lookup is the full one.
@@ -108,23 +108,6 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipeline(const DrawIndirectPa
                         stats.ahead + stats.compute_ahead, stats.compute_ahead, stats.mismatched,
                         stats.recorder, stats.verified, stats.verify_failed);
         }
-        if (plan_stats.used + plan_stats.redone + plan_stats.mismatched != 0) {
-            LOG_WARNING(Render_Vulkan,
-                        "PERF-067 buffer stage in 2.0 s: {} shader buffers obtained ahead and "
-                        "used, {} obtained again here (an image appeared over them), {} plans "
-                        "left for a different binding; plans stopped: watched shader {}, sharp "
-                        "{}, written {}, buffer {} (texel read {}, image {}, stream ring {}, arena {}, "
-                        "residency {}, staging {})",
-                        plan_stats.used, plan_stats.redone, plan_stats.mismatched,
-                        plan_refusals[0].exchange(0), plan_refusals[1].exchange(0),
-                        plan_refusals[3].exchange(0), plan_refusals[2].exchange(0), buffer_cache.ahead_refusals[0].exchange(0),
-                        buffer_cache.ahead_refusals[1].exchange(0),
-                        buffer_cache.ahead_refusals[2].exchange(0),
-                        buffer_cache.ahead_refusals[3].exchange(0),
-                        buffer_cache.ahead_refusals[4].exchange(0),
-                        buffer_cache.ahead_refusals[5].exchange(0));
-            plan_stats = {};
-        }
         stats = {};
         stats.since = now;
     }
@@ -163,8 +146,7 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipeline(const DrawIndirectPa
             // registers and memory; a difference is reported and this one used.
             READ_ONCE(bool, verify_once);
             const bool verify = verify_once([&] { return !Common::LeanRun(); });
-            // PERF-063: not for captured work; the game may have rewritten the memory.
-            if (!verify || read_capture || ++select_verify_count % 64 != 0) {
+            if (!verify || ++select_verify_count % 64 != 0) {
                 if (lent) {
                     *lent = &selected_owner; // (its count is written by every recorder and the command thread)
                 } else if (owner) {
@@ -331,162 +313,5 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipelineWaiting(
     return pipeline;
 }
 
-void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
-    // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
-    const auto& key = pipeline->GetGraphicsKey();
-    const auto& regs = liverpool->DrawRegs();
-    if (regs.color_control.degamma_enable) {
-        LOG_WARNING(Render_Vulkan, "Color buffers require gamma correction");
-    }
-
-    const bool skip_cb_binding =
-        regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
-    for (s32 cb = 0; cb < std::bit_width(key.mrt_mask); ++cb) {
-        auto& [image_id, desc] = ctx->cb_descs[cb];
-        const auto& col_buf = regs.color_buffers[cb];
-        const u32 target_mask = regs.color_target_mask.GetMask(cb);
-        if (skip_cb_binding || !col_buf || !target_mask || (key.mrt_mask & (1 << cb)) == 0) {
-            image_id = {};
-            continue;
-        }
-        const auto& hint = liverpool->DrawCbExtent(cb);
-        std::construct_at(&desc, col_buf, hint);
-        image_id = ctx->bound_images.emplace_back(texture_cache.FindImage(desc));
-        auto& image = texture_cache.GetImage(image_id);
-        image.binding.is_target = 1u;
-    }
-
-    if ((regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
-        (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid())) {
-        const auto htile_address = regs.depth_htile_data_base.GetAddress();
-        const auto& hint = liverpool->DrawDbExtent();
-        auto& [image_id, desc] = ctx->db_desc;
-        std::construct_at(&desc, regs.depth_buffer, regs.depth_view, regs.depth_control,
-                          htile_address, hint);
-        image_id = ctx->bound_images.emplace_back(texture_cache.FindImage(desc));
-        auto& image = texture_cache.GetImage(image_id);
-        image.binding.is_target = 1u;
-    } else {
-        ctx->db_desc.first = {};
-    }
-    // DIAG-116 (SHADGT_DIAG_PASSES=1): draws per render pass (color target 0 and depth target,
-    // with their sizes), every 4 s: where a frame's draws go.
-    static const bool diag_passes = [] {
-        const char* env = Common::DiagEnv("SHADGT_DIAG_PASSES");
-        return env && (env[0] == '1' || env[0] == '2');
-    }();
-    if (diag_passes) {
-        struct PassStats {
-            u64 draws{};
-            u64 first_seen{};
-            u32 cb_w{}, cb_h{}, db_w{}, db_h{};
-            u32 cbs{};
-        };
-        static std::unordered_map<u64, PassStats> passes;
-        static u64 sequence = 0;
-        static auto window = std::chrono::steady_clock::now();
-        static u64 frames_at_start = DebugState.GetFrameNum();
-        VAddr cb_addr = 0, db_addr = 0;
-        u32 cb_w = 0, cb_h = 0, db_w = 0, db_h = 0, cbs = 0;
-        for (s32 cb = 0; cb < std::bit_width(key.mrt_mask); ++cb) {
-            if (ctx->cb_descs[cb].image_id) {
-                const auto& info = texture_cache.GetImage(ctx->cb_descs[cb].image_id).info;
-                if (cbs++ == 0) {
-                    cb_addr = info.guest_address;
-                    cb_w = info.size.width;
-                    cb_h = info.size.height;
-                }
-            }
-        }
-        if (ctx->db_desc.first) {
-            const auto& info = texture_cache.GetImage(ctx->db_desc.first).info;
-            db_addr = info.guest_address;
-            db_w = info.size.width;
-            db_h = info.size.height;
-        }
-        // Once, 230 s in: the color targets of the other passes are written to user\log
-        // (pass_<w>x<h>_<format>.bin) when the main view starts drawing again.
-        static std::unordered_map<u64, VideoCore::ImageId> to_dump;
-        static bool dumped = false;
-        static const auto dump_start = std::chrono::steady_clock::now();
-        static const bool dump_passes = Common::DiagEnv("SHADGT_DIAG_PASSES")[0] == '2';
-        static bool cleared = !dump_passes;
-        if (!cleared && std::chrono::steady_clock::now() - dump_start > std::chrono::seconds{229}) {
-            cleared = true; // only targets of the last second before the dump
-            to_dump.clear();
-        }
-        if (dump_passes && !dumped && cleared && cbs != 0 && !(cb_w == 1920 && cb_h == 1080)) {
-            to_dump[(u64(cb_w) << 32) | cb_h] = ctx->cb_descs[0].image_id;
-        }
-        if (dump_passes && !dumped && cb_w == 1920 && cb_h == 1080 && !to_dump.empty() &&
-            std::chrono::steady_clock::now() - dump_start > std::chrono::seconds{230}) {
-            dumped = true;
-            const auto dir = Common::FS::GetUserPath(Common::FS::PathType::LogDir);
-            for (const auto& [size_key, id] : to_dump) {
-                if (!id) {
-                    continue;
-                }
-                const auto& info = texture_cache.GetImage(id).info;
-                LOG_WARNING(Render_Vulkan, "DIAG-116: pass target {}x{} -> image {}x{} {} {} bits depth {}",
-                            size_key >> 32, size_key & 0xffffffff, info.size.width, info.size.height,
-                            vk::to_string(info.pixel_format), info.num_bits, info.props.is_depth);
-                texture_cache.DumpImage(
-                    id, dir / fmt::format("pass_{}x{}_{}_{}bit.bin", info.size.width,
-                                          info.size.height, vk::to_string(info.pixel_format),
-                                          info.num_bits));
-            }
-            LOG_WARNING(Render_Vulkan, "DIAG-116: dumped {} pass targets", to_dump.size());
-        }
-        auto& stats = passes[cb_addr * 31 + db_addr];
-        if (stats.draws++ == 0) {
-            stats.first_seen = sequence++;
-            stats = {1, stats.first_seen, cb_w, cb_h, db_w, db_h, cbs};
-        }
-        if (const auto now = std::chrono::steady_clock::now(); now - window >= std::chrono::seconds{4}) {
-            const u64 frames = std::max<u64>(1, DebugState.GetFrameNum() - frames_at_start);
-            std::vector<std::pair<u64, PassStats>> list(passes.begin(), passes.end());
-            std::ranges::sort(list, std::greater{}, [](const auto& e) { return e.second.draws; });
-            u64 total = 0;
-            for (const auto& [k, p] : list) {
-                total += p.draws;
-            }
-            std::string text;
-            for (size_t i = 0; i < std::min<size_t>(list.size(), 20); ++i) {
-                const auto& p = list[i].second;
-                text += fmt::format("\n  {:5.0f} draws/frame ({:4.1f}%): {} color {}x{}, depth {}x{}",
-                                    double(p.draws) / frames, 100.0 * p.draws / total, p.cbs, p.cb_w,
-                                    p.cb_h, p.db_w, p.db_h);
-            }
-            LOG_WARNING(Render_Vulkan, "DIAG-116: {:.0f} draws/frame over {} frames in {} passes:{}",
-                        double(total) / frames, frames, list.size(), text);
-            passes.clear();
-            window = now;
-            frames_at_start = DebugState.GetFrameNum();
-        }
-    }
-}
-
-void Rasterizer::EliminateFastClear() {
-    auto& col_buf = liverpool->DrawRegs().color_buffers[0];
-    if (!col_buf || !col_buf.info.fast_clear) {
-        return;
-    }
-    VideoCore::TextureCache::ImageDesc desc(col_buf, liverpool->DrawCbExtent(0));
-    const auto image_id = texture_cache.FindImage(desc);
-    const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
-    if (!texture_cache.IsMetaCleared(col_buf.CmaskAddress(), col_buf.view.slice_start)) {
-        return;
-    }
-    for (u32 slice = col_buf.view.slice_start; slice <= col_buf.view.slice_max; ++slice) {
-        texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
-    }
-    auto& image = texture_cache.GetImage(image_id);
-    const auto clear_value = LiverpoolToVK::ColorBufferClearValue(col_buf);
-
-    ScopeMarkerBegin(fmt::format("EliminateFastClear:MRT={:#x}:M={:#x}", col_buf.Address(),
-                                 col_buf.CmaskAddress()));
-    runtime.ClearImage(&image, desc.view_info.range, clear_value);
-    ScopeMarkerEnd();
-}
 
 } // namespace Vulkan

@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's vertex and index buffers, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "common/prefetch.h"
 #include "ryty_gpu/ryty_vr_ab.h"
 #include "common/read_once.h"
@@ -313,7 +314,7 @@ void NativeRenderer::CheckVertexReach(const GraphicsPipeline& pipeline, const Am
         }
     }
     static const u32 every = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_VERTEX_REACH_CHECK");
+        const char* env = Common::DiagEnv("SHADGT_NATIVE_VERTEX_REACH_CHECK");
         return env && *env ? u32(std::strtoull(env, nullptr, 10)) : 0u;
     }();
     if (every == 0 || ++reach_check_counter % every != 0) {
@@ -405,7 +406,7 @@ void NativeRenderer::CheckMirrorBind(Mirror& mirror, VAddr base, u64 size) {
     // mirror, the mirror's bytes and guest memory's bytes there are copied out side by side right
     // before the draw (the GPU's view of both at that point) and compared once the GPU is done.
     static const u32 every = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_MIRROR_CHECK");
+        const char* env = Common::DiagEnv("SHADGT_NATIVE_MIRROR_CHECK");
         return env && *env ? u32(std::strtoul(env, nullptr, 10)) : 0u;
     }();
     if (every == 0) {
@@ -449,7 +450,7 @@ void NativeRenderer::CheckMirrorBind(Mirror& mirror, VAddr base, u64 size) {
     if (bytes == 0) {
         return;
     }
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     if (!direct || !direct->EnsureImported(base, bytes)) {
         return;
     }
@@ -707,7 +708,7 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
     }
     // PERF-SGT-491: the V#s as the command thread read them for this draw, with their number; else read here.
     const auto* given = r.Rec().vertices;
-    if (given && (Shader::t_replay || Common::t_read_capture || Common::t_guest_read_log ||
+    if (given && (Shader::t_replay || Common::t_guest_read_log ||
                   given->count != pipeline.GetFetchShader().attributes.size())) {
         given = nullptr;
     }

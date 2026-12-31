@@ -488,12 +488,8 @@ public:
         Id physical_pointer_type;
         std::function<Id()> fallback; ///< the SSBO read; captures by value
     };
-    /// PERF-GTS-473: reads of one buffer behind a single direct/SSBO branch (one per read
-    /// before). Each read keeps its own bounds check and translation.
+    /// PERF-GTS-473: the parts of a read, each with its own branch, bounds check and translation.
     std::vector<Id> EmitDirectLoads(u32 handle, const std::vector<DirectPart>& parts);
-    /// PERF-GTS-473: whether reads of this buffer may share one branch. Compute reads of a
-    /// scalar-pointer buffer pick the path per read (SSBO prefix), so they keep their own.
-    bool CanGroupDirectLoads(u32 handle) const;
     Id DirectTableWord(u32 index);
     Id DirectTableAddress(u32 index);
     void DefineFlatConstants(u32 entry);
@@ -565,11 +561,5 @@ struct DirectLoadDesc {
     std::vector<EmitContext::DirectPart> parts;
     std::function<Id(std::span<const Id>)> combine;
 };
-
-/// PERF-GTS-473: the handle of a buffer read that EmitDirectLoads can share with the reads around
-/// it, or nullopt (not a read, not direct, or a compute scalar-pointer buffer).
-std::optional<u32> GroupableDirectLoad(const EmitContext& ctx, const IR::Inst& inst);
-/// PERF-GTS-473: emits the address math of a read GroupableDirectLoad accepted, before the branch.
-DirectLoadDesc DescribeDirectLoad(EmitContext& ctx, IR::Inst* inst);
 
 } // namespace Shader::Backend::SPIRV

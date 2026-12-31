@@ -112,83 +112,10 @@ Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
     memory_barrier.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
     memory_barrier.dstAccessMask =
         vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
-    // PERF-066: -DisablePerf 73 records uploads in place even with SHADGT_HOIST_UPLOADS=1.
-    const char* hoist = std::getenv("SHADGT_HOIST_UPLOADS");
-    hoist_uploads = hoist && hoist[0] == '1' && Common::PerfFeatureEnabled(73);
 }
 
 void Runtime::TickFrame() {
     staging_pool.TickFrame();
-}
-
-void Runtime::NoteSessionUse(vk::Buffer buffer, u64 offset, u64 size) {
-    if (hoist_session != scheduler.SessionId()) {
-        hoist_session = scheduler.SessionId();
-        session_used.clear();
-    }
-    if (size == 0) {
-        return;
-    }
-    const u64 end = offset + size < offset ? ~u64{0} : offset + size;
-    session_used[static_cast<VkBuffer>(buffer)].Add({offset, end});
-}
-
-void Runtime::NoteSessionDraw(std::span<const std::tuple<vk::Buffer, u64, u64, bool>> buffers) {
-    if (!hoist_uploads) {
-        return;
-    }
-    ++hoist_draws;
-    for (const auto& [buffer, offset, size, written] : buffers) {
-        NoteSessionUse(buffer, offset, size);
-    }
-    ReportHoisting();
-}
-
-void Runtime::CopyBufferHoisted(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
-                                std::span<const vk::BufferCopy> copies) {
-    SmallVector<vk::BufferCopy, 8> non_empty_copies;
-    copies = NonEmptyBufferCopies(copies, non_empty_copies);
-    if (copies.empty()) {
-        return;
-    }
-    if (hoist_session != scheduler.SessionId()) {
-        hoist_session = scheduler.SessionId();
-        session_used.clear();
-    }
-    const vk::Buffer handle = dst->Handle();
-    const auto used = session_used.find(static_cast<VkBuffer>(handle));
-    const bool conflict =
-        used != session_used.end() && std::ranges::any_of(copies, [&](const vk::BufferCopy& copy) {
-            return used->second.Overlaps(copy.dstOffset, copy.dstOffset + copy.size);
-        });
-    if (conflict) {
-        // A command of this session uses the bytes: the upload must come after it, so it is
-        // recorded in place as before. (Starting a new session here would lose the bindings
-        // already recorded for the draw being bound.)
-        ++hoist_cuts;
-        CopyBuffer(src, dst, copies);
-        return;
-    }
-    scheduler.UploadCommandBuffer().copyBuffer(src->Handle(), handle, copies);
-    ++hoisted_copies;
-}
-
-void Runtime::ReportHoisting() {
-    const auto now = std::chrono::steady_clock::now();
-    if (hoist_report == std::chrono::steady_clock::time_point{}) {
-        hoist_report = now;
-    }
-    if (now - hoist_report < std::chrono::seconds{2}) {
-        return;
-    }
-    LOG_WARNING(Render_Vulkan,
-                "PERF-066 uploads in 2.0 s: {} copies recorded ahead of their draws, {} in place "
-                "(a draw of the session uses the bytes); {} draws",
-                hoisted_copies, hoist_cuts, hoist_draws);
-    hoisted_copies = 0;
-    hoist_cuts = 0;
-    hoist_draws = 0;
-    hoist_report = now;
 }
 
 #ifndef NDEBUG
@@ -314,10 +241,6 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
     for (const auto& copy : copies) {
         DiagBatchBufferRead(src->Handle(), copy.srcOffset, copy.size, 1);
         DiagBatchBufferWrite(dst->Handle(), copy.dstOffset, copy.size, 0);
-        if (hoist_uploads) {
-            NoteSessionUse(src->Handle(), copy.srcOffset, copy.size);
-            NoteSessionUse(dst->Handle(), copy.dstOffset, copy.size);
-        }
     }
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.copyBuffer(src->Handle(), dst->Handle(), copies);
@@ -341,9 +264,6 @@ void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32
     }
 
     DiagBatchBufferWrite(dst->Handle(), offset, size, 0);
-    if (hoist_uploads) {
-        NoteSessionUse(dst->Handle(), offset, size);
-    }
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.fillBuffer(dst->Handle(), offset, size, value);
 
@@ -359,9 +279,6 @@ void Runtime::InlineData(VideoCore::Buffer* dst, u64 offset, u32 value) {
     }
 
     DiagBatchBufferWrite(dst->Handle(), offset, sizeof(value), 0);
-    if (hoist_uploads) {
-        NoteSessionUse(dst->Handle(), offset, sizeof(value));
-    }
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.updateBuffer(dst->Handle(), offset, sizeof(value), &value);
 
@@ -381,9 +298,6 @@ void Runtime::InlineData(const VideoCore::Buffer* dst, u64 offset, std::span<con
     }
 
     DiagBatchBufferWrite(dst->Handle(), offset, data.size(), 0);
-    if (hoist_uploads) {
-        NoteSessionUse(dst->Handle(), offset, data.size());
-    }
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.updateBuffer(dst->Handle(), offset, data.size(), data.data());
 
@@ -431,9 +345,6 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
     }
 
     const auto cmdbuf = scheduler.CommandBuffer();
-    if (hoist_uploads) {
-        NoteSessionUse(src->Handle(), 0, ~u64{0} >> 1); // PERF-066: an image copy uses it
-    }
     cmdbuf.copyBufferToImage(src->Handle(), dst->GetImage(), vk::ImageLayout::eTransferDstOptimal,
                              upload_copies);
 
@@ -463,9 +374,6 @@ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
     }
 
     auto cmdbuf = scheduler.CommandBuffer();
-    if (hoist_uploads) {
-        NoteSessionUse(dst->Handle(), 0, ~u64{0} >> 1); // PERF-066: an image copy uses it
-    }
     cmdbuf.copyImageToBuffer(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->Handle(),
                              download_copies);
 
@@ -659,9 +567,6 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
     }
 
     auto cmdbuf = scheduler.CommandBuffer();
-    if (hoist_uploads) {
-        NoteSessionUse(buffer->Handle(), 0, ~u64{0} >> 1); // PERF-066: an image copy uses it
-    }
     cmdbuf.copyImageToBuffer(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal,
                              buffer->Handle(), buffer_copy);
 
@@ -678,9 +583,6 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
     });
 
     buffer_copy.imageSubresource.aspectMask = dst->aspect_mask & ~vk::ImageAspectFlagBits::eStencil;
-    if (hoist_uploads) {
-        NoteSessionUse(buffer->Handle(), 0, ~u64{0} >> 1); // PERF-066: an image copy uses it
-    }
     cmdbuf.copyBufferToImage(buffer->Handle(), dst->GetImage(),
                              vk::ImageLayout::eTransferDstOptimal, buffer_copy);
 

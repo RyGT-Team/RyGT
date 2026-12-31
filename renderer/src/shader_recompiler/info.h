@@ -12,7 +12,7 @@
 #include <boost/container/static_vector.hpp>
 #include "common/assert.h"
 #include "common/game_title.h"
-#include "common/read_capture.h"
+#include "common/guest_read.h"
 #include "common/types.h"
 #include "common/fetch_code_snapshot.h"
 #include "shader_recompiler/backend/bindings.h"
@@ -94,7 +94,7 @@ struct InfoPersistent {
 
     InfoPersistent() = default;
     InfoPersistent(HwStage hw_stage_, SwStage sw_stage_, u64 pgm_hash_)
-        : hw_stage{hw_stage_}, sw_stage{sw_stage_}, pgm_hash{pgm_hash_} {}
+        : pgm_hash{pgm_hash_}, hw_stage{hw_stage_}, sw_stage{sw_stage_} {}
 };
 
 #ifdef RYGT_REPLAY
@@ -220,8 +220,8 @@ struct Info : InfoPersistent {
 
     Info() = default;
     Info(HwStage stage_, SwStage l_stage_, ShaderParams params)
-        : InfoPersistent(stage_, l_stage_, params.hash), pgm_base{params.Base()},
-          user_data{params.user_data} {}
+        : InfoPersistent(stage_, l_stage_, params.hash), user_data{params.user_data},
+          pgm_base{params.Base()} {}
 
     template <typename T>
     inline T ReadUdSharp(u32 sharp_idx) const noexcept {
@@ -242,7 +242,6 @@ struct Info : InfoPersistent {
             std::memcpy(&base, &user_data[ptr_index], sizeof(base));
             base = reinterpret_cast<const u32*>(VAddr(base) & 0xFFFFFFFFFFFFULL);
         }
-        // PERF-063: on the recorder, guest bytes captured at decode are read from the capture.
         Common::CopyGuest(&data, base + dword_offset, sizeof(T));
         return data;
     }

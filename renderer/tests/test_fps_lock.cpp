@@ -7,13 +7,10 @@
 
 TEST(FastFlips, ExplicitEnvironmentAndConfigOverrideNativeDefaults) {
     using Libraries::VideoOut::FastFlipsEnabled;
-    EXPECT_TRUE(FastFlipsEnabled(nullptr, std::nullopt, true, false));
-    EXPECT_FALSE(FastFlipsEnabled(nullptr, std::nullopt, true, true));
-    EXPECT_FALSE(FastFlipsEnabled(nullptr, std::nullopt, false, false));
-    EXPECT_FALSE(FastFlipsEnabled(nullptr, false, true, false));
-    EXPECT_TRUE(FastFlipsEnabled(nullptr, true, false, true));
-    EXPECT_FALSE(FastFlipsEnabled("0", true, true, false));
-    EXPECT_TRUE(FastFlipsEnabled("1", false, false, true));
+    EXPECT_TRUE(FastFlipsEnabled(nullptr, std::nullopt, false));
+    EXPECT_FALSE(FastFlipsEnabled(nullptr, std::nullopt, true));
+    EXPECT_FALSE(FastFlipsEnabled(nullptr, false, false));
+    EXPECT_FALSE(FastFlipsEnabled("0", true, false));
     EXPECT_FALSE(Ryty::ParseConfigBool("{\"fast_flips\": false}", "fast_flips").value());
     EXPECT_TRUE(Ryty::ParseConfigBool("{\"fast_flips\": true}", "fast_flips").value());
     EXPECT_FALSE(Ryty::ParseConfigBool("{}", "fast_flips").has_value());
@@ -33,31 +30,28 @@ using Libraries::VideoOut::LockedFlipRate;
 using Libraries::VideoOut::FastFlipsEnabled;
 
 TEST(FastFlips, DefaultRequiresNativeRenderingWithoutFrameGeneration) {
-    EXPECT_TRUE(FastFlipsEnabled(nullptr, std::nullopt, true, false));
-    EXPECT_FALSE(FastFlipsEnabled(nullptr, std::nullopt, true, true));
-    EXPECT_FALSE(FastFlipsEnabled(nullptr, std::nullopt, false, false));
-    EXPECT_FALSE(FastFlipsEnabled(nullptr, std::nullopt, false, true));
+    EXPECT_TRUE(FastFlipsEnabled(nullptr, std::nullopt, false));
+    EXPECT_FALSE(FastFlipsEnabled(nullptr, std::nullopt, true));
 }
 
 TEST(FastFlips, EmptyOverrideUsesTheDefault) {
-    EXPECT_TRUE(FastFlipsEnabled("", std::nullopt, true, false));
-    EXPECT_FALSE(FastFlipsEnabled("", std::nullopt, true, true));
+    EXPECT_TRUE(FastFlipsEnabled("", std::nullopt, false));
+    EXPECT_FALSE(FastFlipsEnabled("", std::nullopt, true));
 }
 
 TEST(FastFlips, ExplicitOptOutRestoresVblankPacing) {
-    EXPECT_FALSE(FastFlipsEnabled("0", std::nullopt, true, false));
-    EXPECT_FALSE(FastFlipsEnabled("0", std::nullopt, true, true));
+    EXPECT_FALSE(FastFlipsEnabled("0", std::nullopt, false));
+    EXPECT_FALSE(FastFlipsEnabled("0", std::nullopt, true));
 }
 
 TEST(FastFlips, ExplicitOptInKeepsTheExistingOverrideBehavior) {
-    EXPECT_TRUE(FastFlipsEnabled("1", std::nullopt, true, false));
-    EXPECT_TRUE(FastFlipsEnabled("1", std::nullopt, true, true));
-    EXPECT_TRUE(FastFlipsEnabled("1", std::nullopt, false, false));
+    EXPECT_TRUE(FastFlipsEnabled("1", std::nullopt, false));
+    EXPECT_TRUE(FastFlipsEnabled("1", std::nullopt, true));
 }
 
 TEST(FastFlips, OtherNonEmptyOverridesRemainOff) {
-    EXPECT_FALSE(FastFlipsEnabled("false", std::nullopt, true, false));
-    EXPECT_FALSE(FastFlipsEnabled("2", std::nullopt, true, false));
+    EXPECT_FALSE(FastFlipsEnabled("false", std::nullopt, false));
+    EXPECT_FALSE(FastFlipsEnabled("2", std::nullopt, false));
 }
 
 TEST(FpsLock, OffKeepsTheGameRate) {

@@ -9,7 +9,6 @@
 
 namespace Vulkan {
 
-
 static bool PlanDirectLinearDownload(const Native::ImageEntry& entry,
     const std::vector<VideoCore::DirectMemory::LeasedPart>& imports,
     std::vector<Native::LinearDownloadCopy>& copies) {
@@ -307,7 +306,6 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
     }
 #endif
     // NAT-111: the textures made of it copy its picture in before their next read.
-    boost::container::small_vector<Native::ImageEntry*, 4> dependents;
     {
         std::scoped_lock lock{written->sources_mutex};
         // FIX-208: which subresources hold this picture now. GT7 draws each reflection probe's
@@ -337,38 +335,10 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
         } else if (!subs.empty()) {
             std::fill(subs.begin(), subs.end(), version);
         }
-        if (WholeSourcesOn()) { // PERF-SGT-212: `dependents` is read only then
-            for (auto* texture : written->dependents) {
-                texture->sources_dirty.store(true, std::memory_order_relaxed);
-                dependents.push_back(texture);
-            }
-        } else {
-            for (auto* texture : written->dependents) {
-                texture->sources_dirty.store(true, std::memory_order_relaxed);
-            }
+        for (auto* texture : written->dependents) {
+            texture->sources_dirty.store(true, std::memory_order_relaxed);
         }
     }
-    // FIX-207: and the textures made of those (see RefreshSources).
-    if (WholeSourcesOn()) {
-        for (auto* whole : dependents) {
-            std::scoped_lock lock{whole->sources_mutex};
-            for (auto* texture : whole->dependents) {
-                texture->sources_dirty.store(true, std::memory_order_relaxed);
-            }
-        }
-    }
-}
-
-bool NativeRenderer::WholeSourcesOn() {
-    // Off unless SHADGT_NATIVE_WHOLE_SOURCES=1: it did not change the black-cockpit rate it was
-    // written for (64% of frames with and without), and a whole's version counted as its parts'
-    // could pick its older mip 0 over a fresher plain target of the same memory.
-    READ_ONCE(bool, on_once);
-    const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_WHOLE_SOURCES");
-        return env && env[0] == '1';
-    });
-    return on;
 }
 
 void NativeRenderer::LeaveCube(Native::ImageEntry& part) {
@@ -405,7 +375,7 @@ std::optional<NativeRenderer::CubePart> NativeRenderer::CubePartOf(Native::Image
     CubeInPlace::Tell(frame);
 #endif
     if (!RytyVr::Ab::Side('q')) return no(nullptr);
-    if (!SubVersionsOn() || !PartSyncOn() || WholeSourcesOn() || in_async) return no("switches or the compute queue");
+    if (!SubVersionsOn() || !PartSyncOn() || in_async) return no("switches or the compute queue");
     if (num_bindings != 1 || desc.is_depth || desc.mip_fallback_mode != Shader::MipStorageFallbackMode::None ||
         desc.post_op == Shader::SharpFetchPostOp::NativeCubeSampling || b.cube_parts.size() == b.cube_parts.capacity()) {
         return no("bound in another way");
@@ -597,7 +567,7 @@ void NativeRenderer::DrawLevelInPlace(Targets& targets, const DrawBindings& b, u
         part->level_frame = frame;
     }
     if (!RytyVr::Ab::Side('m')) return no(nullptr);
-    if (!SubVersionsOn() || !PartSyncOn() || WholeSourcesOn()) return no("switches");
+    if (!SubVersionsOn() || !PartSyncOn()) return no("switches");
     if (part->level_frames < 3) return no("not drawn again and again");
     if (targets.depth) return no("with a depth picture");
     if (several) return no("a level of several pictures");
@@ -756,7 +726,7 @@ bool NativeRenderer::DrawCornerInPlace(Targets& targets, const DrawBindings& b, 
     CornerInPlace::Tell(frame);
 #endif
     if (!RytyVr::Ab::Side('2')) return no(nullptr);
-    if (!SubVersionsOn() || !PartSyncOn() || WholeSourcesOn()) return no("switches");
+    if (!SubVersionsOn() || !PartSyncOn()) return no("switches");
     const DrawnRange own = targets.color_ranges[0];
     if (!part->image || part->levels_apart || info.resources != VideoCore::SubresourceExtent{} || info.num_samples != 1 ||
         info.type != AmdGpu::ImageType::Color2D || info.size.depth != 1 || targets.depth || own.mip != 0 || own.mips != 1 ||
@@ -968,22 +938,6 @@ void NativeRenderer::CheckLevel(const Targets& targets, u64 program) {
 }
 #endif
 
-u64 NativeRenderer::WholeVersion(Native::ImageEntry& source) {
-    // FIX-207: a target made of targets (its mips drawn as targets of their own) holds a picture
-    // as new as the newest of them.
-    u64 version = source.write_version.load(std::memory_order_relaxed);
-    if (!WholeSourcesOn()) {
-        return version;
-    }
-    std::scoped_lock lock{source.sources_mutex};
-    for (const auto& link : source.sources) {
-        if (link.source->image && !link.source->reused.load(std::memory_order_relaxed)) {
-            version = std::max(version, link.source->write_version.load(std::memory_order_relaxed));
-        }
-    }
-    return version;
-}
-
 void NativeRenderer::RefreshSources(Native::ImageEntry& texture) {
     if (read_clean_sources && !texture.sources_dirty.load(std::memory_order_relaxed) &&
         !Native::OrderedTiming::Enabled() &&
@@ -1006,37 +960,6 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
         return;
     }
     ++image_epoch; // FEAT-SGT-089: the next draw into one of its sources marks it again
-    // FIX-207: textures made of a target that is itself made of targets. GT7 draws each
-    // reflection probe into a 128x128 cube target and its mips 1-7 as targets of their own
-    // (FIX-197 copies those into the cube target), and the lighting samples the probe through a
-    // texture of another layout over the same memory, made of the cube target only: just the
-    // target's mip 0 was copied in, the texture's other mips stayed empty, and the cockpit and
-    // the crowd lit by them were black in most frames. Such a whole is brought up to date first,
-    // and all its mips are copied. SHADGT_NATIVE_WHOLE_SOURCES=0 turns it off.
-    static thread_local u32 refresh_depth = 0;
-    if (WholeSourcesOn() && refresh_depth == 0) {
-        boost::container::small_vector<Native::ImageEntry*, 8> links;
-        {
-            std::scoped_lock lock{texture.sources_mutex};
-            for (const auto& link : texture.sources) {
-                if (link.source != &texture) {
-                    links.push_back(link.source);
-                }
-            }
-        }
-        ++refresh_depth;
-        for (auto* source : links) {
-            bool whole;
-            {
-                std::scoped_lock lock{source->sources_mutex};
-                whole = !source->sources.empty();
-            }
-            if (whole) {
-                RefreshSources(*source);
-            }
-        }
-        --refresh_depth;
-    }
     static thread_local std::vector<Native::SourceLink> sources;
     {
         std::scoped_lock lock{texture.sources_mutex};
@@ -1060,7 +983,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
         texture.from_cpu ? texture.foreign_clock.load(std::memory_order_relaxed) : u64{0};
     const u64 own = std::max(texture.write_version.load(std::memory_order_relaxed), foreign);
     const auto pick_whole = [&](Native::ImageEntry* source, const Native::SourcePlace& place) {
-        const u64 version = WholeVersion(*source); // FIX-207
+        const u64 version = source->write_version.load(std::memory_order_relaxed);
         const u32 key = (u32(place.mip) << 16) | u32(place.layer);
         if (version <= std::max(held[key], own)) {
             return;
@@ -1077,7 +1000,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
     };
     if (!SubVersionsOn()) {
         for (const auto& [source, place] : sources) {
-            if (WholeVersion(*source) == 0 || !source->image ||
+            if (source->write_version.load(std::memory_order_relaxed) == 0 || !source->image ||
                 source->reused.load(std::memory_order_relaxed)) {
                 continue; // FIX-157: a reused one is stale
             }
@@ -1094,11 +1017,10 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
             u64 version;
         };
         boost::container::small_vector<LayerPick, 64> best;
-        // PERF-GT7-135: kept by the thread, as `sources` above (the nested refreshes of FIX-207 are
-        // over by now): each source's copy had a list allocated and freed at every refresh.
+        // PERF-GT7-135: kept by the thread, as `sources` above: each source's copy had a list allocated and freed at every refresh.
         static thread_local std::vector<u64> source_subs;
         for (const auto& [source, place] : sources) {
-            if (WholeVersion(*source) == 0 || !source->image ||
+            if (source->write_version.load(std::memory_order_relaxed) == 0 || !source->image ||
                 source->reused.load(std::memory_order_relaxed)) {
                 continue; // FIX-157: a reused one is stale
             }
@@ -1260,31 +1182,6 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
                                 place.src_layer, texture.info.guest_address, texture.info.size.width, texture.info.size.height, place.mip,
                                 place.layer, layers, vk::to_string(texture.info.pixel_format));
         });
-        // FIX-207: a whole made of targets gives its other mips too (brought up to date above).
-        bool whole = false;
-        if (WholeSourcesOn()) {
-            std::scoped_lock lock{pick.source->sources_mutex};
-            whole = !pick.source->sources.empty();
-        }
-        const u32 src_mips = std::max<u32>(pick.source->image->Desc().mips, 1u);
-        const u32 dst_mips = std::max<u32>(texture.image->Desc().mips, 1u);
-        // Not for FIX-GT7-127's blocks: each level has its own target.
-        for (u32 m = 1; whole && !place.blocks && u32(place.src_mip) + m < src_mips &&
-                        u32(place.mip) + m < dst_mips;
-             ++m) {
-            vk::ImageCopy mip = region;
-            mip.srcSubresource.mipLevel = u32(place.src_mip) + m;
-            mip.dstSubresource.mipLevel = u32(place.mip) + m;
-            mip.extent.width = std::max(std::min(texture.info.size.width >> (place.mip + m),
-                                                 pick.source->info.size.width >> (place.src_mip + m)),
-                                        1u);
-            mip.extent.height = std::max(std::min(texture.info.size.height >> (place.mip + m),
-                                                  pick.source->info.size.height >> (place.src_mip + m)),
-                                         1u);
-            CmdBuf{s.cmd}.copyImage(
-                vk::Image{Handle<VkImage_T>(pick.source->image->NativeHandle())},
-                vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral, mip);
-        }
         if (Rasterizer::Traced(texture.info.guest_address, texture.info.guest_size)) {
             LOG_WARNING(Render_Vulkan,
                         "NAT-130: texture {:#x} {}x{} mips {} layers {} <- target {:#x} {}x{} "
@@ -1339,7 +1236,6 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
     NATIVE_DIAGNOSTIC(stats.source_copies += picks.size());
     ++s.commands;
 }
-
 
 namespace {
 std::atomic<bool> g_shadow_tiles_off{}; ///< PERF-GT7-734: something else wrote the map: whole copies from then on
@@ -2017,7 +1913,7 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, b
                     each_draw |= QueueWriteback(entry); // Preserve all pre-existing GTS cases.
                 } else if (initial == Native::HighCpuWriteback::Admit &&
                            std::ranges::find(writebacks, entry) == writebacks.end()) {
-                    auto* direct = r.buffer_cache.GetDirectMemory();
+                    auto* direct = r.GetDirectMemory();
                     if (!direct || !direct->EnsureImported(entry->info.guest_address, size) ||
                         !direct->PlanLeasedParts(entry->info.guest_address, size, 4, 4)) continue;
                     const u64 budget = r.instance.GetTotalMemoryBudget();
@@ -2042,7 +1938,7 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, b
                     // Large plain linear images can be written directly into
                     // leased views in bounded row rectangles, without a full-image scratch.
                     try {
-                        auto* direct = r.buffer_cache.GetDirectMemory();
+                        auto* direct = r.GetDirectMemory();
                         if (direct && direct->EnsureImported(entry->info.guest_address, size)) {
                             auto parts = direct->PlanLeasedParts(entry->info.guest_address, size, 4, 4);
                             std::vector<Native::LinearDownloadCopy> copies;

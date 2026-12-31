@@ -560,43 +560,6 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
                 return depth;
             }
         }
-        if (!render_target && !info.props.is_depth) {
-            // FIX-219: a colour texture that reads the first layers of a layered target of its own
-            // layout (size, mips, format, pitch, tiling): the target itself, viewed through those
-            // layers, as NAT-040 does for depth. GT7 draws every object's reflection probe into a
-            // 64x64 B10G11R11 target of 7 mips and 2048 layers, and the car shaders read it as
-            // 1464 layers: no target had that layout, the texture was uploaded from memory, which
-            // never holds what the GPU drew, and parts of the cars reflected black (blocks on
-            // the car in the race start's close-ups). SHADGT_NATIVE_LAYER_VIEWS=1: on.
-            static const bool layer_views = [] {
-                const char* env = std::getenv("SHADGT_NATIVE_LAYER_VIEWS");
-                return env && env[0] == '1'; // off unless asked: it did not fix what it was made for
-            }();
-            ImageEntry* layered = nullptr;
-            for (auto it = first; layer_views && it != last; ++it) {
-                const auto& c = it->second->info;
-                if (!it->second->from_cpu && it->second->image &&
-                    !it->second->reused.load(std::memory_order_relaxed) && !c.props.is_depth &&
-                    c.resources.layers > info.resources.layers &&
-                    c.resources.levels == info.resources.levels &&
-                    c.size.width == info.size.width && c.size.height == info.size.height &&
-                    c.size.depth == info.size.depth && c.pitch == info.pitch &&
-                    c.tile_mode == info.tile_mode && c.num_bits == info.num_bits &&
-                    c.num_samples == info.num_samples && c.pixel_format == info.pixel_format &&
-                    c.PackedOrdersCompatible(info) &&
-                    (!layered || it->second->write_version.load(std::memory_order_relaxed) >
-                                     layered->write_version.load(std::memory_order_relaxed))) {
-                    layered = it->second.get();
-                }
-            }
-            if (layered) {
-#ifndef NDEBUG
-                ++stats.hits;
-#endif
-                layered->last_use.store(frame, std::memory_order_relaxed);
-                return layered;
-            }
-        }
 #ifndef NDEBUG
         if (!render_target && WatchedTexture(info.guest_address, info.guest_address + 1) &&
             WatchSample()) {
@@ -862,7 +825,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
         // (diagnosis) SHADGT_NATIVE_ZERO_NEW_TARGETS=1: a new target starts as zeros instead.
         // =<hex lo>-<hex hi>: only targets starting in that range.
         static const std::pair<VAddr, VAddr> zero_range = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_ZERO_NEW_TARGETS");
+            const char* env = Common::DiagEnv("SHADGT_NATIVE_ZERO_NEW_TARGETS");
             if (!env || !*env) {
                 return std::pair<VAddr, VAddr>{};
             }
@@ -941,7 +904,7 @@ void ImageRegistry::NoteChanges(std::span<const std::pair<VAddr, VAddr>> ranges,
     std::scoped_lock lock{changes_mutex};
     const u64 next = generation.load(std::memory_order_relaxed) + 1;
     for (const auto& [begin, end] : ranges) {
-        changes[change_count++ % changes.size()] = {next, begin, end, kind};
+        changes[change_count++ % changes.size()] = {next, begin, end};
         // FEAT-SGT-084: stamped before the generation is published (UntouchedRange); a range
         // of 4 GB or more stamps every slot.
         const u64 first = begin >> StampShift, last = (std::max(end, begin + 1) - 1) >> StampShift;
@@ -969,17 +932,9 @@ bool ImageRegistry::Untouched(u64 since, std::span<const std::pair<VAddr, VAddr>
             if (change.generation <= since) {
                 return true;
             }
-            if (overlaps(change)) {
-                untouched_no[change.kind >= 1 && change.kind <= 3 ? change.kind : 1].fetch_add(
-                    1, std::memory_order_relaxed); // DIAG-GTS-401
-                untouched_no_begin.store(change.begin, std::memory_order_relaxed); // DIAG-GTS-402
-                return false;
-            }
+            if (overlaps(change)) return false;
         }
         // Every change kept is newer: the log reaches back far enough only if none was lost.
-        if (change_count > changes.size()) {
-            untouched_no[0].fetch_add(1, std::memory_order_relaxed); // DIAG-GTS-401
-        }
         return change_count <= changes.size();
     };
     static const bool single_range = [] {
@@ -998,44 +953,6 @@ bool ImageRegistry::Untouched(u64 since, std::span<const std::pair<VAddr, VAddr>
         }
         return false;
     });
-}
-
-bool ImageRegistry::UntouchedHolding(u64 since, std::span<const std::pair<VAddr, VAddr>> ranges,
-                                     std::span<const std::pair<VAddr, VAddr>> held) {
-    if (generation.load(std::memory_order_acquire) == since) {
-        return true;
-    }
-    std::scoped_lock lock{changes_mutex};
-    const u64 kept = std::min<u64>(change_count, changes.size());
-    for (u64 i = 0; i < kept; ++i) {
-        const Change& change = changes[(change_count - 1 - i) % changes.size()];
-        if (change.generation <= since) {
-            return true;
-        }
-        if (change.kind == 2) {
-            // An evicted picture is gone for whoever held it, and for nobody else: a lookup
-            // that answered with another picture still answers with that one.
-            for (const auto& [begin, end] : held) {
-                if (change.begin == begin && change.end == end) {
-                    untouched_no[2].fetch_add(1, std::memory_order_relaxed);
-                    untouched_no_begin.store(change.begin, std::memory_order_relaxed);
-                    return false;
-                }
-            }
-            continue;
-        }
-        for (const auto& [begin, end] : ranges) {
-            if (change.begin < end && change.end > begin) {
-                untouched_no[change.kind == 3 ? 3 : 1].fetch_add(1, std::memory_order_relaxed);
-                untouched_no_begin.store(change.begin, std::memory_order_relaxed);
-                return false;
-            }
-        }
-    }
-    if (change_count > changes.size()) {
-        untouched_no[0].fetch_add(1, std::memory_order_relaxed);
-    }
-    return change_count <= changes.size();
 }
 
 bool ImageRegistry::HasImageAt(VAddr address) {
@@ -1375,7 +1292,7 @@ void ImageRegistry::LinkTarget(ImageEntry& target) {
             }();
             // (diagnosis) SHADGT_NATIVE_TARGET_PARTS_ONLY=<hex address>: only that whole.
             static const VAddr parts_only = [] {
-                const char* env = std::getenv("SHADGT_NATIVE_TARGET_PARTS_ONLY");
+                const char* env = Common::DiagEnv("SHADGT_NATIVE_TARGET_PARTS_ONLY");
                 return env && *env ? VAddr(std::strtoull(env, nullptr, 16)) : VAddr{0};
             }();
             if ((parts_mode == '2' && whole->info.resources.layers <= 1) ||
@@ -1650,7 +1567,7 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
         Shard& shard = shards[(first + i) % NumShards];
         std::unique_lock lock{shard.mutex};
         for (auto it = shard.images.begin(); it != shard.images.end();) {
-            // OPT-010: one a job thread found since the scan stays.
+            // One another thread found since the scan stays.
             if (gone.contains(it->second.get()) &&
                 it->second->last_use.load(std::memory_order_relaxed) < before) {
                 taken.push_back(std::move(it->second));
@@ -1729,7 +1646,7 @@ u32 ImageRegistry::EvictListed(std::span<const ImageEntry* const> listed, u64 be
         const auto [first, last] = shard.images.equal_range(wanted->info.guest_address);
         for (auto it = first; it != last; ++it) {
             if (it->second.get() != wanted) continue;
-            // OPT-010: one a job thread found since stays.
+            // One another thread found since stays.
             if (wanted->last_use.load(std::memory_order_relaxed) < before) {
                 taken.push_back(std::move(it->second));
                 shard.images.erase(it);
@@ -2767,11 +2684,7 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
         // region the GPU wrote, and its last hash still tells CPU writes apart. Hashing them
         // all read ~3 GB a second of guest memory on the recorder in GT7's races (compute
         // output sampled as textures, written several times a frame).
-        static const bool hash_forced = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_HASH_FORCED"); // PERF-108 off: =1
-            return env && env[0] == '1';
-        }();
-        const bool skip_hash = forced && entry->from_cpu && !hash_forced;
+        const bool skip_hash = forced && entry->from_cpu;
         if ((size <= HashedSize || !entry->from_cpu) && !skip_hash && memory_clamp &&
             memory_clamp(info.guest_address, size) == size) {
             // FIX-160: a safe read (see MemoryUnchanged).
@@ -3050,26 +2963,6 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
             }
         }
 #endif
-        // FIX-218: an upload replaces what the texture's targets had copied in (NAT-104), but those
-        // were only copied again once a target was drawn anew (NAT-111). GT7's driver fill
-        // rewrites its scratch pool before each pass, and the textures over its post-processing
-        // pyramid and the car close-ups were uploaded from that (zero) memory and kept it: black
-        // blocks on the car during the race start. They take their targets' pictures again at
-        // their next use. SHADGT_NATIVE_SOURCES_AFTER_UPLOAD=1: on.
-        static const bool sources_after_upload = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_SOURCES_AFTER_UPLOAD");
-            return env && env[0] == '1'; // off unless asked: it did not fix what it was made for
-        }();
-        if (sources_after_upload) {
-            bool has_sources;
-            {
-                std::scoped_lock lock{entry->sources_mutex};
-                has_sources = !entry->sources.empty();
-            }
-            if (has_sources) {
-                entry->sources_dirty.store(true, std::memory_order_relaxed);
-            }
-        }
         ++entry->total_uploads;
 #ifndef NDEBUG
         ++entry->upload_count;

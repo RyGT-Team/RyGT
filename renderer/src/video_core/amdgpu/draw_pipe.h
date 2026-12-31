@@ -82,7 +82,7 @@ inline bool On() {
     return g_on.On();
 }
 /// The recorder runs jobs from here to the end of the scope (Jobs until a part starts).
-class Running {
+class [[maybe_unused]] Running {
 public:
     Running() noexcept;
     ~Running();
@@ -93,7 +93,7 @@ private:
     bool active;
 };
 /// A part, from here to the end of the scope (nothing outside Running, or on other threads).
-class Scope {
+class [[maybe_unused]] Scope {
 public:
     // PERF-SGT-367: while the parts are off, a scope is a load and a branch where it is made,
     // not two calls (0.4 % of the recorder thread in a GT7 replay). Only Running sets t_running,
@@ -125,13 +125,13 @@ std::array<u64, PartCount> Take();
 constexpr bool On() {
     return false;
 }
-class Running {
+class [[maybe_unused]] Running {
 public:
     Running() noexcept = default;
     Running(const Running&) = delete;
     Running& operator=(const Running&) = delete;
 };
-class Scope {
+class [[maybe_unused]] Scope {
 public:
     explicit constexpr Scope(Part) noexcept {}
     Scope(const Scope&) = delete;
@@ -154,15 +154,6 @@ inline std::array<u64, PartCount> Take() {
 class DrawPipe {
 public:
     using Work = Common::UniqueFunction<void>;
-    /// PERF-067: work done for a job on the buffer stage thread before the recorder runs it;
-    /// false when the recorder must have run the job before the stage goes on.
-    using Prepare = Common::UniqueFunction<bool>;
-
-    /// PERF-067: how a job orders against the buffer stage running ahead of the recorder.
-    enum class JobKind : u8 {
-        Barrier, ///< Changes what later jobs read (memory, caches): the stage waits for it.
-        Neutral, ///< Reads and writes nothing later jobs' buffer work depends on.
-    };
 
     /// `thread_init` runs first on the recorder thread (thread name, thread-local state).
     static constexpr size_t DefaultMaxPending = 4096;
@@ -190,9 +181,6 @@ public:
     }
     /// Queues work behind everything pushed before it. Waits while `max_pending` jobs are queued.
     void Push(Work&& work);
-    /// PERF-067: the same, with the job's kind and the work the buffer stage does for it first
-    /// (only with the stage on; otherwise `prepare` is dropped and the recorder does it all).
-    void Push(Work&& work, JobKind kind, Prepare&& prepare = {}, Work&& order = {});
 
     /// DIAG-114: the recorder's recent waits for work (longer than 50 us).
     struct Idle {
@@ -200,19 +188,6 @@ public:
         std::chrono::steady_clock::time_point to;
     };
     std::vector<Idle> RecentIdle();
-
-    /// R5: runs first on each stage worker thread, with the worker's index.
-    static inline void (*worker_init)(u32 index) = nullptr;
-
-    /// PERF-067: whether the buffer stage thread runs (SHADGT_BUFFER_STAGE=1).
-    bool HasStage() const noexcept {
-        return stage_enabled;
-    }
-
-    /// DIAG-069: what the next barrier job pushed from this thread is (a static string).
-    static void SetPushTag(const char* tag) noexcept {
-        push_tag = tag;
-    }
 
     /// PERF-GT7-046: whether every job pushed so far has finished.
     bool QueueIdle();
@@ -256,7 +231,7 @@ public:
         return exclusive;
     }
 
-    /// PERF-063: jobs pushed so far (command thread) and jobs finished (any thread).
+    /// Jobs pushed so far (command thread) and jobs finished (any thread).
     u64 PushedJobs() const noexcept {
         return pushed_jobs.load(std::memory_order_acquire);
     }
@@ -286,14 +261,6 @@ public:
         u64 push_waits;
         u64 recorder_busy_us;
         size_t max_queued;
-        u64 stage_prepared; // PERF-067
-        u64 stage_syncs;
-        u64 stage_barriers;
-        // DIAG-084: where the stage's time went (us).
-        u64 stage_idle_us;     // waiting for jobs from the command thread
-        u64 stage_prepare_us;  // preparing buffers
-        u64 stage_lead_us;     // waiting because it was MaxLead jobs ahead
-        u64 stage_sync_us;     // waiting for the recorder after a barrier or refused plan
     };
     /// The counters since the previous call (resets them).
     Stats TakeStats();
@@ -306,53 +273,6 @@ private:
     static constexpr size_t ReturnedAPush = 4;  ///< more than come back, few enough not to hold up a push
     void HandBack(std::vector<Work>& done);
     void RunReturned();
-    // PERF-067
-    void Forward(Work&& work);
-    void RunStage(std::stop_token stop);
-    void WaitFinished(u64 jobs);
-    struct StageJob {
-        Work run;
-        Prepare prepare;
-        JobKind kind;
-        Work order; // R5: run by the dispatcher in job order before `prepare`
-    };
-    // R5: SHADGT_STAGE_WORKERS > 1: the stage thread dispatches jobs to worker threads that
-    // prepare them in parallel, and forwards them to the recorder in order.
-    struct InFlight {
-        StageJob job;
-        std::atomic<bool> done{};
-        bool ok{true};
-    };
-    void RunDispatcher(std::stop_token stop);
-    void RunWorker(std::stop_token stop, u32 index);
-    void ForwardReady();
-    void RedoWindow();
-    u32 worker_count{1};
-    std::deque<std::unique_ptr<InFlight>> window; // dispatcher only
-    std::mutex work_mutex;
-    std::condition_variable_any work_items_cv;
-    std::deque<InFlight*> work_items;
-    std::vector<std::jthread> workers;
-    bool stage_enabled{};
-    std::mutex stage_mutex;
-    std::condition_variable_any stage_cv;
-    std::deque<StageJob> stage_queue;
-    u64 forwarded{}; // stage thread only
-    std::atomic<u64> stage_syncs{};
-    std::atomic<u64> stage_prepared{};
-    std::atomic<u64> stage_barriers{};
-    std::atomic<u64> stage_idle_us{};
-    std::atomic<u64> stage_prepare_us{};
-    std::atomic<u64> stage_lead_us{};
-    std::atomic<u64> stage_sync_us{};
-    static inline thread_local const char* push_tag = nullptr; // DIAG-069
-    std::unordered_map<const char*, u64> barrier_tags;         // under stage_mutex
-    std::chrono::steady_clock::time_point barrier_tags_since{};
-    std::mutex stage_wait_mutex;
-    std::condition_variable stage_wait_cv;
-    std::atomic<u64> stage_wait_target{};
-    std::jthread stage;
-
     std::mutex mutex;
     std::condition_variable_any work_cv;
     std::condition_variable_any done_cv;

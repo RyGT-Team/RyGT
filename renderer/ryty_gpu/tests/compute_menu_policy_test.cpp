@@ -45,7 +45,7 @@ public:
     struct { Selection* selected_pipeline; } rec{&selection}; // FEAT-SGT-022 step 2
     auto& Rec() { return rec; }
     Cache pipeline_cache;
-    bool in_race{true}, pipelined{true}, read_capture{}, reject_selected{};
+    bool in_race{true}, pipelined{true}, reject_selected{};
     unsigned copies{}, validated_installs{}, current_installs{};
     mutable unsigned policy_queries{};
     struct { unsigned compute_ahead{}, verified{}, verify_failed{}, mismatched{}; } select_stats;
@@ -125,11 +125,11 @@ int main(int argc, char** argv) {
               "race fast path adds no cache lookup or current-stage copy");
         Check(r.select_stats.verified == 0, "Release does not restore sampled probes");
     }
-    // Repeated policy transitions, capture mode and disabled pipelining all obey
+    // Repeated policy transitions and disabled pipelining obey
     // the current consumer policy, without destroying the queued snapshot.
     {
         ComputePipeline old{8}, current{9}; Rasterizer r;
-        r.selection.compute = &old; r.pipeline_cache.current = &current; r.read_capture = true;
+        r.selection.compute = &old; r.pipeline_cache.current = &current;
         for (unsigned i = 0; i < 6; ++i) {
             r.in_race = i % 2 == 0;
             const auto* got = r.AcquireComputePipelineCandidate();

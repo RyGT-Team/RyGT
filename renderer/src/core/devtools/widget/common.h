@@ -87,17 +87,6 @@ void DrawValueRowList(const char* text, V arg, Extra&&... extra_args) {
     }
 }
 
-template <typename... Args>
-static void DoTooltip(const char* str_id, Args&&... args) {
-    if (ImGui::BeginTooltip()) {
-        if (ImGui::BeginTable(str_id, 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
-            DrawMultipleRow(std::forward<Args>(args)...);
-            ImGui::EndTable();
-        }
-        ImGui::EndTooltip();
-    }
-}
-
 static bool IsDrawCall(AmdGpu::PM4ItOpcode opcode) {
     using AmdGpu::PM4ItOpcode;
     switch (opcode) {

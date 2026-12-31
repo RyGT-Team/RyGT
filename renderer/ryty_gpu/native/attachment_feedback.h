@@ -33,7 +33,4 @@ constexpr DepthFeedbackDecision DecideDepthFeedback(bool sampled_attachment,
             sampled_attachment && !writes_attachment,
             sampled_attachment && writes_attachment && !extension_and_features};
 }
-constexpr bool BlocksParallelFeedback(bool transitioned_attachment, bool snapshot) {
-    return transitioned_attachment || snapshot;
-}
 } // namespace Native

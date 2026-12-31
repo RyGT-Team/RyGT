@@ -159,10 +159,9 @@ static void InitTessConstants(IR::ScalarReg sharp_ptr_base, s32 sharp_dword_offs
     // Reject before using it for IR addresses or declaring enormous SPIR-V arrays.
     if (tess_constants.hs_cp_stride > 64u * 1024u) {
         LOG_WARNING(Render_Vulkan,
-            "TESS-CONSTANT-REJECT: shader {:#x} stage {} ptr {} dword {} capture {}; "
+            "TESS-CONSTANT-REJECT: shader {:#x} stage {} ptr {} dword {}; "
             "constants {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
             info.pgm_hash, u32(info.sw_stage), u32(sharp_ptr_base), sharp_dword_offset,
-            Common::t_read_capture ? Common::t_read_capture->Id() : 0,
             tess_constants.ls_stride, tess_constants.hs_cp_stride, tess_constants.num_patches,
             tess_constants.hs_output_base, tess_constants.patch_const_size,
             tess_constants.patch_const_base, tess_constants.patch_output_size);

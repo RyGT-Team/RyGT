@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: PipelineCache's pipeline owner release and trimming, moved from vk_pipeline_cache.cpp.
+#include "common/diagnostics.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 #include "video_core/renderer_vulkan/stale_pipeline_builds.h" // FIX-SGT-395
 #include "common/ryty_config.h"
@@ -215,7 +216,7 @@ void PipelineCache::TrimUnusedPipelines() {
     // FIX-SGT-395: finished builds no draw took go once no draw has asked for them for
     // SHADGT_BUILT_UNCLAIMED_S (60; 0 keeps them), or for the RAM time under RAM or commit pressure.
     static const auto built_idle = [] {
-        const char* env = std::getenv("SHADGT_BUILT_UNCLAIMED_S");
+        const char* env = Common::DiagEnv("SHADGT_BUILT_UNCLAIMED_S");
         return seconds{env && *env ? std::max<long long>(0, std::strtoll(env, nullptr, 10)) : 60};
     }();
     if (built_idle.count() != 0 && PlayBuildMemory()) { // FIX-SGT-404
@@ -279,7 +280,6 @@ void PipelineCache::TrimUnusedPipelines() {
             if (!pipeline || pipeline.use_count() != 1) continue;
             u32 uses = 0;
             if constexpr (std::is_same_v<Key, GraphicsPipelineKey>) {
-                if (!pipeline->CanRetire()) continue;
                 const u64 hash = std::hash<GraphicsPipelineKey>{}(key);
                 // PERF-GT7-810: the race's own stay, unless an allocation is about to fail; one no draw
                 // has used goes after the long time, also when RAM is short.
@@ -586,7 +586,7 @@ void PipelineCache::RetireUnclaimedPrewarm(std::vector<std::shared_ptr<const voi
             prewarm_unclaimed.erase(key);
             continue;
         }
-        if (it->second.use_count() != 1 || !it->second->CanRetire()) {
+        if (it->second.use_count() != 1) {
             busy.push_back(key); // in use or still linking: looked at again next time
             continue;
         }

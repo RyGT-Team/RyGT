@@ -409,8 +409,7 @@ bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPip
 
 bool NativeRenderer::PassIsKept(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline) {
 #if defined(NDEBUG)
-    READ_ONCE(bool, allowed_once);
-    const bool allowed = allowed_once([&] { return !Common::DiagnosticsBuilt && !ParallelRecordingRequested(); });
+    static constexpr bool allowed = !Common::DiagnosticsBuilt;
 #else
     static constexpr bool allowed = false; // debug builds watch every target
 #endif
@@ -591,7 +590,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
             (key.mrt_mask & (1u << cb)) == 0) {
             continue;
         }
-        const VideoCore::TextureCache::ImageDesc desc{col_buf, r.liverpool->DrawCbExtent(cb)};
+        const VideoCore::ImageDesc desc{col_buf, r.liverpool->DrawCbExtent(cb)};
         const u32 backing_height = Gt7TallFlipBackingHeight(desc.info);
         Native::ImageEntry* entry = nullptr;
         if (backing_height != desc.info.size.height) {
@@ -659,7 +658,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
     if ((regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
         (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid())) {
         const VAddr htile = regs.depth_htile_data_base.GetAddress();
-        const VideoCore::TextureCache::ImageDesc desc{regs.depth_buffer, regs.depth_view,
+        const VideoCore::ImageDesc desc{regs.depth_buffer, regs.depth_view,
                                                       regs.depth_control, htile,
                                                       r.liverpool->DrawDbExtent()};
         htile_meta = desc.info.meta_info.htile_addr != 0;
@@ -823,20 +822,6 @@ void NativeRenderer::BindStagesStable(std::span<const Shader::Info* const> stage
 
 void NativeRenderer::BindStages(std::span<const Shader::Info* const> stages,
                                 const AmdGpu::Regs& regs, bool compute, DrawBindings& b) {
-    // FEAT-SGT-083 (M3): a retained draw's slots from the first, sized for the whole draw now
-    // (a slot bound from must not move while the draw binds).
-    Ctx().texture_cursor = Ctx().buffer_cursor = 0;
-    if (RetainedSlots* const slots = Ctx().active_slots) {
-        size_t images = 0, buffers = 0;
-        for (const auto* stage : stages) {
-            if (stage) {
-                images += stage->images.size();
-                buffers += stage->buffers.size();
-            }
-        }
-        if (slots->textures.size() < images) slots->textures.resize(images);
-        if (slots->buffers.size() < buffers) slots->buffers.resize(buffers);
-    }
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     const u64 nulls_before = stats.null_images; // DIAG-170
     const auto reasons_before = stats.null_reasons;

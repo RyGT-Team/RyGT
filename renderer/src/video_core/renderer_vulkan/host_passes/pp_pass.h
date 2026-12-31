@@ -15,7 +15,7 @@ typedef struct VmaAllocator_T* VmaAllocator;
 typedef struct VmaAllocation_T* VmaAllocation;
 
 namespace Vulkan {
-class Frame;
+struct Frame;
 }
 
 namespace Vulkan::HostPasses {

@@ -60,20 +60,10 @@ public:
                                      const RegionBits& write_mask, const RegionBits& read_mask,
                                      PageOp write_op, PageOp read_op) const;
 
-    /// PERF-070: no CPU access to the tracked pages of the range until Unguard (GPU writes
-    /// decoded ahead of the recorder). Returns how many pages were guarded.
-    u64 Guard(VAddr address, u64 size);
-    void Unguard(VAddr address, u64 size);
-    bool IsGuarded(VAddr page) const;
-    void DropGuards(VAddr page);
 #ifdef RYTY_GPU
     /// Ryty: puts back the protections of tracked pages after the game changed the range's.
     void ReapplyProtection(VAddr address, u64 size);
 #endif
-
-    /// PERF-063: whether a CPU write to the page goes unnoticed (no write or read watcher, so
-    /// the page is neither write- nor read-protected). Any thread; a racy but word-sized read.
-    bool IsUnwatched(VAddr page) const;
 
     /// PERF-GT7-030: whether the native renderer watches the page. Any thread; a racy but
     /// word-sized read.

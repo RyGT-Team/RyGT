@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's images, views and samplers, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -90,15 +91,6 @@ static bool CubeCompatible(const Instance& instance, u32 width, u32 height, u32 
 
 Native::MadeImage NativeRenderer::MakeImage(const VideoCore::ImageInfo& info, bool render_target) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::MakeImage}; // DIAG-SGT-023
-    constexpr u64 GuestLimit = u64{1} << 40;
-    if (FaultAheadEnabled() && info.guest_size && info.guest_address < GuestLimit &&
-        info.guest_size <= GuestLimit - info.guest_address) {
-        const auto begin = VideoCore::PageManager::GetPageAddr(info.guest_address);
-        const auto end = VideoCore::PageManager::GetNextPageAddr(info.guest_address + info.guest_size - 1);
-        page_watches.ExcludeAndTrack(begin, end, [&](VAddr page, u64 size) {
-            r.page_manager.UpdatePageWatchers(page, size, VideoCore::PageOp::Track);
-        });
-    }
     Native::MadeImage made{};
     if (info.pixel_format == vk::Format::eUndefined) {
         return made;
@@ -314,7 +306,7 @@ Native::MadeImage NativeRenderer::MakeImage(const VideoCore::ImageInfo& info, bo
 template <class Stats>
 static void DiagNameView(Stats& stats, const Native::ImageEntry& entry, vk::ImageView view) {
     static const bool on = [] {
-        const char* env = std::getenv("SHADGT_DIAG_DESCRIPTOR_REUSE");
+        const char* env = Common::DiagEnv("SHADGT_DIAG_DESCRIPTOR_REUSE");
         return env && env[0] == '1';
     }();
     if (!on) return;
@@ -507,7 +499,7 @@ static float TemporalSamplerBias(const AmdGpu::Sampler& sampler, bool is_depth,
         return sharper;
     }
     static const bool bias_explicit = [] {
-        const char* env = std::getenv("SHADGT_DLSS_BIAS_EXPLICIT_LOD");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_BIAS_EXPLICIT_LOD");
         return env && env[0] == '1';
     }();
     if (explicit_lod && !bias_explicit) {
@@ -591,13 +583,11 @@ vk::Sampler NativeRenderer::SamplerFor(const AmdGpu::Sampler& original,
     const u64 extra = (is_depth ? 1u : 0u) | (custom ? u64(border.Address()) << 1 : 0) |
                       (explicit_lod ? u64{1} << 63 : 0);
     const u64 recycle_epoch = sampler_epoch.load(std::memory_order_acquire);
-    // PERF-SGT-047 (SHADGT_SAMPLER_CACHE=0: only with SHADGT_NATIVE_NEXT=1, as before): on by
-    // itself. Without it every sampler took MakeSampler's hash, memo and lock: SamplerFor was
-    // 2.3% of GT7's recorder (Pro mode, Tokyo, nsys, 20-11), 0.6% with this cache. The rest of
-    // SHADGT_NATIVE_NEXT stays off: its memo-slot hash cost more than XXH3 there (1.9% vs 0.9%).
+    // PERF-SGT-047 (SHADGT_SAMPLER_CACHE=0 off): without it every sampler took MakeSampler's hash, memo and lock:
+    // SamplerFor was 2.3% of GT7's recorder (Pro mode, Tokyo, nsys, 20-11), 0.6% with this cache.
     static const bool cache_on = [] {
         const char* env = std::getenv("SHADGT_SAMPLER_CACHE");
-        return env && env[0] == '0' ? NextMemoEnabled() : true;
+        return !(env && env[0] == '0');
     }();
     if (cache_on) {
         cache = &cached[MemoHash(raw.data(), raw.size(), extra) & (cached.size() - 1)];
@@ -638,7 +628,7 @@ u32 NativeRenderer::SamplerLimit() const {
         constexpr u32 Budget = 4000;
         const u32 reported = r.instance.GetMaxSamplerAllocationCount();
         const u32 device = SamplerRecycleOn() ? std::min(reported, Budget) : reported;
-        const char* env = std::getenv("SHADGT_TEST_SAMPLER_LIMIT");
+        const char* env = Common::DiagEnv("SHADGT_TEST_SAMPLER_LIMIT");
         const u32 test = env && *env ? u32(std::strtoul(env, nullptr, 10)) : 0;
         if (test == 0 || test >= device) {
             return device;

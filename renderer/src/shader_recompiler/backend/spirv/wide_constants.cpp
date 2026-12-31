@@ -166,7 +166,6 @@ Id EmitContext::BufferReadWide(u32 handle, Id index) {
     const Id lowest = OpIAdd(U32[1], DirectTableWord(descriptor ? entry + 1 : entry), byte); // where it starts in the card's buffer, or its address' lower half
     Id whole = OpLogicalAnd(U1[1], OpULessThanEqual(U1[1], end, DirectTableWord(entry + 2)), OpUGreaterThanEqual(U1[1], end, byte));
     whole = OpLogicalAnd(U1[1], whole, OpIEqual(U1[1], OpBitwiseAnd(U32[1], lowest, ConstU32(15u)), u32_zero_value));
-    const bool walks = BindlessWalks(handle);
     if (!descriptor) { // a guest's address (mode 1) is walked, or counts as outside (BufferPointer): one by one
         whole = OpLogicalAnd(U1[1], whole, OpINotEqual(U1[1], DirectTableWord(entry + 3), u32_one_value));
     }

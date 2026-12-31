@@ -1,13 +1,10 @@
 # DIAG-056: records an Nsight Systems capture of a running GT Sport session started with
 # Run-GTSportPerformance.ps1 -Nsight <nsys.exe>. Start it once the race is under way.
-# -EarlyFencesFlag <file> (the SHADGT_EARLY_FENCES_FLAG the game runs with): records once as
-# normal, then again with the EXP-063 measurement switch on, in the same race.
 param(
     [Parameter(Mandatory = $true)]
     [string]$Nsight,
     [int]$Seconds = 30,
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot '../Build/gt-sport-fixed/nsight'),
-    [string]$EarlyFencesFlag = ''
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot '../Build/gt-sport-fixed/nsight')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,16 +33,4 @@ function Record-Capture([string]$Label) {
     Write-Output "Saved $output.nsys-rep"
 }
 
-if ($EarlyFencesFlag) {
-    Remove-Item -LiteralPath $EarlyFencesFlag -ErrorAction SilentlyContinue
-    Record-Capture 'normal'
-    Set-Content -LiteralPath $EarlyFencesFlag -Value 'on'
-    Start-Sleep -Seconds 3
-    try {
-        Record-Capture 'early-fences'
-    } finally {
-        Remove-Item -LiteralPath $EarlyFencesFlag -ErrorAction SilentlyContinue
-    }
-} else {
-    Record-Capture 'normal'
-}
+Record-Capture 'normal'

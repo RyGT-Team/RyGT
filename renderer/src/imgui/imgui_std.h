@@ -81,7 +81,7 @@ inline void DrawPrettyBackground() {
         IM_COL32_GRAY(bottom_right), IM_COL32_GRAY(bottom_left));
 }
 
-static void DrawCenteredText(const char* text, const char* text_end = nullptr,
+inline void DrawCenteredText(const char* text, const char* text_end = nullptr,
                              ImVec2 content = GetContentRegionAvail()) {
     auto pos = GetCursorPos();
     const auto text_size = CalcTextSize(text, text_end, false, content.x - 40.0f);

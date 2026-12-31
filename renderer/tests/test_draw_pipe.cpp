@@ -182,21 +182,9 @@ TEST(DrawPipe, BoundsTheQueueAndKeepsOrderUnderBackpressure) {
 /// PERF-SGT-516: GT7 froze at a load. The recorder was in an open section and waited for the pushing thread to end it, and
 /// that one waited for room in the full queue behind it.
 TEST(DrawPipe, AFullQueueTellsThePusherBeforeItWaits) {
-    struct NoStage { // as with the native renderer: its thread would take the jobs, and this one never waited
-        static void Set(const char* value) {
-#ifdef _WIN32
-            _putenv_s("SHADGT_BUFFER_STAGE", value);
-#else
-            setenv("SHADGT_BUFFER_STAGE", value, 1);
-#endif
-        }
-        NoStage() { Set("0"); }
-        ~NoStage() { Set(""); }
-    } no_stage;
     std::atomic<bool> ended{}, gave_up{};
     u32 told = 0, ran = 0;
     AmdGpu::DrawPipe pipe{[] {}, 4};
-    ASSERT_FALSE(pipe.HasStage());
     pipe.SetFullHook([&] {
         ++told;
         ended = true;

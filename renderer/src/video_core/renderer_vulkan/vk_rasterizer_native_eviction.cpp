@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's bind watches and image eviction, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -762,7 +763,7 @@ void NativeRenderer::EvictImages() {
         {
             // DIAG-SGT-019: what is evicted (its kept descriptor sets go with it)
             static const bool evict_diag = [] {
-                const char* env = std::getenv("SHADGT_DIAG_DESCRIPTOR_REUSE");
+                const char* env = Common::DiagEnv("SHADGT_DIAG_DESCRIPTOR_REUSE");
                 return env && env[0] == '1';
             }();
             if (evict_diag) {

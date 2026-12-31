@@ -51,7 +51,7 @@ std::shared_ptr<PipelineCache::PipelineBuild> PipelineCache::MakePipelineBuild()
     build->modules = S().modules;
     build->done = build->promise.get_future().share();
     build->queued = std::chrono::steady_clock::now();
-    build->remember = !S().key_uses_legacy; // FIX-SGT-086 (the precompile's builds are left out)
+    build->remember = true; // FIX-SGT-086 (the precompile's builds are left out)
     return build;
 }
 

@@ -75,7 +75,7 @@ extern char** environ; // FIX-SGT-255
 #include "ryty_gpu/ryty_ghost.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
 #endif
-#include "common/read_capture.h"
+#include "common/guest_read.h"
 #include "common/scope_exit.h"
 #include "video_core/title_defaults.h"
 #include "common/singleton.h"
@@ -98,7 +98,6 @@ extern char** environ; // FIX-SGT-255
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/build_queue.h"
-#include "common/read_capture.h"
 #include "common/vr_switch.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "video_core/renderer_vulkan/compile_pack.h"
@@ -136,7 +135,7 @@ inline namespace PipelineCacheShared {
 // draw skipped all the same).
 inline bool WalkerMemoEnabled() {
     static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_SRT_FULL_MEMO");
+        const char* env = Common::DiagEnv("SHADGT_SRT_FULL_MEMO");
         return !(env && env[0] == '0');
     }();
     return enabled;
@@ -1470,7 +1469,7 @@ inline std::atomic<bool> rejected_driver_cache{false};
 // each slower), e.g. on a lock in the driver.
 inline bool DiagPrecompile() {
     static const bool on = [] {
-        const char* env = std::getenv("SHADGT_DIAG_PRECOMPILE");
+        const char* env = Common::DiagEnv("SHADGT_DIAG_PRECOMPILE");
         return env && env[0] == '1';
     }();
     return on;
@@ -1870,7 +1869,7 @@ inline bool SaneTessConstants(const Shader::Info& hull, const AmdGpu::Liverpool*
         static thread_local u32 thread_sane_logged{};
         const u32 n = DrawPreparationEnabled(8) ? ++thread_sane_logged : ++sane_logged;
         if (n <= (DrawPreparationEnabled(8) ? 4u : 40u) || n % 5000 == 0) {
-            if (n % 5000 == 0 && std::getenv("SHADGT_TESS_SUBMIT_CHECK")) {
+            if (n % 5000 == 0 && Common::DiagEnv("SHADGT_TESS_SUBMIT_CHECK")) {
                 WatchIbAfterDecode(n, true, base);
             }
             const auto dump = liverpool ? liverpool->FindRecentConstDump(base, sizeof(c))
@@ -1899,12 +1898,9 @@ inline bool SaneTessConstants(const Shader::Info& hull, const AmdGpu::Liverpool*
     if (!sane) {
         static std::atomic<u32> logged{};
         if (const u32 n = ++logged; n <= 60 || n % 100 == 0) {
-            if (n <= 40 && std::getenv("SHADGT_TESS_SUBMIT_CHECK")) {
+            if (n <= 40 && Common::DiagEnv("SHADGT_TESS_SUBMIT_CHECK")) {
                 WatchIbAfterDecode(n, false, base);
             }
-            auto* rasterizer = Core::Memory::Instance()->GetRasterizer();
-            const bool gpu_written =
-                rasterizer && rasterizer->GetBufferCache().IsRegionGpuModified(base, sizeof(c));
             // Where the V# itself was read: a table in memory the user data points to, or the
             // user data registers.
             VAddr table = 0;
@@ -1914,9 +1910,6 @@ inline bool SaneTessConstants(const Shader::Info& hull, const AmdGpu::Liverpool*
                 table &= 0xFFFFFFFFFFFFULL;
                 table += u64(hull.tess_consts_dword_offset) * 4;
             }
-            const bool table_gpu_written =
-                rasterizer && table != 0 &&
-                rasterizer->GetBufferCache().IsRegionGpuModified(table, 16);
             const auto dump = liverpool ? liverpool->FindRecentConstDump(base, sizeof(c))
                                         : std::nullopt;
             LOG_WARNING(Render_Vulkan,
@@ -1959,19 +1952,19 @@ inline bool SaneTessConstants(const Shader::Info& hull, const AmdGpu::Liverpool*
                         liverpool ? liverpool->SubmittedCount() : 0,
                         AmdGpu::Liverpool::DescribeEops());
             LOG_WARNING(Render_Vulkan,
-                        "FIX-058: V# of draw {} read from {} {:#x} (GPU-written: {}); user data "
+                        "FIX-058: V# of draw {} read from {} {:#x}; user data "
                         "regs {} (ptr base {}, dword {})",
-                        n, table ? "memory" : "user data", table, table_gpu_written,
+                        n, table ? "memory" : "user data", table,
                         hull.user_data.size(), u32(hull.tess_consts_ptr_base),
                         hull.tess_consts_dword_offset);
             LOG_WARNING(Render_Vulkan,
                         "FIX-058: skipping tessellated {} {} of hs {:#x}: constants at {:#x} "
                         "are garbage (ls stride {:#x}, cp stride {:#x}, patches {:#x}, output "
-                        "base {:#x}, patch output size {:#x}); GPU-written: {}; V# {:08x} "
+                        "base {:#x}, patch output size {:#x}); V# {:08x} "
                         "{:08x} {:08x} {:08x}",
                         read_ahead ? "read-ahead state" : "draw", n, hull.pgm_hash, base,
                         c.ls_stride, c.hs_cp_stride, c.num_patches,
-                        c.hs_output_base, c.patch_output_size, gpu_written,
+                        c.hs_output_base, c.patch_output_size,
                         reinterpret_cast<const u32*>(&buf)[0], reinterpret_cast<const u32*>(&buf)[1],
                         reinterpret_cast<const u32*>(&buf)[2], reinterpret_cast<const u32*>(&buf)[3]);
         }

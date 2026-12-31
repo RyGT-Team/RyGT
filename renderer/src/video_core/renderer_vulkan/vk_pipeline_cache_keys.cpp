@@ -78,7 +78,7 @@ void PipelineCache::RefreshSwizzledBlend(u32 cb, Shader::PsColorBuffer& color_bu
         u64(writes_other_mrt()) << 56 |
         u64((regs.color_shader_mask.GetMask(cb) & AmdGpu::ColorBufferMask::ComponentA) != 0) << 57;
     static constexpr size_t MaxLoggedSwizzledBlends = 32;
-    if (t_lookup_only || // NAT-031: job threads leave the log to the threads above
+    if (t_lookup_only || // NAT-031: a lookup that only reads leaves the log alone
         logged_swizzled_blends.size() >= MaxLoggedSwizzledBlends ||
         !logged_swizzled_blends.insert(config).second) {
         return;
@@ -261,8 +261,8 @@ bool PipelineCache::RefreshGraphicsKey() {
     // Force all color samples to match depth samples to avoid unsupported MSAA configuration
     if (color_samples != 0) {
         const bool depth_mismatch = db_enabled && color_samples != key.depth_samples;
-        if (!all_color_samples_same && !instance.IsMixedAnySamplesSupported() ||
-            all_color_samples_same && depth_mismatch && !instance.IsMixedDepthSamplesSupported()) {
+        if ((!all_color_samples_same && !instance.IsMixedAnySamplesSupported()) ||
+            (all_color_samples_same && depth_mismatch && !instance.IsMixedDepthSamplesSupported())) {
             key.color_samples.fill(key.depth_samples);
             key.num_samples = key.depth_samples;
         }
@@ -276,8 +276,6 @@ bool PipelineCache::RefreshGraphicsStages() {
     auto& key = S().graphics_key;
     S().fetch_shader = nullptr;
     S().stage_deferred = false; // FIX-078
-    S().key_uses_legacy = false; // D10
-    S().legacy_failed = false;
 
     // FIX-027: a shader program register pointing outside guest memory (GT Sport's dealership had
     // a pixel shader at 0x100) crashed the emulator reading the program. Skip such a draw, like
@@ -318,7 +316,7 @@ bool PipelineCache::RefreshGraphicsStages() {
                 }
                 return false;
             }
-            if (!t_lookup_only) { // NAT-031: job threads only read the list
+            if (!t_lookup_only) { // NAT-031: only read then
                 checked[stage] = address;
             }
         }
@@ -510,8 +508,6 @@ bool PipelineCache::RefreshGraphicsStages() {
 }
 
 bool PipelineCache::RefreshComputeKey() {
-    S().key_uses_legacy = false; // D10
-    S().legacy_failed = false;
     Shader::Backend::Bindings binding{};
     const auto& cs_pgm = liverpool->DrawCsRegs();
     const auto cs_params = AmdGpu::GetParams(cs_pgm);

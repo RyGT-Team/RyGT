@@ -160,7 +160,7 @@ inline constinit DiagSwitch g_phase_timers{[] { return !LeanRun(); }};
 inline constexpr bool LeanRun() noexcept { return true; }
 #endif
 
-class PhaseTimer {
+class [[maybe_unused]] PhaseTimer {
 public:
 #ifdef SHADGT_DIAGNOSTICS
     explicit PhaseTimer(Phase phase_) : phase{phase_}, start{Enabled() ? ReadTsc() : 0} {}

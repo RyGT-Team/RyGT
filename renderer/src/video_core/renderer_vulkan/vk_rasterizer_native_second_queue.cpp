@@ -20,6 +20,7 @@
 // (AsyncRangeOk, AsyncWriteOk). A lane waits for a list that went out where the game waits for its signal (AsyncAfterSide) and
 // where the lane overwrites what the list may still read (AsyncWriteOk).
 
+#include "common/diagnostics.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -46,7 +47,6 @@ void NativeRenderer::InitSecondQueue() {
     const char* const ruled_out = !r.scheduler.CommandThreadRing() || !RingEnabled() ? "the lists need the command thread"
                                   : r.instance.Intel().list        ? "Intel GPUs record into the main command buffer"
                                   : !Common::BindlessOn()       ? "it needs bindless"
-                                  : ParallelRecordingRequested() ? "SHADGT_PARALLEL_RECORDING is on"
                                   : GridVramMode() != 0         ? "SHADGT_GT7_GRID_VRAM keeps the grid with the main queue"
                                   : GpuMarkers::On() || Native::GpuCheckpoints::Requested() ? "GPU markers are on"
                                                                                             : nullptr;
@@ -56,7 +56,7 @@ void NativeRenderer::InitSecondQueue() {
     }
     // SHADGT_ASYNC_PROGRAMS=<hex>[,...]: these programs instead; =all: every one that uses no picture.
     second.programs.assign(DepthGridJobs.begin(), DepthGridJobs.end());
-    if (const char* env = std::getenv("SHADGT_ASYNC_PROGRAMS"); env && *env) {
+    if (const char* env = Common::DiagEnv("SHADGT_ASYNC_PROGRAMS"); env && *env) {
         second.grid_only = false;
         second.programs.clear();
         for (const char* at = env; *at && std::string_view{env} != "all";) {

@@ -29,7 +29,7 @@ public:
     class Invalidation {
     public:
         explicit Invalidation(ImportedPageCoverage& owner):owner{owner} {
-            const auto old=owner.epoch.fetch_add(1,std::memory_order_acq_rel);
+            [[maybe_unused]] const auto old=owner.epoch.fetch_add(1,std::memory_order_acq_rel);
             assert((old&1)==0);
         }
         ~Invalidation(){owner.epoch.fetch_add(1,std::memory_order_release);}

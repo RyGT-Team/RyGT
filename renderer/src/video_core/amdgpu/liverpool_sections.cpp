@@ -44,13 +44,14 @@
 #include "ryty_gpu/ryty_hdr_ui.h"
 #include "ryty_gpu/ryty_replay_record.h"
 #include "ryty_gpu/ryty_vr.h"
+#include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/amdgpu/draw_pipe.h"
 #include "video_core/amdgpu/draw_section.h"
 #include "video_core/amdgpu/job_log.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/amdgpu/thread_loads.h"
-#include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/buffer_cache/direct_memory.h"
 #include "video_core/renderer_vulkan/smooth_mirror.h"
 #include "video_core/renderer_vulkan/stage_contents.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -59,7 +60,6 @@
 
 namespace Vulkan {
 bool SeenPlainDraw(const AmdGpu::Regs& regs); // vk_rasterizer_ahead.cpp
-bool NativeModeRequested();                   // vk_rasterizer_native.cpp
 } // namespace Vulkan
 
 namespace AmdGpu {
@@ -72,7 +72,6 @@ struct SectionDraw {
     Common::UniqueFunction<void> draw;
     std::unique_ptr<Regs> expected; ///< SHADGT_DRAW_PIPE_VERIFY
     u64 sequence{};                 ///< of the read-ahead
-    u32 epoch{};
 
     SectionDraw() = default;
     SectionDraw(SectionDraw&& other) noexcept {
@@ -84,7 +83,6 @@ struct SectionDraw {
         std::swap(draw, other.draw);
         std::swap(expected, other.expected);
         std::swap(sequence, other.sequence);
-        std::swap(epoch, other.epoch);
         return *this;
     }
 };
@@ -360,7 +358,6 @@ void Liverpool::RecordWithSections(Common::UniqueFunction<void>&& draw, bool com
 #endif
     join_index_offset.reset();
     staged_index_offset.reset();
-    decode_draw_packet = nullptr;
     s.keep.Before(draw_pipe->PushedJobs() + s.pushed, s.lead, [&] {
         return JobsWithinReach();
     });
@@ -387,10 +384,7 @@ void Liverpool::RecordWithSections(Common::UniqueFunction<void>&& draw, bool com
     }
     // (Memory was read: a fault may have ended the section. It is looked at only from here on.)
     const auto* const pipeline = job.selected ? job.selected->pipeline : nullptr;
-    const u32 epoch = VideoCore::g_upload_epoch.load(std::memory_order_acquire);
-    job.epoch = pipeline && direct_draw ? epoch : 0;
     if (job.selected) {
-        if (direct_draw) rasterizer->HashDrawPagesAhead(*job.selected, epoch);
         job.selected->NoteContents();
     }
     if (verify_interval != 0 && ++verify_count % verify_interval == 0) job.expected = std::make_unique<Regs>(regs);
@@ -565,19 +559,15 @@ void Liverpool::TakeBackDraws(u32 most) {
 /// section's next draw.
 void Liverpool::PushLaneDispatch(Common::UniqueFunction<void>&& draw, bool direct_draw) {
     Vulkan::Rasterizer::SelectedPipelinePtr picked;
-    const u32 epoch = VideoCore::g_upload_epoch.load(std::memory_order_acquire);
     if (direct_draw) {
         picked = rasterizer->SelectComputePipelineAhead();
-        if (picked) rasterizer->HashDrawPagesAhead(*picked, epoch);
     }
     JOB_LOG(Kind('c', curr_qid, GetCsRegs().Address<VAddr>())); // DIAG-SGT-522
-    draw_pipe->Push([this, cs = GetCsRegs(), picked = std::move(picked), draw = std::move(draw), epoch]() mutable {
+    draw_pipe->Push([this, cs = GetCsRegs(), picked = std::move(picked), draw = std::move(draw)]() mutable {
         const ComputeProgram before = std::exchange(recorder->cs, cs);
         rasterizer->SetDrawRepeats(false, ~u64{0});
         rasterizer->SetSelectedPipeline(picked.get());
-        rasterizer->SetDrawEpoch(picked ? epoch : 0);
         draw();
-        rasterizer->SetDrawEpoch(0);
         rasterizer->SetSelectedPipeline(nullptr);
         recorder->cs = before;
         if (picked) rasterizer->RecycleSelectedPipeline(std::move(picked));
@@ -671,7 +661,6 @@ void Liverpool::RunSectionDraw(SectionDraw& job, RecorderState& state, Vulkan::R
 #endif
         native.SectionDrawn();
     } else {
-        view.SetDrawEpoch(job.epoch);
 #if defined(RYGT_REPLAY) && !defined(RYGT_REPLAY_TRAIN)
         Vulkan::ReplayRecord::Flight::t_draw_way = Vulkan::ReplayRecord::Flight::DrawWay::Short; // DIAG-SGT-522
 #endif
@@ -679,7 +668,6 @@ void Liverpool::RunSectionDraw(SectionDraw& job, RecorderState& state, Vulkan::R
 #if defined(RYGT_REPLAY) && !defined(RYGT_REPLAY_TRAIN)
         Vulkan::ReplayRecord::Flight::t_draw_way = Vulkan::ReplayRecord::Flight::DrawWay::Away;
 #endif
-        view.SetDrawEpoch(0);
     }
     view.SetSelectedPipeline(nullptr);
 }
@@ -868,12 +856,11 @@ void Liverpool::HelpWithSections(u32 who) {
     auto& s = *sections;
     const std::string name = fmt::format("shadGT:GpuRecorder{}", who + 1);
     Common::SetCurrentThreadName(name.c_str());
-    VideoCore::BufferCache::MarkRecorderThread();
     Common::SamplingProfiler::RegisterCurrentThread(who == 1 ? "GpuRecorder2" : who == 2 ? "GpuRecorder3" : "GpuRecorder4");
     Common::GuestClock::MarkGpuCommandThread(); // its waits for a compile hold the clocks, too
     Common::NativeThreadPriority priority;      // as the main recorder, which waits for this one
     const auto update_priority = [&] {
-        priority.Update(Vulkan::NativeModeRequested() && Common::NativeCpuPriorityRequested());
+        priority.Update(Common::NativeCpuPriorityRequested());
     };
     update_priority();
     Common::PreferPerformanceCores();
@@ -967,11 +954,7 @@ void Liverpool::StartSections() { // at the first draw: the renderer is made by 
     auto& s = *sections;
     SyncRecorder("sections");
     const auto why = [&]() -> const char* {
-        if (!Vulkan::NativeModeRequested()) return "there is no native renderer";
         if (!Common::BindlessOn()) return "there is no bindless";
-        if (draw_pipe->HasStage()) return "the buffer stage is on";
-        if (early_fences_mode || early_fences_pending) return "early fences are on";
-        if (Vulkan::NativeRenderer::PreparedOn()) return "prepared draws are on";
         if (Vulkan::Rasterizer::RepeatsDraws()) return "repeated draws are on";
         if (!StateVersionsOn() || !KeepPassOn()) return "SHADGT_STATE_VERSIONS or SHADGT_KEEP_PASS is off";
         if (!Common::PerfFeatureEnabled(62) || !Common::PerfFeatureEnabled(65)) return "PERF-047 or PERF-050 is off";

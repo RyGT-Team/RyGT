@@ -16,6 +16,7 @@
 #include <queue>
 #include <xbyak/xbyak.h>
 #include <xbyak/xbyak_util.h>
+#include "common/diagnostics.h"
 #include "common/arch.h"
 #include "common/decoder.h"
 #include "common/io_file.h"
@@ -53,7 +54,7 @@ using namespace Xbyak::util;
 // old size).
 static std::size_t SrtStorageLimit() {
     constexpr std::size_t MiB = std::size_t{1} << 20;
-    if (const char* env = std::getenv("SHADGT_SRT_STORAGE_MB"); env && *env) {
+    if (const char* env = Common::DiagEnv("SHADGT_SRT_STORAGE_MB"); env && *env) {
         if (const auto mib = std::strtoull(env, nullptr, 10); mib != 0) {
             return static_cast<std::size_t>(std::min<unsigned long long>(mib, 4095)) * MiB;
         }
@@ -218,7 +219,7 @@ WalkerCode RegisterWalkerCode(const u8* ptr, size_t size, u64 key) {
 
 namespace {
 
-static void DumpSrtProgram(const Shader::Info& info, const u8* code, size_t codesize) {
+[[maybe_unused]] static void DumpSrtProgram(const Shader::Info& info, const u8* code, size_t codesize) {
     using namespace Common::FS;
 
     const auto dump_dir = GetUserPath(PathType::ShaderDir) / "dumps";
@@ -232,7 +233,6 @@ static void DumpSrtProgram(const Shader::Info& info, const u8* code, size_t code
     u64 code_end = address + codesize;
     ZydisDecodedInstruction instruction;
     ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
-    ZyanStatus status = ZYAN_STATUS_SUCCESS;
     while (address < code_end && ZYAN_SUCCESS(Common::Decoder::Instance()->decodeInstruction(
                                      instruction, operands, reinterpret_cast<void*>(address)))) {
         std::string s =
@@ -299,7 +299,6 @@ static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
         break;
     default:
         UNREACHABLE_MSG("Unsupported register for SRT walker patch");
-        return false;
     }
 
     // Fill nops
@@ -815,9 +814,9 @@ static bool CanComputeOffset(PassInfo& pass_info, const IR::Value& value) {
 
 static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& pass_info,
                          Xbyak::CodeGenerator& c) {
-    if (subtree->GetOpcode() == IR::Opcode::ReadConst && subtree->Flags<u16>() == 0 ||
-        subtree->GetOpcode() == IR::Opcode::ReadConstBuffer &&
-            subtree->Flags<IR::BufferInstInfo>().flatbuf_off_dw == 0) {
+    if ((subtree->GetOpcode() == IR::Opcode::ReadConst && subtree->Flags<u16>() == 0) ||
+        (subtree->GetOpcode() == IR::Opcode::ReadConstBuffer &&
+         subtree->Flags<IR::BufferInstInfo>().flatbuf_off_dw == 0)) {
         return;
     }
 

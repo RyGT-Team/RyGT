@@ -1735,12 +1735,9 @@ bool Ask(u32 most) noexcept {
             g_enough = true;
             return false;
         }
-        for (const char* const name : {"SHADGT_EARLY_FENCES", "SHADGT_EARLY_FENCES_FLAG", "SHADGT_OCCLUSION_AT_DECODE"}) {
-            const char* const env = std::getenv(name);
-            if (env && *env && *env != '0') { // labels written at decoding do not pass by the journal
-                LOG_ERROR(Render, "DIAG-SGT-522: nothing is recorded with {}", name);
-                return false;
-            }
+        if (const char* const env = std::getenv("SHADGT_OCCLUSION_AT_DECODE"); env && *env && *env != '0') {
+            LOG_ERROR(Render, "DIAG-SGT-522: nothing is recorded with SHADGT_OCCLUSION_AT_DECODE"); // (what is written at decoding does not pass by the journal)
+            return false;
         }
         u32 kept = 0;
         std::error_code none;

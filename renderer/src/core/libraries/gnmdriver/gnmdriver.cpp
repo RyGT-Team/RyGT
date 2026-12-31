@@ -566,7 +566,7 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexAuto(u32* cmdbuf, u32 size, u32 index_count, u32
         (flags & 0x1ffffffe) == 0) { // no predication will be set in the packet
         cmdbuf = WritePacket<PM4ItOpcode::DrawIndexAuto>(
             cmdbuf, PM4ShaderType::ShaderGraphics, index_count,
-            sceKernelIsNeoMode() ? flags & 0xe0000000u | 2u : 2u);
+            sceKernelIsNeoMode() ? (flags & 0xe0000000u) | 2u : 2u);
         WriteDrawTrailingNop(cmdbuf, DrawTagSend()
                                          ? DrawTag(__builtin_return_address(0), cmdbuf, 0, index_count)
                                          : u64{0});
@@ -674,7 +674,6 @@ int PS4_SYSV_ABI sceGnmDrawIndexIndirectMulti(u32* cmdbuf, u32 size, u32 data_of
 int PS4_SYSV_ABI sceGnmDrawIndexMultiInstanced() {
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
     UNREACHABLE();
-    return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceGnmDrawIndexOffset(u32* cmdbuf, u32 size, u32 index_offset, u32 index_count,
@@ -714,7 +713,7 @@ s32 PS4_SYSV_ABI sceGnmDrawIndirect(u32* cmdbuf, u32 size, u32 data_offset, u32 
         cmdbuf[0] = data_offset;
         cmdbuf[1] = vertex_sgpr_offset == 0 ? 0 : (vertex_sgpr_offset & 0xffffu) + sgpr_offset;
         cmdbuf[2] = instance_sgpr_offset == 0 ? 0 : (instance_sgpr_offset & 0xffffu) + sgpr_offset;
-        cmdbuf[3] = sceKernelIsNeoMode() ? flags & 0xe0000000u | 2u : 2u; // auto index
+        cmdbuf[3] = sceKernelIsNeoMode() ? (flags & 0xe0000000u) | 2u : 2u; // auto index
 
         cmdbuf += 4;
         WriteTrailingNop<3>(cmdbuf);
@@ -726,7 +725,6 @@ s32 PS4_SYSV_ABI sceGnmDrawIndirect(u32* cmdbuf, u32 size, u32 data_offset, u32 
 int PS4_SYSV_ABI sceGnmDrawIndirectCountMulti() {
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
     UNREACHABLE();
-    return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceGnmDrawIndirectMulti(u32* cmdbuf, u32 size, u32 data_offset, u32 max_count,
@@ -747,7 +745,7 @@ s32 PS4_SYSV_ABI sceGnmDrawIndirectMulti(u32* cmdbuf, u32 size, u32 data_offset,
         cmdbuf[2] = instance_sgpr_offset == 0 ? 0 : (instance_sgpr_offset & 0xffffu) + sgpr_offset;
         cmdbuf[3] = max_count;
         cmdbuf[4] = sizeof(DrawIndirectArgs);
-        cmdbuf[5] = sceKernelIsNeoMode() ? flags & 0xe0000000u | 2u : 2u; // auto index
+        cmdbuf[5] = sceKernelIsNeoMode() ? (flags & 0xe0000000u) | 2u : 2u; // auto index
 
         cmdbuf += 6;
         WriteTrailingNop<3>(cmdbuf);
@@ -1909,7 +1907,7 @@ s32 PS4_SYSV_ABI sceGnmSetVgtControl(u32* cmdbuf, u32 size, u32 prim_group_sz_mi
             wd_switch_only_on_eop_mode != 0
                 ? (partial_vs_wave_mode & 1) << 0x10 | prim_group_sz_minus_one | wd_switch_on_eop |
                       switch_on_eoi | 0x40000u
-                : prim_group_sz_minus_one & 0x1cffffu | wd_switch_on_eop | switch_on_eoi | 0x50000u;
+                : (prim_group_sz_minus_one & 0x1cffffu) | wd_switch_on_eop | switch_on_eoi | 0x50000u;
         if (!UseNeoCompatSequences) {
             PM4CmdSetData::SetUconfigReg(cmdbuf, 0x40000258u,
                                          reg_value | 0x600000u); // IA_MULTI_VGT_PARAM

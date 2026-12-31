@@ -17,8 +17,6 @@
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
 
 namespace VideoCore {
-class BufferCache;
-class TextureCache;
 } // namespace VideoCore
 
 namespace Vulkan {
@@ -82,17 +80,6 @@ struct GraphicsPipelineKey {
 
 class GraphicsPipeline : public Pipeline {
 public:
-    struct ParallelStageSummary {
-        bool known{true};
-        bool safe{true};
-        bool vertex_fetch{};
-        bool uses_direct{};
-    };
-
-    const ParallelStageSummary& GetParallelStageSummary() const noexcept {
-        return parallel_stage_summary;
-    }
-
     /// PERF-SGT-516: what the command thread asks before it puts a draw into a section.
     struct SectionFacts {
         u32 mrt_mask{};
@@ -219,7 +206,7 @@ public:
         GetVertexInputs(attributes, bindings, divisors, guest_buffers, step_rate_0, step_rate_1,
                         GetStage(Shader::SwStage::Vertex), raw);
     }
-    /// OPT-011: the same with the vertex stage's info given (a game job thread's copy).
+    /// OPT-011: the same with the vertex stage's info given.
     /// FEAT-SGT-090: from the V#s ReadRawVertexSharps read (raw), not read again.
     template <typename Attribute, typename Binding>
     void GetVertexInputs(VertexInputs<Attribute>& attributes, VertexInputs<Binding>& bindings,
@@ -242,15 +229,8 @@ private:
     bool link_skipped{}; ///< FEAT-GTS-470
 
 public:
-    /// PERF-021: optimized relinks wait until no new pipeline has been needed for a while, so
-    /// they never take cores from pipelines a draw is waiting for.
-    static void NotePipelineMiss();
     /// FEAT-GTS-470: built with g_pipeline_libraries_only: no linked pipeline.
     bool LinkSkipped() const noexcept { return link_skipped; }
-    bool CanRetire() const {
-        return !library_link || !library_link->optimized.valid() ||
-               library_link->optimized.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
-    }
 
     /// PERF-019: a pipeline built on a worker from copies of the shader infos points at the
     /// cached infos once it is used.
@@ -258,12 +238,11 @@ public:
     void NoteSectionFacts() noexcept; ///< PERF-SGT-516: after it
 
 private:
-    /// PERF-017: stage libraries of a runtime pipeline and the optimized link built from them.
+    /// PERF-017: stage libraries of a runtime pipeline.
     struct LibraryLink {
         /// Vertex input and fragment output libraries; the shader libraries are shared (PERF-018).
         std::array<vk::UniquePipeline, 2> owned_libraries;
         std::array<std::shared_ptr<vk::UniquePipeline>, 2> shared_libraries;
-        std::future<void> optimized;
     };
     /// PERF-018 / SHD-002: hashes of the stage set layouts' bindings, so a shader library is
     /// shared between pipelines whose sets for its stages are identically defined.
@@ -299,9 +278,6 @@ public:
     /// FIX-GT7-998 (bindless): vr_taa.frag runs, not the game's shader, which has its own use for the constants told to ours.
     bool OwnSmoothing() const {
         return smoothing == 2;
-    }
-    bool HasEyeWords() const {
-        return std::ranges::any_of(eye_words, [](u16 words) { return words != 0; });
     }
     /// The variants of a shader share their info and differ in how far apart the eyes' words are: noted at each draw.
     void NoteEyeWords() const {
@@ -380,7 +356,6 @@ private:
     bool group_vertex_sharps{};
     bool single_vertex_sharp{}; ///< FEAT-SGT-090: one attribute, its V# in memory
     u32 serial{};               ///< FEAT-SGT-090
-    ParallelStageSummary parallel_stage_summary;
     SectionFacts section_facts;
 };
 

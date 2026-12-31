@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: PipelineCache's construction, destruction and the driver cache, moved from vk_pipeline_cache.cpp.
+#include "common/diagnostics.h"
 #include "common/bindless_switch.h"
 #include "video_core/shader_store_prune.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
@@ -59,7 +60,7 @@ static u64 DiagTesDumpAddress(const Instance& instance) {
         auto* words = static_cast<volatile u32*>(mapped);
         const u64 gpu = device.getBufferAddress(vk::BufferDeviceAddressInfo{.buffer = buffer});
         const auto root = Common::FS::GetUserPath(Common::FS::PathType::UserDir).parent_path();
-        static std::jthread watch{[words, size, root](std::stop_token stop) {
+        static std::jthread watch{[words, root](std::stop_token stop) {
             u32 n = 0;
             while (!stop.stop_requested()) {
                 std::error_code error;
@@ -93,7 +94,7 @@ static u64 DiagTesDumpAddress(const Instance& instance) {
 }
 u64 DiagLdsReadCountersAddress(const Instance& instance) {
     static const u64 address = [&]() -> u64 {
-        const char* env = std::getenv("SHADGT_DIAG_LDS_READS");
+        const char* env = Common::DiagEnv("SHADGT_DIAG_LDS_READS");
         if (!(env && env[0] == '1')) return 0;
         const vk::Device device = instance.GetDevice();
         constexpr vk::DeviceSize size = 64 * 8;
@@ -282,7 +283,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         // FIX-SGT-193: SHADGT_FLOAT64=0 translates as for a GPU without 64-bit floats (Intel Arc
         // A-series), to check that path on another GPU.
         .support_float64 = instance.IsShaderFloat64Supported() && [] {
-            const char* env = std::getenv("SHADGT_FLOAT64");
+            const char* env = Common::DiagEnv("SHADGT_FLOAT64");
             return !(env && env[0] == '0');
         }(),
         .supports_denorm_behavior_independence =
@@ -441,7 +442,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         const bool native_cube = native_cube_env && *native_cube_env ? native_cube_env[0] != '0'
                                                                      : !instance.IsAmdGcn();
         profile.native_cube_sampling =
-            NativeModeRequested() && instance.IsImageCubeArraySupported() && native_cube;
+            instance.IsImageCubeArraySupported() && native_cube;
         LOG_INFO(Render_Vulkan, "FIX-GTS-364 (FIX-GT7-151): native cube sampling {}{}",
                  profile.native_cube_sampling ? "on" : "off",
                  native_cube_env && *native_cube_env ? " (SHADGT_NATIVE_CUBE)"
@@ -504,7 +505,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         g_capture_dir = cache_dir / fmt::format("{}.capture", serial);
         g_programs_dir = cache_dir / fmt::format("{}-programs", serial); // FEAT-GTS-470
         const auto manifest_on = [](const char* name) {
-            const char* env = std::getenv(name);
+            const char* env = Common::DiagEnv(name);
             return env && env[0] == '1';
         };
         // FEAT-GTS-478: pre-translation is on unless SHADGT_MANIFEST_PRETRANSLATE=0: a manifest
@@ -515,7 +516,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             try { MergeManifestFolders(); }
             catch (const std::exception& e) { LOG_WARNING(Render_Vulkan, "FEAT-GTS-470: manifest merge stopped: {}", e.what()); }
         }
-        const char* verify = std::getenv("SHADGT_MANIFEST_VERIFY");
+        const char* verify = Common::DiagEnv("SHADGT_MANIFEST_VERIFY");
         if (verify && verify[0] == '1') {
             try {
                 verify_thread = std::jthread([this](std::stop_token stop) {
@@ -596,22 +597,6 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                 try { store_readers = std::make_unique<StoreReaders>(8, *this); }
                 catch (const std::exception& e) {
                     LOG_WARNING(Render_Vulkan, "Shader store readers unavailable, using synchronous reads: {}", e.what());
-                }
-            }
-            // D10: the old renderer's translations stand in while the new renderer's are built.
-            // SHADGT_LEGACY_FALLBACK=0 turns it off.
-            // SHD-002: not with stage descriptor sets: the old translations bind everything
-            // in set 0.
-            if (profile.direct_buffers && false) {
-                const char* fallback_env = std::getenv("SHADGT_LEGACY_FALLBACK");
-                if (!fallback_env || fallback_env[0] != '0') {
-                    Storage::DataBase::Legacy().OpenLegacy();
-                    legacy_fallback = Storage::DataBase::Legacy().IsOpened();
-#ifndef NDEBUG
-                    legacy_stats.since = std::chrono::steady_clock::now();
-#endif
-                    LOG_WARNING(Render_Vulkan, "D10: old-renderer shader fallback {}",
-                                legacy_fallback ? "on" : "off (no old shader store)");
                 }
             }
             LOG_WARNING(Render_Vulkan,

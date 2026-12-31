@@ -82,7 +82,6 @@ static_assert(sizeof(Shader::HwFragmentRuntimeInfo) == 248 && sizeof(Shader::Run
 // translated again, once.
 static constexpr u32 ShaderMetaVersion = 19u;
 static constexpr u32 ShaderMetaVersionNoExplicitLod = 18u;
-static constexpr u32 ShaderMetaVersionWithoutResourceUsage = 15u;
 static constexpr u32 ShaderMetaVersionWithoutAttributeFlags = 14u;
 // 9: rect/quad-list helper shaders built from complete attribute info (FIX-012). Version 8
 // entries still load unless they carry such helper shaders, which may have been built from a
@@ -90,8 +89,6 @@ static constexpr u32 ShaderMetaVersionWithoutAttributeFlags = 14u;
 // 10: quad-list helper control shaders without the local index array (FIX-013). Entries of
 // versions 8 and 9 still load unless they carry rect/quad-list helper shaders.
 static constexpr u32 PipelineKeyVersion = 10u;
-static constexpr u32 PipelineKeyVersionWithoutAttributeFlags = 8u;
-static constexpr u32 PipelineKeyVersionOldQuadHelpers = 9u;
 } // namespace Serialization
 
 namespace {

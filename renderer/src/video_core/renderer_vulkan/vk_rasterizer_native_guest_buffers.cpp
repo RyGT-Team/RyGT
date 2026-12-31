@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's guest buffers, snapshots and per-frame ranges, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "common/prefetch.h"
 #include "ryty_gpu/ryty_vr_in_place.h"
 #include "common/read_once.h"
@@ -27,8 +28,6 @@ bool NativeRenderer::PolledFrameTexture(VAddr address, u64 size) {
     return InPerFrameMemory(address, size); // FIX-GT7-122: up to its end as seen
 }
 
-/// FIX-194: written ranges up to this size have their recently CPU-written pages written back.
-constexpr u64 MaxRegionWriteback = 4_MB;
 
 /// FIX-GT7-927 (SHADGT_PERFRAME_LOOK_AGAIN=0: as before)
 static bool PerFrameLooksAgain() {
@@ -233,7 +232,7 @@ thread_local bool g_inplace_diag_snapshot = false;
 bool InPlaceDiagOn() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_DIAG_INPLACE_BYTES");
+        const char* env = Common::DiagEnv("SHADGT_DIAG_INPLACE_BYTES");
         return env && env[0] == '1';
     });
     return on;
@@ -476,8 +475,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     }
     BufferMemo* memo_at = order_entry;
     if (!memo_at) {
-        const u64 slot = NextMemoEnabled() ? MemoHash(memo_key.data(), memo_key.size(), 0)
-                                          : XXH3_64bits(memo_key.data(), sizeof(memo_key));
+        const u64 slot = XXH3_64bits(memo_key.data(), sizeof(memo_key));
         const size_t memo_slot = slot & (Ctx().buffer_memos.size() - 1);
         memo_at = &Ctx().buffer_memos[memo_slot];
         {
@@ -709,7 +707,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
     if (listed_only && std::ranges::any_of(InplaceRanges(), [&](const auto& range) {
             return address < range.second && address + size > range.first;
         })) {
-        if (auto* direct = r.buffer_cache.GetDirectMemory()) {
+        if (auto* direct = r.GetDirectMemory()) {
             std::optional<std::pair<const VideoCore::Buffer*, u64>> found;
             if (direct->EnsureImported(address, size)) {
                 found = direct->FindBuffer(address, size);
@@ -809,7 +807,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
     if (write) {
         DropMirrorsCardWrites(address, size); // NAT-150: the GPU writes guest memory there
     }
-    if (auto* direct = r.buffer_cache.GetDirectMemory();
+    if (auto* direct = r.GetDirectMemory();
         direct && direct->EnsureImported(address, size)) {
         if (const auto found = direct->FindBuffer(address, size)) {
             if (!write && !in_async) RytyVr::Early::Note(RytyVr::Early::g_dispatch ? RytyVr::Early::ByDispatch : RytyVr::Early::InPlace);
@@ -1038,15 +1036,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr ad
                                         });
                                         return non_exec && covered == bytes;
                                     },
-                                    [](u64, u64) {
-                                        // All P1/P2 import entry points are disabled by these
-                                        // immutable startup modes. A later DLL load revokes leases.
-#ifndef NDEBUG
-                                        if (VideoCore::g_imported_count.load(std::memory_order_acquire) != 0)
-                                            return false;
-#endif
-                                        return SnapshotLease::PrototypeCompatible();
-                                    },
+                                    [](u64, u64) { return true; },
                                     [&](u64 begin, u64 bytes) {
                                         touched_watch = true;
                                         WatchPages(begin, bytes);
@@ -1207,7 +1197,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr ad
 
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GatherOnGpu(VAddr address, u64 size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::GatherOnGpu}; // DIAG-SGT-023
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     if (!direct || size > 256_MB || !direct->EnsureImported(address, size)) {
         return std::nullopt;
     }

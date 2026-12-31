@@ -145,7 +145,7 @@ struct IgnoreLearned {
 inline bool FragmentInPlace() {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_FRAGMENT_IN_PLACE");
-        return !(env && env[0] == '0') && Vulkan::NativeModeRequested();
+        return !(env && env[0] == '0');
     }();
     return on;
 }
@@ -157,7 +157,7 @@ inline bool FragmentInPlace() {
 inline bool VertexInPlace() {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_VERTEX_IN_PLACE");
-        return !(env && env[0] == '0') && Vulkan::NativeModeRequested();
+        return !(env && env[0] == '0');
     }();
     return on;
 }

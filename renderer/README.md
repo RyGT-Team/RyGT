@@ -43,10 +43,6 @@ which the RyGT launcher sets from GT7's options (and its Advanced page, per game
 - HUD editor: F7 in a race (ultrawide only) shows the HUD pieces as boxes to drag and resize; Save
   writes `user\custom_configs\hud_layout.ini`. Placed pieces apply to race HUDs only (told apart by
   their multisampled track and course maps), not to menus.
-- Prepared draws for GT7 (GT7-PREP): hooks on GT7's (CUSA24769 1.00) PGL job begin, end and fork,
-  installed only with `SHADGT_NATIVE_PREPARE=1` or `SHADGT_NATIVE_SHADOW=1` and only when the
-  executable's bytes match. Ended jobs are walked on `SHADGT_NATIVE_PREPARE_WORKERS` renderer threads
-  (default 4; 0 walks on the job's thread, as before).
 - DLSS multi-frame generation (GT-MFG): `SHADGT_DLSSG_FRAMES=1..5` generated frames a game frame
   (default 1, as before; more than 1 needs an RTX 50 and falls back to 1 when refused).
 - Fast flips (GT-FF): enabled by default with the native renderer when FSR/DLSS frame generation

@@ -9,36 +9,20 @@
 #include "ryty_gpu/native/ordered_timing.h"
 #include <exception>
 #include "ryty_gpu/native/cpu_stack_registry.h"
-#include "ryty_gpu/native/shadow.h"
 #include "ryty_gpu/native/cube_view_policy.h"
 #include "ryty_gpu/native/readable_binding.h"
-#include "ryty_gpu/native/ahead_descriptor_pools.h"
-#include "ryty_gpu/native/per_draw_view_proof.h"
+#include "ryty_gpu/native/readable_memory.h"
 #include "ryty_gpu/native/adaptive_xxh3.h"
-#include "ryty_gpu/native/batch_view_walk.h"
-#include "parallel_absent_sampled_image.h"
-#include "ryty_gpu/native/parallel_mode_control.h"
-#include "ryty_gpu/native/sync_owner_pins.h"
 #include "ryty_gpu/native/rhi/completed_owner_release.h"
-#include "ryty_gpu/native/prepared_direct_slot.h"
-#include "ryty_gpu/native/readonly_hint.h"
 #include "ryty_gpu/native/high_cpu_writeback.h"
 #include "ryty_gpu/native/linear_image_download.h"
-#include "ryty_gpu/native/parallel_direct_capability.h"
-#include "ryty_gpu/native/parallel_gate_histogram.h"
 #include "ryty_gpu/native/buffer_sizes.h"
 #include "ryty_gpu/native/descriptor_dead_handles.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/videoout/buffer.h"
-#include "ryty_gpu/native/parallel_rotate_segment.h"
-#include "ryty_gpu/native/natural_scope_boundary.h"
 #include "ryty_gpu/native/attachment_alias.h"
 #include "ryty_gpu/native/attachment_feedback.h"
 #include "ryty_gpu/native/depth_snapshot_copies.h"
-#include "ryty_gpu/native/prepared_index_bounds.h"
-#include "ryty_gpu/native/prepared_direct_absent.h"
-#include "ryty_gpu/native/per_draw_stage_proof.h"
-#include "ryty_gpu/native/positive_handle_cache.h"
 #include "parallel_submit_context.h"
 #include "ryty_gpu/native/descriptor_alloc_metrics.h"
 #include "a82_capture_gate.h"
@@ -88,7 +72,6 @@
 #include "video_core/amdgpu/guest_dispatch.h"
 #include "common/geometry_trace.h"
 #include "video_core/renderer_vulkan/pipeline_owner.h"
-#include "video_core/buffer_cache/proto_import.h"
 #include "video_core/renderer_vulkan/upload_memory_recovery.h"
 #include "video_core/host_shaders/native_region_writeback_comp.h"
 #include "video_core/renderer_vulkan/stable_region_bindings.h"
@@ -159,7 +142,6 @@
 #include "ryty_gpu/native/gpu_checkpoints.h"
 #include "ryty_gpu/native/slow_call_trace.h"
 #include "video_core/renderer_vulkan/kept_shadow_map.h"
-#include "ryty_gpu/native/job_walker.h"
 #include "ryty_gpu/native/rhi/rhi_vulkan.h"
 #include "ryty_gpu/ryty_ghost.h"
 #include "ryty_gpu/ryty_fsr3.h"
@@ -168,6 +150,7 @@
 #include "video_core/amdgpu/draw_pipe.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/direct_memory.h"
+#include "video_core/buffer_cache/guest_views.h"
 #include "video_core/renderer_vulkan/depth_attachment.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/resource_binding.h"
@@ -182,7 +165,6 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/texture_cache/image_descriptor.h"
 #include "video_core/texture_cache/sampler.h"
-#include "video_core/texture_cache/texture_cache.h"
 
 namespace VideoCore {
 vk::ImageViewType ConvertImageViewType(AmdGpu::ImageType type);
@@ -291,240 +273,11 @@ enum MirrorDiagnosticReason : u32 { MirrorCandidateNew,MirrorCandidateSameFrame,
 inline bool MirrorDiagnosticEnabled() {
 #if !defined(NDEBUG)
     READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {const char* p=std::getenv("SHADGT_NATIVE_MIRROR_DIAG");return p && p[0]=='1' && !p[1];});
+    const bool enabled = enabled_once([] {const char* p=Common::DiagEnv("SHADGT_NATIVE_MIRROR_DIAG");return p && p[0]=='1' && !p[1];});
     return enabled;
 #else
     return false;
 #endif
-}
-struct AheadVulkanBackend {
-    using Pool=vk::DescriptorPool;using Layout=vk::DescriptorSetLayout;using Set=vk::DescriptorSet;
-    static constexpr std::size_t MaxSetsPerPool=256;
-    static constexpr std::array<std::size_t,4> MaxDescriptorsPerPool{4096,4096,512,2048};
-    vk::Device device;
-    Pool Create() noexcept {try {
-        const std::array<vk::DescriptorPoolSize,4> sizes{{{vk::DescriptorType::eStorageBuffer,4096},{vk::DescriptorType::eSampledImage,4096},{vk::DescriptorType::eStorageImage,512},{vk::DescriptorType::eSampler,2048}}};
-        const auto [result,pool]=device.createDescriptorPool(vk::DescriptorPoolCreateInfo{.maxSets=u32(MaxSetsPerPool),.poolSizeCount=u32(sizes.size()),.pPoolSizes=sizes.data()});
-        return result==vk::Result::eSuccess?pool:Pool{};
-    } catch(...) {return {};}}
-    bool Reset(Pool pool) noexcept {try{return device.resetDescriptorPool(pool)==vk::Result::eSuccess;}catch(...){return false;}}
-    bool Allocate(Pool pool,std::span<const Layout> layouts,std::span<Set> sets) noexcept {try {
-        const vk::DescriptorSetAllocateInfo a{.descriptorPool=pool,.descriptorSetCount=u32(layouts.size()),.pSetLayouts=layouts.data()};
-        return device.allocateDescriptorSets(&a,sets.data())==vk::Result::eSuccess;
-    } catch(...) {return false;}}
-    void Destroy(Pool pool) noexcept {device.destroyDescriptorPool(pool);}
-};
-using AheadPools=Native::Parallel::AheadDescriptorPools<AheadVulkanBackend,4,Shader::Backend::MaxDescriptorSets>;
-struct AheadContext {
-    AheadPools pools;std::atomic<bool> closing{},mode{};std::atomic<u64> active{},attempts{},ready{},used{},unused{},used_sets{},unused_sets{},failures{},capacity{};
-    explicit AheadContext(vk::Device device):pools(AheadVulkanBackend{device}){}
-};
-struct AheadLease {
-    std::shared_ptr<AheadContext> context;AheadPools::LeasePtr lease;
-    std::array<vk::DescriptorSet,Shader::Backend::MaxDescriptorSets> sets{};
-    std::array<vk::DescriptorSetLayout,Shader::Backend::MaxDescriptorSets> layouts{};
-    vk::PipelineLayout pipeline_layout{};std::shared_ptr<const void> pipeline_owner;std::size_t prepared_sets{},used_sets{};bool used{};
-    ~AheadLease(){if(context && lease){if(!used)context->unused.fetch_add(1,std::memory_order_relaxed);context->unused_sets.fetch_add(prepared_sets-used_sets,std::memory_order_relaxed);}}
-};
-inline std::atomic<u32> ahead_enabled_contexts{};
-inline void SetAheadMode(AheadContext& c,bool enabled) noexcept {
-    const bool old=c.mode.exchange(enabled,std::memory_order_acq_rel);if(old==enabled)return;
-    c.pools.SetEnabled(enabled);if(enabled)ahead_enabled_contexts.fetch_add(1,std::memory_order_release);else ahead_enabled_contexts.fetch_sub(1,std::memory_order_release);
-}
-inline std::mutex ahead_context_mutex;
-inline std::unordered_map<const NativeRenderer*,std::shared_ptr<AheadContext>> ahead_contexts;
-inline bool AheadRequested() noexcept {static const bool enabled=[] {const char* p=std::getenv("SHADGT_PARALLEL_PRODUCER_DESCRIPTORS");return !p || (p[0]=='1' && !p[1]);}();return enabled;}
-// Experimental sidecar: enabled only by SHADGT_PARALLEL_RECORDING=1. The
-// renderer's recursive mutex serializes access to each sidecar; workers only
-// consume immutable pass packets and RHI device/instance handles.
-struct ParallelBindingCapture {
-    std::array<vk::DescriptorSet,Shader::Backend::MaxDescriptorSets> sets{};
-    // FIX-GTS-394: as Native::Parallel::Draw's.
-    std::array<u8,Shader::Backend::MaxDescriptorSets> dynamic_counts{};
-    boost::container::static_vector<u32,128> dynamic_offsets{};
-    AheadLease* ahead{};bool ahead_used{},write_structure_proven{},counts_proven{};
-    std::size_t ordinary_writes{},ordinary_buffers{},ordinary_images{};
-};
-inline thread_local ParallelBindingCapture* parallel_binding_capture=nullptr;
-struct ProofPhaseStats {u64 count{},wall_ns{},wall_max{};};
-struct RecordPartitionMetric {u64 count{},wall_ns{};};
-inline bool BatchViewWalkRequested() noexcept {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {const char* p=std::getenv("SHADGT_PARALLEL_BATCH_VIEW_WALK");return p && p[0]=='1' && !p[1];});
-    return enabled;
-}
-inline bool TransferPassesRequested() noexcept {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {const char* p=std::getenv("SHADGT_PARALLEL_TRANSFER_PASSES");return p && p[0]=='1' && !p[1];});
-    return enabled;
-}
-inline bool PreparedSampledProofRequested() noexcept {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {const char* p=std::getenv("SHADGT_PARALLEL_PREPARED_VIEW_PROOF");return p && p[0]=='1' && !p[1];});
-    return enabled;
-}
-inline Native::Parallel::ProofProducerRegistry prepared_proof_contexts;
-// Recorder-owned host update batch. Storage never moves while any write points into it.
-struct PendingDescriptorUpdates {
-    PendingDescriptorUpdates()=default;
-    PendingDescriptorUpdates(const PendingDescriptorUpdates&)=delete;
-    PendingDescriptorUpdates& operator=(const PendingDescriptorUpdates&)=delete;
-    PendingDescriptorUpdates(PendingDescriptorUpdates&&)=delete;
-    PendingDescriptorUpdates& operator=(PendingDescriptorUpdates&&)=delete;
-    static_assert(256*sizeof(vk::WriteDescriptorSet)+1024*sizeof(vk::DescriptorBufferInfo)+
-                  1024*sizeof(vk::DescriptorImageInfo)<=64*1024);
-    enum Reason : u32 { EndPass, Serial, Abandoned, Capacity, Unsupported, Exception, ReasonCount };
-    enum class Admission { Yes, Capacity, Unsupported };
-    std::array<vk::WriteDescriptorSet,256> writes{};
-    std::array<vk::DescriptorBufferInfo,1024> buffers{};
-    std::array<vk::DescriptorImageInfo,1024> images{};
-    std::size_t nw{},nb{},ni{};
-    u64 logical_draws{},actual_calls{},staged_rows{},immediate_draws{},overflow_draws{},unsupported_draws{},high_rows{};
-    std::array<u64,ReasonCount> flushes{};
-    template<bool Proven=false,class Groups>
-    Admission Check(const Groups& groups,u32 push,std::span<const vk::DescriptorBufferInfo> source_buffers,
-                    std::span<const vk::DescriptorImageInfo> source_images) const noexcept {
-        std::size_t w=nw,b=nb,i=ni;
-        for(u32 set=0;set<groups.size();++set) if(set!=push) for(const auto& row:groups[set]) {
-            if constexpr(Proven) {
-                if(row.pBufferInfo) {if(row.descriptorCount>buffers.size()-b)return Admission::Capacity;b+=row.descriptorCount;}
-                else {if(row.descriptorCount>images.size()-i)return Admission::Capacity;i+=row.descriptorCount;}
-            } else {
-                if(row.pNext || row.pTexelBufferView || !row.descriptorCount)return Admission::Unsupported;
-                const bool buffer=row.descriptorType==vk::DescriptorType::eUniformBuffer || row.descriptorType==vk::DescriptorType::eStorageBuffer;
-                const bool image=row.descriptorType==vk::DescriptorType::eSampler || row.descriptorType==vk::DescriptorType::eSampledImage;
-                if(buffer) {if(row.pImageInfo || !DescriptorSnapshot::BufferSliceValid(row.pBufferInfo,row.descriptorCount,source_buffers))return Admission::Unsupported;
-                    if(row.descriptorCount>buffers.size()-b)return Admission::Capacity;b+=row.descriptorCount;}
-                else if(image) {if(row.pBufferInfo || !DescriptorSnapshot::ImageSliceValid(row.pImageInfo,row.descriptorCount,source_images))return Admission::Unsupported;
-                    if(row.descriptorCount>images.size()-i)return Admission::Capacity;i+=row.descriptorCount;}
-                else return Admission::Unsupported;
-            }
-            if(w==writes.size())return Admission::Capacity;++w;
-        }
-        return Admission::Yes;
-    }
-    Admission CheckCounts(std::size_t w,std::size_t b,std::size_t i) const noexcept {
-        return Native::DescriptorCountsFit(w,b,i,writes.size()-nw,buffers.size()-nb,images.size()-ni) ? Admission::Yes : Admission::Capacity;
-    }
-    template<class Rows> void Stage(const Rows& rows,vk::DescriptorSet set) noexcept {
-        for(const auto& source:rows) {
-            auto row=source;row.dstSet=set;
-            if(row.pBufferInfo) {if(row.descriptorCount==1)buffers[nb]=*row.pBufferInfo;else std::copy_n(row.pBufferInfo,row.descriptorCount,buffers.data()+nb);row.pBufferInfo=buffers.data()+nb;nb+=row.descriptorCount;}
-            else {if(row.descriptorCount==1)images[ni]=*row.pImageInfo;else std::copy_n(row.pImageInfo,row.descriptorCount,images.data()+ni);row.pImageInfo=images.data()+ni;ni+=row.descriptorCount;}
-            writes[nw++]=row;NATIVE_DIAGNOSTIC(++staged_rows);
-        }
-        NATIVE_DIAGNOSTIC(high_rows=std::max<u64>(high_rows,nw));
-    }
-    void Flush(vk::Device device,Reason reason) noexcept {
-        if(!nw)return;
-        device.updateDescriptorSets(vk::ArrayProxy<const vk::WriteDescriptorSet>{static_cast<u32>(nw),writes.data()},{});
-        NATIVE_DIAGNOSTIC(++actual_calls);NATIVE_DIAGNOSTIC(++flushes[reason]);nw=nb=ni=0;
-    }
-};
-struct PassClosureStats {
-    // origin: split, preclosed serial scope, other boundary.
-    std::array<std::array<std::array<u64,7>,2>,3> sizes{};
-    // other/default, fast, ineligible, not-rendering, target, full, missing sets.
-    std::array<std::array<u64,7>,3> reasons{};
-    std::array<u64,3> empty_aborts{};
-    u32 origin=2;
-    static std::size_t Bucket(std::size_t n) noexcept {
-        return n==0?0:n==1?1:n<4?2:n<8?3:n<32?4:n<256?5:6;
-    }
-    void Close(std::size_t draws,bool queued,u32 mask) noexcept {
-#if !defined(NDEBUG)
-        ++sizes[origin][queued?0:1][Bucket(draws)];
-        if(!mask)++reasons[origin][0];
-        for(u32 i=0;i<6;++i)if(mask & (u32{1}<<i))++reasons[origin][i+1];
-#endif
-    }
-};
-struct ParallelRuntime {
-    // Mode at Draw's record-phase entry; every metric uses the existing 1/16 sample.
-    std::array<std::array<RecordPartitionMetric,5>,2> record_partition{};
-    Native::Parallel::RotationDiag rotation_diag{};
-    std::array<u64,9> pass_size_hist{};
-    PassClosureStats pass_closure{};
-    Native::Rhi::CommandList* active_list{};
-    vk::CommandBuffer active_cmd{};
-    u64 inline_continuations{};
-    u64 small_admission_exceptions{},large_admission_exceptions{};
-    u64 serial_split_attempts{},serial_split_success{},serial_split_first_draws{};
-    PendingDescriptorUpdates descriptor_updates;
-    u64 producer_structure_hits{},producer_vertex_hits{},producer_snapshot_hits{};
-    u64 producer_action_hits{},producer_upload_lookup_hits{},producer_stage_schema_hits{},producer_stage_lookup_hits{},clip_fast_hits{},direct_table_cache_hits{};
-    std::unique_ptr<Native::Parallel::PassCoordinator> coordinator;
-    std::unique_ptr<Native::Parallel::ModeController> mode_controller;
-    Native::Parallel::AppliedMode applied_mode{true};bool mode_initial_logged{};
-    std::shared_ptr<Native::Parallel::ProofProducerContext> prepared_proof_context;
-    std::unique_ptr<Native::Parallel::ModeController> transfer_mode_controller;
-    Native::Parallel::AppliedMode transfer_applied_mode{TransferPassesRequested()};bool transfer_mode_initial_logged{};
-    std::unique_ptr<Native::Parallel::ModeController> view_mode_controller;
-    Native::Parallel::AppliedMode view_applied_mode{BatchViewWalkRequested()};bool view_mode_initial_logged{};
-    u64 whole_seq{},whole_samples{},whole_wall_ns{},whole_cpu_samples{},whole_cpu_100ns{},whole_max_ns{};
-    ParallelGateHistogram gates;
-    std::shared_ptr<Native::Parallel::Pass> active;
-    Native::Parallel::PassCoordinator::StreamTicket draw_stream;
-    bool stream_attempted{};
-    Native::Parallel::SyncOwnerPins<> sync_pins;
-    std::size_t pin_slot=Native::Parallel::SyncOwnerPins<>::Invalid;
-    std::vector<Native::Parallel::Draw> scratch_draws;
-    std::shared_ptr<const void> lease;
-    u64 epoch{};
-    std::array<u64,11> descriptor_fail_reasons{};u32 descriptor_samples{};u64 descriptor_readonly_attempts{},descriptor_readonly_regions{},descriptor_readonly_imports{},descriptor_readonly_uncontained{},descriptor_readonly_unmatched{},descriptor_clip_nulls{},readonly_range_hint_hits{},readonly_range_hint_misses{},readonly_region_hint_hits{},readonly_region_hint_misses{};
-    u64 image_batch_draws{},image_batch_infos{},image_batch_fallbacks{},image_batch_invalidations{};
-    u64 image_bitmap_draws{},image_bitmap_rows{};
-    u64 native_vi_attempts{},native_vi_accepts{},native_vi_fallbacks{},native_vi_skipped{};
-    u64 native_upload_attempts{},native_upload_accepts{},native_upload_fallbacks{},native_upload_skipped{};
-    u64 buffer_prefix_attempts{},buffer_prefix_accepts{},buffer_prefix_fallbacks{},buffer_prefix_coherence_misses{},buffer_prefix_invalidations{};
-    // Readonly attempt failures, not draw failures: another descriptor proof may succeed.
-    std::array<u64,7> readonly_guard_failures{};
-    std::array<u64,9> readonly_special_kinds{};
-    std::array<ProofPhaseStats,9> proof_phases{};
-    std::array<ProofPhaseStats,8> whole_phases{};
-    Native::Parallel::PositiveHandleCache<vk::Sampler> sampler_proof;
-    u64 sampler_proof_drops{}; ///< FIX-GTS-503: samplers dropped when it was last cleared
-    u64 sampler_proof_hits{},sampler_proof_misses{},sampler_scan_steps{},sampler_scan_positives{};
-    u64 natural_preclosed{},natural_captured{},natural_serial_fallback{},natural_binding_skip{};
-    u64 absent_mode0_attempts{},absent_mode0_accepted{},absent_mode0_rejected{};
-    u64 sampled_null_view{},sampled_nonnull_sampler{},sampled_nongeneral{},sampled_canonical_null{};
-    u64 absent_sampled_attempts{},absent_sampled_accepted{},absent_sampled_rejected{};
-    u64 prepared_view_attempts{},prepared_view_accepted{},prepared_view_fallbacks{};
-    std::array<u64,7> captured_vertex_counts{};u64 captured_vertex_sum{};
-    Native::Parallel::ViewProofStats view_proof_stats{};
-    struct ViewSample {u64 sequence{},draws{},queried_draws{},image_infos{},sampled_entries{};std::array<u64,10> cardinality{};Native::Parallel::ViewProofStats proof{};} view_sample;
-    struct AheadFlight {std::shared_ptr<AheadLease> lease;std::function<void()> release;u64 tick{};};
-    std::array<AheadFlight,2048> ahead_flights{};std::size_t ahead_cursor{},ahead_live{};std::shared_ptr<AheadContext> ahead_context;
-    u64 proof_table_builds{},proof_table_hits{},extended_clear_rejected{},fast_rejected{},no_pass_room_rejected{},serial_scope_bypassed{},owner_slot_pressure{},eligible_in_serial_scope{},eligible_in_active_scope{},eligible_at_boundary{},vertex_candidates{},vertex_preflight_draws{},vertex_backing_pass{},vertex_bad_structure{},vertex_bad_binding{},vertex_bad_pnext{},vertex_unknown_backing{},vertex_direct_ranges{},vertex_direct_attempts{},vertex_direct_matches{},direct_slot_attempts{},direct_slot_accepted{},passes{},draws{},queued{},synchronous{},considered{},eligible{},unknown_resource_key{},buffer_rejected{},alias_rejected{},descriptor_rejected{},missing_sets{},preflight_seq{},preflight_samples{},preflight_wall_ns{},preflight_cpu_100ns{},preflight_cpu_samples{},drain_ns{},coordinator_cpu_100ns{},coordinator_cpu_samples{};
-    u64 serial_eligible_run{},serial_eligible_run_max{};std::array<u64,4> serial_eligible_runs{};
-    void FinishSerialEligibleRun() noexcept {
-#if !defined(NDEBUG)
-        if(!serial_eligible_run)return;
-        const auto n=serial_eligible_run;++serial_eligible_runs[n==1?0:n<4?1:n<8?2:3];serial_eligible_run=0;
-#endif
-    }
-    void NoteSerialEligible() noexcept {
-#if !defined(NDEBUG)
-        if(serial_eligible_run!=UINT64_MAX)++serial_eligible_run;
-        serial_eligible_run_max=std::max(serial_eligible_run_max,serial_eligible_run);
-#endif
-    }
-    bool closing{};
-};
-inline std::mutex parallel_sidecars_mutex;
-inline std::unordered_map<const NativeRenderer*,std::unique_ptr<ParallelRuntime>> parallel_sidecars;
-inline std::atomic<u64> parallel_sidecars_generation{1};
-bool ParallelRecordingRequested();
-inline ParallelRuntime* FindParallelRuntime(const NativeRenderer* renderer) {
-    if(!ParallelRecordingRequested())return nullptr;
-    struct Cache {const NativeRenderer* owner{};ParallelRuntime* sidecar{};u64 generation{};};
-    static thread_local Cache cache;
-    const u64 generation=parallel_sidecars_generation.load(std::memory_order_acquire);
-    if(cache.owner==renderer && cache.generation==generation)return cache.sidecar;
-    std::lock_guard lock(parallel_sidecars_mutex);
-    const auto it=parallel_sidecars.find(renderer);
-    cache={renderer,it==parallel_sidecars.end()?nullptr:it->second.get(),parallel_sidecars_generation.load(std::memory_order_relaxed)};
-    return cache.sidecar;
 }
 /// FEAT-SGT-088: a part of a draw's set-up, timed for the draws RecordDraw picks.
 struct SetupClock {
@@ -537,47 +290,13 @@ struct SetupClock {
         if (from) Native::MemoCount(counter, __rdtsc() - from);
     }
 };
-inline bool ParallelRecordingRequested() {
-    READ_ONCE(bool, requested_once);
-    const bool requested = requested_once([] {const char* p=std::getenv("SHADGT_PARALLEL_RECORDING");return p&&p[0]=='1'&&p[1]=='\0';});return requested;
-}
-inline bool ParallelReadonlyDescriptorEnabled() {static const bool yes=[] {const char* p=std::getenv("SHADGT_PARALLEL_READONLY_DESCRIPTOR");return p && p[0]=='1' && p[1]=='\0';}();return yes;}
-inline bool ParallelProofPhaseEnabled() {
-#if !defined(NDEBUG)
-static const bool enabled=[] {const char* p=std::getenv("SHADGT_PARALLEL_PROOF_PHASE_DIAG");return p && p[0]=='1' && !p[1];}();return enabled;
-#else
-    return false;
-#endif
-}
-inline bool ParallelGateDiagEnabled() {
-#if !defined(NDEBUG)
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {const char* p=std::getenv("SHADGT_PARALLEL_GATE_DIAG");return p&&p[0]=='1'&&p[1]=='\0';});return enabled;
-#else
-    return false;
-#endif
-}
-struct ParallelEligibilityStats {
-    u64 observed{}, eligible{}, race{}, nonindexed{}, single_color{}, no_clear{}, no_depth{}, no_descriptors{}, no_storage{}, no_feedback{}, eligible_draws_in_runs[7]{}, runs[7]{}, current{};
-    void Flush() { if (!current) return; unsigned bucket=0; u64 value=current; while(value>1 && bucket<6){value>>=1;++bucket;} ++runs[bucket]; eligible_draws_in_runs[bucket]+=current;current=0; }
-};
-inline thread_local ParallelEligibilityStats parallel_eligibility_stats;
-inline thread_local const NativeRenderer* parallel_eligibility_owner=nullptr;
-inline bool ParallelEligibilityEnabled() {
-#if !defined(NDEBUG)
- READ_ONCE(bool, enabled_once);
- const bool enabled = enabled_once([] {const char* p=std::getenv("SHADGT_PARALLEL_ELIGIBILITY_DIAG");return p&&p[0]=='1';});return enabled;
-#else
-    return false;
-#endif
-}
 inline thread_local Native::DescriptorAllocMetrics descriptor_alloc_metrics;
 inline thread_local u64 descriptor_bind_sets[2]{}, descriptor_bind_runs[2]{}, descriptor_bind_multi[2]{};
 inline thread_local const NativeRenderer* descriptor_alloc_owner = nullptr;
 inline bool DescriptorAllocDiagEnabled() {
 #if !defined(NDEBUG)
     READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] { const char* e=std::getenv("SHADGT_DESC_ALLOC_DIAG"); return e && e[0]=='1'; });
+    const bool enabled = enabled_once([] { const char* e=Common::DiagEnv("SHADGT_DESC_ALLOC_DIAG"); return e && e[0]=='1'; });
     return enabled;
 #else
     return false;
@@ -604,7 +323,6 @@ bool RytyGt7MenuActive();
 u64 RytyGt7ScreenExtent(); // FEAT-GT7-204 (F02), ryty_game_patch.cpp
 bool RytyGt7NativeDlssMenu();
 bool RytyRaceRunning(); // GAME-006, ryty_game_patch.cpp
-bool PrepareScope(); // PERF-GTS-450: races, or menus with SHADGT_NATIVE_PREPARE_MENUS=1
 bool RytyGtsRaceSession(); // WIDE-015
 int RytyGtsMenuScreen();   // WIDE-020
 float RytyDisplayAspect(); // GTS-009 (ryty_game_patch.cpp)
@@ -614,7 +332,7 @@ inline namespace NativeRendererShared {
 inline bool A82CaptureAfterRace() {
 #if !defined(NDEBUG)
     READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] { const char* p=std::getenv("SHADGT_A82_CAPTURE_AFTER_RACE"); return p && p[0]=='1'; });
+    const bool enabled = enabled_once([] { const char* p=Common::DiagEnv("SHADGT_A82_CAPTURE_AFTER_RACE"); return p && p[0]=='1'; });
     if (!enabled) return true;
     static A82RaceGate gate;
     static std::atomic<bool> logged_race{}, logged_armed{};
@@ -631,15 +349,8 @@ inline bool A82CaptureAfterRace() {
 inline thread_local u64 descriptor_hash_reused = 0;
 inline thread_local u64 descriptor_hash_refreshed = 0;
 
-using FlatUploadMemo = ImmutableUploadMemo<vk::DescriptorBufferInfo, Shader::MaxStageTypes>;
 inline std::atomic<u64> sampler_cache_epoch{1};
 
-inline FlatUploadMemo& UploadMemoFor(const NativeRenderer* renderer) {
-    struct Local { const NativeRenderer* owner{}; FlatUploadMemo memo; };
-    static thread_local Local local;
-    if (local.owner != renderer) { local.memo.Clear(); local.owner = renderer; }
-    return local.memo;
-}
 
 
 constexpr bool IsSceneCompositionShader(u64 hash) {
@@ -1202,43 +913,10 @@ struct PhaseClock {
         }
     }
 };
-// Diagnostic-only nested interval. Finish permits a precise boundary while
-// the destructor also records early returns; a completed sample is added once.
-struct RecordPartitionClock {
-    RecordPartitionMetric* metric{};
-    std::chrono::steady_clock::time_point start{};
-    explicit RecordPartitionClock(RecordPartitionMetric* value) : metric{t_timed ? value : nullptr} {
-        if(metric)start=std::chrono::steady_clock::now();
-    }
-    void Finish() noexcept {
-        if(!metric)return;
-        metric->wall_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
-        ++metric->count;metric=nullptr;
-    }
-    ~RecordPartitionClock(){Finish();}
-};
 #else
 inline constexpr bool t_timed = false;
 struct PhaseClock {
     explicit constexpr PhaseClock(u64&) noexcept {}
-};
-struct RecordPartitionClock {
-    explicit constexpr RecordPartitionClock(RecordPartitionMetric*) noexcept {}
-    constexpr void Finish() noexcept {}
-};
-#endif
-
-#if !defined(NDEBUG)
-inline thread_local RecordPartitionMetric* t_record_partition_end=nullptr;
-struct RecordPartitionEndGuard {
-    RecordPartitionMetric* previous;
-    explicit RecordPartitionEndGuard(RecordPartitionMetric* current) noexcept : previous{t_record_partition_end} {t_record_partition_end=current;}
-    ~RecordPartitionEndGuard(){t_record_partition_end=previous;}
-};
-#else
-inline constexpr RecordPartitionMetric* t_record_partition_end=nullptr;
-struct RecordPartitionEndGuard {
-    explicit constexpr RecordPartitionEndGuard(RecordPartitionMetric*) noexcept {}
 };
 #endif
 
@@ -1348,20 +1026,11 @@ inline bool OutOfMemoryLogDue(std::atomic<u32>& logged) {
 const Native::Rhi::Buffer* GridUploadSource(VAddr address, u64 size,
                                                    u64 frame); // PERF-SGT-284, below
 
-bool ParallelRingOn(); // PERF-GTS-399, below
 /// PERF-GT7-133: moves on when a region or mirror goes in or out of its map, and when a renderer
 /// goes, so that no thread keeps a stale set of the handles the renderer owns.
 inline std::atomic<u64> g_lds_owned_epoch{1};
 inline void NoteOwnedMapChange() { g_lds_owned_epoch.fetch_add(1, std::memory_order_acq_rel); }
 
-inline bool FaultAheadEnabled() {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_FAULT_AHEAD");
-        return env && env[0] == '1';
-    });
-    return enabled;
-}
 inline namespace NativeRendererShared {
 
 struct DisplaySlot {
@@ -1479,14 +1148,6 @@ inline bool RecycleFrameTextures() {
 }
 inline namespace NativeRendererShared {
 
-inline bool NextMemoEnabled() {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_NEXT");
-        return env && env[0] == '1';
-    });
-    return enabled;
-}
 inline u64 MemoHash(const u64* words, size_t count, u64 seed) {
     u64 h = seed ^ 0x9E3779B97F4A7C15ULL;
     for (size_t i = 0; i < count; ++i) {
@@ -1510,23 +1171,6 @@ inline AmdGpu::Sampler ReadBindingSampler(const Shader::SamplerResource& resourc
 }
 } // namespace NativeRendererShared
 
-
-// PERF-GTS-399 (SHADGT_PARALLEL_RING=1, with SHADGT_PARALLEL_RECORDING=1): the recorder's own lists
-// go through the command ring with parallel recording too. The ring was off in that mode, so
-// every command the recorder still records itself was a driver call on its thread (13% of its
-// CPU time in a race at Tokyo, the command thread at 12% of a core): the pass code took raw
-// handles of the recorder's lists (the list after a pass, a pass the recorder records itself,
-// the lists run at a splice), which a ring-recorded list does not have on this thread. Those
-// now take the list's command stream. The pass workers' own lists stay raw; they are run in
-// order by commands the recorder puts on the ring once the workers have ended them.
-inline bool ParallelRingOn() {
-    READ_ONCE(bool, on_once);
-    const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_PARALLEL_RING");
-        return env && env[0] == '1' && env[1] == '\0' && ParallelRecordingRequested();
-    });
-    return on;
-}
 
 // PERF-SGT-284 (GT7; SHADGT_GT7_GRID_VRAM=1 turns it on, off by default since FIX-SGT-357):
 // GT7's occlusion pass works on one
@@ -1678,14 +1322,6 @@ inline VAddr InplaceFrom() {
     return from;
 }
 
-inline bool FlatUploadReuseEnabled() {
-    // Diagnostic A/B control, sampled once at startup; reuse remains on by default.
-    static const bool reuse_enabled = [] {
-        const char* value = std::getenv("SHADGT_FLAT_UPLOAD_REUSE");
-        return !value || value[0] != '0' || value[1] != '\0';
-    }();
-    return reuse_enabled;
-}
 
 // DIAG-GTS-524: why the last MirrorBuffer call gave no mirror (1 off or over 64 MB, 2 refresh
 // refused, 3 first sighting, 4 seen this frame already, 5 rewritten memory, 6 queued).
@@ -1784,7 +1420,7 @@ constexpr bool CheckerboardDiagOn() {
 inline bool CheckerboardDiagOn() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_SAMPLE_LOCS_DIAG");
+        const char* env = Common::DiagEnv("SHADGT_SAMPLE_LOCS_DIAG");
         return Libraries::Kernel::sceKernelIsNeoMode() != 0 && !(env && env[0] == '0');
     });
     return on;
@@ -2034,7 +1670,7 @@ inline thread_local u64 g_bind_hash = 0;
 inline bool BindSplitDiagOn() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_DIAG_BIND_SPLIT");
+        const char* env = Common::DiagEnv("SHADGT_DIAG_BIND_SPLIT");
         return env && env[0] == '1';
     });
     return on;
@@ -2131,8 +1767,8 @@ inline bool ComputePrefixSnapshotOn() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_COMPUTE_PREFIX_SNAPSHOT");
-        if (env && env[0] == '0' && env[1] == ' ') return false;
-        if (env && env[0] == '1' && env[1] == ' ') return true;
+        if (env && env[0] == '0' && env[1] == '\0') return false;
+        if (env && env[0] == '1' && env[1] == '\0') return true;
         return Common::IsGt7();
     });
     return on;
@@ -2491,21 +2127,6 @@ struct PixelTrace {
 inline PixelTrace g_pixel_trace;
 } // namespace
 #endif
-
-// PERF-GTS-450 (SHADGT_NATIVE_PREPARE_MENUS=1): draws are prepared on the game's job threads
-// (OPT-010) outside races too. In the garage menu the recorder spent most of each car-body
-// draw resolving buffers and textures (~15-19 us a draw for ~1,900 draws a frame).
-inline bool PrepareOutsideRaces() {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_PREPARE_MENUS");
-        return env && env[0] == '1' && env[1] == '\0';
-    });
-    return enabled;
-}
-inline bool PrepareScope() {
-    return RytyGtsInRace() || PrepareOutsideRaces();
-}
 
 bool InPlaceDmaWritebackKept(); // FIX-SGT-042, below
 

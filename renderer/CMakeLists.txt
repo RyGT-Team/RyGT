@@ -906,8 +906,8 @@ set(COMMON src/common/logging/classes.cpp
            src/common/string_util.h
            src/common/sampling_profiler.cpp
            src/common/nvtx.h
-           src/common/read_capture.cpp
-           src/common/read_capture.h
+           src/common/guest_read.cpp
+           src/common/guest_read.h
            src/common/sampling_profiler.h
            src/common/frame_queue_trace.cpp
            src/common/frame_queue_trace.h
@@ -1214,19 +1214,12 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/amdgpu/tiling.h
                src/video_core/buffer_cache/buffer.cpp
                src/video_core/buffer_cache/buffer.h
-               src/video_core/buffer_cache/buffer_cache.cpp
-               src/video_core/buffer_cache/proto_import.cpp
                src/video_core/buffer_cache/direct_memory.cpp
+               src/video_core/buffer_cache/guest_views.cpp
+               src/video_core/buffer_cache/guest_views.h
                src/video_core/buffer_cache/direct_memory.h
-               src/video_core/buffer_cache/proto_import.h
-               src/video_core/buffer_cache/buffer_cache.h
-               src/video_core/buffer_cache/fault_manager.cpp
-               src/video_core/buffer_cache/fault_manager.h
-               src/video_core/buffer_cache/memory_tracker.h
-               src/video_core/buffer_cache/uploaded_pages.h
                src/video_core/buffer_cache/range_set.h
                src/video_core/buffer_cache/region_definitions.h
-               src/video_core/buffer_cache/region_manager.h
                src/video_core/renderer_vulkan/liverpool_to_vk.cpp
                src/video_core/renderer_vulkan/liverpool_to_vk.h
                src/video_core/renderer_vulkan/vk_common.cpp
@@ -1278,11 +1271,9 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/seen_plan.h
                src/video_core/renderer_vulkan/stage_contents.h
                src/video_core/renderer_vulkan/vk_rasterizer_pipelines.cpp
-               src/video_core/renderer_vulkan/vk_rasterizer_diagnostics.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_draw.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_fences.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_frame_dump.cpp
-               src/video_core/renderer_vulkan/vk_rasterizer_buffers.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_textures.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_rendering.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_state.cpp
@@ -1304,8 +1295,6 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/frame_copy.h
                src/video_core/renderer_vulkan/frame_pages.h
                src/video_core/renderer_vulkan/buffer_families.h
-               src/video_core/renderer_vulkan/vk_shader_hle.cpp
-               src/video_core/renderer_vulkan/vk_shader_hle.h
                src/video_core/renderer_vulkan/vk_shader_util.cpp
                src/video_core/renderer_vulkan/vk_shader_util.h
                src/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
@@ -1322,7 +1311,7 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/texture_cache/host_compatibility.h
                src/video_core/texture_cache/image.cpp
                src/video_core/texture_cache/image.h
-               src/video_core/texture_cache/image_aliasing.h
+               src/video_core/texture_cache/image_desc.h
                src/video_core/texture_cache/image_descriptor.h
                src/video_core/texture_cache/image_info.cpp
                src/video_core/texture_cache/image_info.h
@@ -1330,10 +1319,6 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/texture_cache/image_view.h
                src/video_core/texture_cache/sampler.cpp
                src/video_core/texture_cache/sampler.h
-               src/video_core/texture_cache/texture_cache.cpp
-               src/video_core/texture_cache/texture_cache.h
-               src/video_core/texture_cache/tile_manager.cpp
-               src/video_core/texture_cache/tile_manager.h
                src/video_core/texture_cache/types.h
                src/video_core/cache_storage.cpp
                src/video_core/cache_storage.h

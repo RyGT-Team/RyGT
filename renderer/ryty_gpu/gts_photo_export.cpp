@@ -5,7 +5,9 @@
 // own JPEG XR codec (WIC). Existing photos and "_t" previews are left in the gallery.
 // On unless SHADGT_PHOTO_EXPORT=0 or "photo_export": false in the game's config.
 
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <share.h>
 #include <wincodec.h>

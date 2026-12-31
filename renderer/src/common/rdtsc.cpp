@@ -11,7 +11,6 @@
 
 namespace Common {
 
-static constexpr size_t SecondToNanoseconds = 1000000000ULL;
 
 template <u64 Nearest>
 static u64 RoundToNearest(u64 value) {

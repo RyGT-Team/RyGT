@@ -77,10 +77,6 @@ public:
     }
 
     vk::Pipeline Handle() const noexcept {
-        // PERF-017: the fully optimized pipeline once a worker has linked it.
-        if (const VkPipeline optimized = optimized_pipeline.load(std::memory_order_acquire)) {
-            return optimized;
-        }
         return *pipeline;
     }
 
@@ -148,7 +144,6 @@ protected:
     DescriptorHeap& desc_heap;
     const Shader::Profile& profile;
     vk::UniquePipeline pipeline;
-    std::atomic<VkPipeline> optimized_pipeline{};
     vk::UniquePipelineLayout pipeline_layout;
     vk::PipelineLayout shared_layout{}; ///< FEAT-SGT-082 (the heap's; not owned)
     /// SHD-002: the layouts of the stage sets (set_layouts also holds the empty layout of sets

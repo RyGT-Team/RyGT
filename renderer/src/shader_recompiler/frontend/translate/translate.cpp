@@ -772,13 +772,10 @@ IR::F32 Translator::GetSrcMix(const InstOperand& operand) {
     }
     case OperandField::VccHi:
         UNREACHABLE();
-        break;
     case OperandField::M0:
         UNREACHABLE();
-        break;
     case OperandField::Scc:
         UNREACHABLE();
-        break;
     case OperandField::Inv2Pi:
         value = get_imm(static_cast<float>(1.0f / (2.0f * std::numbers::pi)));
         break;
