@@ -27,7 +27,7 @@
 #include "common/logging/log.h"
 #include "common/game_title.h"
 #include "common/perf_monitor.h"
-#include "common/read_capture.h"
+#include "common/guest_read.h"
 #include "core/address_space.h"
 #include "core/libraries/kernel/equeue.h"
 #include "core/libraries/kernel/process.h"
@@ -1231,16 +1231,6 @@ void MemoryManager::CopySparseMemory(VAddr virtual_addr, u8* dest, u64 size) {
         virtual_addr += chunk;
         dest += chunk;
     }
-}
-
-void MemoryManager::CopySparseMemory(VAddr virtual_addr, u8* dest, u64 size,
-                                     const Common::ReadCapture* capture) {
-    if (!capture) {
-        CopySparseMemory(virtual_addr, dest, size);
-        return;
-    }
-    capture->Copy(virtual_addr, dest, size,
-                  [this](VAddr address, u8* to, u64 n) { CopySparseMemory(address, to, n); });
 }
 
 #ifndef NDEBUG

@@ -280,7 +280,6 @@ void PipelineCache::TrimUnusedPipelines() {
             if (!pipeline || pipeline.use_count() != 1) continue;
             u32 uses = 0;
             if constexpr (std::is_same_v<Key, GraphicsPipelineKey>) {
-                if (!pipeline->CanRetire()) continue;
                 const u64 hash = std::hash<GraphicsPipelineKey>{}(key);
                 // PERF-GT7-810: the race's own stay, unless an allocation is about to fail; one no draw
                 // has used goes after the long time, also when RAM is short.
@@ -587,7 +586,7 @@ void PipelineCache::RetireUnclaimedPrewarm(std::vector<std::shared_ptr<const voi
             prewarm_unclaimed.erase(key);
             continue;
         }
-        if (it->second.use_count() != 1 || !it->second->CanRetire()) {
+        if (it->second.use_count() != 1) {
             busy.push_back(key); // in use or still linking: looked at again next time
             continue;
         }

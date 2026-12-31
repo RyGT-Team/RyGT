@@ -1,14 +1,13 @@
 #pragma once
 #include <cstdlib>
 namespace Vulkan {
-// Port of MR14 PERF-GT7-040: enabled by default, explicitly incompatible
-// with retained LTO data for the heavy tessellation path.
-inline bool Mr14SharedTessellationEnabled(bool lto) {
+// Port of MR14 PERF-GT7-040: enabled by default.
+inline bool Mr14SharedTessellationEnabled() {
     static const bool enabled = [] {
         const char* env=std::getenv("SHADGT_GPL");
         return !(env && env[0]=='0');
     }();
-    return enabled && !lto;
+    return enabled;
 }
 // AMD-320 (from RyGTS's former CI overlay): the same libraries and fast link as above, but
 // AMD's compiler keeps its optimizer for tessellated libraries. AMD-322: no link-time data and
@@ -67,17 +66,13 @@ constexpr bool QueueWholeTessellation(bool tessellated, bool preloading, bool st
 struct SharedPipelinePolicy {
     bool libraries;
     bool disable_optimization;
-    bool background_optimization;
     static constexpr SharedPipelinePolicy Select(bool supported, bool force_whole,
-                                                 bool tessellated, bool optimize,
-                                                 bool emulated_tessellation = false) {
-        const bool libraries = supported && !force_whole;
-        return {libraries, tessellated,
-                libraries && !tessellated && !emulated_tessellation && optimize};
+                                                 bool tessellated) {
+        return {supported && !force_whole, tessellated};
     }
-    // AMD-320/322: optimizer kept, and no pipeline keeps link-time data.
+    // AMD-320: optimizer kept.
     static constexpr SharedPipelinePolicy SelectAmd(bool supported, bool force_whole) {
-        return {supported && !force_whole, false, false};
+        return {supported && !force_whole, false};
     }
 };
 }

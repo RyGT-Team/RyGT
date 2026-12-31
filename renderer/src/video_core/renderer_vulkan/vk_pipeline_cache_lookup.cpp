@@ -556,7 +556,6 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
         }
         ++Common::GetWorkCounters().pipelines_compiled;
         last_pipeline_miss = std::chrono::steady_clock::now();
-        GraphicsPipeline::NotePipelineMiss();
         // PERF-109 (WillScarlettOhara, PERF-GT7-025): builds for draws that go on
         // run in draw order, after waiting draws and before read-ahead.
         const bool goes_on = AsyncPipelines() && !WritesMemory(S().infos) &&

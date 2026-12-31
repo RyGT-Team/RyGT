@@ -341,10 +341,6 @@ void DataBase::Open() {
                         parts += fmt::format(", wide constants {} least {}", wide, Shader::WideConstantsLeast());
                     }
                 }
-                // PERF-GTS-473: direct buffer reads that share one branch per run of reads.
-                if (Shader::Backend::SPIRV::DirectLoadGroupsEnabled()) {
-                    parts += ", direct groups";
-                }
                 // PERF-SGT-263/264: relaxed float and interpolation by attribute.
                 if (Shader::RelaxedFloat()) {
                     parts += ", relaxed float";

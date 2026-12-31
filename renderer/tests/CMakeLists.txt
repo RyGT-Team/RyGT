@@ -317,7 +317,7 @@ target_link_libraries(shadps4_image_resource_test PRIVATE GTest::gtest_main fmt:
 gtest_discover_tests(shadps4_image_resource_test)
 
 add_executable(shadps4_shader_program_test test_shader_program.cpp stubs/perf_monitor_stub.cpp
-    ${CMAKE_SOURCE_DIR}/src/common/read_capture.cpp)
+    ${CMAKE_SOURCE_DIR}/src/common/guest_read.cpp)
 # FIX-SGT-478
 target_include_directories(shadps4_shader_program_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})
 target_link_libraries(shadps4_shader_program_test PRIVATE
@@ -529,13 +529,6 @@ target_include_directories(shadps4_spirv_check_test PRIVATE ${CMAKE_SOURCE_DIR}/
 target_compile_features(shadps4_spirv_check_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_spirv_check_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_spirv_check_test)
-
-add_executable(shadps4_read_capture_test test_read_capture.cpp
-               ${CMAKE_SOURCE_DIR}/src/common/read_capture.cpp)
-target_include_directories(shadps4_read_capture_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(shadps4_read_capture_test PRIVATE cxx_std_23)
-target_link_libraries(shadps4_read_capture_test PRIVATE GTest::gtest_main xxHash::xxhash)
-gtest_discover_tests(shadps4_read_capture_test)
 
 add_executable(shadps4_fps_lock_test test_fps_lock.cpp)
 target_include_directories(shadps4_fps_lock_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})
@@ -939,7 +932,7 @@ set(GCN_TEST_SOURCES
     ${CMAKE_SOURCE_DIR}/src/video_core/amdgpu/resource.h
 
     # Minimal common support
-    ${CMAKE_SOURCE_DIR}/src/common/read_capture.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/guest_read.cpp
     ${CMAKE_SOURCE_DIR}/src/common/path_util.cpp
     ${CMAKE_SOURCE_DIR}/src/common/assert.cpp
     ${CMAKE_SOURCE_DIR}/src/common/error.cpp
@@ -950,7 +943,7 @@ set(GCN_TEST_SOURCES
     ${CMAKE_SOURCE_DIR}/src/common/ntapi.cpp
     ${CMAKE_SOURCE_DIR}/src/common/decoder.cpp
     ${CMAKE_SOURCE_DIR}/src/common/signal_context.cpp
-    ${CMAKE_SOURCE_DIR}/src/common/read_capture.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/guest_read.cpp
 
     # Stubs that replace dependencies
     stubs/common_stub.cpp

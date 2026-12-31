@@ -1031,14 +1031,6 @@ const Native::Rhi::Buffer* GridUploadSource(VAddr address, u64 size,
 inline std::atomic<u64> g_lds_owned_epoch{1};
 inline void NoteOwnedMapChange() { g_lds_owned_epoch.fetch_add(1, std::memory_order_acq_rel); }
 
-inline bool FaultAheadEnabled() {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_FAULT_AHEAD");
-        return env && env[0] == '1';
-    });
-    return enabled;
-}
 inline namespace NativeRendererShared {
 
 struct DisplaySlot {
@@ -1156,14 +1148,6 @@ inline bool RecycleFrameTextures() {
 }
 inline namespace NativeRendererShared {
 
-inline bool NextMemoEnabled() {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_NEXT");
-        return env && env[0] == '1';
-    });
-    return enabled;
-}
 inline u64 MemoHash(const u64* words, size_t count, u64 seed) {
     u64 h = seed ^ 0x9E3779B97F4A7C15ULL;
     for (size_t i = 0; i < count; ++i) {

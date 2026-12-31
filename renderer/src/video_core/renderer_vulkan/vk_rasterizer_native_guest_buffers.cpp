@@ -475,8 +475,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     }
     BufferMemo* memo_at = order_entry;
     if (!memo_at) {
-        const u64 slot = NextMemoEnabled() ? MemoHash(memo_key.data(), memo_key.size(), 0)
-                                          : XXH3_64bits(memo_key.data(), sizeof(memo_key));
+        const u64 slot = XXH3_64bits(memo_key.data(), sizeof(memo_key));
         const size_t memo_slot = slot & (Ctx().buffer_memos.size() - 1);
         memo_at = &Ctx().buffer_memos[memo_slot];
         {
@@ -1037,15 +1036,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr ad
                                         });
                                         return non_exec && covered == bytes;
                                     },
-                                    [](u64, u64) {
-                                        // All P1/P2 import entry points are disabled by these
-                                        // immutable startup modes. A later DLL load revokes leases.
-#ifndef NDEBUG
-                                        if (VideoCore::g_imported_count.load(std::memory_order_acquire) != 0)
-                                            return false;
-#endif
-                                        return SnapshotLease::PrototypeCompatible();
-                                    },
+                                    [](u64, u64) { return true; },
                                     [&](u64 begin, u64 bytes) {
                                         touched_watch = true;
                                         WatchPages(begin, bytes);

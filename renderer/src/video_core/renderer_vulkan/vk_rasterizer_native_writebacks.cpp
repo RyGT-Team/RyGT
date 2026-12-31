@@ -84,12 +84,7 @@ static bool Gt7CpuWritebackNow(const Native::ImageEntry* entry) {
 // ends, for the CPU to read (GT Sport's auto exposure), and not after every draw into it. GT7 draws
 // ~100 such pictures a frame: on its pre-race screens ~210 write-backs a frame, nearly all tiled (a
 // copy, a tiling dispatch and their barriers each) took 17% of the GPU's time in a GPU Trace.
-// SHADGT_NATIVE_WRITEBACK_EACH=1: after each draw, as before.
 bool NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
-    static const bool each = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_EACH");
-        return env && env[0] == '1';
-    }();
     // PERF-GT7-205: GT7's CPU reads back only its R16G16B16A16 float and R32 float small pictures
     // (exposure-like: 16x16, 64x32). The rest (~7k a second at Tokyo, 64 KB tiles each, most of
     // them 128x128 and 64x64 B10G11R11) were read back only by this renderer: region refreshes
@@ -125,7 +120,7 @@ bool NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
         return false;
     }
     NoteGpuWrite(frame, entry->info.guest_address, entry->info.guest_size); // PERF-GT7-885: from now on, not only once it goes back
-    if (each || entry->info.guest_size > 64_KB || GtsCpuWritebackNow(entry) || Gt7CpuWritebackNow(entry)) {
+    if (entry->info.guest_size > 64_KB || GtsCpuWritebackNow(entry) || Gt7CpuWritebackNow(entry)) {
         if (std::ranges::find(writebacks, entry) == writebacks.end()) {
             writebacks.push_back(const_cast<Native::ImageEntry*>(entry));
         }
@@ -530,11 +525,7 @@ void NativeRenderer::FlushWritebacks() {
     // FinishDownloads (3 barriers, the re-tiling dispatches) and one barrier, instead of those for
     // each picture (~85 a frame in GT Sport's garage, each draining the GPU: DIAG-GTS-460). A
     // picture overlapping one whose copies wait flushes them first, so overlapping pictures keep
-    // their order. SHADGT_NATIVE_WRITEBACK_COPY_EACH=1: each picture's copies at once, as before.
-    static const bool copy_each = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_COPY_EACH");
-        return env && env[0] == '1';
-    }();
+    // their order.
     struct DeferredCopies {
         vk::Buffer out;
         std::vector<DownloadCopy> scatter;
@@ -755,7 +746,6 @@ void NativeRenderer::FlushWritebacks() {
                 } catch (...) {
                     std::terminate(); // the command stream is already mutated
                 }
-                if (copy_each) flush_deferred();
             }
             // NAT-146: regions over the picture's memory copy it in before their next use.
             if (RegionOver(address, size)) {

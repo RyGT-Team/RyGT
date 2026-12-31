@@ -119,16 +119,6 @@ inline bool Requested() {
     return requested;
 }
 
-inline bool PrototypeCompatible() {
-    static const bool compatible = [] {
-        const char* inplace = std::getenv("SHADGT_PROTO_INPLACE");
-        const char* import = Common::DiagEnv("SHADGT_PROTO_IMPORT");
-        return !(inplace && inplace[0] == '1') &&
-               !(import && (import[0] == '1' || import[0] == '2' || import[0] == '3'));
-    }();
-    return compatible;
-}
-
 struct BackingProtocol {
     using VersionFn = std::uint32_t (*)();
     using StateFn = int (*)(std::uint64_t*, std::uint64_t*);
@@ -236,7 +226,7 @@ struct BackingProtocol {
         return protocol_initialized.load(std::memory_order_acquire) &&
                !early_unsafe.load(std::memory_order_seq_cst) &&
                !modules_changed.load(std::memory_order_seq_cst) &&
-               Requested() && PrototypeCompatible() && DriverReady() && version && state && query && mark && safe && renderer_alias &&
+               Requested() && DriverReady() && version && state && query && mark && safe && renderer_alias &&
                protection_begin && protection_end && pin && release_pin && protect_clamped && version() == 2;
     }
 

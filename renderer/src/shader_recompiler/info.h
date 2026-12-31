@@ -12,7 +12,7 @@
 #include <boost/container/static_vector.hpp>
 #include "common/assert.h"
 #include "common/game_title.h"
-#include "common/read_capture.h"
+#include "common/guest_read.h"
 #include "common/types.h"
 #include "common/fetch_code_snapshot.h"
 #include "shader_recompiler/backend/bindings.h"
@@ -242,7 +242,6 @@ struct Info : InfoPersistent {
             std::memcpy(&base, &user_data[ptr_index], sizeof(base));
             base = reinterpret_cast<const u32*>(VAddr(base) & 0xFFFFFFFFFFFFULL);
         }
-        // PERF-063: on the recorder, guest bytes captured at decode are read from the capture.
         Common::CopyGuest(&data, base + dword_offset, sizeof(T));
         return data;
     }

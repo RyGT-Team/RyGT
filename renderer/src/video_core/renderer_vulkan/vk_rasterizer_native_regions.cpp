@@ -70,10 +70,8 @@ struct RefreshPagePlan {
     vk::Buffer upload{};
     u64 upload_offset{};
     u8* mapped{};
-    u64* cpu_frame{}; ///< the page's entry in the region's cpu_pages
     bool remapped{};
     bool listed{}; ///< in downloaded_ranges
-    bool opened_ahead{};
     bool download_only{};
     bool cpu_whole{}; // FIX-SGT-254: no imports; the page comes whole from the CPU copy
 
@@ -85,8 +83,7 @@ struct RefreshPagePlan {
         upload = nullptr;
         upload_offset = 0;
         mapped = nullptr;
-        cpu_frame = nullptr;
-        remapped = listed = opened_ahead = download_only = cpu_whole = false;
+        remapped = listed = download_only = cpu_whole = false;
     }
 };
 struct RefreshScratch {
@@ -1523,7 +1520,6 @@ void NativeRenderer::ApplyRegionWritebackFallback(WritebackPlan& plan) {
         Native::ForgetWritebackPages(plan.forget_pages, [&](const auto& entry) {
             const auto [base, page] = entry;
             if (auto found = regions.find(base); found != regions.end()) found->second.cpu_pages->erase(page);
-            cpu_recent_pages.erase(page);
         });
     }
     if (plan.skipped_listed) {
@@ -1997,7 +1993,7 @@ void NativeRenderer::TakeNeighbours(Region& region, std::vector<VAddr>::iterator
         if (one.queue != u32(AmdGpu::t_guest_queue)) return ++why[Queue], false; // (of the same guest queue: in order with this job)
         {
             std::scoped_lock lock{region_dirty_mutex};
-            if (remapped_pages.contains(page) || downloaded_ranges.contains(page) || ahead_pages.contains(page)) return ++why[Listed], false;
+            if (remapped_pages.contains(page) || downloaded_ranges.contains(page)) return ++why[Listed], false;
         }
         if (!AsyncPageFree(page)) return ++why[Used], false;
         return ++why[Taken], true;
@@ -2245,7 +2241,6 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         snapshots_before = snapshots_taken.load();
         const bool look_remapped = !lean || !remapped_pages.empty();
         const bool look_downloads = !lean || !downloaded_ranges.empty();
-        const bool look_ahead = !lean || !ahead_pages.empty();
         for (size_t i = 0; i < pages.size(); ++i) {
             const auto it = look_downloads ? downloaded_ranges.find(pages[i]) : downloaded_ranges.end();
             if ((look_remapped && remapped_pages.contains(pages[i])) != refresh[i].remapped ||
@@ -2260,7 +2255,6 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
                 refresh[i].before = std::move(it.value());
                 page_snapshots.erase(it);
             }
-            refresh[i].opened_ahead = look_ahead && ahead_pages.erase(pages[i]) != 0;
             if (refresh[i].remapped) remapped_pages.erase(pages[i]);
             if (refresh[i].listed) downloaded_ranges.erase(pages[i]); // (the same as in the plan)
         }
@@ -2381,10 +2375,10 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         if (never_recent) was_recent = false;
 #endif
         auto& plan = refresh[i];
-        if (recent != region.cpu_pages->end()) plan.cpu_frame = &recent->second;
+        u64* cpu_frame = recent != region.cpu_pages->end() ? &recent->second : nullptr;
         const auto note_cpu_write = [&] {
-            if (!plan.cpu_frame) plan.cpu_frame = &region.cpu_pages->try_emplace(page).first->second;
-            *plan.cpu_frame = frame;
+            if (!cpu_frame) cpu_frame = &region.cpu_pages->try_emplace(page).first->second;
+            *cpu_frame = frame;
         };
         const bool gpu_wrote = !region.gpu_pages->empty() && region.gpu_pages->erase(page) != 0;
         static const bool compare_all = [] {
@@ -2397,14 +2391,13 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         }();
         const u64 page_bytes = std::min<u64>(4096, region.end - page);
         const auto& before = plan.before;
-        if (!plan.remapped && !plan.opened_ahead && (plan.downloads.empty() || before))
+        if (!plan.remapped && (plan.downloads.empty() || before))
             note_cpu_write();
         const auto copy_downloads = [&] {
             if (plan.downloads.empty() || plan.cpu_whole) return; // FIX-SGT-254: none planned
             download_pages.push_back(i); // PERF-SGT-446: copied after the loop
         };
         if (plan.remapped && !plan.cpu_whole) { copy_imported(page, plan.whole); copy_downloads(); continue; }
-        if (!plan.remapped && plan.opened_ahead && !was_recent && !before) { copy_downloads(); continue; }
         if (!lean) {
             now = cpu_copy.get() + i * 4096;
         } else {
@@ -2455,8 +2448,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
             return env ? env[0] != '0' : Common::IsGt7();
         }();
         if (keep_card_writes && !force_whole && page_bytes % 4 == 0 && CardWrites::MayTouch(page, frame)) {
-            const bool changed_only = !NativeRegionWritebackEnabled() || plan.opened_ahead ||
-                                      (was_recent && (gpu_wrote || compare_all));
+            const bool changed_only = !NativeRegionWritebackEnabled() || (was_recent && (gpu_wrote || compare_all));
 #ifdef RYGT_VR_DEV
             CullWatch::g_why = "FIX-GT7-458";
 #endif
@@ -2469,7 +2461,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
                 continue;
             }
         }
-        if (force_whole || !before || (NativeRegionWritebackEnabled() && !plan.opened_ahead &&
+        if (force_whole || !before || (NativeRegionWritebackEnabled() &&
                                       (!was_recent || (!gpu_wrote && !compare_all)))) {
 #ifdef RYGT_VR_DEV
             CullWatch::g_why = !before ? "whole, no copy of before" : !was_recent ? "whole, page not written lately" : "whole, no write of the card noted";
@@ -2534,13 +2526,6 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         for (const size_t i : download_pages)
             for (size_t n = 0; n < refresh[i].downloads.size(); ++n)
                 copy_imported(refresh[i].downloads[n].first, refresh[i].download_parts[n]);
-    }
-    {
-        std::scoped_lock lock{region_dirty_mutex};
-        if (cpu_recent_pages.size() >= 1'000'000) cpu_recent_pages.clear();
-        for (size_t i = 0; i < pages.size(); ++i) {
-            if (refresh[i].cpu_frame) cpu_recent_pages[pages[i]] = *refresh[i].cpu_frame;
-        }
     }
     s.buffers_written = true;
     NATIVE_DIAGNOSTIC(++stats.region_refreshes);

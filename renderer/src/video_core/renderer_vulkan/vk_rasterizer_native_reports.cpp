@@ -1062,10 +1062,8 @@ void NativeRenderer::Report() {
                  Ctx().stream.chunks.size(), free_chunks.size(), retiring_chunks.size(),
                  registry->Count(), registry_stats.evicted.load(), retired_views.size(), upload_free_bytes);
     }
-    LOG_INFO(Render_Vulkan, "NAT: descriptor allocation calls={} reserve hits={} unused={}; "
-             "update calls left to the command thread {} (PERF-GTS-371)",
-             stats.descriptor_allocate_calls, stats.descriptor_reserve_hits, Ctx().stream.bind->descriptor_reserve.SpareCount(),
-             stats.descriptor_async_updates);
+    LOG_INFO(Render_Vulkan, "NAT: descriptor allocation calls={} reserve hits={} unused={}",
+             stats.descriptor_allocate_calls, stats.descriptor_reserve_hits, Ctx().stream.bind->descriptor_reserve.SpareCount());
     if (DescriptorAllocDiagEnabled() && descriptor_alloc_owner == this) {
         const auto& m=descriptor_alloc_metrics;
         for (u32 kind=0;kind<2;++kind) LOG_INFO(Render_Vulkan,
@@ -1084,7 +1082,6 @@ void NativeRenderer::Report() {
         descriptor_alloc_metrics={};
     }
     stats.descriptor_allocate_calls = stats.descriptor_reserve_hits = 0;
-    stats.descriptor_async_updates = 0;
     if (stats.bind_phase_calls != 0) {
         const auto us = [](const auto& ns, uint64_t calls) {
             std::string text;
@@ -1267,16 +1264,6 @@ void NativeRenderer::Report() {
     if (stats.one_off_waits != 0) {
         LOG_INFO(Render_Vulkan, "FIX-198: {} draws into pictures not drawn lately waited for their "
                  "new pipeline", std::exchange(stats.one_off_waits, 0));
-    }
-    if (const u64 opened = fault_ahead_pages.exchange(0); opened != 0) {
-        LOG_INFO(Render_Vulkan, "PERF-GT7-030: {} write faults in region chunks written lately "
-                 "opened {} more pages with them; FIX-GT7-018: {} left shut under a picture",
-                 fault_ahead_faults.exchange(0), opened, fault_ahead_pictures.exchange(0));
-    }
-    if (downloaded_with_copy != 0) {
-        LOG_INFO(Render_Vulkan, "FIX-GT7-020: {} region pages a picture's download wrote had a "
-                 "copy from before ({} opened by PERF-GT7-030): copied in whole",
-                 std::exchange(downloaded_with_copy, 0), std::exchange(downloaded_ahead, 0));
     }
     if (RyDiag::Enabled()) {
         if (std::string text = FaultPagesText(); !text.empty()) {

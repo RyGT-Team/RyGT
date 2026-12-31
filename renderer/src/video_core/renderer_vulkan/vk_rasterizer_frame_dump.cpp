@@ -44,7 +44,6 @@ void Rasterizer::StartFrameDumpNow() {
     // FIX-156 (diagnosis): the dump collects from here to the next flip.
     if (!frame_dump_collecting && !frame_dump_done) {
         frame_dump_collecting = true;
-        frame_dump_old.clear();
         FrameDumpEvent("---- dump started here (watched fill) ----");
     }
 #endif
@@ -200,15 +199,14 @@ void Rasterizer::FrameDumpFlip() {
             }
         }
     }
-    if (debug_frame_dump_active && frame_dump_done && frame_dump_mem.empty() &&
-        !frame_dump_write_old) {
+    if (debug_frame_dump_active && frame_dump_done && frame_dump_mem.empty()) {
         debug_frame_dump_active = false;
         frame_dump_done = debug_frame_dump_previous_done;
         VideoCore::FinishDebugFrameDump();
     }
     const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (!debug_frame_dump_active && !frame_dump_collecting && frame_dump_mem.empty() &&
-        !frame_dump_write_old && !now_request && (frame_dump_done || !exposure_dump_requested) &&
+        !now_request && (frame_dump_done || !exposure_dump_requested) &&
         (dump_at < 0 || now < dump_at || frame_dump_done) && VideoCore::BeginDebugFrameDump()) {
         const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
@@ -266,7 +264,6 @@ void Rasterizer::FrameDumpFlip() {
         if ((dump_at >= 0 && now >= dump_at) || exposure_dump_requested || now_request ||
             debug_frame_dump_active) {
             frame_dump_collecting = true; // the next frame's targets are noted
-            frame_dump_old.clear();
             frames_seen = 0;
 #ifdef RYTY_GPU
             Native::g_watch_window = true; // FIX-153 (diagnosis)
@@ -635,11 +632,11 @@ void Rasterizer::RecordDeferredFenceLatency(std::chrono::steady_clock::time_poin
         LOG_WARNING(
             Render_Vulkan,
             "Deferred fences: {} in {} frames, latency avg {:.2f} ms max {:.2f} ms; DIAG-068: "
-            "deferred for image readbacks {}, same address {}, behind an earlier one {}; FIX-070: "
-            "{} small readbacks without a fence; D5: {} without a submit of their own",
+            "deferred for image readbacks {}, same address {}, behind an earlier one {}; "
+            "D5: {} without a submit of their own",
             stats.count, frames, stats.total_us / 1000.0 / stats.count, stats.max_us / 1000.0,
             g_defer_readbacks.exchange(0), g_defer_address.exchange(0), g_defer_order.exchange(0),
-            background_readbacks.exchange(0), g_defer_unflushed.exchange(0));
+            g_defer_unflushed.exchange(0));
         stats = {};
         stats.window_start = now;
         stats.window_frame = u64(DebugState.GetFrameNum());

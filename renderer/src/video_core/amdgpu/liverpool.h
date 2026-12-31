@@ -38,7 +38,6 @@
 #include "video_core/amdgpu/keep_close.h"
 #include "video_core/amdgpu/read_ahead_states.h"
 #include "video_core/amdgpu/state_blocks.h"
-#include "common/read_capture.h"
 #include "video_core/amdgpu/regs.h"
 #include "video_core/amdgpu/regs_delta.h"
 #include "video_core/amdgpu/regs_versions.h"
@@ -461,43 +460,6 @@ private:
     static inline thread_local RecorderState* recorder_state = nullptr;
     std::unique_ptr<RecorderState> recorder;
     std::unique_ptr<DrawPipe> draw_pipe;
-    // PERF-063: early fences. The work queued since the last fence ("window") reads guest
-    // memory through a capture taken at decode; when all of it does, the fence that ends the
-    // window is signaled at decode.
-    int early_fences_mode{};
-    int early_fences_pending{};                          // EXP-120
-    std::chrono::steady_clock::time_point early_fences_at{}; // EXP-120
-    std::shared_ptr<Common::ReadCapture> window_capture;
-    std::vector<std::pair<VAddr, u64>> window_guards; // PERF-070
-    std::atomic<u64> guard_waits_070{};
-    std::atomic<u64> guard_wait_us_070{};
-    // Captures are reused (a table per window is large); see TakeCapture.
-    static std::shared_ptr<Common::ReadCapture> TakeCapture();
-    bool window_safe{true};
-    std::atomic<u64> fences_decoded{};
-    std::atomic<u64> fences_delivered{};
-    struct EarlyWindow {
-        std::shared_ptr<Common::ReadCapture> capture;
-        u64 end_job; // the recorder has recorded the window when it finished this many jobs
-    };
-    std::mutex early_windows_mutex;
-    std::deque<EarlyWindow> early_windows;
-    struct EarlyStats {
-        u64 early{};
-        u64 normal{};
-        std::map<std::string, u64> unsafe;
-        u64 earlier_fence_pending{};
-        u64 deferred_pending{};
-        u64 recent_readbacks{};
-        u64 windows_captured{};
-        u64 pages_captured{};
-        u64 full{};
-    } early_stats;
-    std::chrono::steady_clock::time_point early_report{};
-    std::atomic<u64> guard_waits{};
-    std::atomic<u64> guard_wait_us{};
-    std::atomic<u64> guard_skipped_in_wait{};
-    std::atomic<bool> recorder_in_wait{};
     std::atomic<bool> pipelined{};
     RegsDelta<Regs::NumRegs> regs_dirty;
     /// PERF-GT7-384: the registers as of the last draw or dispatch, and that draw's job.
@@ -656,37 +618,7 @@ private:
     void ReportDrawPipe();
     void VerifyRecorderRegs(const Regs& expected);
     /// Runs work on the recorder thread behind everything queued before it (inline without one).
-    void Record(Common::UniqueFunction<void>&& work, const char* reason = "command");
-    /// PERF-063: a CP DMA; `src`/`src_bytes` the guest memory it reads (0: none),
-    /// `writes_memory` whether it writes guest memory (GPU data the CPU may read).
-    void RecordDma(Common::UniqueFunction<void>&& work, VAddr src = 0, u64 src_bytes = 0,
-                   VAddr dst = 0, u64 dst_bytes = 0);
-    /// PERF-070: guards a range GPU work of the current window writes, until it is recorded.
-    void GuardGpuWrite(VAddr address, u64 size);
-    /// PERF-063: queues work that reads no guest memory and writes none the CPU reads
-    /// (submission bookkeeping, markers, fence-ordered waits); it keeps the window safe.
-    void RecordSafe(Common::UniqueFunction<void>&& work);
-    /// PERF-063: the work queued since the last fence is not all covered by a capture.
-    void UnsafeWindow(const char* reason);
-    /// PERF-063: whether the graphics fence being decoded may be signaled now.
-    bool EarlyFenceAllowed();
-    /// PERF-063: after a graphics fence signaled at decode.
-    void NoteEarlyFence();
-    /// PERF-069: writes a label (WriteData, ReleaseMem) at decode when the fence rules allow
-    /// and its page is unprotected; then only the submit runs on the recorder.
-    bool TryEarlyLabel(VAddr address, std::span<const u8> value,
-                       u32 drain_source, int irq = -1);
-    /// PERF-063: the work after a fence goes into a new window.
-    void NewWindow();
-    void ReportEarlyFences();
-
-public:
-    /// PERF-063: a CPU fault on a game thread (see Rasterizer::WaitForEarlyFences).
-    void WaitForEarlyFences(VAddr page);
-    /// PERF-070: a CPU fault on a game thread on a guarded page waits for the recorder.
-    void WaitForGuard(VAddr page);
-
-private:
+    void Record(Common::UniqueFunction<void>&& work);
     /// Records a draw or dispatch together with the registers written since the previous one.
     /// `direct_draw`: a draw packet with its counts in the packet (PERF-047 selects its pipeline
     /// here, while decoding).

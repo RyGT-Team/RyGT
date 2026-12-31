@@ -488,7 +488,7 @@ bool NativeRenderer::NextCopyCovers(Native::ImageEntry& entry) {
         return Common::IsGt7() && !(env && env[0] == '0');
     }();
     const auto& info = entry.info;
-    if (!on || WholeSourcesOn() || !entry.image || !entry.sources_dirty.load(std::memory_order_relaxed) ||
+    if (!on || !entry.image || !entry.sources_dirty.load(std::memory_order_relaxed) ||
         info.props.is_depth || info.props.is_block || info.num_samples != 1 ||
         (entry.possible_depth_twin.load(std::memory_order_acquire) &&
          LiverpoolToVK::IsFormatDepthCompatible(info.pixel_format))) {

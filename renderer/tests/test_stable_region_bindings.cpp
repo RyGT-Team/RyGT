@@ -234,63 +234,6 @@ TEST(StableRegionBindings, SnapshotPoolWaitsForItsSubmissionAndBoundsRetainedByt
     EXPECT_TRUE(pool.Take(131072, 100));
 }
 
-TEST(StableRegionBindings, FailedSnapshotKeepsThePageWatched) {
-    Vulkan::PageWatchTracker watches;
-    bool protected_page = false;
-    watches.Track(0x1000, 0x2000, [&](auto, auto) { protected_page = true; });
-    EXPECT_FALSE(watches.CaptureAndUntrack(0x1000, [&] {
-        EXPECT_TRUE(protected_page);
-        return false;
-    }, [&](auto, auto) { protected_page = false; }));
-    EXPECT_TRUE(protected_page);
-    EXPECT_TRUE(watches.CaptureAndUntrack(0x1000, [&] {
-        EXPECT_TRUE(protected_page);
-        return true;
-    }, [&](auto, auto) { protected_page = false; }));
-    EXPECT_FALSE(protected_page);
-    EXPECT_FALSE(watches.CaptureAndUntrack(0x1000, [] { return true; }, [](auto, auto) {}));
-}
-
-TEST(StableRegionBindings, ImageExclusionRearmsAndPreventsAheadOpening) {
-    Vulkan::PageWatchTracker watches;
-    bool protected_page = false;
-    watches.Track(0x1000, 0x2000, [&](auto, auto) { protected_page = true; });
-    ASSERT_TRUE(watches.CaptureAndUntrack(0x1000, [] { return true; },
-                                          [&](auto, auto) { protected_page = false; }));
-    ASSERT_FALSE(protected_page);
-    watches.ExcludeAndTrack(0x1000, 0x2000, [&](auto, auto) { protected_page = true; });
-    ASSERT_TRUE(protected_page);
-    EXPECT_FALSE(watches.CaptureAndUntrack(0x1000, [] { return true; },
-                                           [&](auto, auto) { protected_page = false; }));
-    watches.ClearExclusions(0x1000, 0x2000);
-    EXPECT_TRUE(watches.CaptureAndUntrack(0x1000, [] { return true; },
-                                          [&](auto, auto) { protected_page = false; }));
-}
-
-TEST(StableRegionBindings, ImagePublicationWaitsForAndRearmsAnInProgressCapture) {
-    Vulkan::PageWatchTracker watches;
-    std::atomic<bool> protected_page{false};
-    watches.Track(0x1000, 0x2000, [&](auto, auto) { protected_page = true; });
-    std::promise<void> entered, release;
-    auto go = release.get_future().share();
-    std::thread capture([&] {
-        watches.CaptureAndUntrack(0x1000, [&] {
-            entered.set_value();
-            go.wait();
-            return true;
-        }, [&](auto, auto) { protected_page = false; });
-    });
-    entered.get_future().wait();
-    std::thread publish([&] {
-        watches.ExcludeAndTrack(0x1000, 0x2000, [&](auto, auto) { protected_page = true; });
-    });
-    release.set_value();
-    capture.join();
-    publish.join();
-    EXPECT_TRUE(protected_page);
-    EXPECT_FALSE(watches.CaptureAndUntrack(0x1000, [] { return true; }, [](auto, auto) {}));
-}
-
 #ifdef _WIN32
 TEST(StableRegionBindings, PageSnapshotFailsWithoutFaultOnUnreadableMemory) {
     void* page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

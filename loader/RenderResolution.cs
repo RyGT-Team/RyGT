@@ -650,7 +650,6 @@ namespace RyGT
                 start.EnvironmentVariables["SHADGT_ASPECT"] = aspect;
             }
             start.EnvironmentVariables["SHADGT_EXPERIMENTAL_SCENE_VIEWPORT"] = "0";
-            start.EnvironmentVariables["SHADGT_LOW_RES_COMPOSITION"] = "0";
         }
 
         public static void ConfigureStart(ProcessStartInfo start, string root, Size? scene)
@@ -658,8 +657,6 @@ namespace RyGT
             start.EnvironmentVariables.Remove("SHADGT_EXPERIMENTAL_SCENE_VIEWPORT");
             start.EnvironmentVariables.Remove("SHADGT_SCENE_WIDTH");
             start.EnvironmentVariables.Remove("SHADGT_SCENE_HEIGHT");
-            // Composition downscaling is an independent quality experiment, not an upscaler.
-            start.EnvironmentVariables.Remove("SHADGT_LOW_RES_COMPOSITION");
             if (!scene.HasValue) return;
             if (!String.IsNullOrEmpty(start.EnvironmentVariables["SHADGT_PATCH"]))
                 throw new InvalidOperationException("Unset SHADGT_PATCH before using launcher render scaling.");

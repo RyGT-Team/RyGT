@@ -7,7 +7,6 @@
 namespace Vulkan {
 void RytyWatchWrites(std::uint64_t address, std::uint32_t ms, std::string label); // DIAG-067
 
-
 void NativeRenderer::ChangeLog::Note(VAddr begin, VAddr end) {
     const u64 next = seq.load(std::memory_order_relaxed) + 1;
     entries[next % entries.size()] = {next, begin, end};
@@ -82,11 +81,6 @@ std::atomic<bool> g_reuse_on{[] {
     const char* env = std::getenv("SHADGT_NATIVE_REUSE");
     return !(env && env[0] == '0');
 }()};
-// PERF-GT7-013..016 (SHADGT_NATIVE_NEXT=1).
-std::atomic<bool> g_next_on{[] {
-    const char* env = std::getenv("SHADGT_NATIVE_NEXT");
-    return env && env[0] == '1';
-}()};
 // PERF-GT7-018 (on; SHADGT_NATIVE_RING=0 off; DIAG-GT7-003 switches it while the game runs).
 std::atomic<bool> g_ring_on{[] {
     const char* env = std::getenv("SHADGT_NATIVE_RING");
@@ -94,10 +88,6 @@ std::atomic<bool> g_ring_on{[] {
 }()};
 
 } // namespace
-
-bool NativeRenderer::NextOn() {
-    return g_next_on.load(std::memory_order_relaxed);
-}
 
 bool NativeRenderer::ReuseOn() {
     return g_reuse_on.load(std::memory_order_relaxed);
@@ -112,7 +102,6 @@ bool NativeRenderer::RingOn() {
 bool NativeRenderer::BoostOn() {
     return Common::NativeCpuPriorityRequested();
 }
-
 
 
 bool NativeRenderer::AbOn() {

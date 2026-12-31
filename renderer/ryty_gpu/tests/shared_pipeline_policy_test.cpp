@@ -4,12 +4,11 @@
 int main() {
     using Vulkan::SharedPipelinePolicy;
     for (bool supported : {false, true}) for (bool tess : {false, true})
-        for (bool whole_guard : {false, true}) for (bool shared_tess : {false, true})
-            for (bool optimize : {false, true}) {
+        for (bool whole_guard : {false, true}) for (bool shared_tess : {false, true}) {
                 const bool force_whole = tess && (whole_guard || !shared_tess);
-                const auto policy = SharedPipelinePolicy::Select(supported, force_whole, tess, optimize);
+                const auto policy = SharedPipelinePolicy::Select(supported, force_whole, tess);
                 assert(policy.libraries == (supported && !force_whole));
-                assert(policy.background_optimization == (policy.libraries && !tess && optimize));
+                assert(policy.disable_optimization == tess);
                 if (tess && whole_guard) assert(!policy.libraries);
             }
 }

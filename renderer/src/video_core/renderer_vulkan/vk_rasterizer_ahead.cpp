@@ -1090,7 +1090,7 @@ const ComputePipeline* Rasterizer::AcquireComputePipeline() {
             ++select_stats.compute_ahead;
 #endif
             static const bool verify = !Common::LeanRun();
-            if (!verify || read_capture || ++select_verify_count % 64 != 0) {
+            if (!verify || ++select_verify_count % 64 != 0) {
                 return pipeline;
             }
 #ifndef NDEBUG
@@ -1151,216 +1151,6 @@ const ComputePipeline* Rasterizer::AcquireComputePipeline() {
     }
     return pipeline;
 }
-
-
-bool Rasterizer::CaptureGuestRange(Common::ReadCapture& capture, VAddr address, u64 size) {
-    if (address == 0 || size == 0) {
-        return true;
-    }
-    if (size > 64_MB || !IsMappedStart(address)) {
-        return size <= 64_MB; // An unmapped source reads nothing from guest memory.
-    }
-    size = memory->ClampRangeSize(address, size);
-    thread_local std::array<u8, Common::ReadCapture::PageSize> bytes;
-    for (VAddr page = Common::AlignDown(address, Common::ReadCapture::PageSize);
-         page < address + size; page += Common::ReadCapture::PageSize) {
-        if (!page_manager.IsUnwatched(page)) {
-            if (!capture.AddWatched(page)) {
-                return false;
-            }
-            continue;
-        }
-        if (capture.Has(page)) {
-            continue;
-        }
-        memory->CopySparseMemory(page, bytes.data(), bytes.size());
-        if (!capture.Add(page, bytes.data())) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool Rasterizer::CaptureDrawReads(const SelectedPipeline& selected,
-                                  Common::ReadCapture& capture, VAddr index_address,
-                                  u64 index_size) {
-    const Pipeline* pipeline = selected.is_compute
-                                   ? static_cast<const Pipeline*>(selected.compute)
-                                   : static_cast<const Pipeline*>(selected.pipeline);
-    capture_failure = nullptr;
-    capture_writes.clear();
-    if (!pipeline) {
-        capture_failure = "no pipeline";
-        return false;
-    }
-    auto& scan = capture_scan;
-    if (scan.capture_id != capture.Id()) {
-        scan.capture_id = capture.Id();
-        scan.ranges.clear();
-    }
-    thread_local std::array<u8, Common::ReadCapture::PageSize> page_bytes;
-    bool complete = true;
-    // Copies the unprotected pages of a range (each range once per capture).
-    const auto capture_range = [&](VAddr address, u64 size) {
-        if (address == 0 || size == 0) {
-            return;
-        }
-        if (!IsMappedStart(address)) {
-            return; // Not read by the recorder either (bound null).
-        }
-        size = memory->ClampRangeSize(address, size);
-        if (size > 64_MB) {
-            complete = false;
-            capture_failure = "range over 64 MB";
-            return;
-        }
-        const u64 key = (address * 0x9E3779B97F4A7C15ull) ^ size;
-        if (!scan.ranges.insert(key).second) {
-            return;
-        }
-        for (VAddr page = Common::AlignDown(address, Common::ReadCapture::PageSize);
-             page < address + size; page += Common::ReadCapture::PageSize) {
-            ++scan.pages_checked;
-            if (!page_manager.IsUnwatched(page)) {
-                // Protected: a CPU write faults; the fault waits while this work is pending.
-                // Pages of large ranges (shadow maps, big textures the game does not rewrite
-                // during play) are not listed, to keep the list small.
-                if (size <= 8_MB && !capture.AddWatched(page)) {
-                    complete = false;
-                    capture_failure = "capture full";
-                    return;
-                }
-                continue;
-            }
-            if (capture.Has(page)) {
-                continue;
-            }
-            memory->CopySparseMemory(page, page_bytes.data(), page_bytes.size());
-            if (!capture.Add(page, page_bytes.data())) {
-                complete = false;
-                capture_failure = "capture full";
-                return;
-            }
-        }
-    };
-    struct FlatView {
-        const std::vector<u32>& flattened_ud_buf;
-        VAddr pgm_base;
-    };
-    const auto& canonical = pipeline->CanonicalStages();
-    for (u32 stage = 0; stage < Shader::MaxStageTypes && complete; ++stage) {
-        const auto& sel = selected.stages[stage];
-        const Shader::Info* info = canonical[stage];
-        if (!info || !sel.present) {
-            continue;
-        }
-        if (info->hw_stage == Shader::HwStage::Hull) {
-            capture_failure = "tessellation";
-            return false; // Tessellation constants are read through a pointer; not covered.
-        }
-        const FlatView view{sel.flattened, sel.pgm_base};
-        for (const auto& desc : info->buffers) {
-            if (desc.IsSpecial()) {
-                continue;
-            }
-            if (!desc.sharp_fetch.FitsIn(sel.flattened.size())) {
-                capture_failure = "sharp outside the flattened data";
-                return false;
-            }
-            const auto vsharp = desc.GetSharp(view);
-            if (vsharp.num_records == UINT32_MAX) {
-                // An open-ended V# is bound up to the end of its mapping: copying that for
-                // every window cost more than the early fence saved (October 10 benchmark).
-                capture_failure = "open-ended buffer";
-                static std::atomic<u32> logged{};
-                if (vsharp.base_address != 0 && IsMappedStart(vsharp.base_address) &&
-                    logged.fetch_add(1) < 40) {
-                    const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
-                    u64 unwatched = 0;
-                    for (VAddr page = Common::AlignDown(vsharp.base_address, 4096);
-                         page < vsharp.base_address + std::min<u64>(size, 256_MB); page += 4096) {
-                        unwatched += page_manager.IsUnwatched(page);
-                    }
-                    LOG_WARNING(Render_Vulkan,
-                                "PERF-063: open-ended V# shader {}_{:#x} binding {} base {:#x} "
-                                "stride {} bound {:#x} bytes, {} of its pages unprotected",
-                                info->hw_stage, info->pgm_hash, &desc - info->buffers.data(),
-                                u64(vsharp.base_address), vsharp.GetStride(), size, unwatched);
-                }
-                return false;
-            }
-            capture_range(vsharp.base_address, vsharp.GetSize());
-            if (desc.is_written && vsharp.base_address != 0 && vsharp.GetSize() != 0 &&
-                IsMappedStart(vsharp.base_address)) {
-                // PERF-070: guarded until recorded, so the CPU does not read it before.
-                capture_writes.emplace_back(
-                    vsharp.base_address,
-                    memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize()));
-            }
-        }
-        for (const auto& desc : info->images) {
-            if (!desc.sharp_fetch.FitsIn(sel.flattened.size())) {
-                capture_failure = "sharp outside the flattened data";
-                return false;
-            }
-            const auto tsharp = desc.GetSharp(view);
-            if (tsharp.Address() == 0 ||
-                tsharp.GetDataFmt() == AmdGpu::DataFormat::FormatInvalid ||
-                !magic_enum::enum_contains(tsharp.GetDataFmt()) ||
-                !magic_enum::enum_contains(tsharp.GetNumberFmt()) ||
-                LiverpoolToVK::TrySurfaceFormat(tsharp.GetDataFmt(), tsharp.GetNumberFmt()) ==
-                    vk::Format::eUndefined ||
-                VideoCore::CheckImageDescriptorGeometry(tsharp, instance.GetImageLimits()) !=
-                    VideoCore::ImageDescriptorGeometryError::None) {
-                continue; // Bound null by the recorder (the same checks as BindTextures).
-            }
-            const VideoCore::ImageDesc image{tsharp, desc};
-            capture_range(image.info.guest_address, image.info.guest_size);
-        }
-    }
-    if (!complete) {
-        return false;
-    }
-    if (!selected.is_compute) {
-        // Vertex buffers: their V#s are read through a pointer in the vertex shader's user
-        // data; the V# table entries are captured as well as the buffers.
-        const auto& fetch = selected.pipeline->GetFetchShader();
-        const auto& vs = selected.stages[u32(Shader::SwStage::Vertex)];
-        if (!fetch.attributes.empty() && !vs.present) {
-            capture_failure = "vertex stage missing";
-            return false;
-        }
-        for (const auto& attrib : fetch.attributes) {
-            if (attrib.sgpr_base == Shader::IR::NumScalarRegs ||
-                attrib.sgpr_base + 1u >= vs.num_user_data) {
-                capture_failure = "vertex table outside user data";
-                return false;
-            }
-            VAddr table;
-            std::memcpy(&table, &vs.user_data[attrib.sgpr_base], sizeof(table));
-            table &= 0xFFFFFFFFFFFFULL;
-            const VAddr entry = table + attrib.dword_offset * sizeof(u32);
-            capture_range(entry, sizeof(AmdGpu::Buffer));
-            if (!complete || !IsMappedStart(entry)) {
-                if (complete) {
-                    capture_failure = "vertex table unmapped";
-                }
-                return false;
-            }
-            AmdGpu::Buffer vsharp;
-            capture.Copy(entry, reinterpret_cast<u8*>(&vsharp), sizeof(vsharp),
-                         [this](VAddr address, u8* to, u64 n) {
-                             memory->CopySparseMemory(address, to, n);
-                         });
-            vsharp.base_address += attrib.inst_offset;
-            capture_range(vsharp.base_address, vsharp.GetSize());
-        }
-        capture_range(index_address, std::min<u64>(index_size, 16_MB));
-    }
-    return complete;
-}
-
-
 
 Rasterizer::ShadowInfo& Rasterizer::ShadowOf(const Shader::Info* canonical,
                                               const Shader::Info* seed) {
@@ -1526,14 +1316,7 @@ bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
 #else
             static_cast<void>(prefetch);
 #endif
-            // PERF-GT7-016 (C): in native mode only diagnostics read where the dwords came from
-            // (zeros here anyway), so the zero fill at every draw is left out while the size holds.
-            bool keep_sources = false;
-#ifdef RYTY_GPU
-            keep_sources = native && NativeRenderer::NextOn() &&
-                           info.flattened_ud_src.size() == info.flattened_ud_buf.size();
-#endif
-            // PERF-SGT-463: nor is it repeated over zeros. The draws here take their dwords from
+            // PERF-SGT-463: the zero fill is not repeated over zeros. The draws here take their dwords from
             // the selection, so nothing fills the sources between two of them, and GT7's paused
             // Tokyo cockpit replay zeroed 11.4 MB a frame again (9,900 installs, 2.4% of the
             // recorder's time in the fill alone). Zeroed when RefreshFlatBuf ran on this shadow
@@ -1543,9 +1326,8 @@ bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
                 const char* env = std::getenv("SHADGT_FLAT_SOURCES_REFILL");
                 return env && env[0] == '1';
             });
-            if (!keep_sources &&
-                (refill_always || info.flattened_ud_src_filled ||
-                 info.flattened_ud_src.size() != info.flattened_ud_buf.size())) {
+            if (refill_always || info.flattened_ud_src_filled ||
+                info.flattened_ud_src.size() != info.flattened_ud_buf.size()) {
                 info.flattened_ud_src.assign(info.flattened_ud_buf.size(), 0);
                 info.flattened_ud_src_filled = false;
             }

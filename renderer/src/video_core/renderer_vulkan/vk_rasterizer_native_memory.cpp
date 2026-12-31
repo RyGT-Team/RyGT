@@ -369,10 +369,6 @@ void NativeRenderer::OnUnmap(VAddr address, u64 size) {
     mapping_waiters.fetch_sub(1, std::memory_order_acq_rel);
     trace.Next(4);
     CancelLinearDownloads(address, size);
-    if (FaultAheadEnabled() && size != 0) {
-        page_watches.ClearExclusions(VideoCore::PageManager::GetPageAddr(address),
-                                    VideoCore::PageManager::GetNextPageAddr(address + size - 1));
-    }
     DropRegionsOver(address, size, MirrorUnmapDrop);
     Common::ForgetInplace(address, address + size); // FIX-SGT-329: learned there again if needed
     ++buffer_generation;        // OPT-003
@@ -415,16 +411,13 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
     }
     {
         std::scoped_lock pending_lock{region_dirty_mutex}; // FIX-173
-        // PERF-SGT-334: these tables are keyed by page (or 64 KB chunk) addresses, so the keys
+        // PERF-SGT-334: these tables are keyed by page addresses, so the keys
         // over the range are looked up instead of walking each table for every range dropped.
         // A page's copy goes when the page starts in the range, the rest when they overlap it.
         const VAddr end = address + size;
         const VAddr first_page = Common::AlignDown(address, 4096);
         Native::EraseKeysIn(page_snapshots, Common::AlignUp(address, 4096), end, 4096);
-        Native::EraseKeysIn(cpu_recent_pages, first_page, end, 4096);
-        Native::EraseKeysIn(ahead_pages, first_page, end, 4096);
         Native::EraseKeysIn(remapped_pages, first_page, end, 4096);
-        Native::EraseKeysIn(fault_chunks, Common::AlignDown(address, 64_KB), end, 64_KB);
         Native::EraseKeysIn(downloaded_ranges, first_page, end, 4096);
     }
     NoteHeldWrite(address, address + size); // PERF-GT7-720
@@ -474,8 +467,6 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
                 region.cpu_pages->erase(page);
                 region.gpu_pages->erase(page);
                 page_snapshots.erase(page);
-                cpu_recent_pages.erase(page);
-                ahead_pages.erase(page);
                 downloaded_ranges.erase(page);
             }
             // PERF-GT7-720: the pictures were in the memory mapped there before.
@@ -666,49 +657,6 @@ void NativeRenderer::OnCpuStack(VAddr address, u64 size) {
     has_pending_region_writes.store(true, std::memory_order_release);
     OnCpuWrite(address, size, 0);
 }
-void NativeRenderer::FaultAhead(VAddr begin, VAddr end) {
-    if (!FaultAheadEnabled() || !NativeRegionWritebackEnabled() || !writeback_pipeline) return;
-    const VAddr chunk = begin & ~VAddr{0xffff};
-    if (end > chunk + 64_KB) return;
-    const u64 now = shared_frame.load(std::memory_order_relaxed);
-    {
-        std::scoped_lock lock{region_dirty_mutex};
-        if (fault_chunks.size() >= 65536) fault_chunks.clear();
-        auto [it, first] = fault_chunks.try_emplace(chunk, now);
-        const bool recent = !first && now >= it->second && now - it->second <= 8;
-        it->second = now;
-        if (!recent) return;
-    }
-    std::shared_lock map_lock{buffer_map_mutex};
-    const Region* region = RegionOver(begin, 4096);
-    if (!region) return;
-    const VAddr from = std::max(chunk, region->begin), to = std::min(chunk + 64_KB, region->end);
-    for (VAddr page = from; page + 4096 <= to; page += 4096) {
-        if (page >= begin && page < end) continue;
-        page_watches.CaptureAndUntrack(page, [&] {
-                std::scoped_lock lock{region_dirty_mutex};
-                const auto it = cpu_recent_pages.find(page);
-                if (it == cpu_recent_pages.end() || now < it->second || now - it->second > 600)
-                    return false;
-                if (!page_snapshots.contains(page)) {
-                    auto copy = std::make_unique<std::array<u8, 4096>>();
-                    if (!Native::CopyPageWithoutFault(copy->data(), reinterpret_cast<void*>(page), 4096))
-                        return false;
-                    page_snapshots.emplace(page, std::move(copy));
-                    ++snapshots_taken; // PERF-SGT-473
-                }
-                ahead_pages.insert(page);
-                return true;
-            }, [&](VAddr address, u64 bytes) {
-                SnapshotLease::ProtectionTransition protection_transition{address, bytes};
-                r.page_manager.UpdatePageWatchers(address, bytes, VideoCore::PageOp::Untrack);
-                std::scoped_lock lock{region_dirty_mutex};
-                pending_region_writes.emplace_back(address, address + bytes);
-                diag_region_marks[1].fetch_add(bytes / 4096, std::memory_order_relaxed); // DIAG-GTS-411
-                has_pending_region_writes.store(true, std::memory_order_release);
-        });
-    }
-}
 
 void NativeRenderer::OnCpuWrite(VAddr address, u64 size, u64 exact) {
     SnapshotLease::MarkUnsafe(address, std::max<u64>(size, 1), 2);
@@ -835,7 +783,6 @@ void NativeRenderer::OnCpuWrite(VAddr address, u64 size, u64 exact) {
         diag_region_marks[0].fetch_add((end - begin) / 4096, std::memory_order_relaxed); // DIAG-GTS-411
     }
     has_pending_region_writes.store(true, std::memory_order_release);
-    FaultAhead(begin, end);
     cpu_writes_under_way.fetch_sub(1, std::memory_order_release);
 }
 

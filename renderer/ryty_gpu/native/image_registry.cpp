@@ -560,43 +560,6 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
                 return depth;
             }
         }
-        if (!render_target && !info.props.is_depth) {
-            // FIX-219: a colour texture that reads the first layers of a layered target of its own
-            // layout (size, mips, format, pitch, tiling): the target itself, viewed through those
-            // layers, as NAT-040 does for depth. GT7 draws every object's reflection probe into a
-            // 64x64 B10G11R11 target of 7 mips and 2048 layers, and the car shaders read it as
-            // 1464 layers: no target had that layout, the texture was uploaded from memory, which
-            // never holds what the GPU drew, and parts of the cars reflected black (blocks on
-            // the car in the race start's close-ups). SHADGT_NATIVE_LAYER_VIEWS=1: on.
-            static const bool layer_views = [] {
-                const char* env = std::getenv("SHADGT_NATIVE_LAYER_VIEWS");
-                return env && env[0] == '1'; // off unless asked: it did not fix what it was made for
-            }();
-            ImageEntry* layered = nullptr;
-            for (auto it = first; layer_views && it != last; ++it) {
-                const auto& c = it->second->info;
-                if (!it->second->from_cpu && it->second->image &&
-                    !it->second->reused.load(std::memory_order_relaxed) && !c.props.is_depth &&
-                    c.resources.layers > info.resources.layers &&
-                    c.resources.levels == info.resources.levels &&
-                    c.size.width == info.size.width && c.size.height == info.size.height &&
-                    c.size.depth == info.size.depth && c.pitch == info.pitch &&
-                    c.tile_mode == info.tile_mode && c.num_bits == info.num_bits &&
-                    c.num_samples == info.num_samples && c.pixel_format == info.pixel_format &&
-                    c.PackedOrdersCompatible(info) &&
-                    (!layered || it->second->write_version.load(std::memory_order_relaxed) >
-                                     layered->write_version.load(std::memory_order_relaxed))) {
-                    layered = it->second.get();
-                }
-            }
-            if (layered) {
-#ifndef NDEBUG
-                ++stats.hits;
-#endif
-                layered->last_use.store(frame, std::memory_order_relaxed);
-                return layered;
-            }
-        }
 #ifndef NDEBUG
         if (!render_target && WatchedTexture(info.guest_address, info.guest_address + 1) &&
             WatchSample()) {
@@ -2721,11 +2684,7 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
         // region the GPU wrote, and its last hash still tells CPU writes apart. Hashing them
         // all read ~3 GB a second of guest memory on the recorder in GT7's races (compute
         // output sampled as textures, written several times a frame).
-        static const bool hash_forced = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_HASH_FORCED"); // PERF-108 off: =1
-            return env && env[0] == '1';
-        }();
-        const bool skip_hash = forced && entry->from_cpu && !hash_forced;
+        const bool skip_hash = forced && entry->from_cpu;
         if ((size <= HashedSize || !entry->from_cpu) && !skip_hash && memory_clamp &&
             memory_clamp(info.guest_address, size) == size) {
             // FIX-160: a safe read (see MemoryUnchanged).
@@ -3004,26 +2963,6 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
             }
         }
 #endif
-        // FIX-218: an upload replaces what the texture's targets had copied in (NAT-104), but those
-        // were only copied again once a target was drawn anew (NAT-111). GT7's driver fill
-        // rewrites its scratch pool before each pass, and the textures over its post-processing
-        // pyramid and the car close-ups were uploaded from that (zero) memory and kept it: black
-        // blocks on the car during the race start. They take their targets' pictures again at
-        // their next use. SHADGT_NATIVE_SOURCES_AFTER_UPLOAD=1: on.
-        static const bool sources_after_upload = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_SOURCES_AFTER_UPLOAD");
-            return env && env[0] == '1'; // off unless asked: it did not fix what it was made for
-        }();
-        if (sources_after_upload) {
-            bool has_sources;
-            {
-                std::scoped_lock lock{entry->sources_mutex};
-                has_sources = !entry->sources.empty();
-            }
-            if (has_sources) {
-                entry->sources_dirty.store(true, std::memory_order_relaxed);
-            }
-        }
         ++entry->total_uploads;
 #ifndef NDEBUG
         ++entry->upload_count;

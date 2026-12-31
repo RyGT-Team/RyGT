@@ -75,7 +75,7 @@ extern char** environ; // FIX-SGT-255
 #include "ryty_gpu/ryty_ghost.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
 #endif
-#include "common/read_capture.h"
+#include "common/guest_read.h"
 #include "common/scope_exit.h"
 #include "video_core/title_defaults.h"
 #include "common/singleton.h"
@@ -98,7 +98,6 @@ extern char** environ; // FIX-SGT-255
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/build_queue.h"
-#include "common/read_capture.h"
 #include "common/vr_switch.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "video_core/renderer_vulkan/compile_pack.h"
@@ -1953,19 +1952,19 @@ inline bool SaneTessConstants(const Shader::Info& hull, const AmdGpu::Liverpool*
                         liverpool ? liverpool->SubmittedCount() : 0,
                         AmdGpu::Liverpool::DescribeEops());
             LOG_WARNING(Render_Vulkan,
-                        "FIX-058: V# of draw {} read from {} {:#x} (GPU-written: {}); user data "
+                        "FIX-058: V# of draw {} read from {} {:#x}; user data "
                         "regs {} (ptr base {}, dword {})",
-                        n, table ? "memory" : "user data", table, table_gpu_written,
+                        n, table ? "memory" : "user data", table,
                         hull.user_data.size(), u32(hull.tess_consts_ptr_base),
                         hull.tess_consts_dword_offset);
             LOG_WARNING(Render_Vulkan,
                         "FIX-058: skipping tessellated {} {} of hs {:#x}: constants at {:#x} "
                         "are garbage (ls stride {:#x}, cp stride {:#x}, patches {:#x}, output "
-                        "base {:#x}, patch output size {:#x}); GPU-written: {}; V# {:08x} "
+                        "base {:#x}, patch output size {:#x}); V# {:08x} "
                         "{:08x} {:08x} {:08x}",
                         read_ahead ? "read-ahead state" : "draw", n, hull.pgm_hash, base,
                         c.ls_stride, c.hs_cp_stride, c.num_patches,
-                        c.hs_output_base, c.patch_output_size, gpu_written,
+                        c.hs_output_base, c.patch_output_size,
                         reinterpret_cast<const u32*>(&buf)[0], reinterpret_cast<const u32*>(&buf)[1],
                         reinterpret_cast<const u32*>(&buf)[2], reinterpret_cast<const u32*>(&buf)[3]);
         }

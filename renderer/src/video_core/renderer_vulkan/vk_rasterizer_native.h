@@ -343,8 +343,6 @@ public:
 
     /// PERF-GT7-010 (on by default, PERF-419-GTS): whether the native threads run above normal priority.
     static bool BoostOn();
-    /// PERF-GT7-013..016 (SHADGT_NATIVE_NEXT=1, A/B mode C): the draw path's next changes under test.
-    static bool NextOn();
     /// PERF-GT7-018: whether new lists are recorded by the scheduler's command thread.
     static bool RingOn();
     /// PERF-GT7-008 (B): on the recorder when it runs out of work, the next list is begun.
@@ -1232,8 +1230,6 @@ private:
     /// were last copied in (taken at the write fault; guarded by region_dirty_mutex).
     tsl::robin_map<VAddr, std::unique_ptr<std::array<u8, 4096>>, Common::AddressHash> page_snapshots; // PERF-GT7-721
     std::atomic<u64> snapshots_taken{0}; ///< PERF-SGT-473: raised with each, before its page opens
-    std::unordered_map<VAddr, u64> cpu_recent_pages; ///< under region_dirty_mutex
-    std::unordered_set<VAddr> ahead_pages; ///< under region_dirty_mutex
     std::unordered_set<VAddr> remapped_pages; ///< complete newly mapped pages awaiting refresh
     /// DIAG-GTS-411: pages marked as written in 10 s, by what marked them: 0 a CPU write fault,
     /// 1 the pages unwatched ahead of one, 2 a new mapping, 3 a picture copied back to memory,
@@ -1244,9 +1240,7 @@ private:
         u64 pages = 0, refreshes = 0;
     };
     std::unordered_map<VAddr, DiagRegionRefresh> diag_region_refresh; ///< recorder, by begin
-    std::unordered_map<VAddr, u64> fault_chunks; ///< under region_dirty_mutex
     tsl::robin_map<VAddr, std::vector<std::pair<VAddr, VAddr>>, Common::AddressHash> downloaded_ranges; // PERF-GT7-721
-    void FaultAhead(VAddr begin, VAddr end);
     struct WrittenBefore {
         VAddr address{}, begin{}, end{};
         u64 size{};
@@ -1541,21 +1535,6 @@ private:
     std::mutex fault_pages_mutex;
     std::unordered_map<VAddr, FaultPage> fault_pages;
     void NoteFaultPages(VAddr begin, VAddr end);
-    /// PERF-GT7-030: after a write fault in a region page (its copy kept, FIX-173), the other
-    /// still watched pages of its 64 KB chunk and region are opened too, when the chunk faulted
-    /// within the last 8 frames: GT7 writes such chunks whole, a page at a time, every ~4 frames.
-    /// FIX-GT7-006 (under region_dirty_mutex): the regions' cpu_pages as FaultAhead may read
-    /// them from any thread (page: frame the CPU last wrote it), and the pages it opened that no
-    /// refresh has copied in yet.
-    std::atomic<u64> fault_ahead_faults{};
-    std::atomic<u64> fault_ahead_pages{};
-    std::atomic<u64> fault_ahead_pictures{}; ///< FIX-GT7-018: pages left shut for a picture
-    /// FIX-GT7-020 (under region_dirty_mutex): region pages a picture's download writes, copied
-    /// in whole at their next refresh; of them (recorder), those that had a copy from before,
-    /// and those PERF-GT7-030 had opened.
-    std::unordered_set<VAddr> downloaded_pages;
-    u64 downloaded_with_copy = 0;
-    u64 downloaded_ahead = 0;
     u64 draws_at_frame = 0; ///< DIAG-GT7-011: stats.draws at the last frame's end
     std::string FaultPagesText(); ///< the window's pages, then cleared
     bool one_off_kinds_changed = false;
@@ -2713,10 +2692,6 @@ private:
     /// copied in (SHADGT_NATIVE_PART_SYNC=0 off).
     void SyncPartFromWholes(Native::ImageEntry& part, const DrawnRange& range);
     static bool PartSyncOn();
-    /// FIX-207: textures made of targets made of targets (SHADGT_NATIVE_WHOLE_SOURCES=0 off), and
-    /// the version of such a whole: that of its newest part.
-    static bool WholeSourcesOn();
-    static u64 WholeVersion(Native::ImageEntry& source);
     /// PERF-GT7-867: the cube's level and face over the memory of `part`, the small picture a T# resolved to, ready to be
     /// bound in its place and noted in b.cube_parts; none: the small picture is bound, as before.
     std::optional<CubePart> CubePartOf(Native::ImageEntry& part, const AmdGpu::Image& tsharp,
@@ -2957,8 +2932,6 @@ private:
     /// FIX-SGT-314: around one issue of a draw: its Vulkan occlusion query when a guest query
     /// counts it, and conditional rendering when it is predicated.
     class OcclusionScope;
-    std::unique_ptr<Native::Rhi::Image> composition_scratch;
-    bool composition_scratch_initialized = false;
 
     /// PERF-GTS-368: game threads waiting for `mutex` to change mappings; the recorder steps
     /// aside for them before its next draw or dispatch (it took the lock back first every time).
@@ -3727,7 +3700,6 @@ private:
         u64 targets_reused = 0, sets_reused = 0, sets_written = 0, pushes_skipped = 0,
             push_constants_skipped = 0, uploads_reused = 0;
         u64 descriptor_allocate_calls = 0, descriptor_reserve_hits = 0;
-        u64 descriptor_async_updates = 0; ///< PERF-GTS-371
         /// DIAG-GTS-372: where the bindings of timed draws spend time.
         std::array<uint64_t, 9> bind_phase_ns{};
         uint64_t bind_phase_calls = 0;

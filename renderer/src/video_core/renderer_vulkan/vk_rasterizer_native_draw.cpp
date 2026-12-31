@@ -68,13 +68,11 @@ static std::string SkippedDrawText(const AmdGpu::Regs& regs) {
 }
 #endif
 
-
 bool RytyGt7RacePaused();
 bool RytyRaceStartSignal(); // GAME-006: a hook reads the race's state
 bool RytyRaceRunning();     // the same: from the countdown to the finish, not while paused, never in a replay
 bool RytyIdleDemo();        // FEAT-SGT-387
 namespace {
-
 
 // The race's composition while the camera is widened: it fills the whole wide output. Scenes
 // shot with a 16:9 camera (pre-race and result screens, menus) and the HUD keep the game's 16:9
@@ -311,7 +309,6 @@ void WidenUserDataCameras(const Shader::Info& vs, NoteWrite&& note_write) {
     }
 }
 
-
 // FIX-GT7-302: 0xdae2f442 reads position from attr0 and three rows from the first constant
 // buffer. The instance selects four vec4s; position uses rows 1, 2 and 4.
 std::optional<std::array<float, 4>> Gt7MapBounds(const GraphicsPipeline& pipeline,
@@ -503,7 +500,6 @@ Filter Classify(const AmdGpu::Regs& regs) {
 }
 constexpr u64 MaxQuadIndexBytes = 16ULL << 20;
 } // namespace
-
 
 // DLSS-GT7-001: the part of a picture drawn at a display buffer's address that the screen shows:
 // the size the buffer was registered with, from the top left corner. In the PS4 Pro mode GT7
@@ -2958,40 +2954,6 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         ResolveTargets(regs, *pipeline, targets);
     }
 
-    // Experimental post-process resolution: only the known full-screen composition draw.
-    READ_ONCE(bool, low_composition_once);
-    const bool low_composition = low_composition_once([] {
-        const char* env = std::getenv("SHADGT_LOW_RES_COMPOSITION");
-        return env && env[0] == '1';
-    });
-    const auto* composition_fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    bool scale_composition = false;
-    if (low_composition && composition_fs && composition_fs->pgm_hash == 0xb33ec4df &&
-        targets.colors[0] && !targets.depth && !regs.blend_control[0].enable && regs.color_target_mask.GetMask(0) == 0xf &&
-        std::none_of(targets.colors.begin() + 1, targets.colors.end(), [](auto* e) { return e != nullptr; })) {
-        const auto& desc = targets.colors[0]->image->Desc();
-        const auto flags = r.instance.GetPhysicalDevice().getFormatProperties(
-            targets.color_formats[0]).optimalTilingFeatures;
-        const auto required = vk::FormatFeatureFlagBits::eBlitSrc |
-                              vk::FormatFeatureFlagBits::eBlitDst |
-                              vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
-        if (desc.width == 1920 && desc.height == 1080 && desc.samples == 1 &&
-            desc.layers == 1 && desc.mips == 1 && u32(desc.format) == u32(targets.color_formats[0]) &&
-            (flags & required) == required) {
-            if (!composition_scratch) {
-                auto scratch_desc = desc;
-                scratch_desc.width = 960;
-                scratch_desc.height = 540;
-                scratch_desc.usage = Native::Rhi::ImageUsageTransferSrc |
-                                     Native::Rhi::ImageUsageTransferDst;
-                scratch_desc.name = "composition scale scratch";
-                composition_scratch = device->CreateImage(scratch_desc);
-            }
-            scale_composition = composition_scratch &&
-                composition_scratch->Desc().format == desc.format;
-        }
-    }
-
     // DLSS-GT7-001: the temporal pass's result is replaced before the first draw into it or
     // into a display buffer.
     // In a frame left as the game draws it (temporal.mirror), the result is only lent: it holds
@@ -3820,7 +3782,6 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             b.key_layout = nullptr;
         }
     };
-    if (native_fsr_composition) scale_composition = false;
     if (!native_fsr_composition && !PrepareUiTarget(targets, *pipeline)) {
         NATIVE_DIAGNOSTIC(++stats.skipped);
         return;
@@ -4323,7 +4284,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     bool covered = false; // nothing of what the target held is left after the draw
     if ((LevelInPlace::On() || CornerInPlace::On()) && Common::IsGt7() && targets.state.num_color_attachments == 1 && targets.colors[0] && !indirect &&
         !world_hud && !s.hud && !in_async && !use_game_taa && !raw_scene_state && !kept_result_state && !hud_black_state && !hud_white_state &&
-        !hud_batched && !hud_layer && !scale_composition && !native_fsr_composition && !scale_guest_display && feedback.empty() &&
+        !hud_batched && !hud_layer && !native_fsr_composition && !scale_guest_display && feedback.empty() &&
         !depth_snapshot && b.stored.empty() && !b.writes_buffers && b.gpu_writes.empty() && !b.region_writeback && !b.failed) {
         const auto* const fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         if (LevelInPlace::On()) DrawLevelInPlace(targets, b, fs ? fs->pgm_hash : 0);
@@ -4402,7 +4363,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         const bool reads_written = !no_draw_barriers && NeedsBarrierFor(b);
         if (folds && pass_change) [[unlikely]] { // PERF-GT7-1160
             const bool special = world_hud || use_game_taa || raw_scene_state || kept_result_state || hud_black_state || hud_white_state || hud_batched || hud_layer ||
-                                 scale_composition || native_fsr_composition || scale_guest_display || !feedback.empty() || depth_feedback.active ||
+                                 native_fsr_composition || scale_guest_display || !feedback.empty() || depth_feedback.active ||
                                  depth_feedback.read_only || depth_snapshot || covered || targets.level;
             // (What it draws into was read since the last barrier: never so in a pass that is open. If it is, the barrier below.)
             fold = !s.rendering                                                   ? PassFold::Fit::NoPass
@@ -4576,7 +4537,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                          !b.stored.empty() || !b.gpu_writes.empty() || b.writes_buffers,
                          regs.reg_array[0xa30e] == ~0u && regs.reg_array[0xa30f] == ~0u) && !has_feedback &&
         !r.FrameDumpActive() && !SceneTrace::Id() && !Native::GpuCheckpoints::Requested() && !GpuMarkers::On() &&
-        !scale_composition && !native_fsr_composition &&
+        !native_fsr_composition &&
         b.push.quad_sample_mask[0] == ~0u && b.push.quad_sample_mask[1] == ~0u;
     const bool lds_batch_candidate = lds_proposed_size && LdsBatchOn() && lds_safe_draw &&
                                      !pipeline->UsesShaderObjects();
@@ -4835,23 +4796,6 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
 #endif
         if (check_repeat) repeat_state = !s.dynamic.Pending() || repeat_other_state; // FEAT-SGT-095
         hud_view_state(); // DLSS-GT7-001
-        if (scale_composition) {
-            auto viewports = s.dynamic.viewports;
-            auto scissors = s.dynamic.scissors;
-            scale_composition = viewports.size() == 1 && scissors.size() == 1 &&
-                viewports[0].x == 0.f && viewports[0].width == 1920.f &&
-                ((viewports[0].height == 1080.f && viewports[0].y == 0.f) ||
-                 (viewports[0].height == -1080.f && viewports[0].y == 1080.f)) &&
-                scissors[0].offset.x == 0 && scissors[0].offset.y == 0 &&
-                scissors[0].extent.width == 1920 && scissors[0].extent.height == 1080;
-            if (scale_composition) {
-                viewports[0].x *= 0.5f; viewports[0].y *= 0.5f;
-                viewports[0].width *= 0.5f; viewports[0].height *= 0.5f;
-                scissors[0].extent = vk::Extent2D{960, 540};
-                s.dynamic.SetViewports(viewports);
-                s.dynamic.SetScissors(scissors);
-            }
-        }
         if (native_fsr_composition) {
             auto viewports = s.dynamic.viewports;
             auto scissors = s.dynamic.scissors;
@@ -5832,49 +5776,6 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         CaptureNativeFsr(*pipeline, targets, b);
     }
 
-    if (scale_composition) {
-        EndRendering();
-        GlobalBarrier();
-        const vk::Image scratch{Handle<VkImage_T>(composition_scratch->NativeHandle())};
-        const vk::Image output{Handle<VkImage_T>(targets.colors[0]->image->NativeHandle())};
-        if (!composition_scratch_initialized) {
-            const vk::ImageMemoryBarrier2 transition{
-                .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
-                .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
-                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eGeneral,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = scratch,
-                .subresourceRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
-            s.cmd.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1,
-                                                    .pImageMemoryBarriers = &transition});
-            composition_scratch_initialized = true;
-        }
-        {
-            const vk::ImageCopy copy{
-                .srcSubresource{vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                .dstSubresource{vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                .extent{960, 540, 1}};
-            s.cmd.copyImage(output, vk::ImageLayout::eGeneral, scratch,
-                            vk::ImageLayout::eGeneral, copy);
-            s.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeTransfer);
-            vk::ImageBlit blit{};
-            blit.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
-            blit.dstSubresource = blit.srcSubresource;
-            blit.srcOffsets[1] = vk::Offset3D{960, 540, 1};
-            blit.dstOffsets[1] = vk::Offset3D{1920, 1080, 1};
-            s.cmd.blitImage(scratch, vk::ImageLayout::eGeneral, output,
-                            vk::ImageLayout::eGeneral, blit, vk::Filter::eLinear);
-        }
-        s.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeAll);
-        s.written.Add(targets.colors[0], s.hud);
-        static std::atomic<u32> scale_logged{};
-        if (Sample(scale_logged)) {
-            LOG_WARNING(Render_Vulkan, "COMPOSITION-SCALE: 960x540 shading, 1920x1080 output; HUD unchanged");
-        }
-    }
-
     NATIVE_DIAGNOSTIC(++stats.draws);
     if (indirect) {
         indirect_skip.skipped = nullptr; // NAT-161
@@ -5961,7 +5862,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             !world_hud && !quad_list && !use_game_taa &&
             !hud_black_state && !hud_white_state && !hud_batched && !hud_layer && !raw_scene_state &&
             !kept_result_state && !jitter_shift && feedback.empty() && !depth_snapshot &&
-            !scale_composition && !native_fsr_composition && !scale_guest_display && !widen_flat &&
+            !native_fsr_composition && !scale_guest_display && !widen_flat &&
             !widen_3d && !hud_spread && !own_rule && !every_barrier && !b.failed && b.stored.empty() && b.gpu_writes.empty() &&
             !b.writes_buffers && !b.region_writeback && s.lds_readers.empty() && !s.fb_held &&
             pipeline->LdsEmulation() == 0 && !pipeline->UsesSampleTable() &&
@@ -5997,7 +5898,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     if (g_repeat_check.waiting) CheckRepeat(b, arguments ? &*arguments : nullptr, pipeline->GetStages());
     // PERF-GT7-384: what the next draw needs to be recorded from this one.
     if (plain_draw && r.Rec().job != ~u64{0} && !quad_list && !quad_triangles &&
-        feedback.empty() && !depth_snapshot && !scale_composition && !native_fsr_composition &&
+        feedback.empty() && !depth_snapshot && !native_fsr_composition &&
         !use_game_taa && !hud_layer && !hud_black_state && !hud_white_state && !hud_batched && !lds_safe_draw &&
         !pipeline->LdsEmulation() && (!regs.stage_enable.hs_en || Rasterizer::RepeatsHulls()) && b.stored.empty() && !b.writes_buffers &&
         b.gpu_writes.empty() && !b.region_writeback && !b.failed && !in_async && !world_hud &&

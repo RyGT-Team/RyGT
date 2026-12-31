@@ -47,6 +47,7 @@ namespace Vulkan {
 
 namespace AmdGpu {
 
+#ifndef NDEBUG
 namespace {
 u64 MicrosecondsSince(std::chrono::steady_clock::time_point start) {
     return static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -54,6 +55,7 @@ u64 MicrosecondsSince(std::chrono::steady_clock::time_point start) {
                                 .count());
 }
 } // namespace
+#endif
 
 #ifdef SHADGT_DIAGNOSTICS
 namespace RecorderParts {

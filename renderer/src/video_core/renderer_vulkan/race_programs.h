@@ -19,7 +19,7 @@
 #include <vector>
 #include <windows.h>
 
-#include "common/read_capture.h"
+#include "common/guest_read.h"
 #include "common/thread.h"
 #include "common/types.h"
 #include "video_core/amdgpu/regs_shader.h"

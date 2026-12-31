@@ -91,15 +91,6 @@ static bool CubeCompatible(const Instance& instance, u32 width, u32 height, u32 
 
 Native::MadeImage NativeRenderer::MakeImage(const VideoCore::ImageInfo& info, bool render_target) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::MakeImage}; // DIAG-SGT-023
-    constexpr u64 GuestLimit = u64{1} << 40;
-    if (FaultAheadEnabled() && info.guest_size && info.guest_address < GuestLimit &&
-        info.guest_size <= GuestLimit - info.guest_address) {
-        const auto begin = VideoCore::PageManager::GetPageAddr(info.guest_address);
-        const auto end = VideoCore::PageManager::GetNextPageAddr(info.guest_address + info.guest_size - 1);
-        page_watches.ExcludeAndTrack(begin, end, [&](VAddr page, u64 size) {
-            r.page_manager.UpdatePageWatchers(page, size, VideoCore::PageOp::Track);
-        });
-    }
     Native::MadeImage made{};
     if (info.pixel_format == vk::Format::eUndefined) {
         return made;
@@ -592,13 +583,11 @@ vk::Sampler NativeRenderer::SamplerFor(const AmdGpu::Sampler& original,
     const u64 extra = (is_depth ? 1u : 0u) | (custom ? u64(border.Address()) << 1 : 0) |
                       (explicit_lod ? u64{1} << 63 : 0);
     const u64 recycle_epoch = sampler_epoch.load(std::memory_order_acquire);
-    // PERF-SGT-047 (SHADGT_SAMPLER_CACHE=0: only with SHADGT_NATIVE_NEXT=1, as before): on by
-    // itself. Without it every sampler took MakeSampler's hash, memo and lock: SamplerFor was
-    // 2.3% of GT7's recorder (Pro mode, Tokyo, nsys, 20-11), 0.6% with this cache. The rest of
-    // SHADGT_NATIVE_NEXT stays off: its memo-slot hash cost more than XXH3 there (1.9% vs 0.9%).
+    // PERF-SGT-047 (SHADGT_SAMPLER_CACHE=0 off): without it every sampler took MakeSampler's hash, memo and lock:
+    // SamplerFor was 2.3% of GT7's recorder (Pro mode, Tokyo, nsys, 20-11), 0.6% with this cache.
     static const bool cache_on = [] {
         const char* env = std::getenv("SHADGT_SAMPLER_CACHE");
-        return env && env[0] == '0' ? NextMemoEnabled() : true;
+        return !(env && env[0] == '0');
     }();
     if (cache_on) {
         cache = &cached[MemoHash(raw.data(), raw.size(), extra) & (cached.size() - 1)];

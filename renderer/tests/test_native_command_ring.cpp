@@ -10,7 +10,7 @@
 namespace Vulkan {
 class Scheduler {};
 void CommandRing::WaitForSpace(size_t) { std::abort(); }
-vk::CommandBuffer ReplayCommandBuffer(Scheduler&, CmdTarget) { std::abort(); }
+vk::CommandBuffer ReplayCommandBuffer(Scheduler&) { std::abort(); }
 }
 void assert_fail_impl() { std::abort(); }
 namespace Common::Log {

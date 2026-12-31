@@ -163,10 +163,7 @@ void Scheduler::EnableCommandThread() {
     LOG_WARNING(Render_Vulkan, "PERF-084: Vulkan commands are made on a command thread");
 }
 
-vk::CommandBuffer ReplayCommandBuffer(Scheduler& scheduler, CmdTarget target) {
-    if (target == CmdTarget::Upload) {
-        return scheduler.OpenUploadCommandBuffer();
-    }
+vk::CommandBuffer ReplayCommandBuffer(Scheduler& scheduler) {
     return scheduler.sessions.back().primary;
 }
 
@@ -459,40 +456,6 @@ void Scheduler::EndRendering() {
     CommandBuffer().endRendering();
 }
 
-CmdBuf Scheduler::UploadCommandBuffer() {
-    if (ring) {
-        if (CommandRing* worker = ThreadRing()) {
-            return CmdBuf{worker, CmdTarget::Upload}; // MT-002
-        }
-        return CmdBuf{ring.get(), CmdTarget::Upload};
-    }
-    return CmdBuf{OpenUploadCommandBuffer()};
-}
-
-vk::CommandBuffer Scheduler::OpenUploadCommandBuffer() {
-    auto& upload_cmdbuf = sessions.back().upload;
-    if (upload_cmdbuf) {
-        return upload_cmdbuf;
-    }
-    const vk::CommandBufferBeginInfo begin_info = {
-        .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
-    };
-    upload_cmdbuf = command_pool.Commit();
-    Check(upload_cmdbuf.begin(begin_info));
-    // PERF-066: the uploads come after all work recorded before this session.
-    const vk::MemoryBarrier2 before{
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
-        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eTransferRead,
-    };
-    upload_cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .memoryBarrierCount = 1,
-        .pMemoryBarriers = &before,
-    });
-    return upload_cmdbuf;
-}
-
 #ifndef NDEBUG
 // DIAG-118: where submits come from, every 2 s.
 static void NoteFlush(const std::source_location& loc) {
@@ -594,7 +557,6 @@ void Scheduler::BeginSession() {
     EndSession();
 
     session_open = true;
-    ++session_id;
     if (ring) {
         ring->RecordControl([](Scheduler& scheduler) { scheduler.OpenSession(); });
     } else {
@@ -642,22 +604,7 @@ void Scheduler::EndSession() {
 }
 
 void Scheduler::CloseSession() {
-    const auto& session = sessions.back();
-    if (session.upload) {
-        // PERF-066: the session's work sees the uploads.
-        const vk::MemoryBarrier2 after{
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
-            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-        };
-        session.upload.pipelineBarrier2(vk::DependencyInfo{
-            .memoryBarrierCount = 1,
-            .pMemoryBarriers = &after,
-        });
-        Check(session.upload.end());
-    }
-    Check(session.primary.end());
+    Check(sessions.back().primary.end());
 }
 
 u64 Scheduler::SubmitExecution(SubmitInfo& info) {
@@ -750,9 +697,6 @@ void Scheduler::SubmitSessions(SubmitInfo& info, u64 signal_value, CardTime* tim
     Held list{.info = info, .value = signal_value};
     auto& cmd_buffers = list.buffers;
     for (const auto& session : sessions) {
-        if (session.upload) {
-            cmd_buffers.push_back(session.upload);
-        }
         cmd_buffers.push_back(session.primary);
     }
     sessions.clear();

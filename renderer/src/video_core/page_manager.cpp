@@ -101,7 +101,7 @@ PageTraceFile& TraceFile() {
     return file;
 }
 void TracePageEvent(const char* source, u64 addr, u64 size, int op, int read_op,
-                    unsigned bw, unsigned br, unsigned bg, unsigned aw, unsigned ar, unsigned ag,
+                    unsigned bw, unsigned br, unsigned aw, unsigned ar,
                     unsigned perms, unsigned old_protect, unsigned new_protect, bool stack) {
     if (!TraceOverlaps(addr, size)) return;
     auto& output = TraceFile();
@@ -113,10 +113,10 @@ void TracePageEvent(const char* source, u64 addr, u64 size, int op, int read_op,
     const auto frame_count = stack ? RtlCaptureStackBackTrace(0, 12, frames, nullptr) : 0;
     char text[1024];
     int n = std::snprintf(text, sizeof(text),
-        "PAGE-OWNER %u tick=%llu base=%p tid=%lu %s range=%llx+%llx op=%d readop=%d watchers=%u/%u/%u->%u/%u/%u perms=%u protect=%lx->%lx stack=",
+        "PAGE-OWNER %u tick=%llu base=%p tid=%lu %s range=%llx+%llx op=%d readop=%d watchers=%u/%u->%u/%u perms=%u protect=%lx->%lx stack=",
         index, static_cast<unsigned long long>(GetTickCount64()), static_cast<void*>(output.renderer),
         GetCurrentThreadId(), source, static_cast<unsigned long long>(addr),
-        static_cast<unsigned long long>(size), op, read_op, bw, br, bg, aw, ar, ag, perms,
+        static_cast<unsigned long long>(size), op, read_op, bw, br, aw, ar, perms,
         static_cast<unsigned long>(old_protect), static_cast<unsigned long>(new_protect));
     if (n < 0) return;
     size_t used = std::min(static_cast<size_t>(n), sizeof(text) - 2);
@@ -216,8 +216,6 @@ struct PageManager::Impl {
     struct PageState {
         u8 num_write_watchers;
         u8 num_read_watchers;
-        // PERF-070: guards of GPU writes decoded but not recorded yet (no CPU access at all).
-        u8 num_guards;
         // PERF-105: the native renderer watches the page (one of its write watchers).
         u8 native_watch;
 
@@ -232,9 +230,6 @@ struct PageManager::Impl {
         }
 
         Core::MemoryPermission Perms() const noexcept {
-            if (num_guards != 0) {
-                return Core::MemoryPermission::None;
-            }
             // FIX-233: never write-only (x86 cannot protect so; it asserted on a tester's AMD
             // PC when GPU-written pages lost their CPU write watch).
             return HostPermission(num_read_watchers != 0, num_write_watchers != 0);
@@ -277,8 +272,7 @@ struct PageManager::Impl {
                            u64 page, const PageState& before, const PageState& after) {
         if (page != (TracePage() >> PM_PAGE_BITS)) return;
         TracePageEvent(source, addr, size, op, read_op, before.num_write_watchers,
-                       before.num_read_watchers, before.num_guards, after.num_write_watchers,
-                       after.num_read_watchers, after.num_guards,
+                       before.num_read_watchers, after.num_write_watchers, after.num_read_watchers,
                        static_cast<unsigned>(after.Perms()), 0, 0, true);
     }
 #endif
@@ -310,44 +304,6 @@ struct PageManager::Impl {
         locks.reserve(start_page, end_page);
     }
 
-    /// PERF-070: adds (or removes) a guard on each tracked page of the range and applies the
-    /// resulting protection. Returns the number of pages guarded.
-    u64 Guard(VAddr addr, u64 size, bool add) {
-        const u64 page_start = addr >> PM_PAGE_BITS;
-        const u64 page_end = Common::DivCeil(addr + size, PM_PAGE_SIZE);
-        u64 guarded = 0;
-        for (u64 page = page_start; page != page_end; ++page) {
-            PageState* state = cached_pages.find(page);
-            if (!state) {
-                continue;
-            }
-            std::scoped_lock lk{locks[page]};
-#if defined(_WIN32) && !defined(NDEBUG)
-            const auto before = *state;
-#endif
-            const auto old_perms = state->Perms();
-            if (add) {
-                if (state->num_guards == 255) {
-                    continue;
-                }
-                ++state->num_guards;
-            } else {
-                if (state->num_guards == 0) {
-                    continue;
-                }
-                --state->num_guards;
-            }
-            ++guarded;
-#if defined(_WIN32) && !defined(NDEBUG)
-            TraceState("Guard", addr, size, add ? 1 : -1, 0, page, before, *state);
-#endif
-            if (const auto new_perms = state->Perms(); new_perms != old_perms) {
-                Protect(page << PM_PAGE_BITS, PM_PAGE_SIZE, new_perms);
-            }
-        }
-        return guarded;
-    }
-
 #ifdef RYTY_GPU
     /// Ryty: the game changed the protection of the range (sceKernelMprotect), which replaced
     /// the protections tracking set; tracked pages get them back.
@@ -369,33 +325,6 @@ struct PageManager::Impl {
         }
     }
 #endif
-
-    /// PERF-070: every guard on the page goes (an emulator thread must access it).
-    void DropGuards(VAddr page_addr) {
-        const u64 page = page_addr >> PM_PAGE_BITS;
-        PageState* state = cached_pages.find(page);
-        if (!state) {
-            return;
-        }
-        std::scoped_lock lk{locks[page]};
-#if defined(_WIN32) && !defined(NDEBUG)
-        const auto before = *state;
-#endif
-        if (state->num_guards == 0) {
-#if defined(_WIN32) && !defined(NDEBUG)
-            TraceState("DropGuards", page_addr, PM_PAGE_SIZE, 0, 0, page, before, *state);
-#endif
-            return;
-        }
-        const auto old_perms = state->Perms();
-        state->num_guards = 0;
-#if defined(_WIN32) && !defined(NDEBUG)
-        TraceState("DropGuards", page_addr, PM_PAGE_SIZE, 0, 0, page, before, *state);
-#endif
-        if (const auto new_perms = state->Perms(); new_perms != old_perms) {
-            Protect(page << PM_PAGE_BITS, PM_PAGE_SIZE, new_perms);
-        }
-    }
 
     void UpdatePageWatchers(VAddr addr, u64 size, PageOp write_op) {
         const u64 page_start = addr >> PM_PAGE_BITS;
@@ -850,7 +779,7 @@ struct SignalImpl : public PageManager::Impl {
             impl.Protect(start, length, requested);
             if (traced) {
                 VirtualQuery(reinterpret_cast<void*>(TracePage()), &after, sizeof(after));
-                TracePageEvent("Protect", start, length, 0, 0, 0, 0, 0, 0, 0, 0,
+                TracePageEvent("Protect", start, length, 0, 0, 0, 0, 0, 0,
                                static_cast<unsigned>(requested), before.Protect, after.Protect, true);
             }
         };
@@ -932,8 +861,7 @@ struct SignalImpl : public PageManager::Impl {
 
     // DIAG-190: the faults' cost on the threads that take them (every 10 s).
     struct FaultCost {
-        std::atomic<u64> faults{}, gpu_faults{}, reads{}, total_ns{}, fence_ns{}, guard_ns{},
-            invalidate_ns{};
+        std::atomic<u64> faults{}, gpu_faults{}, reads{}, total_ns{}, invalidate_ns{};
         std::atomic<s64> since{};
     };
     static FaultCost& Cost() {
@@ -1017,11 +945,9 @@ struct SignalImpl : public PageManager::Impl {
             return;
         }
         LOG_INFO(Render, "DIAG-190: faults in {:.1f} s: {} ({} on GPU threads, {} reads); in the "
-                 "handler {:.1f} ms (early fences {:.1f} ms, guards {:.1f} ms, invalidation "
-                 "{:.1f} ms)", (now - since) / 1e9, cost.faults.exchange(0),
+                 "handler {:.1f} ms (invalidation {:.1f} ms)", (now - since) / 1e9, cost.faults.exchange(0),
                  cost.gpu_faults.exchange(0), cost.reads.exchange(0),
-                 cost.total_ns.exchange(0) / 1e6, cost.fence_ns.exchange(0) / 1e6,
-                 cost.guard_ns.exchange(0) / 1e6, cost.invalidate_ns.exchange(0) / 1e6);
+                 cost.total_ns.exchange(0) / 1e6, cost.invalidate_ns.exchange(0) / 1e6);
         LOG_INFO(Render, "DIAG-196: {} protections (all threads): {:.1f} ms waiting for the "
                  "write-through lock, {:.1f} ms checking imported views, {:.1f} ms protecting",
                  g_protect_cost.calls.exchange(0), g_protect_cost.lock_ns.exchange(0) / 1e6,
@@ -1112,27 +1038,6 @@ struct SignalImpl : public PageManager::Impl {
             Cost().gpu_faults += is_gpu_thread ? 1 : 0;
             Cost().reads += Common::IsWriteError(context) ? 0 : 1;
         }
-        if (!is_gpu_thread) {
-            // PERF-063: the game was told work is done (an early fence) that the recorder has
-            // not recorded yet; if it reads this page, the access waits for it.
-            auto start = timed ? std::chrono::steady_clock::now()
-                               : std::chrono::steady_clock::time_point{};
-            rasterizer->WaitForEarlyFences(fault_page);
-            if (timed) {
-                Cost().fence_ns += NsSince(start);
-                start = std::chrono::steady_clock::now();
-            }
-            // PERF-070: a page a decoded GPU write guards opens once the write is recorded.
-            rasterizer->WaitForGuard(fault_page);
-            if (timed) {
-                Cost().guard_ns += NsSince(start);
-            }
-        } else if (rasterizer->GetPageManager().IsGuarded(fault_page)) {
-            // PERF-070: an emulator thread reads or writes a guarded page itself: open it.
-            rasterizer->GetPageManager().DropGuards(fault_page);
-            rasterizer->NoteGuardDropped();
-            return true;
-        }
         // PERF-054: the command thread's fault is flushed as urgent work on the recorder,
         // which then holds the caches; otherwise this thread drains the recorder and uses them.
         const bool assume_locks = is_gpu_thread && !rasterizer->CommandThreadFaultIsUrgent();
@@ -1192,25 +1097,6 @@ PageManager::PageManager(Vulkan::Rasterizer* rasterizer_) {
 
 PageManager::~PageManager() = default;
 
-u64 PageManager::Guard(VAddr address, u64 size) {
-    return impl->Guard(address, size, true);
-}
-
-void PageManager::Unguard(VAddr address, u64 size) {
-    impl->Guard(address, size, false);
-}
-
-bool PageManager::IsGuarded(VAddr page) const {
-    const auto* state = FindTrackedGuestPage(impl->cached_pages,page,PM_PAGE_BITS);
-    return state && state->num_guards != 0;
-}
-
-bool PageManager::IsUnwatched(VAddr page) const {
-    const auto* state = FindTrackedGuestPage(impl->cached_pages,page,PM_PAGE_BITS);
-    return !state || (state->num_write_watchers == 0 && state->num_read_watchers == 0 &&
-                      state->num_guards == 0);
-}
-
 bool PageManager::IsNativeWatched(VAddr page) const {
     if (page >= (VAddr{1} << Impl::ADDRESS_BITS)) {
         return false;
@@ -1224,10 +1110,6 @@ void PageManager::ReapplyProtection(VAddr address, u64 size) {
     impl->ReapplyProtection(address, size);
 }
 #endif
-
-void PageManager::DropGuards(VAddr page) {
-    impl->DropGuards(page);
-}
 
 void PageManager::OnGpuMap(VAddr address, size_t size) {
     impl->OnMap(address, size);

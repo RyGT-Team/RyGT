@@ -231,7 +231,7 @@ public:
         return exclusive;
     }
 
-    /// PERF-063: jobs pushed so far (command thread) and jobs finished (any thread).
+    /// Jobs pushed so far (command thread) and jobs finished (any thread).
     u64 PushedJobs() const noexcept {
         return pushed_jobs.load(std::memory_order_acquire);
     }

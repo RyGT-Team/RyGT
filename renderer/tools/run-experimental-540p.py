@@ -4,7 +4,6 @@ from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('game_root', type=Path, help='Portable installation containing Gran Turismo Sport.exe (or GTSport.exe)')
-parser.add_argument('--low-composition', action='store_true', help='Also shade final composition at 540p (quality/performance tradeoff)')
 parser.add_argument('--verify-only', action='store_true')
 args = parser.parse_args()
 root = args.game_root.resolve()
@@ -52,7 +51,5 @@ env['SHADGT_POSTPROCESS_BUFFER_DESCRIPTORS'] = '1'
 env['SHADGT_COMPUTE_PREFIX_DESCRIPTOR'] = '1'
 for key in ('RYGT_COMPUTE_BUFFER_DESCRIPTORS','RYGT_MATERIAL_BUFFER_DESCRIPTORS','RYGT_COMPUTE_PREFIX_ALL'):
  env.pop(key, None)
-if args.low_composition: env['SHADGT_LOW_RES_COMPOSITION'] = '1'
-else: env.pop('SHADGT_LOW_RES_COMPOSITION', None)
 process = subprocess.Popen([str(exe)],cwd=root,env=env)
 print('Started experimental 540p scene / 1080p output; PID',process.pid)

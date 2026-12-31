@@ -906,8 +906,8 @@ set(COMMON src/common/logging/classes.cpp
            src/common/string_util.h
            src/common/sampling_profiler.cpp
            src/common/nvtx.h
-           src/common/read_capture.cpp
-           src/common/read_capture.h
+           src/common/guest_read.cpp
+           src/common/guest_read.h
            src/common/sampling_profiler.h
            src/common/frame_queue_trace.cpp
            src/common/frame_queue_trace.h
@@ -1271,11 +1271,9 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/seen_plan.h
                src/video_core/renderer_vulkan/stage_contents.h
                src/video_core/renderer_vulkan/vk_rasterizer_pipelines.cpp
-               src/video_core/renderer_vulkan/vk_rasterizer_diagnostics.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_draw.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_fences.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_frame_dump.cpp
-               src/video_core/renderer_vulkan/vk_rasterizer_buffers.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_textures.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_rendering.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_state.cpp

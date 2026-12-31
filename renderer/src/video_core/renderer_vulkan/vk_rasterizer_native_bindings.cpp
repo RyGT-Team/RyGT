@@ -839,38 +839,9 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                         // list's upload memory (storage-aligned, kept until the list retires),
                         // instead of a device-local copy made for it. Each copy came with a
                         // transfer->compute barrier and ended rendering: ~170 GPU drains a frame
-                        // in GT Sport's garage. SHADGT_COMPUTE_PREFIX_COPY=1: copy, as before.
-                        static const bool prefix_copy = [] {
-                            const char* env = std::getenv("SHADGT_COMPUTE_PREFIX_COPY");
-                            return env && env[0] == '1';
-                        }();
-                        if (!prefix_copy) {
-                            info = {source, offset, PrefixSize};
-                            direct_entries[buffer_index][3] = u32(PrefixSize);
-                        }
-                        auto prefix = !prefix_copy ? nullptr : device->CreateBuffer({
-                            .size = PrefixSize,
-                            .usage = Native::Rhi::BufferUsageStorage |
-                                     Native::Rhi::BufferUsageTransferDst,
-                            .memory = Native::Rhi::MemoryKind::DeviceLocal,
-                            .name = "native scalar prefix"});
-                        if (prefix) {
-                            EndRendering();
-                            const vk::Buffer target{Handle<VkBuffer_T>(prefix->NativeHandle())};
-                            // PERF-GTS-453: no resource_recording_serial bump. The copy writes a
-                            // buffer made for this dispatch, and the transfer->compute barrier
-                            // below orders it; the bump only made RunNeedsBarrier add a full
-                            // barrier before every such dispatch (GT Sport's cube-map filter
-                            // 0xd0af5a54, ~144 dispatches a frame in the garage, never overlapped).
-                            Ctx().stream.cmd.copyBuffer(source, target,
-                                vk::BufferCopy{.srcOffset = offset, .dstOffset = 0,
-                                               .size = PrefixSize});
-                            Ctx().stream.list->Barrier(Native::Rhi::ScopeTransfer,
-                                                 Native::Rhi::ScopeCompute);
-                            info = {target, 0, PrefixSize};
-                            direct_entries[buffer_index][3] = u32(PrefixSize);
-                            Ctx().stream.keep.push_back(std::move(prefix));
-                        }
+                        // in GT Sport's garage.
+                        info = {source, offset, PrefixSize};
+                        direct_entries[buffer_index][3] = u32(PrefixSize);
                     }
                     // Bounded zero-copy scalar prefix: alias an existing imported view.
                     // No gather, snapshot or new buffer allocation; out-of-prefix reads
@@ -1182,23 +1153,6 @@ static u32 TextureMemoFlags(const Shader::ImageResource& image, u32 num_bindings
 void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs& regs,
                                   Shader::Backend::Bindings& binding, DrawBindings& b,
                                   PictureNote* note) {
-    if (NextMemoEnabled() && stage.images.size() > 1 && !r.FrameDumpCollecting()) {
-        // PERF-GT7-014 (C): the stage's texture memo slots are fetched into the cache first;
-        // each slot's first touch was the costliest line of BindTextures (a 1.4 MB table).
-        for (const auto& image_desc : stage.images) {
-            const auto tsharp = image_desc.GetSharp(stage);
-            if (tsharp.Address() == 0) {
-                continue;
-            }
-            std::array<u64, 4> raw_sharp{};
-            std::memcpy(raw_sharp.data(), &tsharp, sizeof(raw_sharp));
-            const u32 memo_flags = TextureMemoFlags(image_desc, image_desc.NumBindings(stage));
-            const char* line =
-                reinterpret_cast<const char*>(&Ctx().texture_memos[TextureMemoSlot(raw_sharp, memo_flags)]);
-            Common::FetchRead(line);
-            Common::FetchRead(line + 64);
-        }
-    }
     if(SceneTrace::Id()) {
         std::string constants;
         for(size_t i=0;i<std::min<size_t>(stage.flattened_ud_buf.size(),128);++i)constants+=fmt::format(" {}:{:08x}",i,stage.flattened_ud_buf[i]);
@@ -4339,23 +4293,9 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         }
         bind_count = 0;
     };
-    // PERF-GTS-371 (SHADGT_ASYNC_DESCRIPTOR_UPDATES=1): a race draw allocates and writes about two
-    // new descriptor sets (1,040,164 sets for 514,080 draws in 10 s, 3% reused), each write a
-    // driver call on the recorder. The sets are new, so nothing binds them before the binds
-    // recorded below: the writes go into the command ring ahead of those binds and are made by
-    // the command thread (5 to 7% busy) when it replays them.
-    static const bool async_updates = [] {
-        const char* env = std::getenv("SHADGT_ASYNC_DESCRIPTOR_UPDATES");
-        return env && env[0] == '1';
-    }();
     Native::CommitDescriptorBatch(updates,sets,pipeline.PushSet(),by_set,
         [&](const auto& all) {
             trace.Next(6);
-            const vk::ArrayProxy<const vk::WriteDescriptorSet> proxy{u32(all.size()), all.data()};
-            if (async_updates && cmdbuf.updateDescriptorSets(vk_device, proxy)) {
-                NATIVE_DIAGNOSTIC(++stats.descriptor_async_updates);
-                return;
-            }
             vk_device.updateDescriptorSets(all,{});
         },
         [&](u32 index,const auto& writes) {

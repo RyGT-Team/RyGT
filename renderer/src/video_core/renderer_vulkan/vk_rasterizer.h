@@ -24,7 +24,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/direct_memory.h"
 #include "video_core/buffer_cache/region_definitions.h"
-#include "common/read_capture.h"
+#include "common/guest_read.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/stage_contents.h"
@@ -280,56 +280,13 @@ public:
     /// PERF-062 (command thread): hashes the pages of the selected draw's read-only buffers for
     /// the upload epoch it is decoded in.
     void HashDrawPagesAhead(const SelectedPipeline& selected, u32 epoch);
-    /// PERF-063 (command thread): copies into the capture the unprotected guest pages the
-    /// selected draw or dispatch reads (buffers, vertex buffers and their V# tables, textures,
-    /// the index buffer). False when that is not known for all of them; the work is then not
-    /// covered by the capture.
-    bool CaptureDrawReads(const SelectedPipeline& selected, Common::ReadCapture& capture,
-                          VAddr index_address, u64 index_size);
-    /// PERF-063: why the last CaptureDrawReads returned false.
-    const char* CaptureFailure() const {
-        return capture_failure ? capture_failure : "draw not captured";
-    }
-    /// PERF-063 (command thread): the same for one guest range (a DMA source).
-    bool CaptureGuestRange(Common::ReadCapture& capture, VAddr address, u64 size);
-    /// PERF-070
     VideoCore::PageManager& GetPageManager() {
         return page_manager;
     }
-    void WaitForGuard(VAddr page);
-    void NoteGuardDropped() {
-        guards_dropped.fetch_add(1, std::memory_order_relaxed);
-    }
-    u64 TakeGuardsDropped() {
-        return guards_dropped.exchange(0);
-    }
-    /// PERF-070 (command thread): the buffer ranges the last captured draw writes.
-    std::span<const std::pair<VAddr, u64>> CaptureWrites() const {
-        return capture_writes;
-    }
-
-    /// PERF-069 (any thread): whether a CPU write to the page goes unnoticed.
-    bool IsUnwatchedPage(VAddr page) const {
-        return page_manager.IsUnwatched(page);
-    }
-    /// PERF-063 (any thread): fences waiting for the GPU to finish (deferred) right now.
+    /// Any thread: fences waiting for the GPU to finish (deferred) right now.
     bool DeferredFencesPending() const noexcept {
         return deferred_fences.load(std::memory_order_acquire) != 0;
     }
-    /// PERF-063 (any thread): when a fence last waited for readbacks (steady clock ns), or 0.
-    s64 LastReadbackFenceNs() const noexcept {
-        return last_readback_fence_ns.load(std::memory_order_relaxed);
-    }
-    /// PERF-063: a CPU fault on a game thread; waits while work the game was told is done
-    /// (an early fence) and that reads the page is not recorded yet.
-    void WaitForEarlyFences(VAddr page);
-
-    /// PERF-063 (recorder): the capture of the job being recorded, or null.
-    void SetReadCapture(const Common::ReadCapture* capture) {
-        read_capture = capture;
-        Common::t_read_capture = capture;
-    }
-
     /// PERF-047: on the recorder thread, around the draw it selected the pipeline for.
     /// PERF-GT7-384 (SHADGT_DRAW_REPEAT=0 off): the recorder's job (its number) and whether its
     /// registers are the last draw job's but for user data. ~0: not in a draw job.
@@ -634,9 +591,6 @@ public:
     void ForgetPixelRun();
 private:
     void SeenWindow(SeenTable& t, bool force_line);
-    const char* capture_failure{};
-    std::vector<std::pair<VAddr, u64>> capture_writes; // PERF-070
-    std::atomic<u64> guards_dropped{};
     /// MT-007 (buffer stage thread): ranges the planned jobs not recorded yet write. A later
     /// job's read over one is left to the recorder, so the stage does not wait after them.
     struct PendingWrite {
@@ -653,12 +607,6 @@ private:
         u64 mismatched;
         std::chrono::steady_clock::time_point since;
     } plan_stats{};
-    struct CaptureScan {
-        // Ranges already scanned for the current capture (they repeat across draws).
-        u64 capture_id{};
-        std::unordered_set<u64> ranges;
-        u64 pages_checked{};
-    } capture_scan; // PERF-056
     /// The pipeline of a graphics draw: the one selected ahead when it still fits the memory the
     /// recorder sees, else looked up here. With PERF-047 the draw's infos are the copies.
     const GraphicsPipeline* AcquireGraphicsPipeline(const DrawIndirectParams& params,
@@ -714,7 +662,6 @@ private:
 #endif
 
     std::atomic<u32> deferred_fences{};
-    std::atomic<s64> last_readback_fence_ns{}; // PERF-063
     std::atomic<s64> last_native_fence_submit_ns{}; // per renderer, never shared across devices
     struct DrainStats {
         std::chrono::steady_clock::time_point window_start{};
@@ -810,7 +757,6 @@ private:
         std::chrono::steady_clock::time_point since;
     } select_stats{};
     u64 select_verify_count{};
-    const Common::ReadCapture* read_capture{}; // PERF-063
     DrawContext main_ctx;
     DrawContext* ctx = &main_ctx;
 #ifdef RYTY_GPU

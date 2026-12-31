@@ -35,16 +35,6 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks, u64 e
     return true;
 }
 
-void Rasterizer::WaitForEarlyFences(VAddr page) {
-    liverpool->WaitForEarlyFences(page);
-}
-
-void Rasterizer::WaitForGuard(VAddr page) {
-    liverpool->WaitForGuard(page);
-}
-
-
-
 bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
     if (!IsMapped(addr, size)) {
         // Not GPU mapped memory, can skip invalidation logic entirely.

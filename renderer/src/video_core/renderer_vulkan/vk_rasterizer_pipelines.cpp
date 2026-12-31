@@ -146,8 +146,7 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipeline(const DrawIndirectPa
             // registers and memory; a difference is reported and this one used.
             READ_ONCE(bool, verify_once);
             const bool verify = verify_once([&] { return !Common::LeanRun(); });
-            // PERF-063: not for captured work; the game may have rewritten the memory.
-            if (!verify || read_capture || ++select_verify_count % 64 != 0) {
+            if (!verify || ++select_verify_count % 64 != 0) {
                 if (lent) {
                     *lent = &selected_owner; // (its count is written by every recorder and the command thread)
                 } else if (owner) {

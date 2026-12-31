@@ -672,9 +672,6 @@ static int FlashWatchMode() {
     }();
     return mode;
 }
-static bool FlashWatchEnabled() {
-    return FlashWatchMode() == 1;
-}
 static bool FlashWatchScreen() {
     return FlashWatchMode() != 0;
 }
@@ -788,7 +785,6 @@ static void CheckFlashFrame(const ScreenshotReadback& readback) {
 }
 #else
 static constexpr int FlashWatchMode() { return 0; }
-static constexpr bool FlashWatchEnabled() { return false; }
 static constexpr bool FlashWatchScreen() { return false; }
 #endif
 
@@ -1136,7 +1132,7 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
 
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                VAddr cpu_address) {
-    const u64 guestFrame = g_prepared_frames.fetch_add(1, std::memory_order_relaxed);
+    g_prepared_frames.fetch_add(1, std::memory_order_relaxed);
 #if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
     rasterizer->FrameDumpFlip(); // NAT-116
 #endif

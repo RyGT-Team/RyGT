@@ -708,7 +708,7 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
     }
     // PERF-SGT-491: the V#s as the command thread read them for this draw, with their number; else read here.
     const auto* given = r.Rec().vertices;
-    if (given && (Shader::t_replay || Common::t_read_capture || Common::t_guest_read_log ||
+    if (given && (Shader::t_replay || Common::t_guest_read_log ||
                   given->count != pipeline.GetFetchShader().attributes.size())) {
         given = nullptr;
     }

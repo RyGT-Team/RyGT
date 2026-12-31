@@ -955,7 +955,6 @@ void Liverpool::StartSections() { // at the first draw: the renderer is made by 
     SyncRecorder("sections");
     const auto why = [&]() -> const char* {
         if (!Common::BindlessOn()) return "there is no bindless";
-        if (early_fences_mode || early_fences_pending) return "early fences are on";
         if (Vulkan::Rasterizer::RepeatsDraws()) return "repeated draws are on";
         if (!StateVersionsOn() || !KeepPassOn()) return "SHADGT_STATE_VERSIONS or SHADGT_KEEP_PASS is off";
         if (!Common::PerfFeatureEnabled(62) || !Common::PerfFeatureEnabled(65)) return "PERF-047 or PERF-050 is off";
