@@ -4,24 +4,6 @@
 namespace Vulkan {
 
 
-bool PipelineCache::LegacyWaits() const {
-    // Keep going: rendering must not wait for a cosmetic pipeline.
-    if (CompileMode() == 2) return false;
-    // FIX-119: a pipeline of the old renderer's translations (D10) is built at once, as the
-    // driver usually has it already. Not in a race: there one the driver did not have stopped
-    // the game for up to seconds (19.7 s of such waits in one test race); it builds in the
-    // background like the rest. -DisablePerf 141 waits for them in races too.
-    if (!S().key_uses_legacy) {
-        return false;
-    }
-#ifdef RYTY_GPU
-    static const bool skip_in_races = Common::PerfFeatureEnabled(141);
-    if (skip_in_races && RytyGtsInRace()) {
-        return false;
-    }
-#endif
-    return true;
-}
 
 std::chrono::microseconds PipelineCache::QuickWait() {
     // FIX-GTS-522: keep going (compile mode 2) and races skipped every draw whose pipeline was not
@@ -489,7 +471,6 @@ void PipelineCache::BuildQueuedStates(const DrawIndirectParams params, bool rest
     }
     Common::PhaseTimer eval_timer{Common::Phase::ReadAheadEval};
     const auto key = S().graphics_key;
-    const bool key_was_legacy = S().key_uses_legacy; // D10: made again the same way below
     const auto* previous_regs = regs_override;
     u32 evaluated = 0;
     u32 started = 0;
@@ -508,9 +489,6 @@ void PipelineCache::BuildQueuedStates(const DrawIndirectParams params, bool rest
         try {
             S().draw_indirect_params = params;
             if (restore && evaluated > 0) {
-                const bool was_forced = force_legacy;
-                SCOPE_EXIT { force_legacy = was_forced; };
-                force_legacy = key_was_legacy && legacy_fallback;
                 RefreshGraphicsKey();
                 ASSERT_MSG(S().graphics_key == key, "Read-ahead changed the current pipeline key");
             }
@@ -578,7 +556,7 @@ void PipelineCache::BuildQueuedStates(const DrawIndirectParams params, bool rest
     if (RetryBlockedReadAhead() && !retry_always && !waiting) {
         blocked_ahead_states.ExpireOld(std::chrono::steady_clock::now());
     }
-    if (RetryBlockedReadAhead() && (waiting || retry_always) && !force_legacy && !fallback_nested) {
+    if (RetryBlockedReadAhead() && (waiting || retry_always)) {
         const auto now = std::chrono::steady_clock::now();
         for (size_t remaining = blocked_ahead_states.size(); remaining && in_budget(); --remaining) {
             auto item = blocked_ahead_states.TakeReady(now);

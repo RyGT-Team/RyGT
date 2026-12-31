@@ -599,22 +599,6 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                     LOG_WARNING(Render_Vulkan, "Shader store readers unavailable, using synchronous reads: {}", e.what());
                 }
             }
-            // D10: the old renderer's translations stand in while the new renderer's are built.
-            // SHADGT_LEGACY_FALLBACK=0 turns it off.
-            // SHD-002: not with stage descriptor sets: the old translations bind everything
-            // in set 0.
-            if (profile.direct_buffers && false) {
-                const char* fallback_env = std::getenv("SHADGT_LEGACY_FALLBACK");
-                if (!fallback_env || fallback_env[0] != '0') {
-                    Storage::DataBase::Legacy().OpenLegacy();
-                    legacy_fallback = Storage::DataBase::Legacy().IsOpened();
-#ifndef NDEBUG
-                    legacy_stats.since = std::chrono::steady_clock::now();
-#endif
-                    LOG_WARNING(Render_Vulkan, "D10: old-renderer shader fallback {}",
-                                legacy_fallback ? "on" : "off (no old shader store)");
-                }
-            }
             LOG_WARNING(Render_Vulkan,
                         "PERF-032: shader translations are loaded from the store on first use");
             // PERF-038: opt-in (SHADGT_PREWARM=1): the stored pipelines are built in the

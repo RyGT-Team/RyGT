@@ -322,10 +322,6 @@ public:
     u64 SelectionEpoch() const {
         return selection_epoch.load(std::memory_order_acquire);
     }
-    /// FEAT-SGT-080: whether the last lookup's key was made of the old renderer's translations.
-    bool LastKeyUsedLegacy() const {
-        return S().key_uses_legacy;
-    }
     /// The comparisons of recognised draws: whether the draw whose lookup just made `found` fits the shader variants of
     /// `other` as well. A draw can fit several (an unbound resource is not compared, see Program::ahead_memo), and the
     /// lookup takes the one it found last. Lookup lock held, right after the lookup.
@@ -418,8 +414,6 @@ private:
     /// FIX-SGT-036: the wait for a released pipeline's rebuild in a race (budgeted).
     static std::chrono::microseconds ReleasedRebuildWait();
     static void NoteRebuildWaited(std::chrono::steady_clock::duration waited); // PERF-GT7-807
-    /// FIX-119: whether this draw's old-renderer (D10) pipeline is waited for.
-    bool LegacyWaits() const;
     /// PB-1: SHADGT_REPLAY_TEST, see the constructor.
     void ReplayTest(const std::string& dir);
     /// PB-2: SHADGT_TEMPLATE_TEST, see the constructor.
@@ -603,33 +597,6 @@ private:
     vk::ShaderModule LoadStoredModule(u64 pgm_hash, size_t perm_idx);
     vk::ShaderModule LoadStoredModule(u64 pgm_hash, size_t perm_idx, Storage::DataBase& store);
 
-    // D10: while the new renderer's own translations of a draw's shaders, or its pipeline, are
-    // not built yet, the draw uses the old renderer's stored translations (its own store, read
-    // only). The new ones are built in the background meanwhile, so the game neither waits nor
-    // skips draws for them.
-    bool LegacyFallback() const {
-        return legacy_fallback;
-    }
-    std::optional<Result> TryLegacyProgram(Shader::HwStage hw_stage, const Shader::ShaderParams& params,
-                                           const Shader::RuntimeInfo& runtime_info,
-                                           Shader::Backend::Bindings& binding);
-    tsl::robin_map<size_t, std::unique_ptr<Program>> legacy_programs;
-    bool legacy_fallback{};
-    bool force_legacy{};      ///< making the key with the old translations only
-    bool fallback_nested{};
-    bool fallback_miss{};     ///< a new translation was queued for the current key
-    struct LegacyStats {
-        u64 programs{};
-        u64 draws{};
-        u64 queued{};
-        u64 pipelines{};
-        u64 no_legacy{};
-        u64 fallback_ok{};
-        u64 fallback_unbuilt{};
-        u64 fallback_none{};
-        std::chrono::steady_clock::time_point since{};
-    } legacy_stats;
-    void ReportLegacy();
     tsl::robin_map<ComputePipelineKey, std::shared_ptr<ComputePipeline>> compute_pipelines;
     /// PERF-GTS-493: compute pipelines building on a worker while their dispatches are skipped.
     struct PendingCompute {
@@ -680,8 +647,6 @@ private:
         GraphicsPipelineKey graphics_key{};
         DrawIndirectParams draw_indirect_params{};
         bool stage_deferred{};
-        bool legacy_failed{};   ///< a stage had none
-        bool key_uses_legacy{}; ///< the current key has a stage with an old translation
     };
     KeyScratch scratch_;
     static inline thread_local KeyScratch* t_scratch = nullptr;

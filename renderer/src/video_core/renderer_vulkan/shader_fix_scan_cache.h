@@ -17,9 +17,9 @@ public:
     };
 
     template <typename BaseScan, typename ComputeScan>
-    const Entry* GetIfNeeded(std::uint64_t hash, bool first_use, bool legacy, bool compute,
+    const Entry* GetIfNeeded(std::uint64_t hash, bool first_use, bool compute,
                              std::size_t stored_boundary, BaseScan&& base, ComputeScan&& extra) {
-        if (!legacy && (stored_boundary == 0 || (!first_use && !compute))) return nullptr;
+        if (stored_boundary == 0 || (!first_use && !compute)) return nullptr;
         return &Get(hash, compute, std::forward<BaseScan>(base), std::forward<ComputeScan>(extra));
     }
 

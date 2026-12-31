@@ -174,7 +174,6 @@ public:
     struct SeenCapture {
         std::array<const Shader::Info*, Shader::MaxStageTypes> infos{};
         std::array<std::shared_ptr<const Shader::Gcn::FetchShaderData>, Shader::MaxStageTypes> fetch{};
-        bool legacy{};
         bool taken{};
         /// The comparisons of recognised draws (SHADGT_SEEN_VERIFY=1, SHADGT_SEEN_SELECT=2): the pipeline the record
         /// has, and whether the draw fits that one's shader variants too when the lookup chose another.

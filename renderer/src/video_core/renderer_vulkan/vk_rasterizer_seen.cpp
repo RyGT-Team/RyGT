@@ -129,7 +129,6 @@ constexpr std::array<const char*, SeenReasons> SeenReasonNames{
 /// Why a missed draw's full selection was not stored.
 enum SeenRefuse : u32 {
     RefuseNoPipeline, ///< no pipeline (not built yet, skipped, special draw)
-    RefuseLegacy,     ///< the old renderer's translations
     RefuseQuad,
     RefusePresent,    ///< a stage's info and the selection's stages disagree
     RefuseStages,     ///< more than four stages
@@ -142,7 +141,7 @@ enum SeenRefuse : u32 {
     Refuses,
 };
 constexpr std::array<const char*, Refuses> SeenRefuseNames{
-    "no-pipeline", "legacy", "quad", "present", "stages", "guarded", "no-layout", "vsharp-range", "vsharp-null", "keepalive", "no-stages"};
+    "no-pipeline", "quad", "present", "stages", "guarded", "no-layout", "vsharp-range", "vsharp-null", "keepalive", "no-stages"};
 
 struct SeenStats {
     u64 by_content{}; ///< PERF-SGT-550: hits by the second look
@@ -1719,7 +1718,6 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
     const auto record = [&]() -> SeenRefuse {
         if (!full || !full->pipeline || !capture.taken) return RefuseNoPipeline;
         if (full->is_quad_list) return RefuseQuad;
-        if (capture.legacy) return RefuseLegacy;
         // The infos this draw's lookup matched (what its flattened user data came from). A
         // pipeline's own infos are those of the draw that installed it; later draws with the same
         // key can match other infos of the same translations.
@@ -1859,7 +1857,6 @@ std::shared_ptr<const Shader::Gcn::FetchShaderData> ParsedFetchLayout(const Shad
 void Rasterizer::TakeSeenCapture(SeenCapture& capture) {
     const auto& infos = pipeline_cache.SelectedInfos();
     boost::container::static_vector<const Shader::Info*, Shader::MaxStageTypes> pins;
-    capture.legacy = pipeline_cache.LastKeyUsedLegacy();
     for (u32 sw = 0; sw < Shader::MaxStageTypes; ++sw) {
         const Shader::Info* info = sw < infos.size() ? infos[sw] : nullptr;
         capture.infos[sw] = info;

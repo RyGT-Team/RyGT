@@ -45,114 +45,6 @@ bool IsWatchedShader(u64 hash) {
 }
 #endif
 
-std::optional<PipelineCache::Result> PipelineCache::TryLegacyProgram(
-    HwStage hw_stage, const Shader::ShaderParams& params, const Shader::RuntimeInfo& runtime_info,
-    Shader::Backend::Bindings& binding) {
-    auto& store = Storage::DataBase::Legacy();
-    auto [it, is_new] = legacy_programs.try_emplace(params.hash);
-    if (is_new) {
-        it.value() = std::make_unique<Program>();
-        // Like ApplyStoredListing, without its bookkeeping of this store's indices.
-        auto listing = ReadStoredListing(params.hash, store);
-        for (auto& entry : listing.entries) {
-            if (!entry.has_spv) {
-                continue;
-            }
-            auto info = std::make_unique<Shader::Info>();
-            Shader::StageSpecialization spec{};
-            spec.info = info.get();
-            size_t stored_idx{};
-            Serialization::Archive ar{std::move(entry.meta)};
-            bool valid = false;
-            try {
-                Common::RecoverableScope recoverable;
-                valid = ar.SizeBytes() >= 24 && LoadShaderMeta(ar, *info, spec, stored_idx);
-            } catch (const Common::RecoverableFailure&) {
-                valid = false;
-            }
-            if (!valid || stored_idx != entry.perm_idx || info->pgm_hash != params.hash ||
-                std::ranges::any_of(info->buffers, [](const auto& buffer) {
-                    return buffer.buffer_type == Shader::BufferType::DirectTable;
-                })) {
-                continue;
-            }
-            info->uses_direct = false; // the byte was padding in old metas
-            it.value()->InsertPermut({}, std::move(spec), std::move(info), entry.perm_idx);
-            it.value()->modules[entry.perm_idx].stored = true;
-        }
-#ifndef NDEBUG
-        ++legacy_stats.programs;
-#endif
-    }
-    auto& program = *it.value();
-    for (size_t perm_idx = 0; perm_idx < program.modules.size(); ++perm_idx) {
-        auto& permutation = program.modules[perm_idx];
-        if (!permutation.info) {
-            continue;
-        }
-        auto& info = *permutation.info;
-        info.pgm_base = params.Base();
-        info.user_data = params.user_data;
-        info.RefreshFlatBuf();
-        const auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
-        if (permutation.spec != spec) {
-            static std::atomic<u32> logged{};
-            if (logged++ < 40) {
-                u32 index{};
-                const char* reason = permutation.spec.FirstDifference(spec, index);
-                LOG_WARNING(Render_Vulkan, "D10: old translation {} of {}_{:#x} differs: {}[{}]",
-                            perm_idx, hw_stage, params.hash, reason ? reason : "none", index);
-            }
-            continue;
-        }
-        if (!info.attribute_flags_known && IsTessEmulatedDraw()) {
-            continue; // FIX-012 would store it again: left to the new translation
-        }
-        if (permutation.stored) {
-            permutation.stored = false;
-            permutation.module = LoadStoredModule(params.hash, perm_idx, store);
-            permutation.reloadable = static_cast<bool>(permutation.module); // FIX-SGT-396
-            if (!permutation.module) {
-                permutation.info.reset();
-                continue;
-            }
-        }
-        info.AddBindings(binding);
-        if (auto& fetch = permutation.spec.fetch_shader_data; !fetch.Empty()) {
-            S().fetch_shader = &fetch;
-        }
-#ifndef NDEBUG
-        ++legacy_stats.draws;
-#endif
-        ReportLegacy();
-        // Its own pipeline keys: the module hashes of old translations differ from new ones.
-        constexpr u64 LegacyTag = 0x4c45474143590000ULL;
-        return std::make_tuple(&info, permutation.module,
-                               HashCombine(params.hash, perm_idx) ^ LegacyTag);
-    }
-    return std::nullopt;
-}
-
-void PipelineCache::ReportLegacy() {
-#ifndef NDEBUG
-    const auto now = std::chrono::steady_clock::now();
-    if (now - legacy_stats.since < std::chrono::seconds{2}) {
-        return;
-    }
-    LOG_WARNING(Render_Vulkan,
-                "D10: old-renderer shaders in 2 s: {} stage lookups used one, {} new translations "
-                "queued for them, {} pipelines of old shaders, {} misses without one ({} programs "
-                "read from the old store); pipelines not built yet: {} drawn with old shaders, "
-                "{} old ones not built either, {} without old shaders",
-                legacy_stats.draws, legacy_stats.queued, legacy_stats.pipelines,
-                legacy_stats.no_legacy, legacy_stats.programs, legacy_stats.fallback_ok,
-                legacy_stats.fallback_unbuilt, legacy_stats.fallback_none);
-    const u64 programs = legacy_stats.programs;
-    legacy_stats = {};
-    legacy_stats.programs = programs;
-    legacy_stats.since = now;
-#endif
-}
 
 PipelineCache::Result PipelineCache::GetProgramForJob(HwStage hw_stage,
                                                       const Shader::ShaderParams& params,
@@ -388,8 +280,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
             }
             if (!may_skip) {
                 if (t_required_lookup_lock && UnlockedShadersEnabled() &&
-                    CanUnlockRequired(regs_override != nullptr, force_legacy, fallback_nested,
-                                      defer_misses) && PreservesDepthOutput() &&
+                    CanUnlockRequired(regs_override != nullptr, defer_misses) && PreservesDepthOutput() &&
                     pending->second.wait_for(std::chrono::seconds{0}) != std::future_status::ready) {
                     // The map entry can be erased or rehashed while unlocked. Own its
                     // shared state, then let the outer lookup restart every stage/key.
@@ -441,15 +332,14 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
 #endif
     // FIX-018/FIX-020: stored translations made before a translator fix that changes them.
     u32 needed_fixes = 0;
-    bool legacy_lane_sensitive = false;
     // One program can be used with different compute workgroup sizes. Re-evaluate the cheap
     // policy from its cached code classification for each compute lookup, so an initial
     // <=32-thread use cannot hide a later 64-thread translation needing the fix.
-    if (first_use || force_legacy || hw_stage == HwStage::Compute) {
+    if (first_use || hw_stage == HwStage::Compute) {
       const auto stored_end = stored_perm_end.find(params.hash);
       const size_t stored_boundary = stored_end == stored_perm_end.end() ? 0 : stored_end->second;
       if (const auto* scan = shader_fix_scans.GetIfNeeded(
-            params.hash, first_use, force_legacy, hw_stage == HwStage::Compute, stored_boundary, [&] {
+            params.hash, first_use, hw_stage == HwStage::Compute, stored_boundary, [&] {
             u32 flags = Shader::HasEmptyScopeBeforeElse(params.code) ? 1u : 0u;
             if (Shader::HasSdwaCompareDestination(params.code)) flags |= 32u;
             if (Shader::HasLegacyMad(params.code)) flags |= 16u;
@@ -474,8 +364,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
         // Bit 1024 was also written with unbranching disabled; do not trust it as proof.
         if (hw_stage == HwStage::Compute && profile.subgroup_size < 64 &&
             u64(wg[0]) * wg[1] * wg[2] == 64 &&
-            (force_legacy || Shader::LaneReadUnbranchEnabled()) && scan->lane_reads) {
-            legacy_lane_sensitive = force_legacy;
+            Shader::LaneReadUnbranchEnabled() && scan->lane_reads) {
             needed_fixes |= Shader::LaneReadFixMarker(true, profile.subgroup_size, 64,
                                                       Shader::LaneReadUnbranchEnabled());
         }
@@ -553,36 +442,17 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
         }
     }
 
-    // D10's separate store has no trusted record of the current translator fixes. Reuse it only
-    // when the guest code does not require one; preserve every legacy file for other uses. Keep
-    // this after the normal-store marker update even when this is the program's first use.
-    if (force_legacy && (needed_fixes != 0 || legacy_lane_sensitive)) {
-        S().legacy_failed = true;
-        return std::make_tuple(nullptr, vk::ShaderModule{}, u64{0});
-    }
     auto& program = it_pgm.value();
     // FIX-078: translations made on the workers become permutations; a draw (not a read-ahead)
     // first waits for any still running, as one of them is likely the permutation it needs.
-    // D10: with the fallback a draw does not wait for translations in progress (the old
-    // translations draw meanwhile); only when there are none (fallback_nested).
     bool skip_wait = SkipTranslationWait(sw_stage, params); // SHD-005
     // PERF-GT7-115: a hull shader's wait is bounded by the window's budget; past it the draw is
     // skipped like a SHD-005 one.
     const bool hs_budgeted = HullWaitBudgeted(sw_stage, params);
-    if (!HarvestTranslations(params.hash, regs_override == nullptr && !force_legacy && !skip_wait &&
-                                              (!legacy_fallback || fallback_nested),
+    if (!HarvestTranslations(params.hash, regs_override == nullptr && !skip_wait,
                              hw_stage, sw_stage, runtime_info, binding, hs_budgeted)) {
         skip_wait = true;
         ++HsWindow().skipped;
-    }
-    // D10: a key is made of new translations only, or (forced) of old ones only.
-    if (force_legacy) {
-        if (auto legacy = TryLegacyProgram(hw_stage, params, runtime_info, binding)) {
-            S().key_uses_legacy = true;
-            return *legacy;
-        }
-        S().legacy_failed = true;
-        return std::make_tuple(nullptr, vk::ShaderModule{}, u64{0});
     }
     std::optional<Common::PhaseTimer> match_timer{std::in_place, Common::Phase::ProgramMatch};
     // Diagnostic for runaway permutations: why each existing permutation was rejected.
@@ -853,18 +723,6 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
             }
             return GetProgram(hw_stage, sw_stage, params, binding);
         }
-        // D10: the new translation is made on a worker; meanwhile the draw's key is made of the
-        // old renderer's translations (GetGraphicsPipeline / GetComputePipeline). Without them,
-        // the usual way (fallback_nested).
-        if (legacy_fallback && !MenusWait() && !read_ahead && !fallback_nested) {
-            if (QueueTranslation(hw_stage, sw_stage, params, runtime_info, binding, true)) {
-#ifndef NDEBUG
-                ++legacy_stats.queued;
-#endif
-            }
-            fallback_miss = true;
-            return std::make_tuple(nullptr, vk::ShaderModule{}, u64{0});
-        }
         // FIX-SGT-094: a translation the walker storage refuses now is a plain miss. Nothing is
         // queued for it, so it sets no deferred_miss: with one, the key builder looked each such
         // draw up again up to 8 times, with a read-ahead (094b's race at the wall: 13.5 fps).
@@ -877,7 +735,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
             return std::make_tuple(nullptr, vk::ShaderModule{}, u64{0});
         }
         const bool unlocked = t_required_lookup_lock && UnlockedShadersEnabled() && !read_ahead &&
-                              !force_legacy && !fallback_nested && PreservesDepthOutput();
+                              PreservesDepthOutput();
         if (read_ahead || defer_misses || skip_wait || unlocked) {
             // A shader an upcoming draw needs (or this draw, which looks again once the next
             // draws' shaders are queued too); translated on a worker while this thread reads

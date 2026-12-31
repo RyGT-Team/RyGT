@@ -568,7 +568,7 @@ bool PipelineCache::HarvestTranslations(u64 hash, bool wait, HwStage hw_stage, S
     bool in_time = true; // PERF-GT7-115
     auto& jobs = it.value();
     if (wait && t_required_lookup_lock && UnlockedShadersEnabled() && !regs_override &&
-        !force_legacy && !fallback_nested && PreservesDepthOutput()) {
+        PreservesDepthOutput()) {
         NoteRequiredTranslations(hash, hw_stage, sw_stage, runtime_info, binding);
         wait = false;
     }

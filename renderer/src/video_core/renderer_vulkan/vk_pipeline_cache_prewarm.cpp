@@ -1187,7 +1187,6 @@ u32 PipelineCache::NeverSkippedReason(
 
 u32 PipelineCache::WaitReason() {
     // DIAG-GTS-515: in the order of the skip condition (GetGraphicsPipeline).
-    if (LegacyWaits()) return 0;
     if (WritesMemory(S().infos)) return 1;
     if (const u32 rule = NeverSkippedReason(S().infos); rule != 0) return 2 + rule;
     if (MenusWait()) return 2;

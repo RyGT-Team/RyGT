@@ -488,29 +488,6 @@ void DataBase::NoteBlobName(BlobType type, const std::string& name) {
     }
 }
 
-void DataBase::OpenLegacy() {
-    if (opened || EmulatorSettings.IsPipelineCacheArchived()) {
-        return;
-    }
-    const auto& game_info = Common::ElfInfo::Instance();
-    cache_path = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / game_info.GameSerial();
-    std::error_code ec;
-    opened = std::filesystem::is_directory(cache_path, ec);
-    LOG_INFO(Render, "D10: old renderer's shader store {} at {}", opened ? "found" : "not found",
-             cache_path.string());
-    if (opened) {
-        ListBlobNames(); // FIX-SGT-311
-        // PERF-SGT-443: the old store's files go into a pack of its own as well.
-        pack = BlobPack::Open(cache_path, BlobPack::Mode::Write);
-        if (pack && pack->Writable()) {
-            tidy_worker = std::jthread{[folder = cache_path, p = pack.get()](std::stop_token stop) {
-                Common::SetCurrentThreadName("shadGT:StoreTidy");
-                Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
-                PackStoreFiles(p, folder, stop);
-            }};
-        }
-    }
-}
 
 void DataBase::Close() {
     if (!IsOpened()) {

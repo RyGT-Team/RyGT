@@ -11,8 +11,8 @@ inline bool CanReplaceShader(unsigned int waiters, bool builds_busy) {
     return waiters == 0 && !builds_busy;
 }
 
-inline bool CanUnlockRequired(bool speculative, bool legacy, bool fallback, bool deferred) {
-    return !speculative && !legacy && !fallback && !deferred;
+inline bool CanUnlockRequired(bool speculative, bool deferred) {
+    return !speculative && !deferred;
 }
 
 inline bool CanCancelRequiredBuild(unsigned int waiters) {

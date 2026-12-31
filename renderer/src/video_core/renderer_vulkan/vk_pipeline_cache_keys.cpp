@@ -276,8 +276,6 @@ bool PipelineCache::RefreshGraphicsStages() {
     auto& key = S().graphics_key;
     S().fetch_shader = nullptr;
     S().stage_deferred = false; // FIX-078
-    S().key_uses_legacy = false; // D10
-    S().legacy_failed = false;
 
     // FIX-027: a shader program register pointing outside guest memory (GT Sport's dealership had
     // a pixel shader at 0x100) crashed the emulator reading the program. Skip such a draw, like
@@ -510,8 +508,6 @@ bool PipelineCache::RefreshGraphicsStages() {
 }
 
 bool PipelineCache::RefreshComputeKey() {
-    S().key_uses_legacy = false; // D10
-    S().legacy_failed = false;
     Shader::Backend::Bindings binding{};
     const auto& cs_pgm = liverpool->DrawCsRegs();
     const auto cs_params = AmdGpu::GetParams(cs_pgm);
