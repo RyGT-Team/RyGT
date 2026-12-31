@@ -28,8 +28,6 @@ bool NativeRenderer::PolledFrameTexture(VAddr address, u64 size) {
     return InPerFrameMemory(address, size); // FIX-GT7-122: up to its end as seen
 }
 
-/// FIX-194: written ranges up to this size have their recently CPU-written pages written back.
-constexpr u64 MaxRegionWriteback = 4_MB;
 
 /// FIX-GT7-927 (SHADGT_PERFRAME_LOOK_AGAIN=0: as before)
 static bool PerFrameLooksAgain() {

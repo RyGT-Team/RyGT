@@ -82,7 +82,7 @@ inline bool On() {
     return g_on.On();
 }
 /// The recorder runs jobs from here to the end of the scope (Jobs until a part starts).
-class Running {
+class [[maybe_unused]] Running {
 public:
     Running() noexcept;
     ~Running();
@@ -93,7 +93,7 @@ private:
     bool active;
 };
 /// A part, from here to the end of the scope (nothing outside Running, or on other threads).
-class Scope {
+class [[maybe_unused]] Scope {
 public:
     // PERF-SGT-367: while the parts are off, a scope is a load and a branch where it is made,
     // not two calls (0.4 % of the recorder thread in a GT7 replay). Only Running sets t_running,
@@ -125,13 +125,13 @@ std::array<u64, PartCount> Take();
 constexpr bool On() {
     return false;
 }
-class Running {
+class [[maybe_unused]] Running {
 public:
     Running() noexcept = default;
     Running(const Running&) = delete;
     Running& operator=(const Running&) = delete;
 };
-class Scope {
+class [[maybe_unused]] Scope {
 public:
     explicit constexpr Scope(Part) noexcept {}
     Scope(const Scope&) = delete;

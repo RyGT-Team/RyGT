@@ -219,7 +219,7 @@ WalkerCode RegisterWalkerCode(const u8* ptr, size_t size, u64 key) {
 
 namespace {
 
-static void DumpSrtProgram(const Shader::Info& info, const u8* code, size_t codesize) {
+[[maybe_unused]] static void DumpSrtProgram(const Shader::Info& info, const u8* code, size_t codesize) {
     using namespace Common::FS;
 
     const auto dump_dir = GetUserPath(PathType::ShaderDir) / "dumps";
@@ -233,7 +233,6 @@ static void DumpSrtProgram(const Shader::Info& info, const u8* code, size_t code
     u64 code_end = address + codesize;
     ZydisDecodedInstruction instruction;
     ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
-    ZyanStatus status = ZYAN_STATUS_SUCCESS;
     while (address < code_end && ZYAN_SUCCESS(Common::Decoder::Instance()->decodeInstruction(
                                      instruction, operands, reinterpret_cast<void*>(address)))) {
         std::string s =
@@ -300,7 +299,6 @@ static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
         break;
     default:
         UNREACHABLE_MSG("Unsupported register for SRT walker patch");
-        return false;
     }
 
     // Fill nops
@@ -816,9 +814,9 @@ static bool CanComputeOffset(PassInfo& pass_info, const IR::Value& value) {
 
 static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& pass_info,
                          Xbyak::CodeGenerator& c) {
-    if (subtree->GetOpcode() == IR::Opcode::ReadConst && subtree->Flags<u16>() == 0 ||
-        subtree->GetOpcode() == IR::Opcode::ReadConstBuffer &&
-            subtree->Flags<IR::BufferInstInfo>().flatbuf_off_dw == 0) {
+    if ((subtree->GetOpcode() == IR::Opcode::ReadConst && subtree->Flags<u16>() == 0) ||
+        (subtree->GetOpcode() == IR::Opcode::ReadConstBuffer &&
+         subtree->Flags<IR::BufferInstInfo>().flatbuf_off_dw == 0)) {
         return;
     }
 

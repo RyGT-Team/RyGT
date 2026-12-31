@@ -1122,14 +1122,14 @@ GraphicsPipeline::GraphicsPipeline(
 
         if (key.color_buffers[i].blend_swizzled_alpha) {
             LiverpoolToVK::SetSwizzledAlphaBlend(attachments[i]);
-            static const bool logged = [] {
+            [[maybe_unused]] static const bool logged = [] {
                 LOG_INFO(Render_Vulkan, "Using dual-source swizzled source-alpha blend emulation");
                 return true;
             }();
         } else if (key.color_buffers[i].blend_swizzled_factors) {
             // Both functions match for this emulation.
             LiverpoolToVK::SetSwizzledFactorBlend(attachments[i], control.color_func);
-            static const bool logged = [] {
+            [[maybe_unused]] static const bool logged = [] {
                 LOG_INFO(Render_Vulkan, "Using dual-source swizzled factor blend emulation");
                 return true;
             }();
@@ -1753,8 +1753,8 @@ GraphicsPipeline::GraphicsPipeline(
         auto fragment_owner = share_libraries ? library_cache.Find(device, fragment_hash) : nullptr;
         vk::Pipeline pre_raster_library = pre_raster_owner ? **pre_raster_owner : vk::Pipeline{};
         vk::Pipeline fragment_library = fragment_owner ? **fragment_owner : vk::Pipeline{};
-        bool pre_raster_reused = bool(pre_raster_library);
-        bool fragment_reused = bool(fragment_library);
+        [[maybe_unused]] bool pre_raster_reused = bool(pre_raster_library);
+        [[maybe_unused]] bool fragment_reused = bool(fragment_library);
         // Pipeline workers already provide parallelism across pipelines. A nested
         // std::async per fragment bypasses that budget and starts default-priority
         // compilers alongside the low-priority workers. Build both stages on this
@@ -2648,7 +2648,7 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
             });
             binding += num_bindings;
         }
-        for (const auto& sampler : stage->samplers) {
+        for ([[maybe_unused]] const auto& sampler : stage->samplers) {
             bindings.push_back({
                 .binding = binding++,
                 .descriptorType = vk::DescriptorType::eSampler,
@@ -2754,8 +2754,8 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
             .pBindings = bindings.data(),
         };
         set_layout_hashes[set] =
-            XXH3_64bits(bindings.data(), bindings.size() * sizeof(bindings[0])) ^
-            (set == push_set ? 0x9E3779B97F4A7C15ULL : 0) ^ (u64(set) << 56) | 1;
+            (XXH3_64bits(bindings.data(), bindings.size() * sizeof(bindings[0])) ^
+            (set == push_set ? 0x9E3779B97F4A7C15ULL : 0) ^ (u64(set) << 56)) | 1;
         auto [layout_result, layout] = device.createDescriptorSetLayoutUnique(desc_layout_ci);
         ASSERT_MSG(layout_result == vk::Result::eSuccess,
                    "Failed to create graphics descriptor set layout: {}",

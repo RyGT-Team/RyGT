@@ -668,7 +668,9 @@ bool Swapchain::AcquireNextImage() {
         needs_recreation = true;
         return false;
     }
-    switch (result) {
+    // FIX-218: a lost exclusive full screen (no name of its own in vk::Result here) counts as out of date.
+    const bool exclusive_lost = static_cast<VkResult>(result) == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT;
+    switch (exclusive_lost ? vk::Result::eErrorOutOfDateKHR : result) {
     case vk::Result::eSuccess:
         break;
     case vk::Result::eErrorSurfaceLostKHR:
@@ -677,19 +679,16 @@ bool Swapchain::AcquireNextImage() {
         break;
     case vk::Result::eSuboptimalKHR:
     case vk::Result::eErrorOutOfDateKHR:
-    case static_cast<vk::Result>(VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT): // FIX-218
     case vk::Result::eErrorUnknown:
         needs_recreation = true;
         break;
     case vk::Result::eErrorDeviceLost:
         instance.LogDeviceFault(); // FIX-SGT-543 (RyGT #289): the game stopped here without a report
         UNREACHABLE_MSG("Device lost during swapchain acquire");
-        break;
     default:
         LOG_CRITICAL(Render_Vulkan, "Swapchain acquire returned unknown result {}",
                      vk::to_string(result));
         UNREACHABLE();
-        break;
     }
 
     return !needs_recreation;

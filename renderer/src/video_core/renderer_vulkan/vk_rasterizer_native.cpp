@@ -379,7 +379,7 @@ void NativeRenderer::CaptureNativeFsr(const GraphicsPipeline& pipeline, const Ta
 
     Splice();
     const auto captured_frame = g_prepared_frames.load(std::memory_order_relaxed);
-    const bool captured = r.temporalDlss.Capture(captured_frame, TemporalImage(*color),
+    [[maybe_unused]] const bool captured = r.temporalDlss.Capture(captured_frame, TemporalImage(*color),
         TemporalImage(*depth), TemporalImage(*motion), TemporalImage(*resolved),
         constants, !original_capture);
 #if !defined(NDEBUG)
@@ -565,7 +565,7 @@ static bool InPlaceStorageWritesRequested() {
 }
 
 NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
-    : r{rasterizer}, in_place_storage_writes{InPlaceStorageWritesRequested()} {
+    : in_place_storage_writes{InPlaceStorageWritesRequested()}, r{rasterizer} {
     const char* dedup = std::getenv("SHADGT_DEDUP_DOWNLOAD_PAGES"); // PERF-SGT-231
     dedup_download_pages = !(dedup && dedup[0] == '0' && dedup[1] == '\0');
     copy_literal_samplers = true; // PERF-SGT-232: on unless exactly 0

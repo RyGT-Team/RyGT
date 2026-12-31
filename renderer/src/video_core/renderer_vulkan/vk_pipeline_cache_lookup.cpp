@@ -552,7 +552,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
         // it starts building now, and the draws after it are read for more new pipelines to
         // build at the same time on other cores.
         std::shared_ptr<PipelineBuild> build;
-        bool predicted = false;
+        [[maybe_unused]] bool predicted = false;
         auto pending = pending_builds.find(S().graphics_key);
         if (pending != pending_builds.end() && pending->second->libraries_only) {
             // FEAT-GTS-470: a precompile build of the stage libraries only has no pipeline to

@@ -210,7 +210,6 @@ struct MiscInstance {
 std::mutex g_misc_mutex;
 std::vector<MiscInstance> g_misc;
 float g_misc_scale[std::size(kMiscFields)];
-bool g_misc_any_scale = false;
 
 bool ReadableRange(const void* address, size_t size) {
     MEMORY_BASIC_INFORMATION info{};
@@ -5102,8 +5101,6 @@ void EndPrepareSlice(bool cut) {
     ShowPrepareStatus();
 }
 
-bool GameCommandsWaiting(); // FEAT-SGT-323, with the feed below
-u64 GamePushes();           // FEAT-SGT-327, with the feed below
 
 void PrepareLoad(bool from_tour) {
     // FEAT-SGT-325: only the tour's own loads count, never a race's.
@@ -5864,10 +5861,6 @@ bool TourFeedHasMore() {
            (feed.next < feed.lines.size() || feed.loads_started < feed.loads_handed);
 }
 
-u64 GamePushes() {
-    std::scoped_lock lock{g_feed.mutex};
-    return g_feed.game_pushes;
-}
 
 // FEAT-SGT-327: every 10 s while the tour has work left, how its queue stands (the scene runs it:
 // its waiting count goes down, and loads start).
@@ -5918,20 +5911,6 @@ bool TourPausedInOwnRenderer() {
     return false;
 }
 
-// FEAT-SGT-323: whether the scene's queue holds more than the tour's own waiting commands: a menu's
-// commands, which the tour's wait for the capture's scan then lets run.
-bool GameCommandsWaiting() {
-    std::scoped_lock lock{g_feed.mutex};
-    const auto& feed = g_feed;
-    if (!feed.queue || feed.keeping) {
-        return false;
-    }
-    const size_t consumed = feed.loads_started == 0 ? 0 : feed.load_lines[feed.loads_started - 1] + 1;
-    const u64 tour = feed.next > consumed ? feed.next - consumed : 0;
-    const u64 waiting =
-        *reinterpret_cast<const volatile u64*>(static_cast<const u8*>(feed.queue) + kGt7SceneQueueCount);
-    return waiting > tour;
-}
 
 // FEAT-SGT-326: the scene command this thread runs (PrepareExecCommand), if any: a load's own.
 thread_local const char* t_scene_command = nullptr;
@@ -7480,7 +7459,6 @@ void InstallMiscHooks(u8* base) {
                 if (item.compare(0, eq, kMiscFields[i].name) == 0 &&
                     std::strlen(kMiscFields[i].name) == eq) {
                     g_misc_scale[i] = std::strtof(item.c_str() + eq + 1, nullptr);
-                    g_misc_any_scale = true;
                     std::fprintf(stderr, "[env] scaling %s by %g\n", kMiscFields[i].name,
                                  g_misc_scale[i]);
                 }

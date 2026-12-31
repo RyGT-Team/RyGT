@@ -352,7 +352,6 @@ void NativeRenderer::FlushWritebacks() {
             }
             if (!size || address > UINT64_MAX - size) {
                 UNREACHABLE_MSG("native image download range overflow");
-                return;
             }
             if (!chunked && (!direct || !direct->EnsureImported(address, size))) {
                 // FIX-GTS-499: the game may unmap a picture's memory while its write-back is
@@ -382,7 +381,6 @@ void NativeRenderer::FlushWritebacks() {
                 }
                 if (!unmapping && Core::RytyMemory::IsValidMapping(address, size)) {
                     UNREACHABLE_MSG("native image download import failed");
-                    return;
                 }
                 static std::atomic<u32> logged{};
                 if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -398,7 +396,6 @@ void NativeRenderer::FlushWritebacks() {
             if (!chunked && !direct_output) parts = direct->PlanLeasedParts(address, size, 4, 4);
             if (!parts) {
                 UNREACHABLE_MSG("native image download import coverage or alignment failed");
-                return;
             }
             const auto make_scatter = [&] {
                 return device->CreateBuffer({.size = size,
@@ -428,7 +425,6 @@ void NativeRenderer::FlushWritebacks() {
             }
             if (!out && !chunked) {
                 UNREACHABLE_MSG("native image download wrapper allocation failed");
-                return;
             }
             const u64 offset = direct_output ? parts->front().view_offset : 0;
             DownloadPlan plan{entry, std::move(out), std::move(*parts), offset, {}, {},
@@ -493,7 +489,6 @@ void NativeRenderer::FlushWritebacks() {
                 const u64 dst = begin - region.begin;
                 if (src % 4 || dst % 4 || (end - begin) % 4) {
                     UNREACHABLE_MSG("native image download region copy is unaligned");
-                    return;
                 }
                 plan.copies.push_back({vk::Buffer{Handle<VkBuffer_T>(region.buffer->NativeHandle())},
                                        src, dst, end - begin});
@@ -510,7 +505,6 @@ void NativeRenderer::FlushWritebacks() {
         Native::ReserveAdditional(s.imported_view_leases, lease_count);
     } catch (...) {
         UNREACHABLE_MSG("native image download preflight allocation failed");
-        return;
     }
     static const bool batched = [] {
         const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_BATCH");
@@ -850,7 +844,7 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> sa
     if (in_async) {
         return; // FEAT-GT7-300: it uses no pictures; the graphics list prepares them
     }
-    const bool init = device->PendingImageInit() & !Ctx().inits_aside; // (PERF-SGT-516)
+    const bool init = int(device->PendingImageInit()) & int(!Ctx().inits_aside); // (PERF-SGT-516)
     trace.Next(1);
     // PERF-SGT-467
     const auto stale = [&](const Native::ImageEntry* entry) {

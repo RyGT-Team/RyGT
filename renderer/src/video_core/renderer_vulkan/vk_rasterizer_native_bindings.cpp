@@ -131,7 +131,7 @@ void WidenFlattened(u64 hash, u8* data, u32 size) {
 
 
 // DIAG-GTS-509: a shader binding as a texture an image a checkerboard draw wrote.
-static void NoteCheckerboardRead(VAddr address, u64 program, bool storage) {
+[[maybe_unused]] static void NoteCheckerboardRead(VAddr address, u64 program, bool storage) {
     if (!CheckerboardDiagOn()) {
         return;
     }

@@ -93,22 +93,6 @@ bool CompilationInProgress() {
            g_shader_translations_running.load(std::memory_order_relaxed) != 0;
 }
 
-// PERF-310: in a race, shader translations and pipeline builds run below the game's priority.
-// On CPUs without efficiency cores PERF-097 keeps nothing apart: a burst of new shaders on a
-// 6-core Ryzen took 3-4 threads from GT Sport's 12 job threads and the recorder, and the race
-// fell from 30 to 12-17 fps until it was done. Draws are skipped while their pipeline builds
-// (PERF-076), so the compiles only take longer. SHADGT_COMPILE_PRIORITY=normal keeps them level.
-static bool CompileBelowGame() {
-#ifdef RYTY_GPU
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_COMPILE_PRIORITY");
-        return !(env && std::string_view{env} == "normal");
-    }();
-    return enabled && RytyGtsInRace();
-#else
-    return false;
-#endif
-}
 
 extern "C" __declspec(dllexport) int RytyTestTessLayoutKeys() {
     unsigned cases=0;
@@ -184,7 +168,6 @@ extern "C" __declspec(dllexport) int RytyTestOwnedTranslationInputs() {
     }
     return cases;
 }
-static std::atomic<bool> g_precompile_reading{};
 bool PrecompileHoldsGame() {
     return g_precompile_hold.load(std::memory_order_relaxed);
 }

@@ -13,8 +13,8 @@ class Scheduler;
 
 namespace VideoCore {
 
-class Image;
-class ImageView;
+struct Image;
+struct ImageView;
 struct ImageInfo;
 
 class BlitHelper {

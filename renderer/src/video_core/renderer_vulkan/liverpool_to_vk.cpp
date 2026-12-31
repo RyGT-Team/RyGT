@@ -52,7 +52,6 @@ vk::StencilOp StencilOp(AmdGpu::StencilFunc op) {
         return vk::StencilOp::eKeep;
     default:
         UNREACHABLE();
-        return vk::StencilOp::eKeep;
     }
 }
 
@@ -76,7 +75,6 @@ vk::CompareOp CompareOp(AmdGpu::CompareFunc func) {
         return vk::CompareOp::eNever;
     default:
         UNREACHABLE();
-        return vk::CompareOp::eAlways;
     }
 }
 
@@ -103,7 +101,6 @@ bool IsPrimitiveCulled(AmdGpu::PrimitiveType type) {
         return false;
     default:
         UNREACHABLE();
-        return true;
     }
 }
 
@@ -140,7 +137,6 @@ vk::PrimitiveTopology PrimitiveType(AmdGpu::PrimitiveType type) {
         return vk::PrimitiveTopology::ePatchList;
     default:
         UNREACHABLE_MSG("Unimplemented primitive type: {}", static_cast<u32>(type));
-        return vk::PrimitiveTopology::eTriangleList;
     }
 }
 
@@ -154,7 +150,6 @@ vk::PolygonMode PolygonMode(AmdGpu::PolygonMode mode) {
         return vk::PolygonMode::eFill;
     default:
         UNREACHABLE();
-        return vk::PolygonMode::eFill;
     }
 }
 
@@ -170,7 +165,6 @@ vk::CullModeFlags CullMode(AmdGpu::CullMode mode) {
         return vk::CullModeFlagBits::eFrontAndBack;
     default:
         UNREACHABLE();
-        return vk::CullModeFlagBits::eNone;
     }
 }
 
@@ -182,7 +176,6 @@ vk::FrontFace FrontFace(AmdGpu::FrontFace face) {
         return vk::FrontFace::eCounterClockwise;
     default:
         UNREACHABLE();
-        return vk::FrontFace::eClockwise;
     }
 }
 
@@ -961,7 +954,6 @@ vk::ClearValue ColorBufferClearValue(const AmdGpu::ColorBuffer& color_buffer) {
         case AmdGpu::NumberFormat::Unorm:
         case AmdGpu::NumberFormat::Srgb: // Should we handle gamma correction here?
             color.float32[0] = NumberUtils::U8ToUnorm(c0 & 0xff);
-            break;
             break;
         case AmdGpu::NumberFormat::Snorm:
         case AmdGpu::NumberFormat::SnormNz:

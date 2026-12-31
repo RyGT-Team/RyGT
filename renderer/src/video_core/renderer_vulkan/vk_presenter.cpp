@@ -857,10 +857,10 @@ static void SavePendingScreenshot(const ScreenshotReadback& readback) {
 }
 
 Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_)
-    : window{window_}, liverpool{liverpool_},
+    : window{window_},
       instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled(),
                EmulatorSettings.IsVkCrashDiagnosticEnabled(), EmulatorSettings.GetDeviceUuid()},
-      draw_scheduler{instance}, present_scheduler{instance}, flip_scheduler{instance},
+      liverpool{liverpool_}, draw_scheduler{instance}, present_scheduler{instance}, flip_scheduler{instance},
       swapchain{instance, window}, runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)},
       texture_cache{rasterizer->GetTextureCache()} {
@@ -1133,7 +1133,6 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
         break;
     }
     UNREACHABLE_MSG("Unknown format={}", static_cast<u32>(format));
-    return {};
 }
 
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,

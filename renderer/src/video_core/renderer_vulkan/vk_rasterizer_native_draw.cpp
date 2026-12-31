@@ -3682,7 +3682,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             // is then the index buffer's size (INDEX_BUFFER_SIZE), as the old path binds it.
             if (!ResolveIndices(regs, is_indexed, index_offset, quad_triangles, vertex_index)) {
                 if (indirect && is_indexed) {
-                    static const bool logged = [&] {
+                    [[maybe_unused]] static const bool logged = [&] {
                         LOG_WARNING(Render_Vulkan,
                                     "NAT-161: indexed indirect draw skipped: its {} indices at "
                                     "{:#x} can't be bound",
@@ -3696,7 +3696,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             if (indirect && is_indexed && regs.index_offset != 0) {
                 // The GPU adds VGT_INDX_OFFSET to every index it fetches; the arguments have
                 // their own base vertex, and nothing adds this one (as in the old path).
-                static const bool logged = [&] {
+                [[maybe_unused]] static const bool logged = [&] {
                     LOG_WARNING(Render_Vulkan,
                                 "NAT-161: indexed indirect draw with VGT_INDX_OFFSET {} drawn "
                                 "without it",
@@ -3888,11 +3888,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         !regs.depth_control.depth_write_enable && !indirect && regs.num_indices <= 4 && targets.state.num_layers == 2 &&
         targets.state.width == targets.state.height && RytyVr::InStereo();
     targets.state.full_detail = whole_step ||
-        mirror_full && targets.state.num_layers == 2 && targets.state.width == targets.state.height && RytyVr::InStereo() &&
+        (mirror_full && targets.state.num_layers == 2 && targets.state.width == targets.state.height && RytyVr::InStereo() &&
         std::ranges::any_of(b.sampled, [](const Native::ImageEntry* entry) {
             return entry && RytyVr::IsMirrorPicture(entry->info.size.width, entry->info.size.height,
                                                     entry->info.resources.layers);
-        });
+        }));
     if (const Shader::Info* const ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)]; // PERF-GT7-845
         ps && !targets.state.full_detail && targets.state.num_layers <= 2 && targets.state.width == targets.state.height && // (one layer: the right eye alone)
         RytyVr::SoftProgram(u32(ps->pgm_hash)) && RytyVr::InStereo()) {
@@ -4909,7 +4909,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
     }
     const u32 index_count = vi->index_count;
-    const CmdBuf cmdbuf{s.cmd};
+    [[maybe_unused]] const CmdBuf cmdbuf{s.cmd};
     retired_pipeline_owners.Hold(pipeline_owner);
     {
         PhaseClock part{stats.record_ns[4]};
@@ -6043,7 +6043,7 @@ std::optional<NativeRenderer::IndirectBuffers> NativeRenderer::ResolveIndirect(
     if (!r.instance.IsDrawIndirectFirstInstanceSupported()) {
         // The shaders read the first instance from the arguments (BaseInstance), which Vulkan
         // leaves undefined there without the feature unless it is 0.
-        static const bool logged = [] {
+        [[maybe_unused]] static const bool logged = [] {
             LOG_WARNING(Render_Vulkan, "NAT-161: indirect draws skipped: the device can't start "
                                        "them at an instance other than 0 "
                                        "(drawIndirectFirstInstance)");
@@ -6053,7 +6053,7 @@ std::optional<NativeRenderer::IndirectBuffers> NativeRenderer::ResolveIndirect(
     }
     if (indirect.count_address != 0 && (!r.instance.IsDrawIndirectCountSupported() ||
                                         indirect.max_count > r.instance.MaxDrawIndirectCount())) {
-        static const bool logged = [&] {
+        [[maybe_unused]] static const bool logged = [&] {
             LOG_WARNING(
                 Render_Vulkan,
                 "NAT-161: indirect draw of up to {} draws counted at {:#x} skipped: the "
@@ -6069,7 +6069,7 @@ std::optional<NativeRenderer::IndirectBuffers> NativeRenderer::ResolveIndirect(
     // and no shorter than one draw's arguments (one draw's stride is ignored).
     if ((indirect.max_count > 1 || indirect.count_address != 0) &&
         (indirect.stride % 4 != 0 || indirect.stride < command_size)) {
-        static const bool logged = [&] {
+        [[maybe_unused]] static const bool logged = [&] {
             LOG_WARNING(Render_Vulkan,
                         "NAT-161: indirect draw of up to {} draws with arguments {} bytes apart "
                         "skipped (Vulkan needs a multiple of 4, at least {})",
@@ -6088,7 +6088,7 @@ std::optional<NativeRenderer::IndirectBuffers> NativeRenderer::ResolveIndirect(
     if (indirect.count_address != 0) {
         const u64 reach = std::min(r.memory->ClampRangeSize(indirect.address, size), MaxCountArgs);
         if (reach < command_size) {
-            static const bool logged = [&] {
+            [[maybe_unused]] static const bool logged = [&] {
                 LOG_WARNING(Render_Vulkan,
                             "NAT-161: indirect draw skipped: its arguments at {:#x} are not mapped",
                             indirect.address);
@@ -6107,7 +6107,7 @@ std::optional<NativeRenderer::IndirectBuffers> NativeRenderer::ResolveIndirect(
     auto args = QuickRange(indirect.address, size, listed, false); // PERF-SGT-581
     if (!args) args = GuestBuffer(indirect.address, size, false);
     if (!args || args->second % 4 != 0) {
-        static const bool logged = [&] {
+        [[maybe_unused]] static const bool logged = [&] {
             LOG_WARNING(Render_Vulkan,
                         "NAT-161: indirect draw skipped: its arguments at {:#x}+{:#x} are {}",
                         indirect.address, size,
@@ -6120,7 +6120,7 @@ std::optional<NativeRenderer::IndirectBuffers> NativeRenderer::ResolveIndirect(
     if (indirect.count_address != 0) {
         const auto count = GuestBuffer(indirect.count_address, sizeof(u32), false);
         if (!count || count->second % 4 != 0) {
-            static const bool logged = [&] {
+            [[maybe_unused]] static const bool logged = [&] {
                 LOG_WARNING(Render_Vulkan,
                             "NAT-161: indirect draw skipped: its draw count at {:#x} is {}",
                             indirect.count_address,

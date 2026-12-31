@@ -772,7 +772,7 @@ private:
     std::jthread compile_monitor_thread; // Functional compile-core policy, independent of diagnostics.
     RenderState render_state;
     bool is_rendering = false;
-    tracy::VkCtxScope* profiler_scope{};
+    [[maybe_unused]] tracy::VkCtxScope* profiler_scope{};
 #ifndef NDEBUG
     std::jthread perf_monitor_thread;
 #endif

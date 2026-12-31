@@ -289,7 +289,6 @@ public:
         audio_next = time + duration;
     }
 
-    LONGLONG Length() const { return frames ? last + FrameDuration : 0; }
 
     std::filesystem::path Close() {
         std::filesystem::path closed;

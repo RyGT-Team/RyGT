@@ -12,7 +12,7 @@
 #include "video_core/buffer_cache/buffer.h"
 
 namespace Vulkan {
-struct Runtime;
+class Runtime;
 }
 
 namespace VideoCore {

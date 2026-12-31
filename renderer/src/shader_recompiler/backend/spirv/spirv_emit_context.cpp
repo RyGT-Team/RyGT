@@ -28,25 +28,6 @@ static u32 TessAttrsWithPad(u32 used, u32 pad) {
 }
 namespace {
 
-std::string_view StageName(HwStage stage) {
-    switch (stage) {
-    case HwStage::Vertex:
-        return "vs";
-    case HwStage::Local:
-        return "ls";
-    case HwStage::Export:
-        return "es";
-    case HwStage::Hull:
-        return "hs";
-    case HwStage::Geometry:
-        return "gs";
-    case HwStage::Fragment:
-        return "fs";
-    case HwStage::Compute:
-        return "cs";
-    }
-    UNREACHABLE_MSG("Invalid hw stage {}", u32(stage));
-}
 
 static constexpr u32 NumVertices(AmdGpu::PrimitiveType type) {
     switch (type) {
@@ -68,12 +49,6 @@ static constexpr u32 NumVertices(AmdGpu::PrimitiveType type) {
     }
 }
 
-template <typename... Args>
-void Name(EmitContext& ctx, Id object, std::string_view format_str, Args&&... args) {
-    ctx.Name(object, fmt::format(fmt::runtime(format_str), StageName(ctx.hw_stage),
-                                 std::forward<Args>(args)...)
-                         .c_str());
-}
 
 } // Anonymous namespace
 
@@ -1371,7 +1346,7 @@ void EmitContext::DefineImagesAndSamplers() {
         samplers.resize(info.samplers.size());
         return;
     }
-    for (const auto& samp_desc : info.samplers) {
+    for ([[maybe_unused]] const auto& samp_desc : info.samplers) {
         const Id id{AddGlobalVariable(sampler_pointer_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, binding.unified++);
         Decorate(id, spv::Decoration::DescriptorSet, Backend::StageSet(u32(sw_stage))); // SHD-002

@@ -546,7 +546,7 @@ bool RefreshSameBlobs() {
 }
 
 // FEAT-SGT-324
-u64 Storage::BlobWriteFailures() {
+u64 BlobWriteFailures() {
     return blob_write_failures.load(std::memory_order_relaxed);
 }
 

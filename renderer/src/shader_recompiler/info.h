@@ -94,7 +94,7 @@ struct InfoPersistent {
 
     InfoPersistent() = default;
     InfoPersistent(HwStage hw_stage_, SwStage sw_stage_, u64 pgm_hash_)
-        : hw_stage{hw_stage_}, sw_stage{sw_stage_}, pgm_hash{pgm_hash_} {}
+        : pgm_hash{pgm_hash_}, hw_stage{hw_stage_}, sw_stage{sw_stage_} {}
 };
 
 #ifdef RYGT_REPLAY
@@ -220,8 +220,8 @@ struct Info : InfoPersistent {
 
     Info() = default;
     Info(HwStage stage_, SwStage l_stage_, ShaderParams params)
-        : InfoPersistent(stage_, l_stage_, params.hash), pgm_base{params.Base()},
-          user_data{params.user_data} {}
+        : InfoPersistent(stage_, l_stage_, params.hash), user_data{params.user_data},
+          pgm_base{params.Base()} {}
 
     template <typename T>
     inline T ReadUdSharp(u32 sharp_idx) const noexcept {

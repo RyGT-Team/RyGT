@@ -91,7 +91,6 @@ static uintptr_t getEncodedP(uintptr_t& addr, uintptr_t end, u8 encoding, uintpt
         break;
     case DW_EH_PE_textrel:
         UNREACHABLE_MSG("DW_EH_PE_textrel pointer encoding not supported");
-        break;
     case DW_EH_PE_datarel:
         // DW_EH_PE_datarel is only valid in a few places, so the parameter has a
         // default value of 0, and we abort in the event that someone calls this
@@ -102,13 +101,10 @@ static uintptr_t getEncodedP(uintptr_t& addr, uintptr_t end, u8 encoding, uintpt
         break;
     case DW_EH_PE_funcrel:
         UNREACHABLE_MSG("DW_EH_PE_funcrel pointer encoding not supported");
-        break;
     case DW_EH_PE_aligned:
         UNREACHABLE_MSG("DW_EH_PE_aligned pointer encoding not supported");
-        break;
     default:
         UNREACHABLE_MSG("unknown pointer encoding");
-        break;
     }
 
     if (encoding & DW_EH_PE_indirect) {

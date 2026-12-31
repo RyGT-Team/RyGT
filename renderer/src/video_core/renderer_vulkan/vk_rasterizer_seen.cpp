@@ -288,6 +288,7 @@ u64 FoldParts(const GraphicsPipeline* pipeline, const SeenParts& parts) {
     for (const u64 part : parts) h = Mix(h, part);
     return h;
 }
+/// A test switch: diagnostics builds only.
 bool EnvOn(const char* name) {
     const char* value = Common::DiagEnv(name);
     return value && value[0] == '1';

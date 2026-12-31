@@ -206,7 +206,7 @@ void Rasterizer::UpdateViewportScissorState() const {
             const auto far_depth =
                 ReadOnlyFarDepthMax(viewport.minDepth, viewport.maxDepth, regs.depth_control);
             if (far_depth != viewport.maxDepth) {
-                static const bool logged = [&] {
+                [[maybe_unused]] static const bool logged = [&] {
                     LOG_INFO(
                         Render_Vulkan,
                         "Applying read-only far-depth precision workaround: viewport=[{}, {}], "

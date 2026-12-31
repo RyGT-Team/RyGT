@@ -60,7 +60,7 @@ static u64 DiagTesDumpAddress(const Instance& instance) {
         auto* words = static_cast<volatile u32*>(mapped);
         const u64 gpu = device.getBufferAddress(vk::BufferDeviceAddressInfo{.buffer = buffer});
         const auto root = Common::FS::GetUserPath(Common::FS::PathType::UserDir).parent_path();
-        static std::jthread watch{[words, size, root](std::stop_token stop) {
+        static std::jthread watch{[words, root](std::stop_token stop) {
             u32 n = 0;
             while (!stop.stop_requested()) {
                 std::error_code error;

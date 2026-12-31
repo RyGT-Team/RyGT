@@ -81,13 +81,13 @@ namespace AmdGpu {
 // A fence signaled after the GPU completes may target memory the guest unmapped meanwhile.
 // PERF-DIAG-012: when deferred fences last wrote each address, to tell waits on GPU completion
 // from waits on the CPU or another queue.
-static std::mutex g_deferred_fence_writes_mutex;
+[[maybe_unused]] static std::mutex g_deferred_fence_writes_mutex;
 static std::unordered_map<uintptr_t, std::chrono::steady_clock::time_point> g_deferred_fence_writes;
 
 // DIAG-055: graphics end-of-pipe interrupts and the game's next submission.
 static std::atomic<s64> g_last_eop_ns{0};
-static std::atomic<u64> g_eops_deferred{0};
-static std::atomic<u64> g_eops_immediate{0};
+[[maybe_unused]] static std::atomic<u64> g_eops_deferred{0};
+[[maybe_unused]] static std::atomic<u64> g_eops_immediate{0};
 
 // EXP-063 (measurement only, not safe for play): graphics EOP/EOS fences are signaled when the
 // command thread decodes them instead of after the recorder has recorded the work before them.
@@ -388,8 +388,8 @@ static bool LateLabels() {
     return on && Vulkan::RytyVr::SceneRuns();
 }
 
-static const char* dcb_task_name{"DCB_TASK"};
-static const char* ccb_task_name{"CCB_TASK"};
+[[maybe_unused]] static const char* dcb_task_name{"DCB_TASK"};
+[[maybe_unused]] static const char* ccb_task_name{"CCB_TASK"};
 
 class GpuWaitDiagnostics {
 public:
@@ -423,7 +423,7 @@ static_assert(Liverpool::NumComputeRings <= MAX_NAMES);
 #define NAME_NUM(z, n, name) BOOST_PP_STRINGIZE(name) BOOST_PP_STRINGIZE(n),
 #define NAME_ARRAY(name, num) {BOOST_PP_REPEAT(num, NAME_NUM, name)}
 
-static const char* acb_task_name[] = NAME_ARRAY(ACB_TASK, MAX_NAMES);
+[[maybe_unused]] static const char* acb_task_name[] = NAME_ARRAY(ACB_TASK, MAX_NAMES);
 
 #define YIELD(name)                                                                                \
     FIBER_EXIT;                                                                                    \
@@ -1859,15 +1859,15 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
 }
 
 // PERF-037: the registers the draw packets write, left out of the read-ahead state hash.
-#define REG_DWORD(field) (offsetof(Regs, field) / sizeof(u32))
-static_assert(REG_DWORD(index_base_address) == ReadAheadStates::PerDrawRegisters[0] &&
-              REG_DWORD(draw_initiator) == ReadAheadStates::PerDrawRegisters[2] &&
-              REG_DWORD(max_index_size) == ReadAheadStates::PerDrawRegisters[3] &&
-              REG_DWORD(num_indices) == ReadAheadStates::PerDrawRegisters[4] &&
+#define REGS_DWORD(field) (offsetof(Regs, field) / sizeof(u32))
+static_assert(REGS_DWORD(index_base_address) == ReadAheadStates::PerDrawRegisters[0] &&
+              REGS_DWORD(draw_initiator) == ReadAheadStates::PerDrawRegisters[2] &&
+              REGS_DWORD(max_index_size) == ReadAheadStates::PerDrawRegisters[3] &&
+              REGS_DWORD(num_indices) == ReadAheadStates::PerDrawRegisters[4] &&
               sizeof(Regs::index_base_address) == 2 * sizeof(u32));
 // FIX-220: DB_ALPHA_TO_MASK is context register 0x2DC, DB_DEPTH_CONTROL 0x200.
-static_assert(REG_DWORD(db_alpha_to_mask) - REG_DWORD(depth_control) == 0x2DC - 0x200);
-#undef REG_DWORD
+static_assert(REGS_DWORD(db_alpha_to_mask) - REGS_DWORD(depth_control) == 0x2DC - 0x200);
+#undef REGS_DWORD
 
 // FIX-014: draws the rasterizer filters out (Rasterizer::FilterDraw) never get a pipeline.
 static bool FilteredDraw(const Regs& state) {
@@ -1902,7 +1902,7 @@ static bool ReadAheadSkipBuilt() {
     return on;
 }
 
-static u64 read_ahead_scans_diag = 0; // DIAG-GT7-393
+[[maybe_unused]] static u64 read_ahead_scans_diag = 0; // DIAG-GT7-393
 
 void Liverpool::OfferDrawState(u64 sequence, bool built
 #ifndef NDEBUG
@@ -3345,7 +3345,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const u16 start_inst_loc = draw_indirect->start_inst_loc;
                 const IndirectSgprs indirect_sgprs{base_vtx_loc, start_inst_loc}; // PERF-GT7-031
                 RecordJob(
-                    [this, cmd_address, args_addr, offset, stride, base_vtx_loc, start_inst_loc] {
+                    [this, cmd_address, args_addr, offset, base_vtx_loc, start_inst_loc] {
                         rasterizer->ScopeMarker(
                             "gfx:{}:DrawIndirect", fmt::make_format_args(cmd_address), [&] {
                                 Recording()->DrawIndirect(false, args_addr, offset, stride, 1, 0,
@@ -3402,7 +3402,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const u16 start_inst_loc = draw_index_indirect->start_inst_loc;
                 const IndirectSgprs indirect_sgprs{base_vtx_loc, start_inst_loc}; // PERF-GT7-031
                 RecordJob(
-                    [this, cmd_address, args_addr, offset, stride, base_vtx_loc, start_inst_loc] {
+                    [this, cmd_address, args_addr, offset, base_vtx_loc, start_inst_loc] {
                         rasterizer->ScopeMarker(
                             "gfx:{}:DrawIndexIndirect", fmt::make_format_args(cmd_address), [&] {
                                 Recording()->DrawIndirect(true, args_addr, offset, stride, 1, 0,
@@ -3517,7 +3517,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 const VAddr args_addr = indirect_args_addr;
                 RecordJob(
-                    [this, cmd_address, args_addr, offset, size] {
+                    [this, cmd_address, args_addr, offset] {
                         rasterizer->ScopeMarker(
                             "gfx:{}:DispatchIndirect", fmt::make_format_args(cmd_address),
                             [&] { rasterizer->DispatchIndirect(args_addr, offset, size); });
@@ -4656,10 +4656,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         ++Common::GetWorkCounters().pm4_packets;
         if (OrdersDispatches(opcode)) guest_synced[(vqid + 1) & 63] = true; // PERF-SGT-245
 
-        const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
+        [[maybe_unused]] const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
         switch (opcode) {
         case PM4ItOpcode::Nop: {
-            const auto* nop = reinterpret_cast<const PM4CmdNop*>(header);
             break;
         }
         case PM4ItOpcode::IndirectBuffer: {
@@ -4799,8 +4798,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if (auto it = std::ranges::find(indirect_patches, header, &IndirectPatch::header);
                 it != indirect_patches.end()) {
                 const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
-                RecordJob(of_this_queue([this, args = it->indirect_addr,
-                            size] { rasterizer->DispatchIndirect(args, 0, size); }),
+                RecordJob(of_this_queue([this, args = it->indirect_addr] { rasterizer->DispatchIndirect(args, 0, size); }),
                            true);
                 break;
             }
@@ -4845,7 +4843,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             }
             const auto cmd_address = reinterpret_cast<const void*>(header);
             RecordJob(
-                of_this_queue([this, vqid, cmd_address, ib_address, size] {
+                of_this_queue([this, vqid, cmd_address, ib_address] {
 #ifdef RYGT_VR_DEV
                     if (RyVr::g_times_on.load(std::memory_order_relaxed)) {
                         std::fprintf(stderr, "[asc] q%d indirect\n", int(vqid + 1));
@@ -5136,7 +5134,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                         rasterizer && release.data_sel != DataSelect::GdsMemStore &&
                         rasterizer->DeferFenceSignal(
                             release.Address<VAddr>(),
-                            [release, pipe_id, release_number] {
+                            [release, pipe_id] {
                                 RYVR_TIME('c', release_number);
                                 u64 value{};
                                 u32 num_bytes = sizeof(u64);

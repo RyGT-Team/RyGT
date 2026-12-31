@@ -265,7 +265,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     covered.reserve(merged.size());
     for (const auto& old : merged) covered.push_back({old.begin,old.end});
     const auto gaps = Native::RegionInitGaps(begin,end,covered);
-    u64 guest_init_bytes = 0;
+    [[maybe_unused]] u64 guest_init_bytes = 0;
     for (const auto gap : gaps) guest_init_bytes += gap.end-gap.begin;
     Stream& s = Begin();
     NoteRegionCopy(begin, end); // FEAT-GT7-300
@@ -411,7 +411,7 @@ bool NativeRenderer::NarrowMirror(Mirror& mirror, VAddr from, VAddr to, bool aga
     // The writes marked granules as the CPU's (IsDynamic), so that no mirror would be made there for minutes. NarrowOver and CutSlack keep the
     // heap out; the rest may be asked for again, now or later.
     for (u64 granule = mirror.begin >> 16; granule <= (mirror.end - 1) >> 16; ++granule) dynamic_granules.erase(granule), dynamic_strikes.erase(granule);
-    size_t ranges = 0;
+    [[maybe_unused]] size_t ranges = 0;
     u64 bytes = 0;
     for (VAddr page = mirror.begin; page < mirror.end;) {
         if (!mirror.Asked(page)) {
@@ -440,7 +440,7 @@ void NativeRenderer::SortRegionWrites() {
     if (region_being_made.second != 0) return; // FIX-GT7-794: they wait until it is in the map
     // PERF-SGT-469
     // PERF-SGT-516: in a section the main recorder files them afterwards
-    if (!(has_pending_region_writes.load(std::memory_order_acquire) & !Ctx().section) ||
+    if (!(int(has_pending_region_writes.load(std::memory_order_acquire)) & int(!Ctx().section)) ||
         !has_pending_region_writes.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
@@ -2136,7 +2136,6 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
 #endif
     if (!direct) {
         UNREACHABLE_MSG("native region refresh requires imported guest memory");
-        return;
     }
     static const bool reuse_full_download = [] {
         const char* env = std::getenv("SHADGT_REUSE_FULL_DOWNLOAD"); // PERF-SGT-221
@@ -2165,7 +2164,6 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         const VAddr page = pages[i];
         if (page < region.begin || page >= region.end) {
             UNREACHABLE_MSG("native region refresh page outside region");
-            return;
         }
         const u64 page_bytes = std::min<u64>(4096, region.end - page);
         auto& plan = refresh[i];
@@ -2176,7 +2174,6 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         if ((page - region.begin) % 4 || page_bytes % 4 ||
             !direct->EnsureImported(page, page_bytes)) {
             UNREACHABLE_MSG("native region refresh page import or alignment failed");
-            return;
         }
         plan.download_only = reuse_full_download && !plan.remapped && plan.downloads.size() == 1 &&
                              plan.downloads.front().first == page &&
@@ -2186,7 +2183,6 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
             auto whole = direct->PlanLeasedParts(page, page_bytes, 4, 4);
             if (!whole) {
                 UNREACHABLE_MSG("native region refresh page preflight failed");
-                return;
             }
             plan.whole = std::move(*whole);
             lease_count += plan.whole.size();
@@ -2196,12 +2192,10 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
                 (from - region.begin) % 4 || (to - from) % 4 ||
                 !direct->EnsureImported(from, to - from)) {
                 UNREACHABLE_MSG("native image download range cannot be copied safely");
-                return;
             }
             auto parts = direct->PlanLeasedParts(from, to - from, 4, 4);
             if (!parts) {
                 UNREACHABLE_MSG("native image download preflight failed");
-                return;
             }
             lease_count += parts->size();
             refresh[i].download_parts.push_back(std::move(*parts));
@@ -2217,12 +2211,10 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
                 Allocate(std::min<u64>(4096, region.end - pages[i]), 4, &valid);
             if (!valid) {
                 UNREACHABLE_MSG("native region refresh upload allocation failed");
-                return;
             }
         }
     } catch (...) {
         UNREACHABLE_MSG("native region refresh allocation failed");
-        return;
     }
     // PERF-GTS-390: the pages are read into ordinary memory, compared there and written to the
     // upload memory once. They were read into the upload memory and compared from it, 16 bytes
@@ -2241,7 +2233,6 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         if (refresh[i].remapped) continue; // (lean: no page comes whole from the CPU's copy)
         if (!Core::RytyMemory::GuardedCopy(page_copy.data(), reinterpret_cast<const void*>(pages[i]), 1)) {
             UNREACHABLE_MSG("native region refresh cannot safely read guest page");
-            return;
         }
     }
     const vk::Buffer dst{Handle<VkBuffer_T>(region.buffer->NativeHandle())};
@@ -2261,7 +2252,6 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
                 (it == downloaded_ranges.end() && !refresh[i].downloads.empty()) ||
                 (it != downloaded_ranges.end() && it->second != refresh[i].downloads)) {
                 UNREACHABLE_MSG("native image download changed during refresh preflight");
-                return;
             }
             refresh[i].listed = it != downloaded_ranges.end();
         }
@@ -2309,7 +2299,6 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
                 std::memset(cpu_copy.get() + i * 4096, 0, bytes);
             } else {
                 UNREACHABLE_MSG("native region refresh cannot safely read guest page");
-                return;
             }
         }
         if (!refresh[i].download_only)
@@ -2423,7 +2412,6 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
             if (!Core::RytyMemory::GuardedCopy(page_copy.data(), reinterpret_cast<const void*>(page),
                                                page_bytes)) {
                 UNREACHABLE_MSG("native region refresh cannot safely read guest page");
-                return;
             }
             // A write since the page was watched again may be in these bytes already, and left a copy
             // of the page from before it. The next refresh compares with that copy: it has to be what

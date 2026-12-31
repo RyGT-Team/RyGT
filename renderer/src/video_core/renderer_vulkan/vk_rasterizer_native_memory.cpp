@@ -444,7 +444,6 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
         plan = Native::PlanMappingRefresh(regions, address, size);
         if (!plan) {
             UNREACHABLE_MSG("new guest mapping is not safely page aligned");
-            std::terminate();
         }
         for (const auto& range : *plan) {
             auto& region = regions.at(range.region);
@@ -460,7 +459,6 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
         Native::ReserveAdditional(retired_watch_ranges, mirrors.size());
     } catch (...) {
         UNREACHABLE_MSG("new guest mapping refresh preflight failed");
-        std::terminate();
     }
     // Notification follows a successful guest mapping. Old aliases imported in the
     // unmap/map gap stay leased until the GPU completes their actual submission.
@@ -762,7 +760,6 @@ void NativeRenderer::OnCpuWrite(VAddr address, u64 size, u64 exact) {
     // the GPU faulted - device lost - in most races.) Taken under the region lock, each fault
     // waited ~2.5 us for the recorder.
     split(0);
-    bool region_fault = false; // PERF-GT7-030
     if (end - begin <= 64_KB) {
         bool in_region = false;
         {
@@ -773,7 +770,6 @@ void NativeRenderer::OnCpuWrite(VAddr address, u64 size, u64 exact) {
                 region_make_snapshots.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        region_fault = in_region;
         if (in_region) {
             boost::container::small_vector<
                 std::pair<VAddr, std::unique_ptr<std::array<u8, 4096>>>, 2>

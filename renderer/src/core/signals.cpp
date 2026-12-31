@@ -62,7 +62,7 @@ namespace Core {
 
 #if defined(_WIN32)
 
-static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
+[[maybe_unused]] static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
     using namespace Libraries::Kernel;
     if (Common::SamplingProfiler::IsProfilerThread()) {
         return EXCEPTION_CONTINUE_SEARCH; // DIAG-048: the profiler's unwinder handles its faults
