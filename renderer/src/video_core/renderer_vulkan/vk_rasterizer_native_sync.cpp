@@ -2017,7 +2017,7 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, b
                     each_draw |= QueueWriteback(entry); // Preserve all pre-existing GTS cases.
                 } else if (initial == Native::HighCpuWriteback::Admit &&
                            std::ranges::find(writebacks, entry) == writebacks.end()) {
-                    auto* direct = r.buffer_cache.GetDirectMemory();
+                    auto* direct = r.GetDirectMemory();
                     if (!direct || !direct->EnsureImported(entry->info.guest_address, size) ||
                         !direct->PlanLeasedParts(entry->info.guest_address, size, 4, 4)) continue;
                     const u64 budget = r.instance.GetTotalMemoryBudget();
@@ -2042,7 +2042,7 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, b
                     // Large plain linear images can be written directly into
                     // leased views in bounded row rectangles, without a full-image scratch.
                     try {
-                        auto* direct = r.buffer_cache.GetDirectMemory();
+                        auto* direct = r.GetDirectMemory();
                         if (direct && direct->EnsureImported(entry->info.guest_address, size)) {
                             auto parts = direct->PlanLeasedParts(entry->info.guest_address, size, 4, 4);
                             std::vector<Native::LinearDownloadCopy> copies;

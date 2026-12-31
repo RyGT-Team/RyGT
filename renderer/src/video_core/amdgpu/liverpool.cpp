@@ -50,7 +50,7 @@
 #include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/amdgpu/ce_de_counter.h"
 #include "video_core/amdgpu/draw_pipe.h"
-#include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/buffer_cache/direct_memory.h"
 #include <xxhash.h>
 
 #include "video_core/amdgpu/guest_dispatch.h"
@@ -339,12 +339,7 @@ static std::vector<u8> FenceValueBytes(DataSelect data_sel, u32 low, u64 qword) 
 static bool PendingFenceAnswers(Vulkan::Rasterizer* rasterizer, const PM4CmdWaitRegMem* wait_reg_mem) {
     READ_ONCE(bool, enabled_once);
     const bool enabled = enabled_once([&] { return Common::PerfFeatureEnabled(14); });
-    // PERF-014b (id 1402, off by default): also wait while a deferred fence still brings GPU
-    // data back to guest memory. In GT Sport one always does, so it never went early. The
-    // exploded vertices first blamed on PERF-014 came from PERF-015.
-    static const bool wait_for_readbacks = !Common::PerfFeatureEnabled(1402);
-    if (!enabled || !rasterizer || wait_reg_mem->mem_space != PM4CmdWaitRegMem::MemSpace::Memory ||
-        (wait_for_readbacks && rasterizer->HasReadbackFences())) {
+    if (!enabled || !rasterizer || wait_reg_mem->mem_space != PM4CmdWaitRegMem::MemSpace::Memory) {
         return false;
     }
     const auto value =
@@ -586,7 +581,6 @@ void Liverpool::StartDrawPipe() {
     }
     draw_pipe = std::make_unique<DrawPipe>([this] {
         Common::SetCurrentThreadName("shadGT:GpuRecorder");
-        VideoCore::BufferCache::MarkRecorderThread(); // R6
         Common::SamplingProfiler::RegisterCurrentThread("GpuRecorder"); // DIAG-048
         // FIX-044: shader and pipeline compiles on this thread hold the guest clocks too.
         Common::GuestClock::MarkGpuCommandThread();
@@ -903,7 +897,7 @@ bool Liverpool::TryEarlyLabel(VAddr address, std::span<const u8> value, u32 drai
         Platform::IrqC::Instance()->Signal(static_cast<Platform::InterruptId>(irq));
     }
     NoteEarlyFence();
-    RecordSafe([this, source] { rasterizer->OnFence(source); });
+    RecordSafe([] {}); // the recorder comes past here: an open section ends
     return true;
 }
 
@@ -2625,7 +2619,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
             // PERF-031: queued draws may still read the memory this overwrites.
             SyncRecorder("ce dump");
             if (rasterizer) {
-                if (auto* direct = rasterizer->GetBufferCache().GetDirectMemory()) {
+                if (auto* direct = rasterizer->GetDirectMemory()) {
                     direct->MarkVolatile(dump_const->Address<VAddr>(), dump_const->Size()); // D4
                 }
             }
@@ -3500,8 +3494,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         Core::Memory::Instance()->TryWriteBacking(address, &data, num_bytes);
                     });
                     ++g_fences_early;
-                    RecordSafe(
-                        [this] { rasterizer->OnFence(Vulkan::Rasterizer::DrainSource::GfxEos); });
+                    RecordSafe([] {}); // the recorder comes past here: an open section ends
                     if (early_fences_mode) {
                         NoteEarlyFence();
                     }
@@ -3527,9 +3520,6 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                 FenceValueOf(DataSelect::Data32Low, event_eos->DataDWord(), 0),
                                 false); // D5: rides the next submit
                         if (!deferred) {
-                            if (rasterizer) {
-                                rasterizer->OnFence(Vulkan::Rasterizer::DrainSource::GfxEos);
-                            }
                             event_eos->SignalFence([](void* address, u64 data, u32 num_bytes) {
                                 auto* memory = Core::Memory::Instance();
                                 ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
@@ -3560,8 +3550,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                             Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
                         });
                     ++g_fences_early;
-                    RecordSafe(
-                        [this] { rasterizer->OnFence(Vulkan::Rasterizer::DrainSource::GfxEop); });
+                    RecordSafe([] {}); // the recorder comes past here: an open section ends
                     if (early_fences_mode) {
                         NoteEarlyFence();
                     }
@@ -3640,9 +3629,6 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                             SignalEarlyEnd();
                             Vulkan::Gt7LateFrames::EndOnGpu();
                         } else if (!deferred) {
-                            if (rasterizer) {
-                                rasterizer->OnFence(Vulkan::Rasterizer::DrainSource::GfxEop);
-                            }
                             event_eop->SignalFence(
                                 [](void* address, u64 data, u32 num_bytes) {
                                     auto* memory = Core::Memory::Instance();
@@ -3725,7 +3711,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 u64* address = write_data->Address<u64*>();
                 WatchWrite(reinterpret_cast<VAddr>(address), data_size, 0, "gfx WRITE_DATA");
                 if (rasterizer) {
-                    if (auto* direct = rasterizer->GetBufferCache().GetDirectMemory()) {
+                    if (auto* direct = rasterizer->GetDirectMemory()) {
                         direct->MarkVolatile(reinterpret_cast<VAddr>(address), data_size); // D4
                     }
                 }
@@ -3764,10 +3750,6 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                     },
                                     false, value, false); // D5: rides the next submit
                             if (!deferred) {
-                                if (rasterizer) {
-                                    rasterizer->OnFence(
-                                        Vulkan::Rasterizer::DrainSource::GfxWriteData);
-                                }
                                 Core::MemoryManager::NoteEmulatorWrite(
                                     reinterpret_cast<VAddr>(address), data_size, value.data());
                                 std::memcpy(address, value.data(), data_size);
@@ -3909,7 +3891,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         }
                     }
                     if (const auto value = rasterizer ? rasterizer->PendingFenceDword(at) : std::nullopt) text += fmt::format(" recorded {:x}", *value);
-                    return text + fmt::format(" readbacks {} done {}/{} vo {} tasks {}", rasterizer && rasterizer->HasReadbackFences(),
+                    return text + fmt::format(" done {}/{} vo {} tasks {}",
                                               draw_pipe ? draw_pipe->FinishedJobs() : 0, draw_pipe ? draw_pipe->PushedJobs() : 0,
                                               vo_port->IsVoLabel(wait_addr), num_tasks.load());
                 };
@@ -4721,7 +4703,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const u32 data_size = (header->type3.count.Value() - 2) * 4;
             WatchWrite(write_data->Address<VAddr>(), data_size, 0, "compute WRITE_DATA");
             if (rasterizer) {
-                if (auto* direct = rasterizer->GetBufferCache().GetDirectMemory()) {
+                if (auto* direct = rasterizer->GetDirectMemory()) {
                     direct->MarkVolatile(write_data->Address<VAddr>(), data_size); // D4
                 }
             }
@@ -4749,7 +4731,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                             return env && env[0] == '1';
                         }();
                         if (hold && rasterizer &&
-                            rasterizer->GetBufferCache().GetDirectMemory() != nullptr) {
+                            rasterizer->GetDirectMemory() != nullptr) {
                             const std::vector<u8> value = data;
                             if (rasterizer->DeferFenceSignal(
                                     address,
@@ -4760,9 +4742,6 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                                     true, value, true)) {
                                 return;
                             }
-                        }
-                        if (rasterizer) {
-                            rasterizer->OnFence(Vulkan::Rasterizer::DrainSource::AscWriteData);
                         }
                         Core::MemoryManager::NoteEmulatorWrite(address, data.size(), data.data());
                         std::memcpy(reinterpret_cast<void*>(address), data.data(), data.size());
@@ -5030,9 +5009,6 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                                             release.DataQWord()));
                     if (deferred) {
                         return;
-                    }
-                    if (rasterizer) {
-                        rasterizer->OnFence(Vulkan::Rasterizer::DrainSource::AscReleaseMem);
                     }
                     // PERF-051: the value goes to guest memory through the backing, as graphics
                     // EOP/EOS fences do, instead of a store that faults on a tracked page and

@@ -37,6 +37,7 @@
 #include "shader_recompiler/direct_learning.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/direct_memory.h"
+#include "video_core/buffer_cache/guest_views.h"
 #include "video_core/buffer_cache/import_hold.h"
 #include "video_core/buffer_cache/defer_import_releases.h"
 #include "video_core/buffer_cache/import_cleanup_worker.h"
@@ -45,7 +46,6 @@
 #include "video_core/renderer_vulkan/buffer_families.h"
 #include "ryty_gpu/native/slow_call_trace.h"
 #include "ryty_gpu/native/snapshot_backing_protocol.h"
-#include "video_core/buffer_cache/proto_import.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "ryty_gpu/native/image_registry.h" // FEAT-SGT-084: the memo counts

@@ -912,7 +912,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SectionGather(VAddr ad
 /// A read that reaches out of a region: MakeRegion would replace regions under the other recorders. It reads a copy of its
 /// own instead, guest memory with the regions' bytes over it; the region is made after the section.
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SectionReadOver(VAddr address, u64 size) {
-    auto* const direct = r.buffer_cache.GetDirectMemory();
+    auto* const direct = r.GetDirectMemory();
     if (!direct || size > 256_MB || !direct->EnsureImported(address, size)) return std::nullopt;
     PrologueEntry entry{*this};
     Stream& p = section_part.book->prologue;

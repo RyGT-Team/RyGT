@@ -1902,9 +1902,6 @@ inline bool SaneTessConstants(const Shader::Info& hull, const AmdGpu::Liverpool*
             if (n <= 40 && Common::DiagEnv("SHADGT_TESS_SUBMIT_CHECK")) {
                 WatchIbAfterDecode(n, false, base);
             }
-            auto* rasterizer = Core::Memory::Instance()->GetRasterizer();
-            const bool gpu_written =
-                rasterizer && rasterizer->GetBufferCache().IsRegionGpuModified(base, sizeof(c));
             // Where the V# itself was read: a table in memory the user data points to, or the
             // user data registers.
             VAddr table = 0;
@@ -1914,9 +1911,6 @@ inline bool SaneTessConstants(const Shader::Info& hull, const AmdGpu::Liverpool*
                 table &= 0xFFFFFFFFFFFFULL;
                 table += u64(hull.tess_consts_dword_offset) * 4;
             }
-            const bool table_gpu_written =
-                rasterizer && table != 0 &&
-                rasterizer->GetBufferCache().IsRegionGpuModified(table, 16);
             const auto dump = liverpool ? liverpool->FindRecentConstDump(base, sizeof(c))
                                         : std::nullopt;
             LOG_WARNING(Render_Vulkan,

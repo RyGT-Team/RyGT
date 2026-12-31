@@ -1214,19 +1214,12 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/amdgpu/tiling.h
                src/video_core/buffer_cache/buffer.cpp
                src/video_core/buffer_cache/buffer.h
-               src/video_core/buffer_cache/buffer_cache.cpp
-               src/video_core/buffer_cache/proto_import.cpp
                src/video_core/buffer_cache/direct_memory.cpp
+               src/video_core/buffer_cache/guest_views.cpp
+               src/video_core/buffer_cache/guest_views.h
                src/video_core/buffer_cache/direct_memory.h
-               src/video_core/buffer_cache/proto_import.h
-               src/video_core/buffer_cache/buffer_cache.h
-               src/video_core/buffer_cache/fault_manager.cpp
-               src/video_core/buffer_cache/fault_manager.h
-               src/video_core/buffer_cache/memory_tracker.h
-               src/video_core/buffer_cache/uploaded_pages.h
                src/video_core/buffer_cache/range_set.h
                src/video_core/buffer_cache/region_definitions.h
-               src/video_core/buffer_cache/region_manager.h
                src/video_core/renderer_vulkan/liverpool_to_vk.cpp
                src/video_core/renderer_vulkan/liverpool_to_vk.h
                src/video_core/renderer_vulkan/vk_common.cpp
@@ -1304,8 +1297,6 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/frame_copy.h
                src/video_core/renderer_vulkan/frame_pages.h
                src/video_core/renderer_vulkan/buffer_families.h
-               src/video_core/renderer_vulkan/vk_shader_hle.cpp
-               src/video_core/renderer_vulkan/vk_shader_hle.h
                src/video_core/renderer_vulkan/vk_shader_util.cpp
                src/video_core/renderer_vulkan/vk_shader_util.h
                src/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
@@ -1322,7 +1313,7 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/texture_cache/host_compatibility.h
                src/video_core/texture_cache/image.cpp
                src/video_core/texture_cache/image.h
-               src/video_core/texture_cache/image_aliasing.h
+               src/video_core/texture_cache/image_desc.h
                src/video_core/texture_cache/image_descriptor.h
                src/video_core/texture_cache/image_info.cpp
                src/video_core/texture_cache/image_info.h
@@ -1330,10 +1321,6 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/texture_cache/image_view.h
                src/video_core/texture_cache/sampler.cpp
                src/video_core/texture_cache/sampler.h
-               src/video_core/texture_cache/texture_cache.cpp
-               src/video_core/texture_cache/texture_cache.h
-               src/video_core/texture_cache/tile_manager.cpp
-               src/video_core/texture_cache/tile_manager.h
                src/video_core/texture_cache/types.h
                src/video_core/cache_storage.cpp
                src/video_core/cache_storage.h

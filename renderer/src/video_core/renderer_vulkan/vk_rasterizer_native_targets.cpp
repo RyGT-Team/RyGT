@@ -590,7 +590,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
             (key.mrt_mask & (1u << cb)) == 0) {
             continue;
         }
-        const VideoCore::TextureCache::ImageDesc desc{col_buf, r.liverpool->DrawCbExtent(cb)};
+        const VideoCore::ImageDesc desc{col_buf, r.liverpool->DrawCbExtent(cb)};
         const u32 backing_height = Gt7TallFlipBackingHeight(desc.info);
         Native::ImageEntry* entry = nullptr;
         if (backing_height != desc.info.size.height) {
@@ -658,7 +658,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
     if ((regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
         (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid())) {
         const VAddr htile = regs.depth_htile_data_base.GetAddress();
-        const VideoCore::TextureCache::ImageDesc desc{regs.depth_buffer, regs.depth_view,
+        const VideoCore::ImageDesc desc{regs.depth_buffer, regs.depth_view,
                                                       regs.depth_control, htile,
                                                       r.liverpool->DrawDbExtent()};
         htile_meta = desc.info.meta_info.htile_addr != 0;

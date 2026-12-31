@@ -147,7 +147,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         SortRegionWrites();
     }
     CloseHeldWritebacks(); // before the regions change: a plan names them
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     // The new region takes in every region it overlaps (their GPU-written contents kept).
     VAddr begin = Common::AlignDown(address, 4096);
     VAddr end = Common::AlignUp(address + size, 4096);
@@ -761,7 +761,7 @@ bool NativeRenderer::CopiedMirrors() const {
         const char* env = std::getenv("SHADGT_COPIED_MIRRORS");
         return !(env && env[0] == '0');
     }();
-    const auto* direct = r.buffer_cache.GetDirectMemory();
+    const auto* direct = r.GetDirectMemory();
     return enabled && direct && direct->ImportsRefused();
 }
 
@@ -774,7 +774,7 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
     }
     const VAddr mirror_begin = mirror.begin, mirror_end = mirror.end;
     Mirror* const original = &mirror;
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     if (!direct) return false;
     const u64 generation = buffer_generation;
     Stream& s = Begin();
@@ -924,7 +924,7 @@ void NativeRenderer::MakePendingMirrors() {
         const char* env = std::getenv("SHADGT_NATIVE_MIRROR_MB");
         return (env ? std::strtoull(env, nullptr, 10) : 1024) * 1_MB;
     }();
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     Stream& s = Ctx().stream;
     bool copied = false;
     bool evicted = false;
@@ -1317,7 +1317,7 @@ bool NativeRenderer::PrepareRegionWritebackRange(WritebackPlan& plan,
         }
     } told{plan, parts_before, forget_before, writes.empty() ? 0 : writes[0].second, shader};
 #endif
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     const u64 alignment = r.instance.StorageMinAlignment();
     try {
         for (const auto [address, size] : writes) {
@@ -1656,7 +1656,7 @@ bool NativeRenderer::CpuWriteback() const {
         const char* env = std::getenv("SHADGT_CPU_WRITEBACK");
         return !(env && env[0] == '0');
     }();
-    const auto* direct = r.buffer_cache.GetDirectMemory();
+    const auto* direct = r.GetDirectMemory();
     return enabled && direct && direct->ImportsRefused();
 }
 
@@ -1832,7 +1832,7 @@ void NativeRenderer::CheckHeldDownloads(const Region& region, std::span<const st
             }
         }
     }
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     struct Copy {
         HeldCheck check;
         std::vector<VideoCore::DirectMemory::LeasedPart> guest;
@@ -2095,7 +2095,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     }
     if (in_async) TakeNeighbours(region, first, last);
     LeanTimer lean_timer{&Native::DrawTicks::refreshes, Native::MemoLeanRefreshTicks}; // PERF-SGT-472
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     const bool lean = Common::LeanOn() && direct && !direct->ImportsRefused(); // (refused: as before)
     static thread_local RefreshScratch kept_scratch;
     static thread_local u32 refresh_depth = 0;

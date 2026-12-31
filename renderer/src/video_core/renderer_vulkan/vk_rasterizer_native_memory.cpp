@@ -261,7 +261,7 @@ bool NativeRenderer::InlineWrite(VAddr address, std::span<const u8> data) {
     std::scoped_lock lock{mutex};
     MainJob(AmdGpu::t_guest_dispatch.queue); // PERF-SGT-496
     SnapshotLease::MarkUnsafe(address, data.size(), 16);
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     if (!direct || !direct->EnsureImported(address, data.size())) {
         return false;
     }
@@ -462,7 +462,7 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
     }
     // Notification follows a successful guest mapping. Old aliases imported in the
     // unmap/map gap stay leased until the GPU completes their actual submission.
-    if (auto* direct = r.buffer_cache.GetDirectMemory()) direct->OnUnmap(address, size);
+    if (auto* direct = r.GetDirectMemory()) direct->OnUnmap(address, size);
     {
         std::scoped_lock dirty_lock{region_dirty_mutex};
         for (const auto& range : *plan) {

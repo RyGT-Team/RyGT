@@ -208,7 +208,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shad
     if (GridVramMode() == 0) return std::nullopt;
     auto& places = Grid().places;
     auto& pending = Grid().pending;
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     const auto guest_view = [&](VAddr at) -> std::optional<std::pair<vk::Buffer, u64>> {
         if (!direct || !direct->EnsureImported(at, GridBlockSize)) return std::nullopt;
         const auto found = direct->FindBuffer(at, GridBlockSize);
@@ -1032,9 +1032,8 @@ void Because(const char* why) noexcept {
     t_because = why;
 }
 
-void BecauseOfSignal(bool readbacks, bool address_pending, bool held, bool spun, bool not_held, bool end_of_pipe) noexcept {
-    t_because = readbacks         ? "signal with readbacks"
-                : held            ? "signal, slow pictures"
+void BecauseOfSignal(bool address_pending, bool held, bool spun, bool not_held, bool end_of_pipe) noexcept {
+    t_because = held              ? "signal, slow pictures"
                 : not_held        ? "signal not held"
                 : address_pending ? "signal, its label is pending"
                 : spun            ? "signal the game spins on"

@@ -429,12 +429,6 @@ target_compile_features(shadps4_exit_save_registry_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_exit_save_registry_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_exit_save_registry_test)
 
-add_executable(shadps4_image_aliasing_test test_image_aliasing.cpp)
-target_include_directories(shadps4_image_aliasing_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(shadps4_image_aliasing_test PRIVATE
-    GTest::gtest_main fmt::fmt Boost::headers Vulkan::Headers)
-gtest_discover_tests(shadps4_image_aliasing_test)
-
 add_executable(shadps4_image_mips_test test_image_mips.cpp
     ${CMAKE_SOURCE_DIR}/src/video_core/texture_cache/image_info.cpp
     ${CMAKE_SOURCE_DIR}/src/video_core/texture_cache/host_compatibility.cpp
@@ -484,12 +478,6 @@ target_compile_features(shadgt_eyes_patch_test PRIVATE cxx_std_23)
 target_link_libraries(shadgt_eyes_patch_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadgt_eyes_patch_test)
 
-add_executable(shadps4_uploaded_pages_test test_uploaded_pages.cpp)
-target_include_directories(shadps4_uploaded_pages_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(shadps4_uploaded_pages_test PRIVATE cxx_std_23)
-target_link_libraries(shadps4_uploaded_pages_test PRIVATE GTest::gtest_main tsl::robin_map)
-gtest_discover_tests(shadps4_uploaded_pages_test)
-
 # PERF-GT7-057, FIX-GT7-080/081/087: the probe filter's same-texel key and run.
 add_executable(shadps4_same_texel_test test_same_texel.cpp)
 target_include_directories(shadps4_same_texel_test PRIVATE ${CMAKE_SOURCE_DIR}/src
@@ -510,12 +498,6 @@ target_include_directories(shadps4_build_queue_test PRIVATE ${CMAKE_SOURCE_DIR}/
 target_compile_features(shadps4_build_queue_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_build_queue_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_build_queue_test)
-
-add_executable(shadps4_driver_cache_file_test test_driver_cache_file.cpp)
-target_include_directories(shadps4_driver_cache_file_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(shadps4_driver_cache_file_test PRIVATE cxx_std_23)
-target_link_libraries(shadps4_driver_cache_file_test PRIVATE GTest::gtest_main)
-gtest_discover_tests(shadps4_driver_cache_file_test)
 
 add_executable(shadgt_precompile_record_test test_precompile_record.cpp) # FIX-SGT-440
 target_include_directories(shadgt_precompile_record_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -547,25 +529,6 @@ target_include_directories(shadps4_spirv_check_test PRIVATE ${CMAKE_SOURCE_DIR}/
 target_compile_features(shadps4_spirv_check_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_spirv_check_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_spirv_check_test)
-
-add_executable(shadps4_parallel_hasher_test test_parallel_hasher.cpp)
-target_include_directories(shadps4_parallel_hasher_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(shadps4_parallel_hasher_test PRIVATE cxx_std_23)
-target_link_libraries(shadps4_parallel_hasher_test PRIVATE GTest::gtest_main xxHash::xxhash)
-gtest_discover_tests(shadps4_parallel_hasher_test)
-
-add_executable(shadps4_hot_page_prehasher_test test_hot_page_prehasher.cpp)
-target_include_directories(shadps4_hot_page_prehasher_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(shadps4_hot_page_prehasher_test PRIVATE cxx_std_23)
-target_link_libraries(shadps4_hot_page_prehasher_test PRIVATE GTest::gtest_main xxHash::xxhash
-                      tsl::robin_map)
-gtest_discover_tests(shadps4_hot_page_prehasher_test)
-
-add_executable(shadps4_fault_download_ranges_test test_fault_download_ranges.cpp)
-target_include_directories(shadps4_fault_download_ranges_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(shadps4_fault_download_ranges_test PRIVATE cxx_std_23)
-target_link_libraries(shadps4_fault_download_ranges_test PRIVATE GTest::gtest_main)
-gtest_discover_tests(shadps4_fault_download_ranges_test)
 
 add_executable(shadps4_read_capture_test test_read_capture.cpp
                ${CMAKE_SOURCE_DIR}/src/common/read_capture.cpp)

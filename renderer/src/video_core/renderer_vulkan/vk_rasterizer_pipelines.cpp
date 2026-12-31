@@ -108,23 +108,6 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipeline(const DrawIndirectPa
                         stats.ahead + stats.compute_ahead, stats.compute_ahead, stats.mismatched,
                         stats.recorder, stats.verified, stats.verify_failed);
         }
-        if (plan_stats.used + plan_stats.redone + plan_stats.mismatched != 0) {
-            LOG_WARNING(Render_Vulkan,
-                        "PERF-067 buffer stage in 2.0 s: {} shader buffers obtained ahead and "
-                        "used, {} obtained again here (an image appeared over them), {} plans "
-                        "left for a different binding; plans stopped: watched shader {}, sharp "
-                        "{}, written {}, buffer {} (texel read {}, image {}, stream ring {}, arena {}, "
-                        "residency {}, staging {})",
-                        plan_stats.used, plan_stats.redone, plan_stats.mismatched,
-                        plan_refusals[0].exchange(0), plan_refusals[1].exchange(0),
-                        plan_refusals[3].exchange(0), plan_refusals[2].exchange(0), buffer_cache.ahead_refusals[0].exchange(0),
-                        buffer_cache.ahead_refusals[1].exchange(0),
-                        buffer_cache.ahead_refusals[2].exchange(0),
-                        buffer_cache.ahead_refusals[3].exchange(0),
-                        buffer_cache.ahead_refusals[4].exchange(0),
-                        buffer_cache.ahead_refusals[5].exchange(0));
-            plan_stats = {};
-        }
         stats = {};
         stats.since = now;
     }
@@ -331,27 +314,5 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipelineWaiting(
     return pipeline;
 }
 
-void Rasterizer::EliminateFastClear() {
-    auto& col_buf = liverpool->DrawRegs().color_buffers[0];
-    if (!col_buf || !col_buf.info.fast_clear) {
-        return;
-    }
-    VideoCore::TextureCache::ImageDesc desc(col_buf, liverpool->DrawCbExtent(0));
-    const auto image_id = texture_cache.FindImage(desc);
-    const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
-    if (!texture_cache.IsMetaCleared(col_buf.CmaskAddress(), col_buf.view.slice_start)) {
-        return;
-    }
-    for (u32 slice = col_buf.view.slice_start; slice <= col_buf.view.slice_max; ++slice) {
-        texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
-    }
-    auto& image = texture_cache.GetImage(image_id);
-    const auto clear_value = LiverpoolToVK::ColorBufferClearValue(col_buf);
-
-    ScopeMarkerBegin(fmt::format("EliminateFastClear:MRT={:#x}:M={:#x}", col_buf.Address(),
-                                 col_buf.CmaskAddress()));
-    runtime.ClearImage(&image, desc.view_info.range, clear_value);
-    ScopeMarkerEnd();
-}
 
 } // namespace Vulkan

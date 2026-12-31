@@ -21,14 +21,20 @@
 #include "common/fast_hash.h"
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
-#include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/buffer_cache/buffer.h"
+#include "video_core/buffer_cache/direct_memory.h"
+#include "video_core/buffer_cache/region_definitions.h"
 #include "common/read_capture.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/stage_contents.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "common/object_views.h"
-#include "video_core/texture_cache/texture_cache.h"
+#include "video_core/page_manager.h"
+#include "video_core/texture_cache/image.h"
+#include "video_core/texture_cache/image_desc.h"
+#include "video_core/texture_cache/image_view.h"
+#include "video_core/texture_cache/sampler.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_gts_dlss.h"
 #endif
@@ -78,12 +84,9 @@ public:
         return runtime;
     }
 
-    [[nodiscard]] VideoCore::BufferCache& GetBufferCache() noexcept {
-        return buffer_cache;
-    }
-
-    [[nodiscard]] VideoCore::TextureCache& GetTextureCache() noexcept {
-        return texture_cache;
+    /// The guest memory the card reads in place; null where it cannot.
+    [[nodiscard]] VideoCore::DirectMemory* GetDirectMemory() noexcept {
+        return direct_memory.get();
     }
 #ifdef RYTY_GPU
     GtsDlssPass& GetTemporalDlss() { return temporalDlss; }
@@ -316,10 +319,7 @@ public:
     }
     /// PERF-063 (any thread): when a fence last waited for readbacks (steady clock ns), or 0.
     s64 LastReadbackFenceNs() const noexcept {
-        // An early fence skips the deferral that notes readbacks: images queued for download
-        // count too.
-        return std::max(last_readback_fence_ns.load(std::memory_order_relaxed),
-                        texture_cache.LastReadbackQueuedNs());
+        return last_readback_fence_ns.load(std::memory_order_relaxed);
     }
     /// PERF-063: a CPU fault on a game thread; waits while work the game was told is done
     /// (an early fence) and that reads the page is not recorded yet.
@@ -328,7 +328,6 @@ public:
     /// PERF-063 (recorder): the capture of the job being recorded, or null.
     void SetReadCapture(const Common::ReadCapture* capture) {
         read_capture = capture;
-        buffer_cache.SetReadCapture(capture);
         Common::t_read_capture = capture;
     }
 
@@ -394,18 +393,6 @@ public:
                           u64 exact_write_size = 0);
     void OnCpuStack(VAddr addr, u64 size);
     bool ReadMemory(VAddr addr, u64 size, bool assume_locks = false);
-    /// FIX-079: see BufferCache::CanWriteThrough; never over images.
-    bool CanWriteThrough(VAddr addr, u64 size);
-    /// PERF-106: whether CPU writes can ever go through to tracked pages (FIX-079): never in
-    /// native mode, which watches every write.
-    bool WritesThrough() const {
-#ifdef RYTY_GPU
-        return native == nullptr;
-#else
-        return true;
-#endif
-    }
-    void FinishWriteThrough(VAddr page, std::span<const u8> before, VAddr store, u64 store_size);
     bool IsMapped(VAddr addr, u64 size);
     void MapMemory(VAddr addr, u64 size);
     void RegisterMemory(VAddr addr, u64 size);
@@ -419,9 +406,6 @@ public:
     void OnSubmit();
     /// DIAG-051: runs func once the GPU has finished everything recorded so far.
     void WhenGpuDone(Common::UniqueFunction<void>&& func);
-    [[nodiscard]] bool HasPendingAsyncReadbacks() const {
-        return buffer_cache.HasPendingAsyncReadbacks();
-    }
     /// DIAG-016: where a synchronous GPU drain came from.
     enum class DrainSource : u32 {
         Submit,
@@ -433,7 +417,6 @@ public:
         GdsStore,
         Count,
     };
-    void OnFence(DrainSource source);
     void FinishForGds();
     /// Defers a graphics fence signal until the GPU completes when readbacks are pending or
     /// another fence is already deferred. Returns false if the caller should signal now.
@@ -464,9 +447,6 @@ public:
     /// gone out yet. The one Vulkan queue ran what follows after the fenced work; with jobs on the card's second queue the
     /// main queue has to wait for them.
     void TookPendingFence(VAddr address, u32 guest_queue);
-    [[nodiscard]] bool HasReadbackFences() const {
-        return readback_fences.load() != 0;
-    }
     /// Submits recorded GPU work if deferred fences are outstanding (before blocking waits).
     void FlushForDeferredFences();
     /// FEAT-GT7-300 (recorder): a guest compute submission ends: its part on the compute queue goes.
@@ -577,8 +557,6 @@ private:
         return t_dynamic_state ? *t_dynamic_state : scheduler.GetDynamicState();
     }
 
-    void Resolve();
-    void EliminateFastClear();
 
     /// FEAT-SGT-088: all of these for a draw, but for the parts whose registers are as they were
     /// when DynState() was last made from them.
@@ -598,14 +576,12 @@ private:
 
 
 private:
-    friend class VideoCore::BufferCache;
 
     const Instance& instance;
     Scheduler& scheduler;
     Runtime& runtime;
     VideoCore::PageManager page_manager;
-    VideoCore::BufferCache buffer_cache;
-    VideoCore::TextureCache texture_cache;
+    std::unique_ptr<VideoCore::DirectMemory> direct_memory;
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
     boost::icl::interval_set<VAddr> mapped_ranges;
@@ -613,21 +589,6 @@ private:
     PipelineCache pipeline_cache;
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
-
-    struct ImageBinding {
-        VideoCore::ImageId image_id;
-        VideoCore::TextureCache::ImageDesc desc;
-    };
-    // PERF-042: decoded texture descriptors. A T# and the resource's depth/written/array flags
-    // decide the image description completely (ImageInfo, ImageViewInfo), so a T# that passed
-    // the checks before is not checked and decoded again. Direct-mapped, by hash.
-    struct DecodedTsharp {
-        std::array<u32, 8> sharp{};
-        u8 flags{};
-        bool valid{};
-        VideoCore::TextureCache::ImageDesc desc;
-        VideoCore::TextureCache::FindMemo find_memo; // PERF-114
-    };
 
     // PERF-047: the recorder thread binds a graphics draw through its own copies of the pipeline
     // cache's infos, which the command thread keeps reusing for its lookups.
@@ -687,8 +648,6 @@ private:
     std::deque<PendingWrite> pending_writes;
     std::mutex pending_writes_mutex; // R5: the dispatcher adds, the workers read
     u64 stage_seq{};
-    std::atomic<u64> recorded_seq{};
-    std::array<std::atomic<u64>, 4> plan_refusals{};
     struct {
         u64 used;
         u64 redone;
@@ -745,80 +704,24 @@ private:
     /// FIX-046: whether the address is inside the guest address space.
     bool IsMappedStart(VAddr address);
 
-    struct BoundTexture {
-        u32 descriptor_index;
-        VideoCore::ImageId image_id;
-        VideoCore::TextureCache::ImageDesc* desc; // PERF-121: points into image_bindings
-        vk::Image backing_image;
-    };
 
-    struct BoundBuffer {
-        const VideoCore::Buffer* buffer;
-        u64 offset;
-        u32 size;
-        bool is_written;
-        VAddr guest_address{};
-    };
 
-    /// MT-001: the per-draw state of one recording thread. The recorder thread uses main_ctx;
-    /// worker threads of the multithreaded recorder get their own.
+    /// MT-001: the per-draw state of one recording thread, for its dynamic state.
     struct DrawContext {
-        bool dlssNativeDraw{};
-        u64 dlssNativeUid{};
-        std::array<ImageBinding, Shader::NUM_IMAGES> image_bindings;
-        u32 image_binding_base = 0; // PERF-121: next free entry across the draw's stages
-        /// PERF-123: each hardware stage's last image bindings, reused when the next draw's
-        /// stage reads the same T#s and no image was (un)registered since.
-        struct StageImageMemo {
-            const Shader::Info* stage{};
-            u64 hash{};
-            u64 generation{};
-            u64 epoch{};
-            bool valid{};
-            std::vector<ImageBinding> bindings;
-            std::vector<u32> array_sizes;
-        };
-        std::array<StageImageMemo, 8> stage_image_memos;
-        std::vector<DecodedTsharp> decoded_tsharps;
-        u64 decoded_epoch{};
-        std::array<ImageBinding, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
-        std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc> db_desc;
-        boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> image_infos;
-        boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
-        boost::container::static_vector<BoundTexture, Shader::NUM_IMAGES> bound_textures;
-        boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS> bound_buffers;
-        boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES> bound_images;
-        std::string diag_empty_bindings;
-        boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES> diag_storage_images;
-        u32 set_write_index{};
-        Pipeline::DescriptorWrites set_writes;
-        Pipeline::WriteSets set_write_sets; // SHD-002
-        Shader::PushData push_data;
         vk::ImageAspectFlags attachment_feedback_loop{};
-        bool needs_barrier{};
     };
 #ifdef RYTY_GPU
     GtsDlssPass temporalDlss;
 #endif
-    VideoCore::ImageId diag_trace_source{};
-    std::string diag_trace_tag{"thumb"};
-    /// DIAG-045: images of the current draw or dispatch bound for writing (storage).
 
-    u32 invalid_texture_context_count{};
-    std::unordered_set<u64> logged_gpu_constant_shaders;
     std::atomic<u32> deferred_fences{};
-    std::atomic<u64> background_readbacks{}; // FIX-070
     std::atomic<s64> last_readback_fence_ns{}; // PERF-063
     std::atomic<s64> last_native_fence_submit_ns{}; // per renderer, never shared across devices
-    /// PERF-014b: deferred fences that will also bring GPU data back to guest memory.
-    std::atomic<u32> readback_fences{};
-    u32 draws_since_submit{};
     struct DrainStats {
         std::chrono::steady_clock::time_point window_start{};
         std::array<u32, u32(DrainSource::Count)> count{};
         std::array<u64, u32(DrainSource::Count)> total_us{};
     } drain_stats;
-    void ProcessDownloadsTimed(DrainSource source);
     void RecordDrain(DrainSource source, std::chrono::steady_clock::time_point start);
     std::mutex deferred_fences_mutex;
     struct DeferredFenceStats {
@@ -850,12 +753,9 @@ private:
         u32 guest_queue;
     };
     std::unordered_map<VAddr, FenceSide> pending_fence_side;
-    u64 gpu_constant_refresh_count{};
-    u64 next_gpu_constant_refresh_report{1000};
     // NAT-116
     bool frame_dump_collecting{};
     bool frame_dump_done{};
-    bool frame_dump_write_old{}; // written at the next draw (not at the flip)
 #if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
     bool debug_frame_dump_active{};
     bool debug_frame_dump_previous_done{};
@@ -881,7 +781,6 @@ private:
     u64 exposure_flip{};
     std::array<u32, 2> exposure_last{};
     std::atomic<bool> exposure_dump_requested{false};
-    std::vector<std::pair<VideoCore::ImageId, u64>> frame_dump_old; // image, uid
     std::mutex frame_dump_mutex; // NAT-117
     struct FrameDumpEntry {
         std::string key;    ///< what merges consecutive draws (targets, clears)

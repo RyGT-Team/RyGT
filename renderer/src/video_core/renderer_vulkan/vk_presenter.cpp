@@ -862,8 +862,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
                EmulatorSettings.IsVkCrashDiagnosticEnabled(), EmulatorSettings.GetDeviceUuid()},
       liverpool{liverpool_}, draw_scheduler{instance}, present_scheduler{instance}, flip_scheduler{instance},
       swapchain{instance, window}, runtime{instance, draw_scheduler},
-      rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)},
-      texture_cache{rasterizer->GetTextureCache()} {
+      rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)} {
     const u32 num_images = swapchain.GetImageCount();
     const vk::Device device = instance.GetDevice();
 
@@ -1141,208 +1140,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 #if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
     rasterizer->FrameDumpFlip(); // NAT-116
 #endif
-#ifdef RYTY_GPU
-    if (auto* native = rasterizer->Native()) {
-        return PrepareNativeFrame(*native, attribute, cpu_address);
-    }
-#endif
-    auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
-    const auto image_id = texture_cache.FindImage(desc);
-    texture_cache.UpdateImage(image_id);
-
-    Frame* frame = GetRenderFrame();
-
-    const auto frame_subresources = vk::ImageSubresourceRange{
-        .aspectMask = vk::ImageAspectFlagBits::eColor,
-        .baseMipLevel = 0,
-        .levelCount = 1,
-        .baseArrayLayer = 0,
-        .layerCount = VK_REMAINING_ARRAY_LAYERS,
-    };
-
-    const auto pre_barrier = vk::ImageMemoryBarrier2{
-        .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-        .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
-        .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-        .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-        .oldLayout = vk::ImageLayout::eUndefined,
-        .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
-        .image = frame->image,
-        .subresourceRange{frame_subresources},
-    };
-
-    draw_scheduler.EndRendering();
-    const auto cmdbuf = draw_scheduler.CommandBuffer();
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .imageMemoryBarrierCount = 1,
-        .pImageMemoryBarriers = &pre_barrier,
-    });
-
-    VideoCore::ImageViewInfo view_info{};
-    view_info.format = GetFrameViewFormat(attribute.attrib.pixel_format);
-    // Exclude alpha from output frame to avoid blending with UI.
-    view_info.mapping.a = AmdGpu::CompSwizzle::One;
-
-    auto& image = texture_cache.GetImage(image_id);
-    auto image_view = *image.FindView(view_info).image_view;
-    vk::Extent2D image_size = {image.info.size.width, image.info.size.height};
-    expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
-
-#ifdef RYTY_GPU
-    auto& temporalDlss = rasterizer->GetTemporalDlss();
-    temporalDlss.SetOutputSize({frame->width, frame->height}, attribute.attrib.pixel_format ==
-        Libraries::VideoOut::PixelFormat::A2R10G10B10Bt2020Pq);
-    const auto temporalView = temporalDlss.PreparePresent(guestFrame, image, view_info.format);
-    if (temporalView) temporalDlss.CopyFrameGenerationInputs(guestFrame, frame->framegen_scene);
-#endif
-
-    const u32 capture_game_only_count = VideoCore::ConsumeGameOnlyScreenshotRequests();
-    std::optional<ScreenshotReadback> pending_screenshot;
-
-    // Capture the guest output before any host-side scaling (FSR/PP) is applied. (Not of an
-    // empty picture: a 0-byte readback buffer stopped the game with "Failed allocating buffer".)
-    if ((capture_game_only_count > 0 || FlashWatchEnabled()) && image_size.width != 0 &&
-        image_size.height != 0) {
-        const bool hdr_encoded =
-            attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Bt2020Pq;
-        auto& readback = pending_screenshot.emplace(
-            instance, ScreenshotKind::GameOnly,
-            BuildScreenshotPaths(ScreenshotKind::GameOnly, capture_game_only_count),
-            image_size.width, image_size.height, view_info.format, hdr_encoded);
-        const vk::BufferImageCopy copy_region = {
-            .bufferOffset = 0,
-            .bufferRowLength = 0,
-            .bufferImageHeight = 0,
-            .imageSubresource{
-                .aspectMask = vk::ImageAspectFlagBits::eColor,
-                .mipLevel = 0,
-                .baseArrayLayer = 0,
-                .layerCount = 1,
-            },
-            .imageOffset = {0, 0, 0},
-            .imageExtent = {readback.width, readback.height, 1},
-        };
-        runtime.DownloadImage(&image, &readback.buffer, std::span{&copy_region, 1});
-    }
-
-    // Continue with host-side passes that draw the displayed (scaled) frame.
-
-    // FIX-121: the flip picture always goes through a layout change before it is read, so the
-    // barrier waits for every write to it. When its tracked state already said "read by
-    // shaders" no barrier was made, and a picture still being written was shown: one white
-    // frame after a car was picked for a race. (Reading every frame back, which made such a
-    // barrier, hid it.) -DisablePerf 143 trusts the tracked state.
-    static const bool flip_barrier = Common::PerfFeatureEnabled(143);
-    if (flip_barrier && capture_game_only_count == 0 && !FlashWatchEnabled()) {
-        draw_scheduler.EndRendering();
-        runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal,
-                        vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferRead);
-    }
-    runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal,
-                    vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead);
-    runtime.FlushBarriers();
-
-    // PERF-084: the host passes record into the command buffer directly.
-    const vk::CommandBuffer pass_cmdbuf = draw_scheduler.DirectCommandBuffer();
-    bool scaled = false;
-    bool dlss_scaled = false;
-    vk::ImageView ui_layer_view{}; // HDR-UI
-    std::string upscaler; // FSR-204: for the window title
-    const vk::Extent2D game_size = image_size;
-#ifdef RYTY_GPU
-    float side_x0 = 0.0f, side_x1 = 1.0f; // WIDE-042
-    const auto shown = UiHires::TakeFrame(instance, pass_cmdbuf, cpu_address, image_size,
-                                          {frame->width, frame->height}, view_info.format,
-                                          image.GetImage(),
-                                          vk::ImageLayout::eShaderReadOnlyOptimal);
-    if (temporalView) {
-        image_view = temporalView;
-        image_size = temporalDlss.OutputSize();
-        dlss_scaled = true;
-        scaled = true;
-        upscaler = fmt::format("{} temporal", temporalDlss.BackendName());
-    } else if (shown) {
-        image_view = shown->view;
-        image_size = shown->size;
-        ui_layer_view = shown->ui;
-        dlss_scaled = shown->dlss;
-        scaled = true;
-        upscaler = shown->dlss ? "DLSS" : "high-resolution UI";
-        side_x0 = shown->side_x0;
-        side_x1 = shown->side_x1;
-    }
-    // ryGT: DLSS (when it is on and can scale to the target size) replaces FSR. The target is the
-    // window, or the picture times the launcher's Upscaling quality (ryty_upscale.h).
-    const vk::Extent2D upscale_target =
-        RytyUpscale::Target(image_size, {frame->width, frame->height});
-    if (const auto dlss_view = scaled ? image_view :
-            dlss_pass.Render(pass_cmdbuf, image.GetImage(), image_view, view_info.format,
-                             image_size, upscale_target);
-        dlss_view != image_view) {
-        image_view = dlss_view;
-        scaled = true;
-        dlss_scaled = true;
-        upscaler = "DLSS";
-    }
-    // ryGT: FSR 3.1 replaces FSR 1 when it is on; the RCAS settings carry over (FSR 3.1 turns
-    // RCAS attenuation 0..2 into sharpness 1..0).
-    if (!scaled && fsr_settings.enable) {
-        const float sharpness =
-            fsr_settings.use_rcas ? 1.0f - fsr_settings.rcas_attenuation / 2.0f : -1.0f;
-        if (const auto fsr3_view =
-                fsr3_pass.Render(pass_cmdbuf, image.GetImage(), image_view, view_info.format,
-                                 image_size, upscale_target, sharpness,
-                                 attribute.attrib.pixel_format ==
-                                     Libraries::VideoOut::PixelFormat::A2R10G10B10Bt2020Pq);
-            fsr3_view != image_view) {
-            image_view = fsr3_view;
-            scaled = true;
-            upscaler = RytyFsr3::ActiveVersionName();
-        }
-    }
-#endif
-    if (!scaled) {
-        const auto before = image_view;
-        image_view = fsr_pass.Render(pass_cmdbuf, image_view, image_size,
-                                     {frame->width, frame->height}, fsr_settings, frame->is_hdr);
-        upscaler = image_view != before ? "FSR 1" : "no upscaling";
-    }
-#ifdef RYTY_GPU
-    RytyUpscalerStatus::ReportResolution(frame->width, frame->height,
-                                          game_size.width, game_size.height, upscaler,
-                                          RytyFrameGen::Working());
-#endif
-
-    // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
-    // the post process pass still sRGB encoded and has to be decoded there instead.
-    pp_settings.srgb_input =
-        attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
-#ifdef RYTY_GPU
-    pp_settings.hdr = game_hdr.load(std::memory_order_acquire);
-    pp_pass.Render(pass_cmdbuf, image_view, image_size, *frame, pp_settings, ui_layer_view,
-                   dlss_scaled, side_x0, side_x1);
-#else
-    pp_pass.Render(pass_cmdbuf, image_view, image_size, *frame, pp_settings, ui_layer_view,
-                   dlss_scaled);
-#endif
-
-    DebugState.game_resolution = {image_size.width, image_size.height};
-    DebugState.output_resolution = {frame->width, frame->height};
-
-    if (pending_screenshot) {
-        draw_scheduler.DeferPriorityOperation(
-            [deferred_screenshot = std::move(pending_screenshot)]() {
-                SavePendingScreenshot(deferred_screenshot.value());
-            });
-    }
-
-    // Flush frame creation commands.
-    frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
-    frame->ready_tick = draw_scheduler.CurrentTick();
-    frame->ready_scheduler = &draw_scheduler;
-    SubmitInfo info{};
-    draw_scheduler.Flush(info);
-    return frame;
+    return PrepareNativeFrame(*rasterizer->Native(), attribute, cpu_address);
 }
 
 #ifdef RYTY_GPU
@@ -1541,7 +1339,7 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
                                      const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                      VAddr cpu_address) {
     // NAT-100: the picture native mode drew at the display buffer, through the same host passes.
-    const VideoCore::TextureCache::ImageDesc desc{attribute, cpu_address};
+    const VideoCore::ImageDesc desc{attribute, cpu_address};
     const vk::Format view_format = GetFrameViewFormat(attribute.attrib.pixel_format);
     Frame* frame = GetRenderFrame();
     rasterizer->GetTemporalDlss().SetOutputSize({frame->width, frame->height},

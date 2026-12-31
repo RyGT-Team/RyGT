@@ -40,8 +40,6 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderdoc.h"
 #include "video_core/buffer_cache/buffer.h"
-#include "video_core/buffer_cache/buffer_cache.h"
-#include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/renderer_vulkan/depth_min_offset.h"
 #include "video_core/renderer_vulkan/vk_ui_hires.h"
 #include "video_core/renderer_vulkan/depth_attachment.h"
@@ -63,10 +61,8 @@
 #include "video_core/amdgpu/draw_pipe.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
-#include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/texture_cache/image_descriptor.h"
 #include "video_core/texture_cache/image_view.h"
-#include "video_core/texture_cache/texture_cache.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_ghost.h"
 #endif

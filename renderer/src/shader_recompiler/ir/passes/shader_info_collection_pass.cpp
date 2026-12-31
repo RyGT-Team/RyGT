@@ -5,7 +5,7 @@
 #include "shader_recompiler/direct_learning.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
-#include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/buffer_cache/direct_memory.h"
 
 namespace Shader::Optimization {
 

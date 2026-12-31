@@ -206,7 +206,7 @@ void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>*
     // A private region can contain GPU-only bytes that a CPU partial write must merge.
     // Remember only a complete directly imported range with no overlapping region.
     bool guest_authoritative = false;
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     static const bool remember_fills = [] {
         const char* env = std::getenv("SHADGT_NATIVE_FILL_NEW_TARGETS");
         return !(env && env[0] == '0');
@@ -2015,9 +2015,9 @@ void NativeRenderer::ResolveDraw(const AmdGpu::Regs& regs) {
         ResolveUiDisplay(regs.color_buffers[0].Address(), true);
         ResolveUiDisplay(regs.color_buffers[1].Address(), false);
     }
-    const VideoCore::TextureCache::ImageDesc src_desc{regs.color_buffers[0],
+    const VideoCore::ImageDesc src_desc{regs.color_buffers[0],
                                                       r.liverpool->DrawCbExtent(0)};
-    const VideoCore::TextureCache::ImageDesc dst_desc{regs.color_buffers[1],
+    const VideoCore::ImageDesc dst_desc{regs.color_buffers[1],
                                                       r.liverpool->DrawCbExtent(1)};
     Native::ImageEntry* src = registry->Find(src_desc.info, true, frame);
     Native::ImageEntry* dst =

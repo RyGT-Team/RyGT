@@ -2,13 +2,33 @@
 
 namespace Vulkan {
 
+/// The card's page for sparse buffers, as a shift (64 KB: 16). Stored shader translations hold it, so it stays as the old
+/// buffer cache asked for it, though no sparse buffer is made any more.
+static u32 SparsePageShift(const Instance& instance) {
+    constexpr u64 Smallest = 16_KB;
+    const vk::BufferCreateInfo probe = {
+        .flags = vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency,
+        .size = u64{1} << 32,
+        .usage = vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst |
+                 vk::BufferUsageFlagBits::eUniformBuffer | vk::BufferUsageFlagBits::eStorageBuffer |
+                 vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eVertexBuffer |
+                 vk::BufferUsageFlagBits::eIndirectBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+        .sharingMode = vk::SharingMode::eExclusive,
+    };
+    const u64 alignment = instance.GetDevice().getBufferMemoryRequirements({.pCreateInfo = &probe}).memoryRequirements.alignment;
+    const u64 page = Common::AlignUp(std::max(alignment, Smallest), alignment);
+    ASSERT_MSG(std::popcount(page) == 1, "Sparse page of {} bytes is not a power of 2", page);
+    return std::bit_width(page) - 1;
+}
+
 Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime& runtime_,
                        AmdGpu::Liverpool* liverpool_)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, page_manager{this},
-      buffer_cache{instance, scheduler, runtime, liverpool_, texture_cache, page_manager},
-      texture_cache{instance, scheduler, runtime, liverpool_, buffer_cache, page_manager},
+      direct_memory{VideoCore::DirectMemory::Enabled() && instance_.IsExternalMemoryHostSupported()
+                        ? std::make_unique<VideoCore::DirectMemory>(instance_, scheduler_)
+                        : nullptr},
       liverpool{liverpool_}, memory{Core::Memory::Instance()},
-      pipeline_cache{instance, scheduler, liverpool, buffer_cache.GetSparsePageShift()},
+      pipeline_cache{instance, scheduler, liverpool, SparsePageShift(instance_)},
       host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
       guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()}
 #ifdef RYTY_GPU
@@ -37,7 +57,6 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         if (!instance.Intel().session) {
             end_session();
         }
-        buffer_cache.SubmitPendingArenaBinds(info);
 #ifdef RYTY_GPU
         native->WaitForAsync(info);
 #endif

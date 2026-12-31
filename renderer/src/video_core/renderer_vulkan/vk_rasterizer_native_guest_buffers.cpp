@@ -708,7 +708,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
     if (listed_only && std::ranges::any_of(InplaceRanges(), [&](const auto& range) {
             return address < range.second && address + size > range.first;
         })) {
-        if (auto* direct = r.buffer_cache.GetDirectMemory()) {
+        if (auto* direct = r.GetDirectMemory()) {
             std::optional<std::pair<const VideoCore::Buffer*, u64>> found;
             if (direct->EnsureImported(address, size)) {
                 found = direct->FindBuffer(address, size);
@@ -808,7 +808,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
     if (write) {
         DropMirrorsCardWrites(address, size); // NAT-150: the GPU writes guest memory there
     }
-    if (auto* direct = r.buffer_cache.GetDirectMemory();
+    if (auto* direct = r.GetDirectMemory();
         direct && direct->EnsureImported(address, size)) {
         if (const auto found = direct->FindBuffer(address, size)) {
             if (!write && !in_async) RytyVr::Early::Note(RytyVr::Early::g_dispatch ? RytyVr::Early::ByDispatch : RytyVr::Early::InPlace);
@@ -1206,7 +1206,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr ad
 
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GatherOnGpu(VAddr address, u64 size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::GatherOnGpu}; // DIAG-SGT-023
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     if (!direct || size > 256_MB || !direct->EnsureImported(address, size)) {
         return std::nullopt;
     }

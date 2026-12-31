@@ -311,7 +311,7 @@ void NativeRenderer::FlushWritebacks() {
                                 e->info.resources.layers, vk::to_string(e->info.pixel_format), e->info.guest_size >> 10);
         }
     });
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     const u64 alignment = r.instance.StorageMinAlignment();
     struct DownloadCopy { vk::Buffer destination; u64 source_offset, destination_offset, size; };
     struct LinearRegionCopy { vk::Buffer source, destination; u64 source_offset, destination_offset, size; };

@@ -51,7 +51,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/amdgpu/thread_loads.h"
-#include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/buffer_cache/direct_memory.h"
 #include "video_core/renderer_vulkan/smooth_mirror.h"
 #include "video_core/renderer_vulkan/stage_contents.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -856,7 +856,6 @@ void Liverpool::HelpWithSections(u32 who) {
     auto& s = *sections;
     const std::string name = fmt::format("shadGT:GpuRecorder{}", who + 1);
     Common::SetCurrentThreadName(name.c_str());
-    VideoCore::BufferCache::MarkRecorderThread();
     Common::SamplingProfiler::RegisterCurrentThread(who == 1 ? "GpuRecorder2" : who == 2 ? "GpuRecorder3" : "GpuRecorder4");
     Common::GuestClock::MarkGpuCommandThread(); // its waits for a compile hold the clocks, too
     Common::NativeThreadPriority priority;      // as the main recorder, which waits for this one

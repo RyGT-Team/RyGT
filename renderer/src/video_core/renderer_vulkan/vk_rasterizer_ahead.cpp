@@ -1314,7 +1314,7 @@ bool Rasterizer::CaptureDrawReads(const SelectedPipeline& selected,
                     VideoCore::ImageDescriptorGeometryError::None) {
                 continue; // Bound null by the recorder (the same checks as BindTextures).
             }
-            const VideoCore::TextureCache::ImageDesc image{tsharp, desc};
+            const VideoCore::ImageDesc image{tsharp, desc};
             capture_range(image.info.guest_address, image.info.guest_size);
         }
     }

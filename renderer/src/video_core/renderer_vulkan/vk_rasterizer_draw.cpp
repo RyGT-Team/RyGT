@@ -128,24 +128,10 @@ void Rasterizer::WhenGpuDone(Common::UniqueFunction<void>&& func) {
 
 void Rasterizer::OnSubmit() {
     RecheckTonemapConstants();
-    texture_cache.ReleaseFinishedReadbacks();
-    buffer_cache.ReleaseFinishedAsyncReadbacks();
-    // GDS readbacks not taken by a deferred fence complete once this submission executes.
-    if (auto async_readbacks = buffer_cache.TakePendingAsyncReadbacks(); !async_readbacks.empty()) {
-        scheduler.DeferPriorityOperation([this, async_readbacks = std::move(async_readbacks)] {
-            buffer_cache.CompleteAsyncReadbacks(async_readbacks);
-        });
-    }
-    buffer_cache.TickFrame();
-    ProcessDownloadsTimed(DrainSource::Submit);
-    texture_cache.RunGarbageCollector();
     pipeline_cache.TrimUnusedPipelines();
     runtime.TickFrame();
 }
 
-void Rasterizer::OnFence(DrainSource source) {
-    ProcessDownloadsTimed(source);
-}
 
 void Rasterizer::FinishForGds() {
 #ifndef NDEBUG
@@ -157,19 +143,6 @@ void Rasterizer::FinishForGds() {
 #endif
 }
 
-void Rasterizer::ProcessDownloadsTimed(DrainSource source) {
-    if (!texture_cache.HasPendingReadbacks()) {
-        texture_cache.ProcessDownloadImages();
-        return;
-    }
-#ifndef NDEBUG
-    const auto start = std::chrono::steady_clock::now();
-#endif
-    texture_cache.ProcessDownloadImages();
-#ifndef NDEBUG
-    RecordDrain(source, start);
-#endif
-}
 
 void Rasterizer::RecordDrain(DrainSource source, std::chrono::steady_clock::time_point start) {
 #ifndef NDEBUG

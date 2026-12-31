@@ -1582,7 +1582,7 @@ bool NativeRenderer::NothingSprayed(const GraphicsPipeline& pipeline, const AmdG
         (htile != 0 && cleared_meta.contains(htile))) {
         return no("a target to be cleared");
     }
-    const VideoCore::TextureCache::ImageDesc desc{tsharp, image};
+    const VideoCore::ImageDesc desc{tsharp, image};
     Native::ImageEntry* const entry = registry->Find(desc.info, false, frame, false);
     if (!entry || !entry->image) return no("not made yet");
     if (entry->info.resources.levels != 1 || entry->info.num_samples != 1 || entry->info.props.is_depth || entry->info.props.is_volume) return no("kept as another kind of picture");
@@ -2464,7 +2464,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             ResolveUiDisplay(col_buf.Address(), false);
         }
         if (col_buf && col_buf.info.fast_clear && cleared_meta.erase(col_buf.CmaskAddress())) {
-            const VideoCore::TextureCache::ImageDesc desc{col_buf, r.liverpool->DrawCbExtent(0)};
+            const VideoCore::ImageDesc desc{col_buf, r.liverpool->DrawCbExtent(0)};
             if (Native::ImageEntry* entry = registry->Find(desc.info, true, frame)) {
                 Stream& s = Begin();
                 ApplyRewrite(*entry); // NAT-122
@@ -2671,7 +2671,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 if (!col_buf || regs.color_target_mask.GetMask(cb) == 0) {
                     continue;
                 }
-                const VideoCore::TextureCache::ImageDesc desc{col_buf,
+                const VideoCore::ImageDesc desc{col_buf,
                                                               r.liverpool->DrawCbExtent(cb)};
                 const auto& info = desc.info;
                 Native::ImageEntry* const existing =
@@ -3029,7 +3029,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 }
             }
             if (temporal.raw_result_frame == frame) {
-                const VideoCore::TextureCache::ImageDesc desc{regs.color_buffers[0],
+                const VideoCore::ImageDesc desc{regs.color_buffers[0],
                                                               r.liverpool->DrawCbExtent(0)};
                 if (const vk::ImageView view =
                         View(*temporal.raw_result, desc.view_info, ViewUse::Attachment)) {
@@ -3056,7 +3056,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         } else if (to_display || to_out) {
             const bool single = targets.state.num_color_attachments == 1;
             if (TemporalSwapIn()) {
-                const VideoCore::TextureCache::ImageDesc desc{regs.color_buffers[0],
+                const VideoCore::ImageDesc desc{regs.color_buffers[0],
                                                               r.liverpool->DrawCbExtent(0)};
                 if (to_display) {
                     Native::ImageEntry* raw =
@@ -3258,7 +3258,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 presenter && presenter->CanComposeGt7Dialog()) {
                 const auto& size = layer.black->info.size;
                 const vk::Extent2D extent{size.width, size.height};
-                const VideoCore::TextureCache::ImageDesc desc{regs.color_buffers[0],
+                const VideoCore::ImageDesc desc{regs.color_buffers[0],
                                                               r.liverpool->DrawCbExtent(0)};
                 // FIX-GT7-861: preflight the identity view FindDisplay samples for GT7 VideoOut.
                 VideoCore::ImageViewInfo sampled{};
@@ -3288,7 +3288,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             layer.map_frame = ~u64{0};
             g_gt7_scene_over[targets.colors[0]->info.guest_address] = frame; // FEAT-GT7-204 (F06)
         } else if (layer.black && layer.white) {
-            const VideoCore::TextureCache::ImageDesc desc{regs.color_buffers[0],
+            const VideoCore::ImageDesc desc{regs.color_buffers[0],
                                                           r.liverpool->DrawCbExtent(0)};
             const bool dialog = layer.dialog_frame == frame;
             const vk::ImageView black = View(*(dialog ? layer.dialog[0] : layer.black),
@@ -3362,7 +3362,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         u32(regs.blend_control[0].color_src_factor) == 1 &&
         u32(regs.blend_control[0].color_dst_factor) == 0 &&
         u32(regs.blend_control[0].color_func) == 0) {
-        const VideoCore::TextureCache::ImageDesc desc{regs.color_buffers[0],
+        const VideoCore::ImageDesc desc{regs.color_buffers[0],
                                                       r.liverpool->DrawCbExtent(0)};
         const auto& size = hud_layer->black->info.size;
         if (hud_layer->map_frame != frame) {

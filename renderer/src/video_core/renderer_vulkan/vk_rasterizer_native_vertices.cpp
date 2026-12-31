@@ -450,7 +450,7 @@ void NativeRenderer::CheckMirrorBind(Mirror& mirror, VAddr base, u64 size) {
     if (bytes == 0) {
         return;
     }
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     if (!direct || !direct->EnsureImported(base, bytes)) {
         return;
     }

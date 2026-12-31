@@ -193,7 +193,7 @@ int VideoOutDriver::RegisterBuffers(VideoOutPort* port, s32 startIndex, void* co
 #ifdef RYTY_GPU
         Vulkan::SetDisplaySlot(startIndex + i, address, group.attrib);
 #endif
-        presenter->RegisterVideoOutSurface(group, address);
+        presenter->RegisterVideoOutSurface(address);
         LOG_INFO(Lib_VideoOut, "buffers[{}] = {:#x}", i + startIndex, address);
     }
 

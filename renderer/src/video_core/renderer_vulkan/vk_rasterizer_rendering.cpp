@@ -4,31 +4,6 @@
 namespace Vulkan {
 
 
-#ifdef RYTY_GPU
-#endif
-
-void Rasterizer::Resolve() {
-    const auto& mrt0_hint = liverpool->DrawCbExtent(0);
-    const auto& mrt1_hint = liverpool->DrawCbExtent(1);
-    VideoCore::TextureCache::ImageDesc mrt0_desc{liverpool->DrawRegs().color_buffers[0], mrt0_hint};
-    VideoCore::TextureCache::ImageDesc mrt1_desc{liverpool->DrawRegs().color_buffers[1], mrt1_hint};
-    auto& mrt0_image = texture_cache.GetImage(texture_cache.FindImage(mrt0_desc, true));
-    auto& mrt1_image = texture_cache.GetImage(texture_cache.FindImage(mrt1_desc, true));
-    if (FrameDumpActive()) {
-        FrameDumpEvent(fmt::format("resolve {:#x} {}x{} x{} -> {:#x} {}x{} x{}", // NAT-122
-                                   mrt0_image.info.guest_address, mrt0_image.info.size.width,
-                                   mrt0_image.info.size.height, mrt0_image.info.num_samples,
-                                   mrt1_image.info.guest_address, mrt1_image.info.size.width,
-                                   mrt1_image.info.size.height, mrt1_image.info.num_samples));
-    }
-
-    ScopeMarkerBegin(fmt::format("Resolve:MRT0={:#x}:MRT1={:#x}",
-                                 liverpool->DrawRegs().color_buffers[0].Address(),
-                                 liverpool->DrawRegs().color_buffers[1].Address()));
-    runtime.ResolveImage(&mrt0_image, &mrt1_image, mrt0_desc.view_info.range,
-                         mrt1_desc.view_info.range);
-    ScopeMarkerEnd();
-}
 
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
     if (num_bytes == 0) {
@@ -68,21 +43,13 @@ void Rasterizer::WaitForGuard(VAddr page) {
     liverpool->WaitForGuard(page);
 }
 
-bool Rasterizer::CanWriteThrough(VAddr addr, u64 size) {
-    return false; // NAT-105: writes to watched pages always reach OnCpuWrite
-}
 
-void Rasterizer::FinishWriteThrough(VAddr page, std::span<const u8> before, VAddr store,
-                                    u64 store_size) {
-    buffer_cache.FinishWriteThrough(page, before, store, store_size);
-}
 
 bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
     if (!IsMapped(addr, size)) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
     }
-    buffer_cache.ReadMemory(addr, size, false, assume_locks);
     return true;
 }
 
@@ -113,9 +80,7 @@ void Rasterizer::MapMemory(VAddr addr, u64 size) {
     if (size && Common::GuestMappingWritebackGate().ProtocolAvailable()) {
         tsharp_epoch.fetch_add(1, std::memory_order_release);
         native->OnNewMapping(addr, size);
-        buffer_cache.InvalidateNewMapping(addr, size);
     }
-    buffer_cache.NoteArenaMapping(addr, size);
     {
         std::scoped_lock lock{mapped_ranges_mutex};
         mapped_ranges += decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
@@ -162,7 +127,7 @@ void Rasterizer::OnNewMapping(VAddr addr, u64 size) {
     if (size == 0) {
         return;
     }
-    if (auto* direct = buffer_cache.GetDirectMemory(); direct && direct->ViewsOver(addr, size)) {
+    if (auto* direct = GetDirectMemory(); direct && direct->ViewsOver(addr, size)) {
         static std::atomic<u32> stale{};
         if (const u32 n = ++stale; n <= 40 || n % 100 == 0) {
             LOG_WARNING(Render_Vulkan,
@@ -190,9 +155,8 @@ void Rasterizer::OnNewMapping(VAddr addr, u64 size) {
 }
 
 void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
-    if (Common::GuestMappingWritebackGate().ProtocolAvailable()) buffer_cache.MarkMappingUnavailable(addr, size);
-    Native::SlowCallTrace<5> trace{true, "guest-unmap",
-        {"native-invalidate", "import-invalidate", "buffer-invalidate", "gpu-command-sync", "mapped-ranges"}};
+    Native::SlowCallTrace<4> trace{true, "guest-unmap",
+        {"native-invalidate", "import-invalidate", "gpu-command-sync", "mapped-ranges"}};
     trace.Next(0, addr, size);
     tsharp_epoch.fetch_add(1, std::memory_order_release); // FIX-046
     g_guest_unmaps.fetch_add(1, std::memory_order_seq_cst); // FIX-GTS-361
@@ -206,30 +170,15 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     native->OnUnmap(addr, size); // NAT-100
 #endif
     trace.Next(1);
-    if (auto* direct = buffer_cache.GetDirectMemory()) {
+    if (auto* direct = GetDirectMemory()) {
         direct->OnUnmap(addr, size); // D1
     }
     trace.Next(2);
-    buffer_cache.InvalidateMemory(addr, size);
-    // FIX-026: the texture cache has no cache-wide lock since upstream #5219; freeing images here
-    // on a game thread raced with the GPU thread freeing the same image ("Trying to unregister an
-    // already unregistered image" when starting a race). Free them on the GPU thread and wait,
-    // as CPU fault flushes already do. -DisablePerf 35 frees them here.
-    static const bool unmap_on_gpu_thread = Common::PerfFeatureEnabled(35);
-    const auto release_unmapped = [&] {
-        Native::SlowCallTrace<2> inner{true, "guest-unmap-gpu-work", {"texture-invalidate", "arena-release"}};
-        inner.Next(0, addr, size);
-        texture_cache.UnmapMemory(addr, size);
-        inner.Next(1);
-        buffer_cache.ReleaseUnmappedArenaMemory(addr, size);
-    };
+    // FIX-026: until the old texture cache went, an unmap waited here for the command thread to free pictures. The wait
+    // stays: the thread is past what it was decoding when the memory goes. -DisablePerf 35: no wait.
+    static const bool wait_for_decoding = Common::PerfFeatureEnabled(35);
+    if (wait_for_decoding && !IsGpuThread()) liverpool->SendCommand<true>([] {});
     trace.Next(3);
-    if (unmap_on_gpu_thread && !IsGpuThread()) {
-        liverpool->SendCommand<true>(release_unmapped);
-    } else {
-        release_unmapped();
-    }
-    trace.Next(4);
     {
         std::scoped_lock lock{mapped_ranges_mutex};
         mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);

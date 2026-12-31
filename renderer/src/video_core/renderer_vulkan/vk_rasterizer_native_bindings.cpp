@@ -238,7 +238,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
     // OPT-015: the stage set's upload memos (flattened user data, clip planes, D3 table).
     const u32 upload_slot = Shader::Backend::StageSet(u32(stage.sw_stage)) * 3;
     auto* direct = stage.uses_direct && !descriptor_composition && !force_descriptor
-        ? r.buffer_cache.GetDirectMemory() : nullptr;
+        ? r.GetDirectMemory() : nullptr;
     // D3's table: page table L1 and zero page, then base, size and valid of each buffer read
     // through it.
     static thread_local DirectTableScratch table_scratch;
@@ -344,7 +344,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 }
                 break;
             case Shader::BufferType::DirectTable: {
-                auto* memory = r.buffer_cache.GetDirectMemory();
+                auto* memory = r.GetDirectMemory();
                 const auto table = table_scratch.Pack(stage.buffers.size(), direct_entries, memory);
                 if (memory) {
                     Shader::DirectLearning::NoteBind(stage.pgm_hash, table.subspan(1), [&](u32 slot) {
@@ -624,7 +624,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 const char* env = std::getenv("SHADGT_NATIVE_READABLE_CUT");
                 return !(env && env[0] == '0');
             });
-            auto* readable_direct = r.buffer_cache.GetDirectMemory();
+            auto* readable_direct = r.GetDirectMemory();
             g_bind_hash = stage.pgm_hash; // DIAG-SGT-003
 #ifdef RYGT_REPLAY // DIAG-SGT-522: the buffer, and the pages its program's arguments were read from
             ReplayNoteBuffer(bindable, base, size, vsharp.num_records, desc.is_written, stage, frame);
@@ -1645,7 +1645,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             bind_null(3);
             continue;
         }
-        VideoCore::TextureCache::ImageDesc desc{tsharp, image_desc};
+        VideoCore::ImageDesc desc{tsharp, image_desc};
         const bool original_backing=HasImageBacking(desc.info.guest_address,desc.info.guest_size);
         const u64 original_address=desc.info.guest_address;
         const u32 original_first_mip=desc.view_info.range.base.level;
@@ -3556,7 +3556,7 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
         if (!stage.buffers.empty() && table.size() >= 12 && table[11] == 1) {
             // FIX-GT7-998: a guest address, read through the page table (SHADGT_FRAGMENT_IN_PLACE=0): the imported buffer that holds it.
             // Its shader reads a device address too (BufferRead), which is what the sharp view's row gets.
-            auto* const memory = r.buffer_cache.GetDirectMemory();
+            auto* const memory = r.GetDirectMemory();
             const u64 address = u64(table[8]) | u64(table[9]) << 32, size = std::min<u64>(table[10], RytyVr::kStepBytes);
             if (const auto view = memory && size != 0 ? memory->FindBuffer(address, size) : std::nullopt) {
                 told->buffer = view->first->Handle(), told->offset = view->second, told->size = size;
@@ -3585,7 +3585,7 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
         // PERF-GT7-992: a table the draw before uploaded in this list, unchanged since: `push` holds its place.
         const u32 clean = std::exchange(b.clean_sets, 0u);
         if (!settled) upload &= ~clean;
-        auto* const pages = r.buffer_cache.GetDirectMemory();
+        auto* const pages = r.GetDirectMemory();
         const u64 l1_table = pages ? pages->L1Address() : 0;
         const u64 zeros = bindless_pages->GpuAddress();
         for (u32 set = 0; set < Backend::MaxDescriptorSets; ++set) {
@@ -3622,7 +3622,7 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
     }
     const u64 zero_page = bindless_pages->GpuAddress();
     const u64 sink = zero_page + 32_KB;
-    auto* const memory = r.buffer_cache.GetDirectMemory();
+    auto* const memory = r.GetDirectMemory();
     const u64 l1 = memory ? memory->L1Address() : 0;
 
     // Each stage set's table: row 0 {L1, zero page}, row 1 {sink}, a row a buffer ({address,

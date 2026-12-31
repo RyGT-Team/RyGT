@@ -20,10 +20,10 @@ inline std::int64_t NativeFenceBatchNs(std::string_view text) {
     return static_cast<std::int64_t>(ms * 1'000'000.0);
 }
 
-inline bool SubmitNativeFence(bool pipelined, bool flush, bool hold_flush, bool readbacks, bool address_pending,
+inline bool SubmitNativeFence(bool pipelined, bool flush, bool hold_flush, bool address_pending,
                                bool direct_hold, std::int64_t now, std::int64_t last_submit,
                                std::int64_t interval) {
-    if (hold_flush || readbacks || address_pending || !direct_hold) return true;
+    if (hold_flush || address_pending || !direct_hold) return true;
     if (!flush) return false;
     if (!pipelined) return true; // no recorder-idle progress hook in this mode
     return interval <= 0 || last_submit <= 0 || now < last_submit || now - last_submit >= interval;

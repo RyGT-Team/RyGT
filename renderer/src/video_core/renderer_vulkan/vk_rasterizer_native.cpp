@@ -656,7 +656,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     mirror_preparation = std::make_unique<AsyncMirrorPool<Native::Rhi::Buffer>>(
         [this](auto request) -> std::unique_ptr<Native::Rhi::Buffer> {
             if (request.generation != unmap_generation.load()) return {};
-            auto* direct = r.buffer_cache.GetDirectMemory();
+            auto* direct = r.GetDirectMemory();
             if (!direct) return {};
             direct->WarmImported(request.begin, request.end - request.begin);
             VideoCore::DirectMemory::PartOutcome coverage{};
@@ -680,7 +680,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
         });
     LOG_INFO(Render_Vulkan, "NAT-100: native mode: draws, dispatches and copies are recorded with "
                             "native images and guest memory read in place");
-    if (auto* direct = r.buffer_cache.GetDirectMemory()) direct->HoldNativeReleases();
+    if (auto* direct = r.GetDirectMemory()) direct->HoldNativeReleases();
     static const bool learn = [] {
         const char* value = std::getenv("SHADGT_ONE_OFF_LEARN");
         // A sampled skipped output may be an ordinary multi-pass frame, not a
@@ -723,7 +723,7 @@ Native::ImageRegistry::UploadSource NativeRenderer::UploadSourceOf(const Native:
          "gather-allocate", "gather-copies", "refresh-overlaps", "copy-overlaps", "cpu-stage-policy"}};
     // NAT-107: textures are uploaded from guest memory as the GPU sees it, in GPU order.
     Native::ImageRegistry::UploadSource source;
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     const VAddr address = entry.info.guest_address;
     const u64 size = entry.info.guest_size;
     const auto cpu_source = [&]() {
@@ -1027,7 +1027,7 @@ NativeRenderer::~NativeRenderer() {
     DropRecorderViews(); // PERF-SGT-516: the helpers have ended
     Ctx().stream.writeback_plan_leases.clear();
     retired_writeback_plans.ClearAfterGpuIdle();
-    if (auto* direct = r.buffer_cache.GetDirectMemory()) {
+    if (auto* direct = r.GetDirectMemory()) {
         // Teardown must also cover an earlier enqueue failure and any pending scheduler
         // callback that has not yet run, before either device or imported backing dies.
         Ctx().stream.imported_view_leases.clear();

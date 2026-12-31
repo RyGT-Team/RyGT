@@ -82,7 +82,7 @@ void NativeRenderer::Splice(std::source_location where) {
         [&](auto owners) { r.pipeline_cache.ReleaseCompletedPipelineOwners(std::move(owners)); });
     retired_writeback_plans.Retire(s.writeback_plan_leases, retire_tick);
     retired_writeback_plans.Collect(r.scheduler.GetWorkSemaphore()->KnownGpuTick());
-    if (auto* direct = r.buffer_cache.GetDirectMemory()) {
+    if (auto* direct = r.GetDirectMemory()) {
         direct->RetireLeasesAfterSplice(s.imported_view_leases, retire_tick);
         direct->ReleaseHeldAfterSplice(retire_tick);
     }

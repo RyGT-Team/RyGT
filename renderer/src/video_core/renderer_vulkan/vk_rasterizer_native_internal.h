@@ -72,7 +72,6 @@
 #include "video_core/amdgpu/guest_dispatch.h"
 #include "common/geometry_trace.h"
 #include "video_core/renderer_vulkan/pipeline_owner.h"
-#include "video_core/buffer_cache/proto_import.h"
 #include "video_core/renderer_vulkan/upload_memory_recovery.h"
 #include "video_core/host_shaders/native_region_writeback_comp.h"
 #include "video_core/renderer_vulkan/stable_region_bindings.h"
@@ -151,6 +150,7 @@
 #include "video_core/amdgpu/draw_pipe.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/direct_memory.h"
+#include "video_core/buffer_cache/guest_views.h"
 #include "video_core/renderer_vulkan/depth_attachment.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/resource_binding.h"
@@ -165,7 +165,6 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/texture_cache/image_descriptor.h"
 #include "video_core/texture_cache/sampler.h"
-#include "video_core/texture_cache/texture_cache.h"
 
 namespace VideoCore {
 vk::ImageViewType ConvertImageViewType(AmdGpu::ImageType type);

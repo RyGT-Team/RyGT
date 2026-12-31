@@ -44,7 +44,7 @@ add_custom_command(OUTPUT "${NATIVE_RASTERIZER_ALL}"
         ${NATIVE_RASTERIZER_SOURCES}
     DEPENDS concat_sources.py ${NATIVE_RASTERIZER_SOURCES} VERBATIM)
 
-foreach(name IN ITEMS shared_pipeline_policy pipeline_retention parallel_hash_fallback unique_upload_batch descriptor_update_batch allocation_pressure_retry dlssg_options dlssg_state ghost_smoothing texture_gc video_out_source tiling_specialization)
+foreach(name IN ITEMS shared_pipeline_policy pipeline_retention parallel_hash_fallback unique_upload_batch descriptor_update_batch allocation_pressure_retry dlssg_options dlssg_state ghost_smoothing video_out_source tiling_specialization)
     add_executable(${name}_test ${name}_test.cpp)
     target_compile_features(${name}_test PRIVATE cxx_std_23)
     target_include_directories(${name}_test PRIVATE
@@ -77,14 +77,6 @@ target_compile_definitions(tiling_specialization_test PRIVATE FMT_HEADER_ONLY)
 
 add_test(NAME ghost_smoothing_disabled COMMAND ghost_smoothing_test disabled)
 add_test(NAME ghost_original_default COMMAND ghost_smoothing_test default)
-add_custom_command(
-    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/gc-function-under-test.inc"
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_gc.py"
-        "${SHADGT_ROOT}/src/video_core/texture_cache/texture_cache.cpp"
-        "${CMAKE_CURRENT_BINARY_DIR}/gc-function-under-test.inc"
-    DEPENDS extract_gc.py "${SHADGT_ROOT}/src/video_core/texture_cache/texture_cache.cpp"
-    VERBATIM)
-target_sources(texture_gc_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gc-function-under-test.inc")
 add_executable(cpu_stack_registry_test cpu_stack_registry_test.cpp)
 target_compile_features(cpu_stack_registry_test PRIVATE cxx_std_23)
 target_include_directories(cpu_stack_registry_test PRIVATE "${SHADGT_ROOT}")

@@ -33,7 +33,6 @@ void Rasterizer::UpdateChangedState(const GraphicsPipeline* pipeline, const bool
     u32 kept = 0;
     bool plain_view = UiHires::Get().scale == 0.0f; // else they depend on more than registers
 #ifdef RYTY_GPU
-    plain_view = plain_view && !ctx->dlssNativeDraw;
 #endif
     if (plain_view && made.viewports == now[Versions::Viewport]) {
         kept |= Viewports;
@@ -272,10 +271,6 @@ void Rasterizer::UpdateViewportScissorState() const {
 
     auto& dynamic_state = DynState(); // NAT-101
 #ifdef RYTY_GPU
-    if (ctx->dlssNativeDraw) {
-        temporalDlss.ScaleHud(g_prepared_frames.load(std::memory_order_relaxed),
-            ctx->dlssNativeUid, viewports, scissors);
-    }
 #endif
     dynamic_state.SetViewports(viewports);
     dynamic_state.SetScissors(scissors);

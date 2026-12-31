@@ -41,8 +41,7 @@ enum{MirrorSourceNotCalled,MirrorPromotionBudget};
 struct Diagnostic{std::array<u64,3>source_outcomes{};u64 warm_attempts{},warm_queued{};};
 struct PrepFixture {
  DirectMemory direct;std::atomic<u64> unmap_generation{};std::atomic<unsigned> allocations{};
- struct Cache {DirectMemory* direct;DirectMemory* GetDirectMemory(){return direct;}};
- struct Renderer {Cache buffer_cache;};Renderer r{{&direct}};
+ struct Renderer {DirectMemory* direct;DirectMemory* GetDirectMemory() {return direct;}};Renderer r{&direct};
  std::unique_ptr<Allocation> Prepare(Worker::Request request){
 #include "mirror-prepare-under-test.inc"
   ++allocations;return std::make_unique<Allocation>();
@@ -108,7 +107,7 @@ int main(){
  // Extracted worker guard refuses incomplete warming, retries to full coverage,
  // and never allocates on a changed generation or busy view mutex.
  PrepFixture prep;unsigned warms=0;
- prep.r.buffer_cache.direct=nullptr;assert(!prep.Prepare({0,8,0}) && prep.allocations==0);prep.r.buffer_cache.direct=&prep.direct;
+ prep.r.direct=nullptr;assert(!prep.Prepare({0,8,0}) && prep.allocations==0);prep.r.direct=&prep.direct;
  prep.direct.warm=[&](VAddr,u64){std::scoped_lock l(prep.direct.mutex);++warms;
   prep.direct.views[0]={0,4,std::make_shared<Buffer>()};
   if(warms>1)prep.direct.views[4]={4,8,std::make_shared<Buffer>()};};

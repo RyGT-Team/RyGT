@@ -578,7 +578,7 @@ bool NativeRenderer::AsyncPictureOk(const Shader::ImageResource& image, const Sh
     const auto tsharp = image.GetSharp(cs);
 #ifdef RYGT_VR_DEV
     if (static u32 shown = 0; cs.pgm_hash == 0xf0ea2249 && shown++ % 400 < 4) {
-        const VideoCore::TextureCache::ImageDesc shown_desc{tsharp, image};
+        const VideoCore::ImageDesc shown_desc{tsharp, image};
         auto* const at = tsharp.Address() ? registry->Find(shown_desc.info, false, frame, false) : nullptr;
         std::fprintf(stderr, "[ring] picture %llx %ux%ux%u type %u fmt %u/%u mips %u found %d made %d written %lld upload %lld frame %llu usage\n",
                      (unsigned long long)tsharp.Address(), tsharp.width + 1, tsharp.height + 1, tsharp.depth + 1, u32(tsharp.GetType()),
@@ -595,7 +595,7 @@ bool NativeRenderer::AsyncPictureOk(const Shader::ImageResource& image, const Sh
             vk::Format::eUndefined) {
         return false;
     }
-    const VideoCore::TextureCache::ImageDesc desc{tsharp, image};
+    const VideoCore::ImageDesc desc{tsharp, image};
     auto* const entry = registry->Find(desc.info, false, frame, false);
     if (!entry || !entry->image) {
         async_why = "a picture not made yet";
@@ -1294,7 +1294,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::LendCounters(VAddr bas
     }();
     LentCounters& c = lent_counters;
     c.lent = false;
-    auto* const direct = r.buffer_cache.GetDirectMemory();
+    auto* const direct = r.GetDirectMemory();
     if (!on || !in_async || !RytyVr::Ab::Side('a') || !direct || RegionOver(base, job.size) || !direct->EnsureImported(base, job.size)) {
         return std::nullopt;
     }
@@ -1458,7 +1458,7 @@ void NativeRenderer::SubmitAsync() {
         });
     }
     retired_writeback_plans.Retire(s.writeback_plan_leases, tick);
-    if (auto* direct = r.buffer_cache.GetDirectMemory()) {
+    if (auto* direct = r.GetDirectMemory()) {
         direct->RetireLeasesAfterSplice(s.imported_view_leases, tick);
     }
     {
