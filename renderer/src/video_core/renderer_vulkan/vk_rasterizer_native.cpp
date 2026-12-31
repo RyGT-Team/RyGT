@@ -1,3 +1,4 @@
+#include "ryty_gpu/gt7_menu_layout.h"
 #include "ryty_gpu/gt7_pause_backdrop.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
@@ -334,8 +335,11 @@ bool NativeRenderer::BindGt7Result(const GraphicsPipeline& pipeline, const Targe
     const auto& layout = RytyUpscale::DlssLayout();
     auto scene = layout.scene;
     const auto output = layout.output;
+    const bool tall = output.width * 9 < output.height * 16 &&
+                      Gt7MenuLayout::Is16By10(RytyDisplayAspect());
     if (!Common::IsGt7() || !scene.width || scene.width >= output.width ||
-        scene.height >= output.height || output.width * 9 != output.height * 16 || UiHires::Wide())
+        scene.height >= output.height || UiHires::Wide() ||
+        (!tall && output.width * 9 != output.height * 16))
         return false;
 
     const auto& dst = targets.colors[0]->info;
@@ -343,13 +347,20 @@ bool NativeRenderer::BindGt7Result(const GraphicsPipeline& pipeline, const Targe
     const auto format = vk::Format::eA2B10G10R10UnormPack32;
     auto& result = gt7_result;
     const bool panel = dst.pixel_format == vk::Format::eR16G16B16A16Sfloat;
-    if (resolve || panel) {
+    const bool early_panel = panel && !resolve && result.frame != frame;
+    if (early_panel) {
+        const auto& vp = regs.viewports[0];
+        if (targets.state.width != 2 * targets.state.height ||
+            vp.xoffset != vp.xscale || vp.yoffset != -vp.yscale ||
+            vp.xscale <= 0.f || vp.yscale >= 0.f) return false;
+    } else if (resolve || panel) {
         if (!result.scene) return false;
         scene.width = result.scene->info.size.width;
-    } else if (dst.size.width < scene.width && dst.size.width == scene.height * 16 / 9) {
-        scene.width = dst.size.width;
+    } else {
+        if (!tall && dst.size.width < scene.width && dst.size.width == scene.height * 16 / 9)
+            scene.width = dst.size.width;
+        if (result.scene && result.scene->info.size.width != scene.width) return false;
     }
-    if (result.scene && result.scene->info.size.width != scene.width) return false;
     const auto scene_image = [&](const auto& info) {
         return info.pixel_format == format && info.size.width == scene.width &&
                info.size.height == scene.height;
@@ -365,8 +376,9 @@ bool NativeRenderer::BindGt7Result(const GraphicsPipeline& pipeline, const Targe
         if (regs.num_indices != 4 || b.sampled.size() != 1 || dst.guest_address == fsr_display_address)
             return false;
         if (panel) {
-            if (!current || !result.resolved || dst.guest_address != result.scratch ||
-                regs.color_target_mask.GetMask(0) != 7 ||
+            if (!early_panel && (!current || !result.resolved || dst.guest_address != result.scratch))
+                return false;
+            if (regs.color_target_mask.GetMask(0) != 7 ||
                 std::abs(regs.viewports[0].xscale) * 2 != targets.state.width ||
                 std::abs(regs.viewports[0].yscale) * 4 != targets.state.height) return false;
         } else if (!scene_image(dst) || regs.color_target_mask.GetMask(0) != 15 ||

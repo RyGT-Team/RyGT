@@ -5,7 +5,7 @@ log and the existing documentation.
 
 ## Unreleased
 
-* FIX-GT7-914: in GT7 at 16:9 with upscaling, setting a new record in License Centre B-2 no longer puts stripes across the track or a second, larger medal and time behind the instructor.
+* FIX-GT7-914: in GT7 at 16:9 and 16:10 with upscaling, setting a new record in License Centre B-2 no longer puts stripes across the track or a second, larger medal and time behind the instructor.
 * FIX-GT7-1300: the downloads can run GT7 in a headset. VR needs the OpenXR SDK, and the packages were built without it, so `SHADGT_VR=1` showed nothing there. The SDK is a submodule of `renderer` now and is used by default: after an update run `git submodule update --init --recursive`. A build folder from before keeps VR off until it is configured with `-DRYGT_OPENXR_SDK=<folder>` or made anew. On the monitor (`SHADGT_VR=0`), foveation left on (`SHADGT_VR_FOCUS=1`) changes nothing.
 * FIX-RT-184: the sound no longer breaks up in races with many cars on a small CPU. The threads that make it now go before all others, as the games ask the console for, and when the sound's reserve still runs dry it is filled up again at once instead of staying near empty until the game is paused. The log says how often that happened. `RYGT_SOUND_FIRST=0` turns the first part off.
 * FIX-GT7-373: GT7: offline, a design made on a car with a factory livery is the player's own. It stayed marked as the car's official one: always named "Original Livery", saved as a new copy each time, and paint, decals and race options deleted each other. Helmets and racing suits get the same change. Designs already saved that way are not repaired by it. `SHADGT_GT7_OWN_DESIGNS=0` brings back what was before.
