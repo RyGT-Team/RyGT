@@ -1,0 +1,3 @@
+# FIX-RT-188: every report goes through one of the forms. Launchers that open a blank issue with a text of their own
+# (RecompLauncher, #472) left out the graphics card, the settings and the full logs.
+blank_issues_enabled: false
