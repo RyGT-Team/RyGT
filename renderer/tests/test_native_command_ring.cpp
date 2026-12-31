@@ -66,15 +66,14 @@ TEST(NativeCommandRing, PartsGoRoundWithinTheLap) {
     EXPECT_EQ(seen, next);
 }
 
-TEST(NativeCommandRing, ComparisonAndIdleRespectExplicitOffAndExclusions) {
+TEST(NativeCommandRing, ComparisonAndIdleRespectExclusions) {
     using Vulkan::NativeRingWindow;
-    EXPECT_FALSE(NativeRingWindow(false, true, true, 1));
-    EXPECT_TRUE(NativeRingWindow(true, false, true, 0));
-    EXPECT_FALSE(NativeRingWindow(true, true, true, 0));
-    EXPECT_TRUE(NativeRingWindow(true, true, true, 1));
-    EXPECT_TRUE(Vulkan::NativeBeginAheadAllowed(true, false, false, false, false));
-    EXPECT_FALSE(Vulkan::NativeBeginAheadAllowed(true, false, false, false, true));
-    EXPECT_FALSE(Vulkan::NativeBeginAheadAllowed(true, true, false, false, false));
-    EXPECT_FALSE(Vulkan::NativeBeginAheadAllowed(true, false, true, false, false));
-    EXPECT_FALSE(Vulkan::NativeBeginAheadAllowed(true, false, false, true, false));
+    EXPECT_TRUE(NativeRingWindow(false, true, 0));
+    EXPECT_FALSE(NativeRingWindow(true, true, 0));
+    EXPECT_TRUE(NativeRingWindow(true, true, 1));
+    EXPECT_TRUE(Vulkan::NativeBeginAheadAllowed(false, false, false, false));
+    EXPECT_FALSE(Vulkan::NativeBeginAheadAllowed(false, false, false, true));
+    EXPECT_FALSE(Vulkan::NativeBeginAheadAllowed(true, false, false, false));
+    EXPECT_FALSE(Vulkan::NativeBeginAheadAllowed(false, true, false, false));
+    EXPECT_FALSE(Vulkan::NativeBeginAheadAllowed(false, false, true, false));
 }

@@ -325,31 +325,6 @@ inline bool MenuBarShown() {
     return enabled && last != 0 && u32(NowMs() - last) < 500;
 }
 
-inline bool DirectReadsHere() {
-    static const bool menus_off = Common::PerfFeatureEnabled(146);
-    return !menus_off || (RytyGtsInRace() && !MenuBarShown());
-}
-
-// FIX-125: graphics fences wait for the GPU only while buffers are read in place (and for 0.5 s
-// after the last such read). The wait is what makes in-place reads safe, but it changes the
-// game's frame pacing: GT Sport's frosted-glass bars (top bar, car list) lost their blur about
-// every third frame in the menus, where FIX-124 reads nothing in place anyway.
-// -DisablePerf 147 holds them always.
-inline std::atomic<u32> g_last_direct_read_ms{0};
-inline void NoteDirectRead() {
-    g_last_direct_read_ms.store(NowMs() | 1, std::memory_order_relaxed);
-    // DIAG-141 (SHADGT_DIAG_FROSTED=1): in-place reads while the menu bar is on screen.
-    static const bool diag = [] {
-        const char* env = Common::DiagEnv("SHADGT_DIAG_FROSTED");
-        return env && env[0] == '1';
-    }();
-    if (diag && MenuBarShown()) {
-        static std::atomic<u32> n{};
-        if (const u32 c = ++n; c <= 20 || c % 1000 == 0) {
-            LOG_WARNING(Render_Vulkan, "DIAG-141: in-place read {} while the menu bar shows", c);
-        }
-    }
-}
 
 inline bool WrittenRecently(VAddr address, u64 size) {
     if (!RecentWritesEnabled() || size == 0) {

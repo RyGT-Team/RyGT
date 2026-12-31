@@ -100,9 +100,8 @@ and the general write-fault splitting default are unchanged.
   record native command buffers on the scheduler ring, keep replay state on its
   owning thread, and start a list during serialized recorder idle. The ring is
   excluded when recorder workers, Intel direct recording, raw checkpoints or
-  unsupported timing paths require direct command handles. Explicit
-  `SHADGT_NATIVE_RING=0` remains available in Release; periodic A/B diagnostics
-  are Debug-only.
+  unsupported timing paths require direct command handles. (The switch to turn it off went with PERF-SGT-594;
+  periodic A/B diagnostics are Debug-only.)
 - `PERF-273`: early submission when the preceding tick is complete, bounded
   read-only storage mirrors. `FIX-290` follows upstream `83502d8b`, removing
   the display-awake workaround that upstream reverted after identifying the

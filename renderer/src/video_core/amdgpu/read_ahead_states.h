@@ -9,7 +9,6 @@
 #include <chrono>
 #include <deque>
 #include <mutex>
-#include <optional>
 #include <span>
 #include <unordered_set>
 #include <tsl/robin_set.h>
@@ -150,7 +149,7 @@ public:
     /// context registers and the primitive registers, without the per-draw packet registers.
     static u64 PipelineStateHash(std::span<const u32> regs);
 
-    explicit ReadAheadStates(size_t capacity = 512, std::optional<bool> drop_reached_override = std::nullopt);
+    explicit ReadAheadStates(size_t capacity = 512);
 
     /// Command thread: queues the state unless a state with the same hash was queued before
     /// (or the queue is full). Returns whether it was queued.
@@ -230,7 +229,6 @@ private:
 
     static constexpr size_t MaxSeen = size_t{1} << 16;
     const size_t capacity;
-    const bool drop_reached;
     u64 next_draw_sequence{}; // producer only
     std::atomic<u64> recorder_started{};
     // Command thread only.

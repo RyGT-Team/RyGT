@@ -382,18 +382,6 @@ static_assert(Liverpool::NumComputeRings <= MAX_NAMES);
 
 std::array<u8, 48_KB> Liverpool::ConstantEngine::constants_heap;
 
-bool Liverpool::DirectNestedResume() {
-    READ_ONCE(bool, on_once);
-    const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_DIRECT_NESTED_RESUME");
-        if (env && *env) {
-            return env[0] == '1';
-        }
-        return true; // PERF-GTS-407
-    });
-    return on;
-}
-
 // DIAG-206 (SHADGT_WATCH_WRITES=<hex address>,<hex size>): GPU-command writes into that range.
 static void WatchWrite(VAddr dst, u64 size, VAddr src, const char* what) {
     static const std::pair<u64, u64> watch = [] {
@@ -469,18 +457,9 @@ Liverpool::~Liverpool() {
     StopSections();
 }
 
-// PERF-031: the draw pipe is opt-in (SHADGT_DRAW_PIPE=1) while it is measured; ryGT turns it on
-// unless SHADGT_DRAW_PIPE=0, so GTSport.exe runs without a launcher. -DisablePerf 46 keeps it off.
+// PERF-031: the draw pipe. -DisablePerf 46 keeps it off.
 static bool DrawPipeRequested() {
-    static const bool requested = [] {
-        const char* env = std::getenv("SHADGT_DRAW_PIPE");
-#ifdef RYTY_GPU
-        const bool on = !env || env[0] != '0';
-#else
-        const bool on = env && env[0] == '1';
-#endif
-        return on && Common::PerfFeatureEnabled(46);
-    }();
+    static const bool requested = Common::PerfFeatureEnabled(46);
     return requested;
 }
 
@@ -1140,16 +1119,10 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     // arguments, in GPU memory, don't change it). In GT7's pause menu a fifth of the draws are
     // indirect, and the recorder selected each one itself under the lookup lock. Only the
     // pipeline: the draw's reads are neither hashed, captured nor staged ahead, as before.
-    // SHADGT_INDIRECT_AHEAD=0: as before.
-    READ_ONCE(bool, indirect_ahead_once);
-    const bool indirect_ahead = indirect_ahead_once([] {
-        const char* env = std::getenv("SHADGT_INDIRECT_AHEAD");
-        return !(env && env[0] == '0');
-    });
 #ifndef NDEBUG
     bool indirect_selected = false;
 #endif
-    if (indirect && !compute && indirect_ahead && !selected &&
+    if (indirect && !compute && !selected &&
         rasterizer->SelectsPipelinesAhead()) {
         const Vulkan::DrawIndirectParams params{
             .vertex_sgpr_offset = indirect->vertex,
@@ -1363,7 +1336,7 @@ static bool FilteredDraw(const Regs& state) {
            mode == OperationMode::Resolve;
 }
 
-// PERF-SGT-299 (SHADGT_READ_AHEAD_SKIP_BUILT=0: off): a draw whose pipeline the command thread
+// PERF-SGT-299: a draw whose pipeline the command thread
 // selected ahead and found built is not queued for read-ahead. Its state was copied (about 8 KB of
 // registers) and hashed three times to be looked up again and found: ~0.75 ms of decoding per GT7
 // submission (pre-race, Proton), for nothing once its pipelines are built.
@@ -1376,15 +1349,6 @@ static std::chrono::milliseconds ReadAheadWindow() {
         return env && *env ? std::atoi(env) : -1;
     }();
     return std::chrono::milliseconds{set >= 0 ? set : Vulkan::RytyVr::RaceRefreshRate() != 0 ? 0 : read_ahead_window};
-}
-
-static bool ReadAheadSkipBuilt() {
-    READ_ONCE(bool, on_once);
-    const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_READ_AHEAD_SKIP_BUILT");
-        return !(env && env[0] == '0');
-    });
-    return on;
 }
 
 [[maybe_unused]] static u64 read_ahead_scans_diag = 0; // DIAG-GT7-393
@@ -1419,7 +1383,7 @@ void Liverpool::OfferDrawState(u64 sequence, bool built
 #endif
     if (pipeline_regs_written && read_ahead_states->Space() > 0) {
         pipeline_regs_written = false;
-        if (!(built && ReadAheadSkipBuilt()) && !FilteredDraw(regs)) {
+        if (!built && !FilteredDraw(regs)) {
             read_ahead_states->Offer(regs.reg_array, sequence
 #ifndef NDEBUG
                                      , metadata
@@ -1461,14 +1425,9 @@ void Liverpool::PipeReadAhead() {
 // PERF-GT7-046: a queue's wait for a label no queued work writes stopped the command thread until
 // the recorder had finished all it was given, ~4 ms a frame on GT7's pre-race screens, and nothing
 // else decoded meanwhile. The queue now yields until the recorder has run dry, and only then asks
-// for it. SHADGT_NATIVE_WAIT_NO_DRAIN=0: the wait drains the recorder at once.
+// for it.
 bool Liverpool::WaitsYieldToRecorder() const {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_WAIT_NO_DRAIN");
-        return !(env && env[0] == '0');
-    });
-    return enabled && draw_pipe;
+    return draw_pipe != nullptr;
 }
 
 void Liverpool::SyncRecorder(std::string_view reason) {
@@ -3584,28 +3543,20 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 SetCurrentDecodeIb(indirect_buffer->Address<const u32>(), indirect_buffer->ib_size);
                 auto task = ProcessGraphics(
                     {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, {});
-                // PERF-GTS-383 (SHADGT_DIRECT_NESTED_RESUME=1): GT Sport calls each command
+                // PERF-GTS-383: GT Sport calls each command
                 // buffer from the one before it, over 250 deep in a race. A yield left every
                 // one of them in turn and the next resume entered them all again: 47% of this
                 // thread's CPU time in a 20-car race (it ran at 88% of a core). The thread's
                 // loop now resumes the innermost buffer itself; this one is resumed when it
                 // has finished.
-                const bool direct_resume = DirectNestedResume();
-                if (direct_resume) {
-                    mapped_queues[GfxQueueId].nest.push_back(task.handle);
-                }
+                mapped_queues[GfxQueueId].nest.push_back(task.handle);
                 RESUME_GFX(task);
 
                 while (!task.handle.done()) {
                     YIELD_GFX();
-                    if (!direct_resume) {
-                        RESUME_GFX(task);
-                    }
                 }
-                if (direct_resume) {
-                    ASSERT(mapped_queues[GfxQueueId].nest.back() == task.handle);
-                    mapped_queues[GfxQueueId].nest.pop_back();
-                }
+                ASSERT(mapped_queues[GfxQueueId].nest.back() == task.handle);
+                mapped_queues[GfxQueueId].nest.pop_back();
                 SetCurrentDecodeIb(outer_ib.first, outer_ib.second);
                 // FIX-054: a finished coroutine's frame stays allocated until destroyed. GT Sport
                 // calls thousands of indirect buffers a second, and their 3 KB frames filled the
@@ -4027,22 +3978,14 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
             auto task = ProcessCompute<true>(
                 {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, vqid);
-            const bool direct_resume = DirectNestedResume(); // PERF-GTS-383
-            if (direct_resume) {
-                mapped_queues[vqid + 1].nest.push_back(task.handle);
-            }
+            mapped_queues[vqid + 1].nest.push_back(task.handle); // PERF-GTS-383
             RESUME_ASC(task, vqid);
 
             while (!task.handle.done()) {
                 YIELD_ASC(vqid);
-                if (!direct_resume) {
-                    RESUME_ASC(task, vqid);
-                }
             }
-            if (direct_resume) {
-                ASSERT(mapped_queues[vqid + 1].nest.back() == task.handle);
-                mapped_queues[vqid + 1].nest.pop_back();
-            }
+            ASSERT(mapped_queues[vqid + 1].nest.back() == task.handle);
+            mapped_queues[vqid + 1].nest.pop_back();
             task.handle.destroy(); // FIX-054
             break;
         }

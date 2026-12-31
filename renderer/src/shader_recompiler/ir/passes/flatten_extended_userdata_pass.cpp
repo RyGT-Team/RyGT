@@ -1159,7 +1159,7 @@ void FlattenExtendedUserdataPass(IR::Program& program, const ResourceDiscoveryLi
 
     std::vector<DescriptorGuard> guards; // FIX-SGT-115
     const auto find_guards = [&]() -> std::span<const DescriptorGuard> {
-        if (!BranchOffDescriptorsEnabled() || resources.empty()) {
+        if (resources.empty()) {
             return {};
         }
         // A duplicate takes its original's word below; the search needs it now.

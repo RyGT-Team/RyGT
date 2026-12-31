@@ -24,16 +24,12 @@
 namespace Vulkan {
 
 bool NativeRenderer::RingEnabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("SHADGT_NATIVE_RING");
-        return !value || std::strcmp(value, "0") != 0;
-    }();
 #ifndef NDEBUG
     static const bool compare = [] {
         const char* value = std::getenv("SHADGT_NATIVE_AB");
         return value && value[0] == '1' && value[1] == '\0';
     }();
-    if (enabled && compare) {
+    if (compare) {
         const auto now = std::chrono::steady_clock::now();
         if (ring_ab_start == std::chrono::steady_clock::time_point{}) {
             ring_ab_start = now;
@@ -45,21 +41,17 @@ bool NativeRenderer::RingEnabled() {
             LOG_INFO(Render_Vulkan, "Native ring comparison window {}: {}", window,
                      window % 2 ? "deferred" : "direct");
         }
-        return NativeRingWindow(enabled, true, compare, window);
+        return NativeRingWindow(true, compare, window);
     }
 #endif
-    return NativeRingWindow(enabled, false, false, 0);
+    return true; // PERF-GT7-018
 }
 
 void NativeRenderer::ApplyRingPriority(bool enabled) {
     // The scheduler's main ring has exactly one producer. A worker's private
     // chunk must never enqueue a control operation onto that ring directly.
     if (Scheduler::ThreadRing()) return;
-    static const bool boost = [] {
-        const char* value = std::getenv("SHADGT_NATIVE_GPU_PRIORITY");
-        return !(value && value[0] == '0');
-    }();
-    const bool wanted = enabled && boost;
+    const bool wanted = enabled;
     if (wanted == command_priority_boosted) return;
     if (auto* ring = r.scheduler.CommandThreadRing()) {
         command_priority_boosted = wanted;
@@ -92,17 +84,12 @@ void NativeRenderer::AcquireList(Stream& s) {
 }
 
 void NativeRenderer::BeginAhead() {
-    READ_ONCE(bool, reuse_once);
-    const bool reuse = reuse_once([] {
-        const char* value = std::getenv("SHADGT_NATIVE_REUSE");
-        return !(value && value[0] == '0');
-    });
     const bool intel = r.instance.Intel().list;
     const bool worker = Scheduler::ThreadRing() != nullptr;
-    if (!reuse || intel || worker) return;
+    if (intel || worker) return;
     std::scoped_lock lock{mutex};
     const bool ring_available = RingEnabled() && r.scheduler.CommandThreadRing() && !Native::GpuCheckpoints::Requested();
-    if (!NativeBeginAheadAllowed(reuse, intel, worker, Ctx().stream.list != nullptr, ring_available)) return;
+    if (!NativeBeginAheadAllowed(intel, worker, Ctx().stream.list != nullptr, ring_available)) return;
     Begin();
 }
 
@@ -664,13 +651,6 @@ void NativeRenderer::GpuTimeCollect() {
         gpu_time_trace = 200;
         gpu_timing_report = now;
     }
-}
-
-bool NativeRenderer::LdsBatchOn() {
-    READ_ONCE(bool, on_once);
-    const bool on = on_once([] { const char* p = std::getenv("SHADGT_NATIVE_LDS_BATCH");
-                                return !(p && p[0] == '0'); });
-    return on;
 }
 
 bool NativeRenderer::CaptureLdsReader(LdsReader& reader, const DrawBindings& b) {

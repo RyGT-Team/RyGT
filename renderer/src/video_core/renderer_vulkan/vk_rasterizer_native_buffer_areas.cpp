@@ -359,7 +359,7 @@ bool NativeRenderer::AreasAllowed(u32 parts) const {
         // the full bind also gives the right eye's words (PERF-GT7-714) and the camera's jitter (GFX-GT7-366).
         if (Common::VrAsked() || PerFrameShadow::Mode() != 0) return false;
         for (const char* name : {"SHADGT_BUFFER_BIND_MEMO", "SHADGT_NATIVE_MIRROR_STORAGE",
-                                 "SHADGT_DIAG_INPLACE_BYTES", "SHADGT_NATIVE_READABLE_CUT"}) {
+                                 "SHADGT_DIAG_INPLACE_BYTES"}) {
             if (std::getenv(name)) return false;
         }
         if (Shader::DirectLearning::Enabled()) return false; // it watches the full binds

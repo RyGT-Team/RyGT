@@ -45,7 +45,7 @@ constexpr u32 OneOffSafeCount = 8;
 // At one address, 4 (the per-frame targets there come back at the same address run after run).
 constexpr u32 OneOffPlaceSafeCount = 4;
 
-// FIX-GT7-149 (SHADGT_ONE_OFF_KEPT_RULE=0: as before): which pictures FIX-GT7-121 waits for without
+// FIX-GT7-149: which pictures FIX-GT7-121 waits for without
 // a deadline. "Sampled in a later frame before any redraw" counted as harmful at once, and one
 // such sighting made a kind wait for ever. A picture sampled the frame after its draw and drawn
 // again the frame after that fell in it: skipped, it is wrong for a frame or two, as any skipped
@@ -56,7 +56,7 @@ constexpr u32 OneOffPlaceSafeCount = 4;
 // Now a picture is harmful when sampled and not drawn again within OneOffRedrawGrace frames,
 // and a kind waits without a deadline when seen harmful more often than safe; a place (its
 // address) still does after one sighting. The rule learns in a file of its own (the old rule's
-// is left as it is, and SHADGT_ONE_OFF_KEPT_RULE=0 goes on with it), started from the old one:
+// is left as it is), started from the old one:
 // kinds as they are (the old sightings outnumbered no longer count), places seen safe at
 // least as often as harmful without their harmful count, and one safe sighting short of
 // PERF-GT7-023's exemption, so that none is skipped outright on the old rule's word.
@@ -64,8 +64,7 @@ bool OneOffKeptRule() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
         // GT7 only (FIX-GT7-149): GT Sport keeps its rule and its learned file.
-        const char* env = std::getenv("SHADGT_ONE_OFF_KEPT_RULE");
-        return Common::IsGt7() && !(env && env[0] == '0');
+        return Common::IsGt7();
     });
     return on;
 }
@@ -86,20 +85,11 @@ bool OneOffPlaceExempt(u32 safe, u32 harmful) {
 // map has the same shape (square 16-bit depth, 16384x16384 at 0x2900000000 at Northern Isle) and
 // was skipped there while its pipeline built on a cold first race, then never drawn again: no
 // shadow past the cascades for the whole race (seen 11-16 morning; end-of-race report of 18:12).
-// Keeping the drawn map in memory stays each game's own rule (EvictImages). SHADGT_KEPT_SHADOW_MAPS=0
-// turns both parts off.
-bool KeptShadowMapWaitOn() {
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_KEPT_SHADOW_MAPS");
-        return !(env && env[0] == '0');
-    }();
-    return enabled;
-}
+// Keeping the drawn map in memory stays each game's own rule (EvictImages).
 
 bool KeptShadowMapTarget(const AmdGpu::Regs& regs) {
     const auto& db = regs.depth_buffer;
-    return KeptShadowMapWaitOn() &&
-           IsKeptShadowMapShape(db.z_info.format == AmdGpu::DepthBuffer::ZFormat::Z16, db.Pitch(),
+    return IsKeptShadowMapShape(db.z_info.format == AmdGpu::DepthBuffer::ZFormat::Z16, db.Pitch(),
                                 db.Height(), regs.depth_view.NumSlices(), db.NumSamples());
 }
 
@@ -164,13 +154,8 @@ bool NativeRenderer::OneOffKnownHarmful() const {
     // 109's deadline, it stays wrong for good. GT7's car shadows (1024x1024 maps drawn once a
     // race) showed as dark rectangles under every car after a cold race start: ~20 of their draws
     // had given up at the 12 ms deadline. Such a draw waits for its pipeline whatever the budget;
-    // the compile pack and the pre-translation remove the wait. SHADGT_ONE_OFF_HARMFUL_WAIT=0: the
-    // deadline for every kind, as before.
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_ONE_OFF_HARMFUL_WAIT");
-        return !(env && env[0] == '0');
-    }();
-    if (!enabled || !OneOffLearnOn()) {
+    // the compile pack and the pre-translation remove the wait.
+    if (!OneOffLearnOn()) {
         return false;
     }
     for (const OneOffHit& hit : one_off_hits) {
@@ -304,7 +289,7 @@ void NativeRenderer::NoteSkippedReads(const DrawBindings& b, const Shader::Info*
     // in this frame were all skipped for want of their pipeline, holds an older frame whole. From
     // then on a skipped draw into it moves its pipeline's build to the front of the queue (Draw).
     // PERF-GT7-922: in a frame without such a draw no picture can be one of these. The look at each took a cold line of its own.
-    if (last_skip_frame.load(std::memory_order_relaxed) != frame || !PipelineCache::SkippedReadFirst()) {
+    if (last_skip_frame.load(std::memory_order_relaxed) != frame) {
         return;
     }
     for (const auto* sampled : b.sampled) {
@@ -664,15 +649,6 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
     // kept: a texture the game renders for later frames, a cached shadow map, the first frame of
     // a new picture) would leave it missing for good, so such a draw waits for its pipeline. A
     // picture counts as drawn every frame when one of the last four frames drew into it.
-    // SHADGT_NATIVE_WAIT_ONE_OFF=0 skips them too.
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_WAIT_ONE_OFF");
-        return !(env && env[0] == '0');
-    }();
-    if (!enabled) {
-        one_off_hits.clear();
-        return false;
-    }
     // DIAG-220 (diagnosis, SHADGT_DIAG_ONE_OFF=1): why targets count as one-off: never drawn
     // into, or how many frames since they were last drawn into.
     static const bool diag = [] {
@@ -715,12 +691,7 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
     // work picture, a pitch of 1920) made a draw into a layout never drawn skippable: at a photo's
     // first frames the work picture's draw was skipped for its new pipeline, the frames' average
     // read the pool's memory instead (small RGBA8 menu pictures read as RGBA16F: huge values, NaN)
-    // and kept them to the end: noise blocks in every first photo. SHADGT_NATIVE_ONE_OFF_LAYOUT=0:
-    // any picture at the address, as before.
-    static const bool same_layout_on = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_ONE_OFF_LAYOUT");
-        return !(env && env[0] == '0');
-    }();
+    // and kept them to the end: noise blocks in every first photo.
     // Out of play only (FIX-GT7-109): in a Monza race the rule made draws into GT7's scratch pool
     // (0x100a0b0000, other layouts drawn there every frame) wait for new pipelines: 40-60 ms
     // frames, and a 1.36 s one where FIX-GT7-121 knew the kind as harmful and the wait had no
@@ -729,12 +700,8 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
     // FIX-SGT-049: a cold photo capture skipped both the full image and its preview.
     // Both photo editors reuse render-target memory. A previously drawn layout at the same
     // address or a fast editor frame does not make this first write safe to skip.
-    static const bool wait_photo = [] {
-        const char* value = std::getenv("SHADGT_PHOTO_PIPELINE_WAIT");
-        return !(value && value[0] == '0');
-    }();
-    const bool photo = wait_photo && RytyGtsPhotoMode() && !RytyGtsInRace();
-    const bool same_layout = same_layout_on && (photo || !g_game_in_play.load(std::memory_order_relaxed));
+    const bool photo = RytyGtsPhotoMode() && !RytyGtsInRace();
+    const bool same_layout = (photo || !g_game_in_play.load(std::memory_order_relaxed));
     const VideoCore::ImageInfo* layout = nullptr;
     // FIX-GT7-135: a colour target never drawn into that is a level (1 and up) of a texture the
     // game samples is drawn once, when the game builds the texture's levels: skipped, the level
@@ -746,11 +713,7 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
     // the location at about an eighth of its brightness, the photo (level 0) did not. The harm
     // was never learned: the texture reads its levels' memory, not those targets. Such a draw
     // is not exempted by its kind and, out of play, waits whatever the budget; in play
-    // (FIX-GT7-109) it keeps the frame's budget. SHADGT_NATIVE_TEXTURE_LEVEL_WAIT=0: as before.
-    static const bool texture_levels = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_TEXTURE_LEVEL_WAIT");
-        return !(env && env[0] == '0');
-    }();
+    // (FIX-GT7-109) it keeps the frame's budget.
     // FIX-SGT-307: out of play, a colour target that nothing has drawn yet is filled by one draw
     // and by nothing else: a menu's render-to-texture pass (GT7's Used Cars card photos, 360x203,
     // drawn once as the screen opens). The kind's exemption (PERF-GT7-023) was learned on pictures
@@ -758,11 +721,7 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
     // leaves it empty for every later read (the cards came out flat grey). Such a draw waits for
     // its pipeline whatever the frame's budget, as FIX-GT7-135's texture levels and FIX-GT7-153's
     // kept shadow maps do. In play it keeps the budget (FIX-GT7-109: no frame waits a whole
-    // compile). SHADGT_NATIVE_FRESH_TARGET_WAIT=0: as before.
-    static const bool fresh_wait = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_FRESH_TARGET_WAIT");
-        return !(env && env[0] == '0');
-    }();
+    // compile).
     s32 target_cb = -1; // FIX-GT7-135: the colour buffer drawn_lately looks at (-1: depth)
     const auto drawn_lately = [&](VAddr address) {
         target_recent = false; // FIX-GT7-153
@@ -800,7 +759,7 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
                 described.never = true;
                 one_off_hits.push_back(described);
             }
-            if (texture_levels && target_cb >= 0) {
+            if (target_cb >= 0) {
                 // The target's description is made here only, for a target never drawn into
                 // (out of play FIX-GT7-131 made it already), not for every draw without its
                 // pipeline.
@@ -826,7 +785,7 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
                     return false; // FIX-GT7-135: whatever its kind
                 }
             }
-            if (fresh_wait && target_cb >= 0 &&
+            if (target_cb >= 0 &&
                 !g_game_in_play.load(std::memory_order_relaxed)) {
                 one_off_never_drawn = true;
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
@@ -848,12 +807,8 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
         // result into it, once, before filtering it into the photo: with that draw's pipeline
         // new, it was skipped and every first photo of a game came out black (the second, its
         // pipeline built, did not). Such a draw waits as a one-off draw does, within its frame's
-        // budget (FIX-GT7-102/109). SHADGT_NATIVE_WAIT_AFTER_FILL=0: as before.
-        static const bool after_fill = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_WAIT_AFTER_FILL");
-            return !(env && env[0] == '0');
-        }();
-        if (after_fill && registry->FilledWhole(address, entry->info.guest_size)) {
+        // budget (FIX-GT7-102/109).
+        if (registry->FilledWhole(address, entry->info.guest_size)) {
             one_off_photo_output = photo && target_cb >= 0;
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
             static std::atomic<u32> fill_logged{};
@@ -891,7 +846,7 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
         // made by a bind, or by FIX-GT7-131's clearing) is in the same case as one no picture has
         // at all: this draw is the only one that fills it. GT7's Used Cars card photos are drawn
         // so, once, as the screen opens, and a skip left them flat grey.
-        if (!lately && earlier == 0 && fresh_wait && target_cb >= 0 &&
+        if (!lately && earlier == 0 && target_cb >= 0 &&
             !g_game_in_play.load(std::memory_order_relaxed)) {
             one_off_never_drawn = true;
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only

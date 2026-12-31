@@ -108,12 +108,7 @@ void Rasterizer::OnNewMapping(VAddr addr, u64 size) {
     // a lap later. Views still there at a map are stale: the range is treated as unmapped first.
     // Without them, textures there are still uploaded again: uploaded while nothing was mapped,
     // they hold zeros, and memory mapped with its data already in it writes nothing they would
-    // see. SHADGT_MAP_DROPS_COPIES=0: as before (stale views are still counted in the log; imports
-    // that failed in the range are retried).
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_MAP_DROPS_COPIES");
-        return !(env && env[0] == '0');
-    }();
+    // see.
     if (size == 0) {
         return;
     }
@@ -121,23 +116,14 @@ void Rasterizer::OnNewMapping(VAddr addr, u64 size) {
         static std::atomic<u32> stale{};
         if (const u32 n = ++stale; n <= 40 || n % 100 == 0) {
             LOG_WARNING(Render_Vulkan,
-                        "FIX-GT7-077: views of what was mapped before at {:#x}+{:#x} {} at its new "
+                        "FIX-GT7-077: views of what was mapped before at {:#x}+{:#x} dropped at its new "
                         "mapping ({} so far)",
-                        addr, size, enabled ? "dropped" : "kept (SHADGT_MAP_DROPS_COPIES=0)", n);
+                        addr, size, n);
         }
-        if (enabled) {
-            UnmapMemory(addr, size);
-#ifdef RYTY_GPU
-            // FIX-GT7-086: UnmapMemory marks the textures before direct->OnUnmap drops the views,
-            // so an upload recorded in between read the old pages and took the mark. They are
-            // marked again now that the views are gone.
-            native->OnNewMapping(addr, size);
-#endif
-        }
-        return;
-    }
-    if (!enabled) {
-        return;
+        // FIX-GT7-086: UnmapMemory marks the textures before direct->OnUnmap drops the views,
+        // so an upload recorded in between read the old pages and took the mark. They are
+        // marked again now that the views are gone.
+        UnmapMemory(addr, size);
     }
 #ifdef RYTY_GPU
     native->OnNewMapping(addr, size);

@@ -42,30 +42,19 @@ void NativeRenderer::DrawBindings::PrepareDescriptorKeys(const Pipeline& pipelin
         if (grouped_writes[set].empty() || set == pipeline.PushSet()) continue;
         descriptor_keys[set].Build<false>(pipeline.SetLayout(set), grouped_writes[set]);
         auto& key = descriptor_keys[set];
-        if (key.cacheable && (!SkipRedundantDescriptorWork() || pipeline.DynamicBuffers(set) == 0)) {
+        if (key.cacheable && (pipeline.DynamicBuffers(set) == 0)) {
             key.hash = Native::Parallel::AdaptiveXXH3(key.words.data(), key.words.size() * sizeof(u64));
         }
     }
     key_layout = pipeline.GetLayout();
 }
 
-void NativeRenderer::DrawBindings::AppendStorageWrite(u32 slot, bool in_place) {
-    if (in_place) {
-        auto& write = writes.emplace_back();
-        write.dstBinding = slot;
-        write.descriptorCount = 1;
-        write.descriptorType = vk::DescriptorType::eStorageBuffer;
-        write.pBufferInfo = &buffers.back();
-        return;
-    }
-    writes.push_back(vk::WriteDescriptorSet{
-        .dstSet = VK_NULL_HANDLE,
-        .dstBinding = slot,
-        .dstArrayElement = 0,
-        .descriptorCount = 1,
-        .descriptorType = vk::DescriptorType::eStorageBuffer,
-        .pBufferInfo = &buffers.back(),
-    });
+void NativeRenderer::DrawBindings::AppendStorageWrite(u32 slot) {
+    auto& write = writes.emplace_back(); // PERF-SGT-211: made where it stays
+    write.dstBinding = slot;
+    write.descriptorCount = 1;
+    write.descriptorType = vk::DescriptorType::eStorageBuffer;
+    write.pBufferInfo = &buffers.back();
 }
 
 void NativeRenderer::DrawBindings::PrepareWriteGroups() {
@@ -75,29 +64,7 @@ void NativeRenderer::DrawBindings::PrepareWriteGroups() {
     groups_ready = true;
 }
 
-namespace {
-// OPT-013..015 on (SHADGT_NATIVE_REUSE=0 off; DIAG-GT7-003 switches it while the game runs).
-std::atomic<bool> g_reuse_on{[] {
-    const char* env = std::getenv("SHADGT_NATIVE_REUSE");
-    return !(env && env[0] == '0');
-}()};
-// PERF-GT7-018 (on; SHADGT_NATIVE_RING=0 off; DIAG-GT7-003 switches it while the game runs).
-std::atomic<bool> g_ring_on{[] {
-    const char* env = std::getenv("SHADGT_NATIVE_RING");
-    return !(env && env[0] == '0');
-}()};
-
-} // namespace
-
-bool NativeRenderer::ReuseOn() {
-    return g_reuse_on.load(std::memory_order_relaxed);
-}
-
-bool NativeRenderer::RingOn() {
-    return g_ring_on.load(std::memory_order_relaxed);
-}
-
-// PERF-GT7-010 (on; SHADGT_NATIVE_GPU_PRIORITY=0 off since PERF-419-GTS, as in shadgt7): the
+// PERF-GT7-010 (since PERF-419-GTS in both games): the
 // native threads run above normal priority, see Common::NativeCpuPriorityRequested.
 bool NativeRenderer::BoostOn() {
     return Common::NativeCpuPriorityRequested();
@@ -164,7 +131,7 @@ u64 NativeRenderer::ReuseGeneration() const {
 std::pair<vk::Buffer, u64> NativeRenderer::UploadBytes(u32 slot, const void* data, u32 size,
                                                       u64 align) {
     Stream& s = Ctx().stream;
-    if (ReuseOn() && slot < s.upload_memos.size()) {
+    if (slot < s.upload_memos.size()) {
         UploadMemo& memo = s.upload_memos[slot];
         if (memo.list == s.serial && memo.bytes.size() == size &&
             std::memcmp(memo.bytes.data(), data, size) == 0) {
@@ -495,27 +462,8 @@ bool NativeRenderer::FinishNativeFsr(const Targets& targets) {
     return true;
 }
 
-static bool InPlaceStorageWritesRequested() {
-    const char* value = std::getenv("SHADGT_IN_PLACE_STORAGE_WRITES"); // PERF-SGT-211
-    return !(value && std::strcmp(value, "0") == 0);
-}
-
 NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
-    : in_place_storage_writes{InPlaceStorageWritesRequested()}, r{rasterizer} {
-    const char* dedup = std::getenv("SHADGT_DEDUP_DOWNLOAD_PAGES"); // PERF-SGT-231
-    dedup_download_pages = !(dedup && dedup[0] == '0' && dedup[1] == '\0');
-    copy_literal_samplers = true; // PERF-SGT-232: on unless exactly 0
-    if (const char* value = std::getenv("SHADGT_COPY_LITERAL_SAMPLERS")) { // PERF-SGT-232
-        copy_literal_samplers = !(value[0] == '0' && value[1] == '\0');
-        LOG_INFO(Render_Vulkan, "Literal sampler copies {}", copy_literal_samplers);
-    }
-    read_clean_sources = true; // PERF-SGT-233: on unless exactly 0
-    if (const char* value = std::getenv("SHADGT_READ_CLEAN_SOURCES")) { // PERF-SGT-233
-        read_clean_sources = !(value[0] == '0' && value[1] == '\0');
-        LOG_INFO(Render_Vulkan, "Texture source refresh: {}", read_clean_sources ? "read first" : "stock");
-    }
-    const char* skip_upkeep = std::getenv("SHADGT_SKIP_EMPTY_DESCRIPTOR_UPKEEP"); // PERF-SGT-234
-    skip_empty_long_sets_upkeep = !(skip_upkeep && std::strcmp(skip_upkeep, "0") == 0);
+    : r{rasterizer} {
     DecideGtsCpuWritebackNow(); // FIX-GTS-538
     SnapshotLease::BackingProtocol::Initialize(r.instance.GetVendorID());
     sampler_cache_epoch.fetch_add(1, std::memory_order_acq_rel);
@@ -791,16 +739,8 @@ Native::ImageRegistry::UploadSource NativeRenderer::UploadSourceOf(const Native:
         source.behind = SectionBehindWrites(address, size);
         // RefreshRegion may record transfer writes after FlushUploads' initial barrier.
         // The upload or untiling dispatch must read those refreshed bytes (FIX-196).
-        // SHADGT_NATIVE_UPLOAD_BARRIER=0: no barrier, as before FIX-196 (diagnosis only:
-        // textures the CPU writes in a region can upload stale).
-        static const bool upload_barrier = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_UPLOAD_BARRIER");
-            return !(env && env[0] == '0');
-        }();
-        if (upload_barrier) {
-            list.Barrier(Native::Rhi::ScopeTransfer,
-                         Native::Rhi::ScopeTransfer | Native::Rhi::ScopeCompute);
-        }
+        list.Barrier(Native::Rhi::ScopeTransfer,
+                     Native::Rhi::ScopeTransfer | Native::Rhi::ScopeCompute);
         trace.Next(2);
         auto wrapped = device->WrapBuffer(region->buffer->NativeHandle(), region->buffer->Size());
         source.buffer = wrapped.get();

@@ -553,10 +553,10 @@ void PipelineCache::BuildQueuedStates(const DrawIndirectParams params, bool rest
         const char* env = std::getenv("SHADGT_READ_AHEAD_RETRY_ALWAYS");
         return env && env[0] == '1';
     }();
-    if (RetryBlockedReadAhead() && !retry_always && !waiting) {
+    if (!retry_always && !waiting) {
         blocked_ahead_states.ExpireOld(std::chrono::steady_clock::now());
     }
-    if (RetryBlockedReadAhead() && (waiting || retry_always)) {
+    if (waiting || retry_always) {
         const auto now = std::chrono::steady_clock::now();
         for (size_t remaining = blocked_ahead_states.size(); remaining && in_budget(); --remaining) {
             auto item = blocked_ahead_states.TakeReady(now);
@@ -572,8 +572,6 @@ void PipelineCache::BuildQueuedStates(const DrawIndirectParams params, bool rest
                 blocked_ahead_states.Retry(std::move(blocked), now);
             }
         }
-    } else if (!RetryBlockedReadAhead()) {
-        blocked_ahead_states.clear();
     }
     while (in_budget() && states->Take(queued_state_regs->reg_array
 #ifndef NDEBUG
@@ -584,7 +582,7 @@ void PipelineCache::BuildQueuedStates(const DrawIndirectParams params, bool rest
         if (auto* trace = KeyTrace()) trace->Dequeued(pair_metadata,
             AmdGpu::ReadAheadPair::recorder_started.load(std::memory_order_acquire));
 #endif
-        if (!evaluate() && RetryBlockedReadAhead()) {
+        if (!evaluate()) {
             // FIX-GT7-005: hull constants are mutable and cannot safely be retried later.
             using Stages = AmdGpu::ShaderStageEnable::VgtStages;
             const auto stages = queued_state_regs->stage_enable.raw;

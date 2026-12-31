@@ -144,7 +144,7 @@ public:
                                                                   : nullptr;
     }
 
-    /// PERF-031: whether draws are recorded on a second thread (SHADGT_DRAW_PIPE=1).
+    /// PERF-031: whether draws are recorded on a second thread.
     bool Pipelined() const {
         return pipelined.load(std::memory_order_acquire);
     }
@@ -789,7 +789,6 @@ private:
         /// first (command thread only). The last one not finished is the one to resume.
         std::vector<Task::Handle> nest;
     };
-    static bool DirectNestedResume();
     std::array<GpuQueue, NumTotalQueues> mapped_queues{};
     /// PERF-SGT-245: per queue (0 = graphics, vqid + 1 = compute), whether it sent a packet that
     /// orders work since its last dispatch (see OrdersDispatches in liverpool.cpp).

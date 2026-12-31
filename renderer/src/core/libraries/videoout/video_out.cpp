@@ -58,14 +58,12 @@ static bool GameSupportsHdr() {
     // the real title's HDR bit after the host has offered HDR; do not change Neo
     // or any other title attribute, or the SDR-only host path.
     if (presenter->IsHDRSupported()) {
-        static const bool mounted = Common::RytyMountedMetadataEnabled();
         static const auto title_hdr = [&]() -> std::optional<bool> {
             PSF param_sfo;
             // FIX-GT7-146: GT7 only. Any other title with the HDR bit in its param.sfo (GT
             // Sport has HDR on a console) would be offered HDR10 with nothing of this path
             // tried on it.
-            const auto path = mounted ? Common::RytyParamSfoPath()
-                                      : game_info.GetGameFolder() / "sce_sys" / "param.sfo";
+            const auto path = Common::RytyParamSfoPath();
             const auto title_id = param_sfo.Open(path) ? param_sfo.GetString("TITLE_ID") : std::nullopt;
             // FEAT-GT7-315: the European edition too.
             if (title_id == "CUSA24769" || title_id == "CUSA24767") {
@@ -80,7 +78,7 @@ static bool GameSupportsHdr() {
         // FIX-SGT-058: keep the existing capability fallback for other editions. Only the
         // verified title and its own HDR bit may enable its status compatibility hook.
         const bool supported = title_hdr.value_or(game_info.GetPSFAttributes().support_hdr.Value() != 0);
-        RytySetGt7HdrStatusCompatibility(mounted ? title_hdr.value_or(false) : supported);
+        RytySetGt7HdrStatusCompatibility(title_hdr.value_or(false));
         return supported;
     }
 #endif

@@ -619,11 +619,6 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 !impossible && base != 0 && sharp_size != 0 && !r.IsMappedStart(base);
             const bool bindable = base != 0 && sharp_size != 0 && !impossible && !unmapped;
             u64 size = bindable ? r.memory->ClampRangeSize(base, sharp_size) : 0;
-            READ_ONCE(bool, readable_cut_once);
-            const bool readable_cut = readable_cut_once([] {
-                const char* env = std::getenv("SHADGT_NATIVE_READABLE_CUT");
-                return !(env && env[0] == '0');
-            });
             auto* readable_direct = r.GetDirectMemory();
             g_bind_hash = stage.pgm_hash; // DIAG-SGT-003
 #ifdef RYGT_REPLAY // DIAG-SGT-522: the buffer, and the pages its program's arguments were read from
@@ -636,7 +631,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 LearnInplaceRange(base, size, "GT7 visibility states");
             }
             if (bindable) size = Native::ReadableBindingSize(base, size, desc.is_written,
-                readable_cut, readable_direct != nullptr,
+                true, readable_direct != nullptr,
                 [&](u64 a, u64 n) { std::shared_lock lock{buffer_map_mutex}; return RegionOver(a, n) != nullptr; },
                 [&](u64 a, u64 n) { return readable_direct->EnsureImported(a, n); },
                 [&](u64 a, u64 n) { return Native::ReadablePrefix(reinterpret_cast<const void*>(a), n); });
@@ -1079,7 +1074,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             ++binding.unified;
         } else {
             b.write_sets.push_back(u8(table_set)); // SHD-002
-            b.AppendStorageWrite(binding.unified++, in_place_storage_writes);
+            b.AppendStorageWrite(binding.unified++);
         }
         ++binding.buffer;
     }
@@ -1369,23 +1364,19 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
         static const bool slot_log = Common::DiagEnv("SHADGT_DIAG_IMAGE_SLOTS") != nullptr &&
                                      Common::DiagEnv("SHADGT_WATCH_SHADERS") != nullptr;
         const bool log_slot = slot_log && frame % 30 == 0 && IsWatchedShader(stage.pgm_hash);
-        // PERF-GT7-006: the slot's text is only made when it is logged (A, the reference, still
-        // makes it for every slot, as before).
-        const bool make_text = log_slot || !ReuseOn();
+        // PERF-GT7-006: the slot's text is only made when it is logged.
         const auto slot_text = [&](const auto& make_bound) {
-            if (!make_text) {
+            if (!log_slot) {
                 return;
             }
             const std::string bound = make_bound();
-            if (log_slot) {
-                LOG_WARNING(Render_Vulkan, "DIAG-213: frame {} program {:#x} slot {} T# {:#x} {}x{} "
-                            "fmt {}/{} type {} levels {}-{} layers {}-{}{} -> {}", frame,
-                            stage.pgm_hash, first, tsharp.Address(), tsharp.width + 1,
-                            tsharp.height + 1, u32(tsharp.GetDataFmt()), u32(tsharp.GetNumberFmt()),
-                            u32(tsharp.GetType()), u32(tsharp.base_level), u32(tsharp.last_level),
-                            u32(tsharp.base_array), u32(tsharp.last_array),
-                            image_desc.is_written ? " (store)" : "", bound);
-            }
+            LOG_WARNING(Render_Vulkan, "DIAG-213: frame {} program {:#x} slot {} T# {:#x} {}x{} "
+                        "fmt {}/{} type {} levels {}-{} layers {}-{}{} -> {}", frame,
+                        stage.pgm_hash, first, tsharp.Address(), tsharp.width + 1,
+                        tsharp.height + 1, u32(tsharp.GetDataFmt()), u32(tsharp.GetNumberFmt()),
+                        u32(tsharp.GetType()), u32(tsharp.base_level), u32(tsharp.last_level),
+                        u32(tsharp.base_array), u32(tsharp.last_array),
+                        image_desc.is_written ? " (store)" : "", bound);
         };
         const auto bind_null = [&](u32 reason) {
             if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-null-image id={} stage={} program={:#x} binding={} reason={} address={:#x}",SceneTrace::Id(),u32(stage.sw_stage),stage.pgm_hash,binding.unified,reason,tsharp.Address()));
@@ -1416,7 +1407,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
 #endif
         // PERF-GT7-006: an empty T# (no address or format: ~0.8 a draw in GT7) is bound empty
         // before the memo is hashed; the memo never holds one.
-        if (ReuseOn() && EmptyTexture(tsharp)) {
+        if (EmptyTexture(tsharp)) {
             NATIVE_DIAGNOSTIC(++stats.texture_lookups);
             bind_null(0);
             continue;
@@ -1449,17 +1440,13 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             // dereferencing the old entry. Unmaps always invalidate it.
             if (memo->entry && memo->flags == memo_flags && memo->sharp == raw_sharp &&
                 memo->Generation() != registry->Generation() + unmap_generation) {
-                static const bool revalidate = [] {
-                    const char* env = std::getenv("SHADGT_NATIVE_TEXTURE_REVALIDATE");
-                    return !(env && env[0] == '0');
-                }();
                 const u64 registry_now = registry->Generation();
                 const u64 unmap_now = unmap_generation.load(std::memory_order_acquire);
                 const std::pair<VAddr, VAddr> range{memo->range_begin, memo->range_end};
                 // FEAT-SGT-084: first the range stamps (no lock, no 256 limit); the change log
                 // only for ranges they don't cover.
                 const bool by_range = Native::RangeMemosOn();
-                const int stamped = revalidate && by_range && memo->unmap_generation == unmap_now
+                const int stamped = by_range && memo->unmap_generation == unmap_now
                                         ? registry->UntouchedRange(memo->registry_generation,
                                                                    range.first, range.second)
                                         : -1;
@@ -1481,7 +1468,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                     }
                 }
                 if (stamped == 1 ||
-                    (stamped < 0 && revalidate && memo->unmap_generation == unmap_now &&
+                    (stamped < 0 && memo->unmap_generation == unmap_now &&
                      registry_now - memo->registry_generation <= 256 &&
                      registry->Untouched(memo->registry_generation, {&range, 1}))) {
                     if (stamped < 0) Native::MemoCount(Native::MemoTexLogYes);
@@ -1502,8 +1489,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 // sources clean), so none is called: 99% of 46,000 binds a frame in GT7's cockpit
                 // view. A large layered texture's change check is still made, once (SettlePicture
                 // makes it twice; the second finds the frame already checked).
-                const bool quiet = QuietTextureBinds() && !storage && read_clean_sources &&
-                                   !Common::DiagnosticsBuilt && !Native::OrderedTiming::Enabled() &&
+                const bool quiet = QuietTextureBinds() && !storage && !Common::DiagnosticsBuilt && !Native::OrderedTiming::Enabled() &&
                                    QuietPicture(*entry);
                 if (note) {
                     note->quiet &= quiet;
@@ -1535,9 +1521,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 } else if (storage) {
                     ApplyRewrite(*entry); // NAT-120
                     SyncDepthTwin(*entry); // FIX-212
-                    if (PartSyncOn()) {
-                        RefreshSources(*entry); // FIX-210: a store counts as writing all of it
-                    }
+                    RefreshSources(*entry); // FIX-210: a store counts as writing all of it
                 }
                 for (u32 i = 0; i < num_bindings; ++i) {
                     b.images.push_back({VK_NULL_HANDLE, memo->views[i], vk::ImageLayout::eGeneral});
@@ -1697,14 +1681,9 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
         // depth stand-in for a depth compare): that only shows to a shader that reads it. From
         // 4 MB, as FIX-GT7-068: below, the zero-filled texture costs little and stays. The test
         // runs at each bind, so a texture whose memory is mapped later, or whose range a target
-        // is drawn into later, is made then. SHADGT_NATIVE_UNREADABLE_TEXTURES=0: as before.
-        READ_ONCE(bool, unreadable_textures_once);
-        const bool unreadable_textures = unreadable_textures_once([] {
-            const char* env = std::getenv("SHADGT_NATIVE_UNREADABLE_TEXTURES");
-            return !(env && env[0] == '0');
-        });
+        // is drawn into later, is made then.
         Native::ImageEntry* entry = nullptr;
-        if (unreadable_textures && !storage && desc.info.guest_size >= 4_MB) {
+        if (!storage && desc.info.guest_size >= 4_MB) {
             entry = registry->Find(desc.info, false, frame, false);
             if (!entry && NothingToRead(desc.info)) {
                 static std::atomic<u32> logged{};
@@ -1778,7 +1757,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             // (part of the textures' time; reported apart; OPT-001: on timed draws only)
             PhaseClock sources_clock{stats.phase_ns[4]};
             RefreshCleared(*entry, skipped); // NAT-104 (FIX-197: targets too)
-        } else if (PartSyncOn()) {
+        } else {
             RefreshSources(*entry); // FIX-210: a store counts as writing all of it
         }
         const auto fallback = image_desc.mip_fallback_mode;
@@ -1854,7 +1833,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
         add_write(memo && !cube ? memo_slots(*memo) : nullptr);
     }
     for (const auto& sampler : stage.samplers) {
-        auto ssharp = ReadBindingSampler(sampler, stage, copy_literal_samplers);
+        auto ssharp = ReadBindingSampler(sampler, stage);
         if (!ssharp.Valid() || (ssharp.border_color_type.Value() == AmdGpu::BorderColor::Custom &&
                                 regs.ta_bc_base.Address() == 0)) {
             ssharp = AmdGpu::Sampler{};
@@ -1902,20 +1881,9 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
 // rectangle where the car's cascade lit it, a dark band where the ground ended). A 1x1 depth image
 // at the far depth (1.0: nothing in front, as an absent shadow map means) now stands in for such
 // T#s; at 0, the strip of ground the matrix puts inside [0, 1] stayed a thin dark line across the
-// road. SHADGT_NATIVE_DEPTH_STAND_IN=0: null descriptors, as before.
-bool NativeRenderer::DepthStandInOn() {
-    READ_ONCE(bool, on_once);
-    const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_DEPTH_STAND_IN");
-        return !(env && env[0] == '0');
-    });
-    return on;
-}
+// road.
 
 vk::ImageView NativeRenderer::DepthStandIn(bool array, bool may_create) {
-    if (!DepthStandInOn()) {
-        return {};
-    }
     const u32 i = array ? 1 : 0;
     if (const VkImageView ready = depth_stand_in_handles[i].load(std::memory_order_acquire)) {
         return vk::ImageView{ready};
@@ -1971,9 +1939,8 @@ vk::ImageView NativeRenderer::DepthStandIn(bool array, bool may_create) {
 static bool LongLivedSetsOn() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_LONG_LIVED_SETS");
-        // PERF-GTS-407: on unless set to something else
-        const bool enabled = (!env || !*env || env[0] == '1') && !UiHires::Enabled();
+        // PERF-GTS-407: on, except with UiHires
+        const bool enabled = !UiHires::Enabled();
         if (enabled) Native::DeadHandles::enabled.store(true, std::memory_order_release);
         return enabled;
     });
@@ -2019,14 +1986,14 @@ void NativeRenderer::LongSetsUpkeep() {
     static thread_local std::vector<u64> dead;
     const bool some = Native::DeadHandles::Take(dead);
     if (some) g_buffer_size_epoch.fetch_add(1, std::memory_order_release); // PERF-SGT-020
-    if (skip_empty_long_sets_upkeep && !some && !long_sets_over_limit.load(std::memory_order_acquire)) {
+    if (!some && !long_sets_over_limit.load(std::memory_order_acquire)) {
         return;
     }
     std::unique_lock<std::mutex> lock{long_sets_mutex, std::defer_lock};
     if (binder) lock.lock(); // FEAT-SGT-022: the binder's too
     if (some) DropLongSets(dead);
     if (long_sets.entries.Size() > LongSetLimit || long_sets.unused_sets > 20000) FlushLongSets();
-    if (skip_empty_long_sets_upkeep) long_sets_over_limit.store(false, std::memory_order_release);
+    long_sets_over_limit.store(false, std::memory_order_release);
 }
 
 vk::DescriptorSet NativeRenderer::MakeLongSet(vk::DescriptorSetLayout layout) {
@@ -2074,7 +2041,7 @@ bool NativeRenderer::StoreLongSet(u64 hash, u64 check, vk::DescriptorSetLayout l
         return false;
     }
     long_sets.entries.Insert(hash, check, u64(VkDescriptorSetLayout(layout)), set);
-    if (skip_empty_long_sets_upkeep && long_sets.entries.Size() == LongSetLimit + 1) {
+    if (long_sets.entries.Size() == LongSetLimit + 1) {
         long_sets_over_limit.store(true, std::memory_order_release);
     }
     // PERF-GTS-378: a list per handle (a multimap walked a handle they all hold at each insert).
@@ -2731,7 +2698,7 @@ u32 NativeRenderer::PictureWords(PictureSets& sets, const PicturePlan& plan,
         if (at == PicturePlan::Literal) continue;
         AmdGpu::Sampler sampler;
         if (at == PicturePlan::Computed) {
-            sampler = ReadBindingSampler(stage.samplers[i], stage, copy_literal_samplers);
+            sampler = ReadBindingSampler(stage.samplers[i], stage);
         } else {
             std::memcpy(&sampler, flat + at, sizeof(sampler));
         }
@@ -3131,7 +3098,7 @@ void NativeRenderer::RecordPictureSet(PictureSets& sets, PictureSet* set, const 
     set->entries = u8(entries);
     set->strict_gen = note.strict_gen;
     const bool border = std::ranges::any_of(stage.samplers, [&](const auto& sampler) {
-        return ReadBindingSampler(sampler, stage, copy_literal_samplers).border_color_type.Value() ==
+        return ReadBindingSampler(sampler, stage).border_color_type.Value() ==
                AmdGpu::BorderColor::Custom;
     });
     set->Border() = border ? regs.ta_bc_base.Address() : PictureSet::NoBorder;
@@ -3210,14 +3177,13 @@ bool NativeRenderer::BindPictureSet(const Shader::Info& stage, const AmdGpu::Reg
 #if defined(NDEBUG)
     READ_ONCE(bool, allowed_once);
     const bool allowed = allowed_once([&] {
-        return !Common::DiagnosticsBuilt && QuietTextureBinds() && ReuseOn() &&
-                                !CheckerboardDiagOn();
+        return !Common::DiagnosticsBuilt && QuietTextureBinds() && !CheckerboardDiagOn();
     });
 #else
     static constexpr bool allowed = false; // debug builds watch every bind
 #endif
     if (!allowed || !Native::PictureSetsOn() || !b.TablesOnly() ||
-        one_off_observer || !read_clean_sources || Native::OrderedTiming::Enabled() ||
+        one_off_observer || Native::OrderedTiming::Enabled() ||
         r.FrameDumpCollecting() || SceneTrace::Id()) {
         BindTextures(stage, regs, binding, b);
         return false;
@@ -3852,7 +3818,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
     for (u32 i = 0; i < inputs.flats; ++i) {
         std::memcpy(b.flats[i].to, b.flats[i].words.data(), b.flats[i].size);
     }
-    // PERF-GTS-375 (SHADGT_LONG_LIVED_SETS=1, with SHADGT_DYNAMIC_BUFFER_OFFSETS=1): sets with
+    // PERF-GTS-375 (with SHADGT_DYNAMIC_BUFFER_OFFSETS=1): sets with
     // dynamic offsets are kept across lists. A list has about 40 draws, so its own cache reused
     // 18% of them; 93% match a set of the last 10 s (DIAG-GTS-373).
     static const bool long_sets_on = LongLivedSetsOn();
@@ -3864,23 +3830,17 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
     if (bind_point == vk::PipelineBindPoint::eGraphics && !inputs.on_binder) {
         trace.AccumulateInto(stats.bind_phase_ns, stats.bind_phase_calls); // DIAG-GTS-372
     }
-    static const bool reuse = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_REUSE");
-        return !(env && env[0] == '0');
-    }();
     if (inputs.invalidate) {
         s.binding_commands.Invalidate(); // FIX-GTS-420, in the order the binds were asked for
     }
-    if (reuse) {
-        s.binding_commands.Prepare(pipeline.GetLayout(), u32(bind_point), inputs.generation,
-                                   inputs.pipeline_epoch);
-    }
+    s.binding_commands.Prepare(pipeline.GetLayout(), u32(bind_point), inputs.generation,
+                               inputs.pipeline_epoch);
     const auto stage_flags =
         pipeline.IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
-    if (!reuse || !s.binding_commands.SamePush(inputs.push)) {
+    if (!s.binding_commands.SamePush(inputs.push)) {
         cmdbuf.pushConstants(pipeline.GetLayout(), stage_flags, 0u, sizeof(inputs.push),
                              &inputs.push);
-        if (reuse) s.binding_commands.NotePush(inputs.push);
+        s.binding_commands.NotePush(inputs.push);
     }
     if (b.writes.empty()) {
         return;
@@ -3940,7 +3900,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         auto& prepared_key = b.descriptor_keys[index];
         // Preparation hashed the complete key. Commit changes only buffer slots;
         // recompute the same XXH3 hash only when those values actually changed.
-        const bool key_changed = (!built_here || !SkipRedundantDescriptorWork()) &&
+        const bool key_changed = (!built_here) &&
                                  prepared_key.RefreshBuffers<false>();
         const auto& key = prepared_key.words;
         const bool cacheable = prepared_key.cacheable;
@@ -3949,7 +3909,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         u64 key_check = 0; // PERF-GTS-376: the other half of a dynamic set's 128-bit hash
         if (dynamic_buffers != 0) {
             // hashed below, without the offsets
-        } else if (cacheable && (key_changed || (SkipRedundantDescriptorWork() && prepared_key.hash == 0))) {
+        } else if (cacheable && (key_changed || (prepared_key.hash == 0))) {
             prepared_key.hash = Native::Parallel::AdaptiveXXH3(key.data(), key.size() * sizeof(u64));
             NATIVE_DIAGNOSTIC(++descriptor_hash_refreshed);
         } else if (cacheable) {
@@ -4287,10 +4247,8 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         cmdbuf.bindDescriptorSets(bind_point, pipeline.GetLayout(), bind_first,
                                   vk::ArrayProxy<const vk::DescriptorSet>{bind_count, bind_run.data()}, {});
         if (alloc_diag) { descriptor_bind_sets[alloc_kind] += bind_count; ++descriptor_bind_runs[alloc_kind]; if (bind_count > 1) ++descriptor_bind_multi[alloc_kind]; }
-        if (reuse) {
-            for (u32 i = 0; i < bind_count; ++i)
-                s.binding_commands.NoteSet(bind_first + i, bind_run[i]);
-        }
+        for (u32 i = 0; i < bind_count; ++i)
+            s.binding_commands.NoteSet(bind_first + i, bind_run[i]);
         bind_count = 0;
     };
     Native::CommitDescriptorBatch(updates,sets,pipeline.PushSet(),by_set,
@@ -4301,8 +4259,8 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         [&](u32 index,const auto& writes) {
             static thread_local std::vector<u64> signature;
             signature.clear();
-            bool cacheable = reuse;
-            if (reuse) for (const auto& write : writes) {
+            bool cacheable = true;
+            for (const auto& write : writes) {
                 if (write.pNext || write.pTexelBufferView ||
                     (bool(write.pBufferInfo) == bool(write.pImageInfo))) {
                     cacheable = false;
@@ -4330,7 +4288,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
             flush_bind_run();
             trace.Next(2);cmdbuf.pushDescriptorSetKHR(bind_point,pipeline.GetLayout(),index,writes);
             if (cacheable) s.binding_commands.NotePushed(index, signature);
-            else if (reuse) s.binding_commands.ForgetSet(index);
+            else s.binding_commands.ForgetSet(index);
         },
         [&](u32 index,vk::DescriptorSet set) {
             if (const auto& offsets = dynamic_offsets[index]; !offsets.empty()) {
@@ -4339,10 +4297,10 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
                 trace.Next(8);
                 cmdbuf.bindDescriptorSets(bind_point, pipeline.GetLayout(), index, set,
                     vk::ArrayProxy<const u32>{static_cast<u32>(offsets.size()), offsets.data()});
-                if (reuse) s.binding_commands.ForgetSet(index);
+                s.binding_commands.ForgetSet(index);
                 return;
             }
-            if (reuse && s.binding_commands.SameSet(index, set)) return;
+            if (s.binding_commands.SameSet(index, set)) return;
             if (bind_count && index != bind_first + bind_count) flush_bind_run();
             if (!bind_count) bind_first = index;
             bind_run[bind_count++] = set;

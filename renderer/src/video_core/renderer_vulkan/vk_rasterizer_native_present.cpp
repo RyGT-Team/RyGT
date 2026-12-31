@@ -310,12 +310,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     // a 3840x2160 surface, registered as 3200x1800 with a pitch of 3840: the display shows that
     // corner, copied below into an image of the display's size each frame. A lookup by the
     // registered size found nothing and showed guest memory the GPU never wrote: a black screen.
-    // SHADGT_NEO_DISPLAY_CROP=0: as before.
-    static const bool neo_display_crop = [] {
-        const char* env = std::getenv("SHADGT_NEO_DISPLAY_CROP");
-        return Common::IsGt7() && Libraries::Kernel::sceKernelIsNeoMode() != 0 &&
-               !(env && env[0] == '0');
-    }();
+    static const bool neo_display_crop = Common::IsGt7() && Libraries::Kernel::sceKernelIsNeoMode() != 0;
     Native::ImageEntry* corner_of = nullptr;
     if (neo_display_crop) {
         corner_of =

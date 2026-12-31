@@ -632,15 +632,10 @@ public:
         // factor writes keep it from being skipped, SHD-005), so it goes before the others, in
         // order, and is never dropped as too old: on a cold Monza race start 211 draws waited
         // 1.5 s for hull shaders queued behind ~2,500 newer jobs, one wait after another.
-        // SHADGT_TRANSLATE_URGENT_HS=0: in the common queue, as before.
-        static const bool urgent_hs = [] {
-            const char* env = std::getenv("SHADGT_TRANSLATE_URGENT_HS");
-            return !(env && env[0] == '0');
-        }();
         {
             std::scoped_lock lk{mutex};
             job->queued_at = std::chrono::steady_clock::now();
-            if (urgent_hs && job->sw_stage == Shader::SwStage::TessellationControl) {
+            if (job->sw_stage == Shader::SwStage::TessellationControl) {
                 urgent.push_back(std::move(job));
             } else {
                 EnqueueTranslation(queue, std::move(job), MaxAge().count() > 0);
@@ -1240,12 +1235,7 @@ public:
 
 private:
     static void SetCatchUpPolicy(bool on) {
-        static const bool low = [] {
-            const char* value = std::getenv("SHADGT_CATCH_UP_LOW");
-            return !(value && value[0] == '0');
-        }();
-        if (low) Common::SetCompileCatchUp(on);
-        else Common::SetCompileCoresWide(on);
+        Common::SetCompileCatchUp(on);
     }
 
     /// PERF-GT7-029: a catch-up's width; FIX-GT7-106 (port): a backlog's too.
@@ -1416,25 +1406,6 @@ struct PipelineCache::PipelineBuild {
 using Shader::HwStage;
 using Shader::SwStage;
 
-inline bool WarmComputeOn() {
-    static const bool on = [] { const char* p = std::getenv("SHADGT_WARM_COMPUTE");
-                                return !(p && p[0] == '0'); }();
-    return on;
-}
-
-// PERF-GT7-032 (port): a build the GPU's commands wait for runs above normal priority off the
-// compile cores while the other compiles stay there below normal (Common::BeginForegroundCompile).
-// In a GT7 race on a new track two compute pipelines took 1.3-1.6 s each beside a catch-up's
-// compiles on every core. SHADGT_FOREGROUND_COMPILE=0: built as the other compiles are.
-inline bool ForegroundCompileOn() {
-    static const bool on = [] {
-        const char* env = std::getenv("SHADGT_FOREGROUND_COMPILE");
-        return !(env && env[0] == '0');
-    }();
-    return on;
-}
-
-
 size_t UnoccupiedShaderSlot(u64 pgm_hash, size_t candidate); // PERF-GT7-117
 bool TranslatedEverySession(u64 pgm_hash); // FIX-SGT-572, vk_pipeline_cache_stored.cpp
 
@@ -1442,11 +1413,10 @@ bool TranslatedEverySession(u64 pgm_hash); // FIX-SGT-572, vk_pipeline_cache_sto
 // before the precompile stops waiting for it. Queued for the store's one writer, 26,624 of 73,754
 // translations were still missing when the game stopped, some 76 s after it said it was done, and
 // the precompile had skipped 2,224 of 2,987 pipelines (one run on an RTX 4070 / Ryzen 7 8700G,
-// with other builds running meanwhile). SHADGT_PRETRANSLATE_WRITE_NOW=0: queued as before.
+// with other builds running meanwhile).
 inline bool PretranslateWritesNow() {
     static const bool on = [] {
-        const char* env = std::getenv("SHADGT_PRETRANSLATE_WRITE_NOW");
-        return !(env && env[0] == '0') && !EmulatorSettings.IsPipelineCacheArchived();
+        return !EmulatorSettings.IsPipelineCacheArchived();
     }();
     return on;
 }
@@ -1480,21 +1450,6 @@ inline std::atomic<u64> g_diag_built{}, g_diag_build_us{}, g_diag_installed{}, g
 // Required-build context is local to this translation unit and restored after nested waits.
 inline thread_local const std::shared_future<void>* t_required_pipeline_build = nullptr;
 inline thread_local std::unique_lock<LookupLock>* t_required_lookup_lock = nullptr;
-inline bool UnlockedShadersEnabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("SHADGT_ONE_OFF_SHADERS_UNLOCKED");
-        return !value || value[0] != '0';
-    }();
-    return enabled;
-}
-
-inline bool RetryBlockedReadAhead() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("SHADGT_READ_AHEAD_RETRY");
-        return !value || value[0] != '0';
-    }();
-    return enabled;
-}
 
 // DIAG-GTS-515: out of races (menus, loads), the draws that waited for their new pipeline
 // instead of being skipped, by the rule that made them wait, and how long: every 10 s a summary,

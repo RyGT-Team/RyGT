@@ -1,5 +1,4 @@
 // REFACTOR-SGT-308: NativeRenderer's barriers between runs, write versions and source refreshes, moved from vk_rasterizer_native.cpp.
-#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "video_core/renderer_vulkan/cube_in_place.h"
 #include "video_core/renderer_vulkan/corner_in_place.h"
@@ -184,7 +183,7 @@ bool NativeRenderer::RunNeedsBarrier(const Stream& s, const DrawBindings& b, con
     return false;
 }
 
-// PERF-GT7-057 (SHADGT_NATIVE_SAME_TEXEL=0 turns it off): programs that read a picture they store
+// PERF-GT7-057: programs that read a picture they store
 // only at the texel they store, at the mip and layer words of their user data name. GT7's probe
 // filter 0xa8d4b6cd took 30-40% of the GPU's time in races: one run per probe cube, a dispatch per
 // mip [65] and face [66] (layer face + 6 * probe [67]), 42 or 48 of them, each reading cs_img3
@@ -222,20 +221,8 @@ void NativeRenderer::WrittenRange(const Native::ImageEntry* entry, const DrawnRa
     WrittenSubresources(entry, 0, &range);
 }
 
-bool NativeRenderer::SubVersionsOn() {
-    READ_ONCE(bool, on_once);
-    const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_SUB_VERSIONS"); // FIX-208 off: =0
-        return !(env && env[0] == '0');
-    });
-    return on;
-}
-
 u64 NativeRenderer::SubVersion(Native::ImageEntry& entry, u32 mip, u32 layer) {
     const u64 whole = entry.write_version.load(std::memory_order_relaxed);
-    if (!SubVersionsOn()) {
-        return whole;
-    }
     std::scoped_lock lock{entry.sources_mutex};
     const u32 layers = std::max<u32>(entry.info.resources.layers, 1);
     const size_t at = size_t(mip) * layers + layer;
@@ -316,7 +303,7 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
         const u32 mips = std::max<u32>(written->info.resources.levels, 1);
         const u32 layers = std::max<u32>(written->info.resources.layers, 1);
         auto& subs = written->sub_versions;
-        const bool eligible = SubVersionsOn() && mips <= 16 && layers <= 64 &&
+        const bool eligible = mips <= 16 && layers <= 64 &&
                               written->info.type != AmdGpu::ImageType::Color3D;
         const bool partial = range && range->mips != 0 &&
                              (range->mip != 0 || range->mips < mips || range->layer != 0 ||
@@ -375,7 +362,7 @@ std::optional<NativeRenderer::CubePart> NativeRenderer::CubePartOf(Native::Image
     CubeInPlace::Tell(frame);
 #endif
     if (!RytyVr::Ab::Side('q')) return no(nullptr);
-    if (!SubVersionsOn() || !PartSyncOn() || in_async) return no("switches or the compute queue");
+    if (in_async) return no("the compute queue");
     if (num_bindings != 1 || desc.is_depth || desc.mip_fallback_mode != Shader::MipStorageFallbackMode::None ||
         desc.post_op == Shader::SharpFetchPostOp::NativeCubeSampling || b.cube_parts.size() == b.cube_parts.capacity()) {
         return no("bound in another way");
@@ -567,7 +554,6 @@ void NativeRenderer::DrawLevelInPlace(Targets& targets, const DrawBindings& b, u
         part->level_frame = frame;
     }
     if (!RytyVr::Ab::Side('m')) return no(nullptr);
-    if (!SubVersionsOn() || !PartSyncOn()) return no("switches");
     if (part->level_frames < 3) return no("not drawn again and again");
     if (targets.depth) return no("with a depth picture");
     if (several) return no("a level of several pictures");
@@ -726,7 +712,6 @@ bool NativeRenderer::DrawCornerInPlace(Targets& targets, const DrawBindings& b, 
     CornerInPlace::Tell(frame);
 #endif
     if (!RytyVr::Ab::Side('2')) return no(nullptr);
-    if (!SubVersionsOn() || !PartSyncOn()) return no("switches");
     const DrawnRange own = targets.color_ranges[0];
     if (!part->image || part->levels_apart || info.resources != VideoCore::SubresourceExtent{} || info.num_samples != 1 ||
         info.type != AmdGpu::ImageType::Color2D || info.size.depth != 1 || targets.depth || own.mip != 0 || own.mips != 1 ||
@@ -939,7 +924,7 @@ void NativeRenderer::CheckLevel(const Targets& targets, u64 program) {
 #endif
 
 void NativeRenderer::RefreshSources(Native::ImageEntry& texture) {
-    if (read_clean_sources && !texture.sources_dirty.load(std::memory_order_relaxed) &&
+    if (!texture.sources_dirty.load(std::memory_order_relaxed) &&
         !Native::OrderedTiming::Enabled() &&
         !(Common::DiagnosticsBuilt && Rasterizer::Traced(texture.info.guest_address, texture.info.guest_size))) {
         return;
@@ -998,90 +983,80 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
             *same = {source, place, version};
         }
     };
-    if (!SubVersionsOn()) {
-        for (const auto& [source, place] : sources) {
-            if (source->write_version.load(std::memory_order_relaxed) == 0 || !source->image ||
-                source->reused.load(std::memory_order_relaxed)) {
-                continue; // FIX-157: a reused one is stale
-            }
-            pick_whole(source, place);
+    // FIX-208: per layer of the texture, the newest picture any source drew there, against
+    // what the texture holds in that layer; then runs of layers one source drew at once.
+    struct LayerPick {
+        u32 key;
+        Native::ImageEntry* source;
+        Native::SourcePlace place;
+        u32 offset;
+        u64 version;
+    };
+    boost::container::small_vector<LayerPick, 64> best;
+    // PERF-GT7-135: kept by the thread, as `sources` above: each source's copy had a list allocated and freed at every refresh.
+    static thread_local std::vector<u64> source_subs;
+    for (const auto& [source, place] : sources) {
+        if (source->write_version.load(std::memory_order_relaxed) == 0 || !source->image ||
+            source->reused.load(std::memory_order_relaxed)) {
+            continue; // FIX-157: a reused one is stale
         }
-    } else {
-        // FIX-208: per layer of the texture, the newest picture any source drew there, against
-        // what the texture holds in that layer; then runs of layers one source drew at once.
-        struct LayerPick {
-            u32 key;
-            Native::ImageEntry* source;
-            Native::SourcePlace place;
-            u32 offset;
-            u64 version;
-        };
-        boost::container::small_vector<LayerPick, 64> best;
-        // PERF-GT7-135: kept by the thread, as `sources` above: each source's copy had a list allocated and freed at every refresh.
-        static thread_local std::vector<u64> source_subs;
-        for (const auto& [source, place] : sources) {
-            if (source->write_version.load(std::memory_order_relaxed) == 0 || !source->image ||
-                source->reused.load(std::memory_order_relaxed)) {
-                continue; // FIX-157: a reused one is stale
+        const u32 src_layers = std::max<u32>(source->image->Desc().layers, 1u);
+        const u32 dst_layers = std::max<u32>(texture.image->Desc().layers, 1u);
+        const u32 count = std::max<u32>(
+            1u, std::min<u32>(src_layers - std::min<u32>(u32(place.src_layer), src_layers),
+                              dst_layers - std::min<u32>(u32(place.layer), dst_layers)));
+        if (count > 64 || src_layers > 64 || dst_layers > 64) {
+            pick_whole(source, place); // big arrays: one version for all, as before
+            continue;
+        }
+        {
+            std::scoped_lock lock{source->sources_mutex};
+            source_subs = source->sub_versions;
+        }
+        const u64 source_version = source->write_version.load(std::memory_order_relaxed);
+        for (u32 offset = 0; offset < count; ++offset) {
+            const u32 src_layer = u32(place.src_layer) + offset;
+            const size_t at = size_t(place.src_mip) * src_layers + src_layer;
+            const u64 version = at < source_subs.size() ? source_subs[at] : source_version;
+            if (version == 0) {
+                continue; // never drawn there
             }
-            const u32 src_layers = std::max<u32>(source->image->Desc().layers, 1u);
-            const u32 dst_layers = std::max<u32>(texture.image->Desc().layers, 1u);
-            const u32 count = std::max<u32>(
-                1u, std::min<u32>(src_layers - std::min<u32>(u32(place.src_layer), src_layers),
-                                  dst_layers - std::min<u32>(u32(place.layer), dst_layers)));
-            if (count > 64 || src_layers > 64 || dst_layers > 64) {
-                pick_whole(source, place); // big arrays: one version for all, as before
+            const u32 layer = u32(place.layer) + offset;
+            const u32 key = (u32(place.mip) << 16) | layer;
+            const u64 holds =
+                std::max({held[key], SubVersion(texture, u32(place.mip), layer), foreign});
+            if (version <= holds) {
                 continue;
             }
-            {
-                std::scoped_lock lock{source->sources_mutex};
-                source_subs = source->sub_versions;
-            }
-            const u64 source_version = source->write_version.load(std::memory_order_relaxed);
-            for (u32 offset = 0; offset < count; ++offset) {
-                const u32 src_layer = u32(place.src_layer) + offset;
-                const size_t at = size_t(place.src_mip) * src_layers + src_layer;
-                const u64 version = at < source_subs.size() ? source_subs[at] : source_version;
-                if (version == 0) {
-                    continue; // never drawn there
-                }
-                const u32 layer = u32(place.layer) + offset;
-                const u32 key = (u32(place.mip) << 16) | layer;
-                const u64 holds =
-                    std::max({held[key], SubVersion(texture, u32(place.mip), layer), foreign});
-                if (version <= holds) {
-                    continue;
-                }
-                const auto same = std::ranges::find_if(
-                    best, [&](const LayerPick& pick) { return pick.key == key; });
-                if (same == best.end()) {
-                    best.push_back({key, source, place, offset, version});
-                } else if (version > same->version) {
-                    *same = {key, source, place, offset, version};
-                }
+            const auto same = std::ranges::find_if(
+                best, [&](const LayerPick& pick) { return pick.key == key; });
+            if (same == best.end()) {
+                best.push_back({key, source, place, offset, version});
+            } else if (version > same->version) {
+                *same = {key, source, place, offset, version};
             }
         }
-        std::ranges::sort(best, [](const LayerPick& a, const LayerPick& b) {
-            return std::tie(a.source, a.place.mip, a.place.src_mip, a.place.layer, a.offset) <
-                   std::tie(b.source, b.place.mip, b.place.src_mip, b.place.layer, b.offset);
-        });
-        for (size_t i = 0; i < best.size();) {
-            size_t j = i + 1;
-            while (j < best.size() && best[j].source == best[i].source &&
-                   best[j].place.mip == best[i].place.mip &&
-                   best[j].place.src_mip == best[i].place.src_mip &&
-                   best[j].place.layer == best[i].place.layer &&
-                   best[j].place.src_layer == best[i].place.src_layer &&
-                   best[j].offset == best[j - 1].offset + 1 &&
-                   best[j].version == best[i].version) {
-                ++j;
-            }
-            Native::SourcePlace place = best[i].place;
-            place.layer += s32(best[i].offset);
-            place.src_layer += s32(best[i].offset);
-            picks.push_back({best[i].source, place, best[i].version, u32(j - i)});
-            i = j;
+    }
+    std::ranges::sort(best, [](const LayerPick& a, const LayerPick& b) {
+        return std::tie(a.source, a.place.mip, a.place.src_mip, a.place.layer, a.offset) <
+               std::tie(b.source, b.place.mip, b.place.src_mip, b.place.layer, b.offset);
+    });
+    for (size_t i = 0; i < best.size();) {
+        size_t j = i + 1;
+        while (j < best.size() && best[j].source == best[i].source &&
+               best[j].place.mip == best[i].place.mip &&
+               best[j].place.src_mip == best[i].place.src_mip &&
+               best[j].place.layer == best[i].place.layer &&
+               best[j].place.src_layer == best[i].place.src_layer &&
+               best[j].offset == best[j - 1].offset + 1 &&
+               best[j].version == best[i].version) {
+            ++j;
         }
+        Native::SourcePlace place = best[i].place;
+        place.layer += s32(best[i].offset);
+        place.src_layer += s32(best[i].offset);
+        picks.push_back({best[i].source, place, best[i].version, u32(j - i)});
+        i = j;
     }
     if (traced) {
         // DIAG-165: each source's version against what the texture holds.
@@ -1393,13 +1368,8 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
     // from memory (which never holds what the GPU wrote), stayed zero, so one map in two put the
     // whole scene in shadow: the flickering dark band at Alsace. Vulkan copies no colour image
     // into a depth one, so the picture goes through a buffer.
-    READ_ONCE(bool, on_once);
-    const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_DEPTH_TWINS");
-        return !(env && env[0] == '0');
-    });
     const auto& info = entry.info;
-    if (!on || entry.from_cpu || !entry.image || info.num_samples != 1 ||
+    if (entry.from_cpu || !entry.image || info.num_samples != 1 ||
         info.props.has_stencil ||
         (!info.props.is_depth && !LiverpoolToVK::IsFormatDepthCompatible(info.pixel_format)) ||
         !DrawTwinDue(entry)) { // (PERF-SGT-516)
@@ -1517,15 +1487,6 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
     }
 }
 
-bool NativeRenderer::PartSyncOn() {
-    READ_ONCE(bool, on_once);
-    const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_PART_SYNC"); // FIX-210 off: =0
-        return !(env && env[0] == '0');
-    });
-    return on;
-}
-
 void NativeRenderer::SyncPartFromWholes(Native::ImageEntry& part, const DrawnRange& range) {
     // FIX-210: on the PS4 a target that is mips or layers of a larger one (FIX-197) is the same
     // memory, and what other work wrote into the larger one is in the part when the part is
@@ -1541,7 +1502,7 @@ void NativeRenderer::SyncPartFromWholes(Native::ImageEntry& part, const DrawnRan
                e.info.type != AmdGpu::ImageType::Color3D;
     };
     // PERF-SGT-516: in a section it is done already, and nothing wrote the wholes since
-    if (!PartSyncOn() || !SubVersionsOn() || part.from_cpu || (range.mips == 0) | (Ctx().section != nullptr) ||
+    if (part.from_cpu || (range.mips == 0) | (Ctx().section != nullptr) ||
         !eligible(part)) {
         return;
     }
@@ -1869,11 +1830,6 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, b
         }
         return entry.info.guest_address >= 0xf000000000ULL ? 16_MB : kCarThumbnailWriteback;
     };
-    READ_ONCE(bool, extra_cpu_writebacks_once);
-    const bool extra_cpu_writebacks = extra_cpu_writebacks_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_CPU");
-        return !(env && env[0] == '0');
-    });
     NotePicturesRead(s, b.sampled); // NAT-140
     if (targets && WritesAlreadyNoted(*targets)) { // FEAT-SGT-089
         Native::MemoCount(Native::MemoNoteKept);
@@ -1906,7 +1862,7 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, b
             if (entry && entry->info.num_samples == 1) {
                 const u64 size = entry->info.guest_size;
                 const auto initial = Native::ClassifyHighCpuWriteback(entry->info.guest_address,
-                    size, NativeInplaceFrom(), 0, 0, extra_cpu_writebacks, writeback_size(*entry));
+                    size, NativeInplaceFrom(), 0, 0, true, writeback_size(*entry));
                 each_draw |= initial == Native::HighCpuWriteback::Admit ||
                              initial == Native::HighCpuWriteback::OverLimit;
                 if (initial == Native::HighCpuWriteback::Existing) {

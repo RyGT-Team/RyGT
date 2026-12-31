@@ -165,7 +165,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     // GPU culling block 0x1020000000-0x1020412000. Its watched pages faulted on the compute
     // queue's read pointer GT7 keeps there (0x1020000440, 0x10202355c0), and reads through the
     // region met bytes the culling passes wrote in place: the road went dark for single frames,
-    // also while paused (shown by SHADGT_NATIVE_WRITE_REGIONS=0 and a Shift+F8 dump).
+    // also while paused.
     static const bool avoid_listed = [] {
         const char* env = std::getenv("SHADGT_REGION_AVOID_LISTED");
         return !(env && env[0] == '0');
@@ -247,14 +247,10 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     }
     // GPU-only guest allocations need not have CPU-importable backing. They still need
     // storage for shader writes (including the terrain's persistent shadow map).
-    // PERF-GT7-131 (SHADGT_REGION_COPY=0 off): a region over small mappings not imported yet (a
+    // PERF-GT7-131: a region over small mappings not imported yet (a
     // streamed texture's memory that a shader also writes) takes its first bytes from a copy,
     // as one over memory that cannot be imported does: these were two thirds of the imports
     // left in a driven race after PERF-GT7-130 (~0.2 ms each, hundreds in one frame).
-    static const bool region_copy = [] {
-        const char* env = std::getenv("SHADGT_REGION_COPY");
-        return !(env && env[0] == '0');
-    }();
     RytyVr::Events::Note(in_async ? "region made by compute" : "region made", begin, end - begin);
     ReplayEvent(in_async ? "region made by compute" : "region made", begin, end, merged.size());
     if (!merged.empty()) RytyVr::Events::Note(in_async ? "  by compute, with others taken in" : "  with others taken in", begin, merged.size());
@@ -272,7 +268,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     // authoritative old GPU buffers below, including their pending CPU dirty pages.
     for (const auto gap : gaps) {
         const u64 gap_size = gap.end-gap.begin;
-        bool imported = !(region_copy && gap_size <= 64_MB &&
+        bool imported = !(gap_size <= 64_MB &&
                           InSmallUnimportedMapping(*direct, gap.begin, gap_size)) &&
                         direct->EnsureImported(gap.begin,gap_size); // PERF-GT7-131
         if (imported) {
@@ -523,7 +519,7 @@ void NativeRenderer::SortRegionWrites() {
                 dynamic = false;
             }
 #endif
-            // PERF-SGT-055 (SHADGT_NATIVE_MIRROR_KEEP_WRITTEN=1, off by default): as FIX-184's
+            // PERF-SGT-055: as FIX-184's
             // diagnosis switch, in every build. A dropped mirror's range is read in place over PCIe
             // for up to five minutes (PERF-GTS-386); keeping it and copying the pages the CPU wrote
             // (about 1.3 MB a frame at Tokyo) cut GT7's GPU time in the rain pack from about 24 to
@@ -533,12 +529,8 @@ void NativeRenderer::SortRegionWrites() {
             // 40.1-40.9 with it off, the GPU's time a frame about 17.2 ms against 20.8. In GT Sport
             // it cost: 50.2 against 55.8 fps at the same spot, GPU time a frame up from 9.7 to
             // 10.8 ms and the game's own threads about one core busier (the write faults); it stays
-            // off there. SHADGT_NATIVE_MIRROR_KEEP_WRITTEN=0 or 1 overrides it in either game.
-            static const bool keep_written = [] {
-                const char* env = std::getenv("SHADGT_NATIVE_MIRROR_KEEP_WRITTEN");
-                if (env && *env) return env[0] == '1';
-                return Common::IsGt7();
-            }();
+            // off there.
+            static const bool keep_written = Common::IsGt7();
             if (dynamic && keep_written) {
                 dynamic = false;
             }
@@ -626,11 +618,11 @@ void NativeRenderer::NoteMirrorDiagnostic(u32 reason,u64 requested_begin,u64 req
 }
 
 bool NativeRenderer::IsDynamic(VAddr begin, VAddr end, u64* blocked_granule, u64* blocked_age) {
-    constexpr u64 DynamicFrames = 600; // then the granule may be mirrored again
+    constexpr u64 DynamicFrames = 600; // a dropped granule waits 6 or 32 times this
     if (dynamic_granules.empty()) {
         return false;
     }
-    // PERF-GTS-386 (SHADGT_MIRROR_DROP_BACKOFF=1): memory the game keeps rewriting was mirrored
+    // PERF-GTS-386: memory the game keeps rewriting was mirrored
     // again every 600 frames, written, and dropped again: in a race about 15 mirrors a second
     // went that way (as many as granules left the list), each drop made the mirrors beside it
     // anew (up to 1.2 GB of copies in 10 s at Tokyo) and refused the 150 or so prepared draws
@@ -639,21 +631,15 @@ bool NativeRenderer::IsDynamic(VAddr begin, VAddr end, u64* blocked_granule, u64
     // 3600 frames (a minute at 60 fps), and for 19200 (about five minutes) once it was
     // dropped a second time. (Doubling from 600 frames took minutes to settle: after 70 s of
     // a race the drops had only fallen from 150 to 55 in 10 s.)
-    static const bool backoff = [] {
-        const char* env = std::getenv("SHADGT_MIRROR_DROP_BACKOFF");
-        return !env || !*env || env[0] == '1'; // PERF-GTS-407: on unless set to something else
-    }();
     for (u64 granule = begin >> 16; granule <= (end - 1) >> 16; ++granule) {
         const auto it = dynamic_granules.find(granule);
         if (it == dynamic_granules.end()) {
             continue;
         }
-        u64 wait = DynamicFrames;
-        if (backoff) {
-            const auto strikes = dynamic_strikes.find(granule);
-            wait = strikes != dynamic_strikes.end() && strikes->second > 1 ? DynamicFrames * 32
-                                                                            : DynamicFrames * 6;
-        }
+        const auto strikes = dynamic_strikes.find(granule);
+        const u64 wait = strikes != dynamic_strikes.end() && strikes->second > 1
+                             ? DynamicFrames * 32
+                             : DynamicFrames * 6;
         if (frame - it->second < wait) {
             if(blocked_granule)*blocked_granule=granule << 16;
             if(blocked_age)*blocked_age=frame-it->second;
@@ -1281,7 +1267,6 @@ bool NativeRenderer::PrepareRegionWriteback(WritebackPlan& plan,
 bool NativeRenderer::PrepareRegionWritebackRange(WritebackPlan& plan,
     std::span<const std::pair<VAddr, u64>> writes, bool shader) {
     plan.shader = shader;
-    if (!NativeRegionWritebackEnabled()) return true;
     // PERF-GT7-842: a range names each page once, so its pages are looked for among those of the ranges before it only. Each was
     // compared with every page so far: SUGO's culling took 73 us a job where its tables spanned many (9 to 15 us else).
     const bool once = shader && writes.size() == 1;
@@ -1333,8 +1318,7 @@ bool NativeRenderer::PrepareRegionWritebackRange(WritebackPlan& plan,
                             frame - recent_frame <= 600)
                             plan.forget_pages.emplace_back(region.begin, page);
                     }
-                    if (NativeInplaceWritebackEnabled())
-                        plan.skipped_listed |= std::ranges::any_of(NativeInplaceRanges(),
+                    plan.skipped_listed |= std::ranges::any_of(NativeInplaceRanges(),
                             [&](const auto& range) { return from < range.second && range.first < to; });
                     continue;
                 }
@@ -1345,8 +1329,7 @@ bool NativeRenderer::PrepareRegionWritebackRange(WritebackPlan& plan,
 #ifdef RYGT_VR_DEV
                     recent |= all_pages_recent; // PERF-GT7-861
 #endif
-                    const bool listed = NativeInplaceWritebackEnabled() &&
-                        std::ranges::any_of(NativeInplaceRanges(), [&](const auto& range) {
+                    const bool listed = std::ranges::any_of(NativeInplaceRanges(), [&](const auto& range) {
                             return page < range.second && range.first < page + 4096 &&
                                    from < range.second && range.first < to;
                         });
@@ -1544,10 +1527,6 @@ void NativeRenderer::RecordRegionWriteback(const std::shared_ptr<WritebackPlan>&
         if (found == regions.end()) UNREACHABLE_MSG("native writeback region changed after preflight");
         found->second.gpu_pages->insert(std::move(mark.node));
     }
-    static const bool combine_pages = [] {
-        const char* env = std::getenv("SHADGT_COMBINE_WRITEBACK_PAGES"); // PERF-SGT-226
-        return !(env && env[0] == '0' && env[1] == '\0');
-    }();
     RecordCpuWriteback(plan); // FIX-SGT-266: the parts without an imported buffer
     for (size_t i = 0; i < plan.parts.size();) {
         auto& part = plan.parts[i];
@@ -1557,7 +1536,7 @@ void NativeRenderer::RecordRegionWriteback(const std::shared_ptr<WritebackPlan>&
         }
         u64 bytes = part.size;
         size_t end = i + 1;
-        if (combine_pages && plan.shader) {
+        if (plan.shader) {
             while (end < plan.parts.size() && plan.parts[end].guest &&
                    Native::ExtendShaderWriteback(part, bytes, plan.parts[end])) {
                 bytes += plan.parts[end++].size;
@@ -2133,11 +2112,6 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     if (!direct) {
         UNREACHABLE_MSG("native region refresh requires imported guest memory");
     }
-    static const bool reuse_full_download = [] {
-        const char* env = std::getenv("SHADGT_REUSE_FULL_DOWNLOAD"); // PERF-SGT-221
-        const bool enabled = !(env && std::strcmp(env, "0") == 0);
-        return enabled;
-    }();
     auto& refresh = scratch.plans;
     if (refresh.size() < pages.size()) refresh.resize(pages.size());
     {
@@ -2171,7 +2145,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
             !direct->EnsureImported(page, page_bytes)) {
             UNREACHABLE_MSG("native region refresh page import or alignment failed");
         }
-        plan.download_only = reuse_full_download && !plan.remapped && plan.downloads.size() == 1 &&
+        plan.download_only = !plan.remapped && plan.downloads.size() == 1 &&
                              plan.downloads.front().first == page &&
                              plan.downloads.front().second == page + page_bytes;
         // PERF-SGT-473, PERF-GT7-717: only a remapped page is copied from its import, the others from the upload memory.
@@ -2264,16 +2238,11 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         held_stats.pages += pages.size();
         for (size_t i = 0; i < pages.size(); ++i) held_stats.pictures += refresh[i].download_only && !refresh[i].before;
     }
-    if (dedup_download_pages) region.recent_downloads = {};
+    region.recent_downloads = {};
     // PERF-104 (port of shadgt7's switch): consecutive pages are watched again in one call.
-    // SHADGT_NATIVE_REFRESH_BATCH=0: each page on its own (diagnosis).
-    static const bool watch_batch = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_REFRESH_BATCH");
-        return !(env && env[0] == '0');
-    }();
     for (size_t first = 0; first < pages.size();) {
         size_t last = first + 1;
-        while (watch_batch && last < pages.size() && pages[last] == pages[last - 1] + 4096) ++last;
+        while (last < pages.size() && pages[last] == pages[last - 1] + 4096) ++last;
         const VAddr watched_end = std::min(region.end, pages[last - 1] + 4096);
         WatchPages(pages[first], watched_end - pages[first]);
         first = last;
@@ -2448,7 +2417,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
             return env ? env[0] != '0' : Common::IsGt7();
         }();
         if (keep_card_writes && !force_whole && page_bytes % 4 == 0 && CardWrites::MayTouch(page, frame)) {
-            const bool changed_only = !NativeRegionWritebackEnabled() || (was_recent && (gpu_wrote || compare_all));
+            const bool changed_only = (was_recent && (gpu_wrote || compare_all));
 #ifdef RYGT_VR_DEV
             CullWatch::g_why = "FIX-GT7-458";
 #endif
@@ -2461,8 +2430,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
                 continue;
             }
         }
-        if (force_whole || !before || (NativeRegionWritebackEnabled() &&
-                                      (!was_recent || (!gpu_wrote && !compare_all)))) {
+        if (force_whole || !before || ((!was_recent || (!gpu_wrote && !compare_all)))) {
 #ifdef RYGT_VR_DEV
             CullWatch::g_why = !before ? "whole, no copy of before" : !was_recent ? "whole, page not written lately" : "whole, no write of the card noted";
 #endif

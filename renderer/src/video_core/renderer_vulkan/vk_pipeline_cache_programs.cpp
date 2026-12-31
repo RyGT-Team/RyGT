@@ -157,11 +157,7 @@ bool PipelineCache::VariantFits(const Shader::Info* matched, u32 sw, u64 variant
 static bool MatchesLastSpecialization(const Shader::StageSpecialization& stored,
                                       const Shader::Info& info, const Shader::RuntimeInfo& runtime,
                                       const Shader::Profile& profile, Shader::Backend::Bindings binding) {
-    static const bool direct = [] {
-        const char* value = std::getenv("SHADGT_VERTEX_MATCH"); // PERF-SGT-230
-        return !(value && std::strcmp(value, "0") == 0);
-    }();
-    if (direct && info.sw_stage == Shader::SwStage::Vertex && info.has_fetch_shader && info.images.empty() &&
+    if (info.sw_stage == Shader::SwStage::Vertex && info.has_fetch_shader && info.images.empty() &&
         info.fmasks.empty() && info.samplers.empty()) {
         try {
             return stored.MatchesBufferVertex(info, runtime, binding);
@@ -275,12 +271,11 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
                     t_promote_hash = params.hash;
                 }
                 if (!regs_override) { deferred_miss = true; translation_skipped |= skip; }
-                else if (RetryBlockedReadAhead()) read_ahead_blocked = true;
+                else read_ahead_blocked = true;
                 return std::make_tuple(nullptr, vk::ShaderModule{}, u64{0});
             }
             if (!may_skip) {
-                if (t_required_lookup_lock && UnlockedShadersEnabled() &&
-                    CanUnlockRequired(regs_override != nullptr, defer_misses) && PreservesDepthOutput() &&
+                if (t_required_lookup_lock && CanUnlockRequired(regs_override != nullptr, defer_misses) && PreservesDepthOutput() &&
                     pending->second.wait_for(std::chrono::seconds{0}) != std::future_status::ready) {
                     // The map entry can be erased or rehashed while unlocked. Own its
                     // shared state, then let the outer lookup restart every stage/key.
@@ -308,14 +303,10 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
     // FIX-018: stored permutations of a program with an else after an empty if were translated
     // with the else running for every invocation. Translate those programs again, once; the new
     // permutations start after the stored ones, so their pipelines are new as well.
-    static const bool reuse_fix_checks = [] {
-        const char* setting = std::getenv("SHADGT_REUSE_SHADER_FIX_CHECKS"); // PERF-SGT-227
-        return !(setting && std::string_view(setting) == "0");
-    }();
     const bool first_use = [&] {
-        if (reuse_fix_checks && it_pgm.value()->use_checked) return false;
+        if (it_pgm.value()->use_checked) return false;
         const bool first = else_scope_checked.insert(params.hash).second;
-        if (reuse_fix_checks) it_pgm.value()->use_checked = true;
+        it_pgm.value()->use_checked = true;
         return first;
     }();
 #ifndef NDEBUG
@@ -409,7 +400,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
         }
     }
     const u32 applied_fixes = [&] {
-        if (reuse_fix_checks && needed_fixes == 0) return 0u;
+        if (needed_fixes == 0) return 0u;
         const auto known = else_scope_fixed.find(params.hash);
         const auto session = session_fix_marks.find(params.hash);
         return (known != else_scope_fixed.end() ? known->second.fixes : 0u) |
@@ -468,11 +459,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
     u32 diag_with_info = 0, diag_skipped_flags = 0, diag_no_spec = 0, diag_memo = 0;
     // PERF-044: replay the last search when its inputs are the same. -DisablePerf 56.
     static const bool memo_enabled = Common::PerfFeatureEnabled(56);
-    static const bool own_ahead_match = [] {
-        const char* value = std::getenv("SHADGT_READ_AHEAD_OWN_MATCH");
-        return !(value && value[0] == '0');
-    }();
-    const bool ahead = own_ahead_match && regs_override != nullptr;
+    const bool ahead = regs_override != nullptr;
     auto& memo = program->SearchMemo(ahead);
     auto& last_match = program->SearchLastMatch(ahead);
     const bool memo_stage = memo_enabled && (hw_stage == HwStage::Fragment ||
@@ -510,11 +497,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
             if (fast_mode && permutation.inputs.valid &&
                 Shader::StageSpecialization::Packable(info) &&
                 permutation.inputs.start == binding && permutation.inputs.runtime_info == runtime_info) {
-                static const bool compare_fragment_inputs = [] {
-                    const char* setting = std::getenv("SHADGT_COMPARE_FRAGMENT_INPUTS"); // PERF-SGT-229
-                    return !(setting && std::string_view(setting) == "0");
-                }();
-                if (compare_fragment_inputs && info.sw_stage == SwStage::Fragment) {
+                if (info.sw_stage == SwStage::Fragment) {
                     packed_match = Shader::StageSpecialization::MatchesFragmentInputs(
                         info, permutation.inputs.words, permutation.spec.fetch_shader_data);
                 } else {
@@ -715,12 +698,8 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
     if (AsyncTranslation()) {
         // FIX-078: a translation the workers made for these inputs.
         const bool read_ahead = regs_override != nullptr;
-        const bool insert = !read_ahead || RetryBlockedReadAhead();
         if (TakeReadyTranslation(hw_stage, sw_stage, params.hash, *program, params, runtime_info,
-                                 binding, insert)) {
-            if (!insert) {
-                return std::make_tuple(nullptr, vk::ShaderModule{}, u64{0});
-            }
+                                 binding)) {
             return GetProgram(hw_stage, sw_stage, params, binding);
         }
         // FIX-SGT-094: a translation the walker storage refuses now is a plain miss. Nothing is
@@ -734,7 +713,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
         if (ShaderCapture::HoldsTranslations()) {
             return std::make_tuple(nullptr, vk::ShaderModule{}, u64{0});
         }
-        const bool unlocked = t_required_lookup_lock && UnlockedShadersEnabled() && !read_ahead &&
+        const bool unlocked = t_required_lookup_lock && !read_ahead &&
                               PreservesDepthOutput();
         if (read_ahead || defer_misses || skip_wait || unlocked) {
             // A shader an upcoming draw needs (or this draw, which looks again once the next
@@ -746,7 +725,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
             // the queue, never dropped as too old) and moved to the front; nothing waits for it.
             const bool promote = t_promote_skipped && !read_ahead && !unlocked;
             if (!S().stage_deferred || skip_wait || unlocked || promote ||
-                (read_ahead && RetryBlockedReadAhead())) {
+                (read_ahead)) {
                 S().stage_deferred = true;
                 QueueTranslation(hw_stage, sw_stage, params, runtime_info, binding,
                                  !unlocked && !promote);
@@ -756,7 +735,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
             if (!read_ahead) {
                 deferred_miss = true;
                 translation_skipped |= skip_wait;
-            } else if (RetryBlockedReadAhead()) {
+            } else {
                 read_ahead_blocked = true;
             }
             return std::make_tuple(nullptr, vk::ShaderModule{}, u64{0});
@@ -768,7 +747,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
             QueueTranslation(hw_stage, sw_stage, params, runtime_info, binding);
             HarvestTranslations(params.hash, true, hw_stage, sw_stage, runtime_info, binding);
             if (TakeReadyTranslation(hw_stage, sw_stage, params.hash, *program, params,
-                                     runtime_info, binding, true)) {
+                                     runtime_info, binding)) {
                 return GetProgram(hw_stage, sw_stage, params, binding);
             }
         }

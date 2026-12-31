@@ -1296,25 +1296,16 @@ bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
             // PERF-065: moved, not copied; the selection is recycled after the draw and keeps
             // the shadow's old buffer (its capacity).
             std::swap(info.flattened_ud_buf, selected.flattened);
-            // PERF-GT7-122 (SHADGT_FLAT_PREFETCH=0 off): the command thread wrote these dwords on
+            // PERF-GT7-122: the command thread wrote these dwords on
             // another core a moment ago, and the first read of each stage's buffer descriptors
             // was 40% of BindBuffers' own time in a 20-car race (profile by line, 2026-11-10):
             // Asked for now, their cache lines arrive while the targets are resolved.
-            READ_ONCE(bool, prefetch_once);
-            const bool prefetch = prefetch_once([] {
-                const char* env = std::getenv("SHADGT_FLAT_PREFETCH");
-                return !(env && env[0] == '0');
-            });
 #if defined(_M_X64) || defined(__x86_64__)
-            if (prefetch) {
-                const char* const data = reinterpret_cast<const char*>(info.flattened_ud_buf.data());
-                const size_t bytes = std::min<size_t>(info.flattened_ud_buf.size() * sizeof(u32), 1024);
-                for (size_t at = 0; at < bytes; at += 64) {
-                    Common::FetchRead(data + at);
-                }
+            const char* const data = reinterpret_cast<const char*>(info.flattened_ud_buf.data());
+            const size_t bytes = std::min<size_t>(info.flattened_ud_buf.size() * sizeof(u32), 1024);
+            for (size_t at = 0; at < bytes; at += 64) {
+                Common::FetchRead(data + at);
             }
-#else
-            static_cast<void>(prefetch);
 #endif
             // PERF-SGT-463: the zero fill is not repeated over zeros. The draws here take their dwords from
             // the selection, so nothing fills the sources between two of them, and GT7's paused

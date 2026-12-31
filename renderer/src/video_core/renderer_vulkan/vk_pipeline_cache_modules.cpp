@@ -99,15 +99,10 @@ vk::ShaderModule PipelineCache::TakePrefetchedModule(u64 pgm_hash, size_t perm_i
 // PERF-GT7-118: the module of a stored permutation, made on a store reader from the SPIR-V it
 // just read instead of on the command thread when a draw matches it: GT7's first race frame
 // matched ~700 stored programs and opened, read and turned each one into a module there, one
-// after another (~0.3 ms each). Same checks as LoadStoredModule. SHADGT_PREFETCH_MODULES=0: as
-// before.
+// after another (~0.3 ms each). Same checks as LoadStoredModule.
 void PipelineCache::PrefetchStoredModule(u64 pgm_hash, size_t perm_idx,
                                          const std::vector<u32>& words) {
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_PREFETCH_MODULES");
-        return !(env && env[0] == '0');
-    }();
-    if (!enabled || !IsCompleteSpirv(words)) {
+    if (!IsCompleteSpirv(words)) {
         return;
     }
     if (const auto emulation = FindFloatAtomicEmulation(words);

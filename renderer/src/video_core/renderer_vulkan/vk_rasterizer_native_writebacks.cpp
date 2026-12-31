@@ -170,7 +170,7 @@ void NativeRenderer::WritebacksBefore(DrawBindings& b) {
     ReplayNoteCards(b.gpu_writes.data(), b.gpu_writes.size()); // DIAG-SGT-522
 #endif
     bool needs_region_writeback = false;
-    if (NativeRegionWritebackEnabled()) for (const auto [address, size] : b.gpu_writes) {
+    for (const auto [address, size] : b.gpu_writes) {
         if (!size) continue;
         if (address > UINT64_MAX - size) {
             ASSERT_MSG(false, "native writeback range overflow");
@@ -184,7 +184,7 @@ void NativeRenderer::WritebacksBefore(DrawBindings& b) {
             const Region& region = it->second;
             const VAddr from = std::max(address, region.begin), to = std::min(end, region.end);
             if (from >= to) continue;
-            if (NativeInplaceWritebackEnabled() && std::ranges::any_of(NativeInplaceRanges(),
+            if (std::ranges::any_of(NativeInplaceRanges(),
                     [&](const auto& range) { return from < range.second && range.first < to; })) {
                 needs_region_writeback = true;
                 break;
@@ -243,14 +243,9 @@ void NativeRenderer::WritebacksBefore(DrawBindings& b) {
 // submission, before the fence the CPU waits for. GT7 saves a car's thumbnail this way: it copies
 // the finished 1920x1080 picture into two 1920x540 targets there, waits for the GPU and encodes
 // them to PNG, so the saved thumbnail held what that memory held before: black. GT7 draws few such
-// pictures: ten in a session with one customization. SHADGT_NATIVE_WRITEBACK_CPU=0: as before.
+// pictures: ten in a session with one customization.
 void NativeRenderer::WritebackForCpu(const Native::ImageEntry* entry) {
-    READ_ONCE(bool, on_once);
-    const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_CPU");
-        return !(env && env[0] == '0');
-    });
-    if (!on || entry->info.guest_address < InplaceFrom() ||
+    if (entry->info.guest_address < InplaceFrom() ||
         std::ranges::find(writebacks, entry) != writebacks.end()) {
         return;
     }
@@ -269,13 +264,8 @@ void NativeRenderer::WritebackForCpu(const Native::ImageEntry* entry) {
 // with no rain to draw it samples the fill right away. Those mips showed as a 64 KB block of huge
 // values at every frame of a pre-race screen, under a large halo. A fill or a copy gets its region
 // after this; a draw or dispatch has it already, and refreshes it again when this returns true.
-// SHADGT_NATIVE_WRITEBACK_REFRESH=0: as before.
 bool NativeRenderer::SendWritebacksDue() {
-    static const bool refresh = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_REFRESH");
-        return !(env && env[0] == '0');
-    }();
-    if (!refresh || !writebacks_due) {
+    if (!writebacks_due) {
         return false;
     }
     GlobalBarrier(); // the pictures go back here
@@ -501,25 +491,19 @@ void NativeRenderer::FlushWritebacks() {
     } catch (...) {
         UNREACHABLE_MSG("native image download preflight allocation failed");
     }
-    static const bool batched = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_BATCH");
-        return !(env && env[0] == '0');
-    }();
     Native::DownloadBatch batch;
     std::vector<std::pair<VAddr, VAddr>> batch_ranges;
     try { batch_ranges.reserve(plans.size()); }
     catch (...) { UNREACHABLE_MSG("native image download batch planning failed"); }
     bool use_batch = false;
-    if (batched) {
-        const u64 step_alignment = std::max<u64>(alignment, 256);
-        u64 bytes = 0;
-        for (const auto& plan : plans) {
-            const auto& info = plan.entry->info;
-            if (!info.props.is_tiled && !info.props.is_bgr_packed_float) continue;
-            bytes += 2 * Common::AlignUp(u64(info.guest_size), step_alignment);
-        }
-        use_batch = bytes != 0 && registry->BeginDownloads(batch, bytes, alignment);
+    const u64 step_alignment = std::max<u64>(alignment, 256);
+    u64 bytes = 0;
+    for (const auto& plan : plans) {
+        const auto& info = plan.entry->info;
+        if (!info.props.is_tiled && !info.props.is_bgr_packed_float) continue;
+        bytes += 2 * Common::AlignUp(u64(info.guest_size), step_alignment);
     }
+    use_batch = bytes != 0 && registry->BeginDownloads(batch, bytes, alignment);
     // PERF-GTS-462: the copies of a picture's downloaded bytes into guest memory and the regions
     // over it wait until the batch is finished, for all the pictures of the batch together: one
     // FinishDownloads (3 barriers, the re-tiling dispatches) and one barrier, instead of those for
@@ -535,13 +519,9 @@ void NativeRenderer::FlushWritebacks() {
         vk::Buffer video{};
         u64 video_delta = 0;
     };
-    // PERF-SGT-179 (SHADGT_WRITEBACK_REGION_FROM_VIDEO=1, off by default): the regions over a
+    // PERF-SGT-179: the regions over a
     // re-tiled picture get its bytes from the batch's scratch buffer in video memory, where the
     // re-tiling left them, not from guest memory right after they were written there.
-    static const bool from_video = [] {
-        const char* env = std::getenv("SHADGT_WRITEBACK_REGION_FROM_VIDEO");
-        return !(env && env[0] == '0' && env[1] == 0);
-    }();
     std::vector<DeferredCopies> deferred;
     std::vector<std::pair<VAddr, VAddr>> deferred_ranges;
     // PERF-SGT-449: the re-tiling's closing barrier (transfer to transfer and host) is left out
@@ -658,7 +638,7 @@ void NativeRenderer::FlushWritebacks() {
                         Region& region = it->second;
                         const VAddr begin = std::max(from, region.begin), end = std::min(to, region.end);
                         for (VAddr page = Common::AlignDown(begin, 4096); begin < end && page < end; page += 4096) {
-                            region.MarkDownloadPage(page, dedup_download_pages);
+                            region.MarkDownloadPage(page);
                             diag_region_marks[3].fetch_add(1, std::memory_order_relaxed); // DIAG-GTS-411
                             Native::AddPageDownloadRange(downloaded_ranges[page], std::max(begin, page),
                                                          std::min(end, page + 4096));
@@ -727,7 +707,7 @@ void NativeRenderer::FlushWritebacks() {
             // PERF-SGT-179: re-tiled in the batch's scratch buffer: its bytes are there too.
             vk::Buffer in_video{};
             u64 in_video_delta = 0;
-            if (from_video && use_batch && batch.scratch && batch.tilings.size() == tilings_before + 1 &&
+            if (use_batch && batch.scratch && batch.tilings.size() == tilings_before + 1 &&
                 batch.tilings.back().out == plan.out.get() &&
                 batch.tilings.back().out_offset == plan.offset) {
                 in_video = vk::Buffer{Handle<VkBuffer_T>(batch.scratch->NativeHandle())};
@@ -771,7 +751,7 @@ void NativeRenderer::FlushWritebacks() {
                         continue;
                     }
                     for (VAddr page = Common::AlignDown(from, 4096); from < to && page < to; page += 4096) {
-                        region.MarkDownloadPage(page, dedup_download_pages);
+                        region.MarkDownloadPage(page);
                         diag_region_marks[4].fetch_add(1, std::memory_order_relaxed); // DIAG-GTS-411
                         Native::AddPageDownloadRange(downloaded_ranges[page], std::max(from, page),
                                                      std::min(to, page + 4096));
@@ -890,10 +870,6 @@ void NativeRenderer::ChunkFlushCheck() {
     // starts and full barriers a frame). Tokyo replay, RTX 4070 laptop, in-run A/B over 4 min:
     // frame time -0.6 +- 0.6 ms, GPU busy -0.9 +- 0.4 ms. SHADGT_FEED_GPU_MIN=32: as before.
     static const u32 feed_min = [] {
-        const char* on = std::getenv("SHADGT_FEED_GPU");
-        if (on && on[0] == '0') {
-            return 0u;
-        }
         const char* env = std::getenv("SHADGT_FEED_GPU_MIN");
         if (!env || !*env) return 128u;
         char* end = nullptr;
@@ -901,7 +877,7 @@ void NativeRenderer::ChunkFlushCheck() {
         if (*env == '-' || end == env || *end || value > UINT32_MAX) return 128u;
         return std::max<u32>(u32(value), 1u);
     }();
-    if (feed_min == 0 || Ctx().stream.commands < feed_min || (Ctx().stream.commands & 15) != 0) {
+    if (Ctx().stream.commands < feed_min || (Ctx().stream.commands & 15) != 0) {
         return;
     }
     const u64 tick = r.scheduler.CurrentTick();
@@ -916,11 +892,7 @@ void NativeRenderer::ChunkFlushCheck() {
 }
 
 void NativeRenderer::TrimIdleChunks() {
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_CHUNK_TRIM");
-        return !(env && env[0] == '0');
-    }();
-    if (!enabled || frame % 150 != 0) return;
+    if (frame % 150 != 0) return;
     std::vector<Chunk> dropped;
     {
         std::scoped_lock lock{chunk_mutex};

@@ -976,15 +976,6 @@ struct NativeRenderer::SnapshotUploadMemo {
     void Clear() { memo.Clear(); hints.Clear(); tokens.Reset(); }
 };
 
-inline bool SkipRedundantDescriptorWork() {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* value = std::getenv("SHADGT_DESCRIPTOR_KEY_WORK"); // PERF-SGT-218
-        return !(value && std::strcmp(value, "0") == 0);
-    });
-    return enabled;
-}
-
 struct NativeRenderer::FsrComposition {
     std::unique_ptr<Native::Rhi::Image> image;
     vk::UniqueImageView view;
@@ -1158,10 +1149,10 @@ inline u64 MemoHash(const u64* words, size_t count, u64 seed) {
     return h ^ (h >> 29);
 }
 inline AmdGpu::Sampler ReadBindingSampler(const Shader::SamplerResource& resource,
-                                          const Shader::Info& stage, bool copy_literals) {
+                                          const Shader::Info& stage) {
     const auto& fetch = resource.sharp_fetch;
     using Summary = Shader::SharpFetch<AmdGpu::Sampler>::Summary;
-    if (copy_literals && fetch.summary == Summary::MultiLoad && fetch.load_mask == 0 &&
+    if (fetch.summary == Summary::MultiLoad && fetch.load_mask == 0 &&
         resource.post_op == Shader::SharpFetchPostOp::None && !resource.is_cube) {
         AmdGpu::Sampler result;
         std::memcpy(&result, fetch.immediates.data(), sizeof(result));
@@ -1307,8 +1298,6 @@ inline void DecideGtsCpuWritebackNow() {
     gts_cpu_writeback_now.store(!Common::IsGt7() && !(env && env[0] == '0'), std::memory_order_relaxed);
 }
 
-bool NativeRegionWritebackEnabled();
-bool NativeInplaceWritebackEnabled();
 const std::vector<std::pair<VAddr, VAddr>>& NativeInplaceRanges();
 
 // FIX-150: GT Sport's small buffers from 0xf000000000 up are ones the GPU writes for the CPU
@@ -1374,24 +1363,6 @@ inline bool CullingRangeToLearn(VAddr address, u64 size) {
     return !std::ranges::any_of(NativeInplaceRanges(), [&](const auto& range) {
         return range.first <= address && end <= range.second;
     });
-}
-
-inline bool NativeInplaceWritebackEnabled() {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_INPLACE_WRITEBACK");
-        return !env || env[0] != '0';
-    });
-    return enabled;
-}
-
-inline bool NativeRegionWritebackEnabled() {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_REGION_WRITEBACK");
-        return !env || env[0] != '0';
-    });
-    return enabled;
 }
 
 // DIAG-GTS-509 (PS4 Pro mode only, with DIAG-GTS-507's switch): what the checkerboard needs to be
@@ -1485,16 +1456,15 @@ inline const std::vector<std::pair<VAddr, VAddr>>& InplaceRanges() {
 }
 
 // FIX-GT7-122: GT7's per-frame memory as listed: FIX-GT7-029's tail (the first range of
-// SHADGT_NATIVE_INPLACE_EXTRA) and the listed ranges it continues ({0, 0}: no tail, or
-// SHADGT_NATIVE_PERFRAME_GUARD=0). Its end moves: past the tail, to 0x209800000, on 2026-11-08, and
+// SHADGT_NATIVE_INPLACE_EXTRA) and the listed ranges it continues ({0, 0}: no tail).
+// Its end moves: past the tail, to 0x209800000, on 2026-11-08, and
 // FIX-GT7-029's sequence came back: a compute write past the tail made a region, the unbounded
 // reads grew it over the per-frame memory, the regions there were refreshed a hundred times more
 // (2.8-4 s of the recorder's time in 10 s) and the game ran at 25 FPS until it was closed.
 inline std::pair<VAddr, VAddr> ReadPerFrameListed() {
     static const std::pair<VAddr, VAddr> listed = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_PERFRAME_GUARD");
         const auto& ranges = InplaceRanges();
-        if ((env && env[0] == '0') || g_inplace_extra_from >= ranges.size()) {
+        if (g_inplace_extra_from >= ranges.size()) {
             return std::pair<VAddr, VAddr>{0, 0};
         }
         auto [begin, end] = ranges[g_inplace_extra_from];
@@ -1583,7 +1553,7 @@ inline u64 PerFrameReadCut(VAddr base, u64 size, bool written) {
     return end - base;
 }
 
-/// FIX-SGT-191 (RyGT #120, SHADGT_PERFRAME_WRITE_CUT=0: as before): a written range that starts in
+/// FIX-SGT-191 (RyGT #120): a written range that starts in
 /// GT7's per-frame memory and reaches more than 64 MB past its listed end is cut where the memory
 /// stops being committed, and at the per-frame memory's end at most. GT7's weather radar in rain
 /// (PS4 Pro mode) binds a 310 MB written buffer (0x13681180 bytes, from 0x2008xxxxx-0x205axxxxx)
@@ -1593,12 +1563,7 @@ inline u64 PerFrameReadCut(VAddr base, u64 size, bool written) {
 /// reads. The shader's writes past the cut are dropped (robust buffer access), as the GPU could
 /// not write memory that isn't there.
 inline u64 PerFrameWriteCut(VAddr base, u64 size, bool written) {
-    READ_ONCE(bool, on_once);
-    const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_PERFRAME_WRITE_CUT");
-        return !(env && env[0] == '0');
-    });
-    if (!on || !written || size == 0) {
+    if (!written || size == 0) {
         return size;
     }
     const auto [begin, listed_end] = PerFrameListed();

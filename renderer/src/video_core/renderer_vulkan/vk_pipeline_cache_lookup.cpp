@@ -49,11 +49,6 @@ bool PipelineCache::BuildQueueFull() {
 const GraphicsPipeline* PipelineCache::GetGraphicsPipelineUnlocked(
     const DrawIndirectParams params, std::unique_lock<LookupLock>& lock) {
     ASSERT(lock.owns_lock());
-    static const bool enabled = [] {
-        const char* value = std::getenv("SHADGT_ONE_OFF_UNLOCKED");
-        return !value || value[0] != '0';
-    }();
-    if (!enabled) return GetGraphicsPipeline(params);
     auto* previous = std::exchange(t_required_lookup_lock, &lock);
     SCOPE_EXIT {
         t_required_lookup_lock = previous;
@@ -659,7 +654,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                     SCOPE_EXIT { Common::SetCompileCoresWide(false); };
                     while (build->done.wait_for(std::chrono::milliseconds{5}) !=
                            std::future_status::ready) {
-                        if (RetryBlockedReadAhead() && lock->try_lock()) {
+                        if (lock->try_lock()) {
                             SCOPE_EXIT { lock->unlock(); };
                             const auto* previous_required = t_required_pipeline_build;
                             t_required_pipeline_build = &build->done;
@@ -895,9 +890,8 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
             auto job = std::make_shared<std::packaged_task<std::unique_ptr<ComputePipeline>()>>(
                 [this, inputs, key, module, new_shader] {
                     SCOPE_EXIT { new_shader->Release(); };
-                    const bool foreground = ForegroundCompileOn(); // PERF-GT7-032 (port)
-                    if (foreground) Common::BeginForegroundCompile();
-                    SCOPE_EXIT { if (foreground) Common::EndForegroundCompile(); };
+                    Common::BeginForegroundCompile(); // PERF-GT7-032 (port)
+                    SCOPE_EXIT { Common::EndForegroundCompile(); };
                     auto made = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap,
                         profile, *pipeline_cache, key, inputs->info, module, inputs->sdata);
                     inputs->built = std::chrono::steady_clock::now();
@@ -930,12 +924,12 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
         it.value()->SetStageInfo(*S().infos[0]);
         const double ms =
             std::chrono::duration<double, std::milli>(take_built() - build_start).count();
-        if (const Shader::Info* info = S().infos[0]; WarmComputeOn() && info) {
+        if (const Shader::Info* info = S().infos[0]; info) {
             const auto dir = WarmComputeDir();
             const auto file = dir / fmt::format("{:#018x}-{:#018x}.bin", pipeline_hash,
                                                   ComputePipeline::RecipePolicy(instance, profile));
             std::error_code ec;
-            // FIX-GT7-150 (SHADGT_WARM_COMPUTE_REFRESH=0: as before): a recipe was written once and
+            // FIX-GT7-150: a recipe was written once and
             // never again, so once a renderer update changed a program's translation the warm-up
             // went on building the old code at every start while the pipeline of the new code was
             // built here, the game waiting: on a PC whose recipes were five days old, the same 16
@@ -944,11 +938,8 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
             // that took long although its recipe was there has a recipe that did not serve: it is
             // compared with this pipeline's code and written again when different (a recipe the
             // warm-up had not reached yet is the same, and left alone).
-            static const bool refresh = [] {
-                // GT7 by default; GT Sport keeps its recipes as written (PERF-260) unless =1.
-                const char* env = std::getenv("SHADGT_WARM_COMPUTE_REFRESH");
-                return env && *env ? env[0] != '0' : Common::IsGt7();
-            }();
+            // GT7 only; GT Sport keeps its recipes as written (PERF-260).
+            static const bool refresh = Common::IsGt7();
             const bool known = std::filesystem::exists(file, ec);
             if (!known || (refresh && ms >= 50.0)) {
                 std::optional<size_t> perm;

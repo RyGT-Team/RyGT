@@ -456,7 +456,7 @@ bool PipelineCache::TakeReadyTranslation(HwStage hw_stage, SwStage sw_stage, u64
                                          Program& program,
                                          const Shader::ShaderParams& params,
                                          const Shader::RuntimeInfo& runtime_info,
-                                         const Shader::Backend::Bindings& binding, bool insert) {
+                                         const Shader::Backend::Bindings& binding) {
     const auto it = ready_translations.find(hash);
     if (it == ready_translations.end()) {
         return false;
@@ -486,9 +486,6 @@ bool PipelineCache::TakeReadyTranslation(HwStage hw_stage, SwStage sw_stage, u64
                 }
             }
             continue;
-        }
-        if (!insert) {
-            return true;
         }
         if (TranslateJobsDiag()) {
             LOG_WARNING(Render_Vulkan, "DIAG-GT7-073: #{} taken by a {}", job->diag_id,
@@ -567,7 +564,7 @@ bool PipelineCache::HarvestTranslations(u64 hash, bool wait, HwStage hw_stage, S
     }
     bool in_time = true; // PERF-GT7-115
     auto& jobs = it.value();
-    if (wait && t_required_lookup_lock && UnlockedShadersEnabled() && !regs_override &&
+    if (wait && t_required_lookup_lock && !regs_override &&
         PreservesDepthOutput()) {
         NoteRequiredTranslations(hash, hw_stage, sw_stage, runtime_info, binding);
         wait = false;

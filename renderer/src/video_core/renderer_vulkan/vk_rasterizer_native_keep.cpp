@@ -74,7 +74,7 @@ bool NativeRenderer::KeepAllowed() const {
 #endif
     using std::memory_order_relaxed;
     return allowed && Native::g_keep_draws.load(memory_order_relaxed) && !binder &&
-           !one_off_observer && read_clean_sources && !widen_flat && !per_frame_drop_due &&
+           !one_off_observer && !widen_flat && !per_frame_drop_due &&
            Native::DirectTablesOn() &&
            Native::PictureSetsOn() && (Common::BufferParts() & Common::BufferPlans) &&
            !Native::g_direct_tables_verify.load(memory_order_relaxed) &&

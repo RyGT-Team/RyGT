@@ -236,31 +236,20 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipelineWaiting(
     // pipeline without it (built here when no worker took it yet), so the command thread goes
     // on selecting the next draws' pipelines and their builds start meanwhile. With the lock
     // held, a new track's first race built its one-off targets' pipelines one after the other
-    // (171 draws, ~390 ms each with a cold driver cache): a 68 s stop. SHADGT_ONE_OFF_UNLOCKED=0
-    // waits as before.
-    static const bool unlocked = [] {
-        const char* env = std::getenv("SHADGT_ONE_OFF_UNLOCKED");
-        return !(env && env[0] == '0');
-    }();
+    // (171 draws, ~390 ms each with a cold driver cache): a 68 s stop.
     // PERF-GT7-036: its shaders too: waited for under the lock, the command thread could not
     // select the next draws (nor queue their shaders and builds) meanwhile, so a new track's
     // first corner waited for each draw's translations one after the other (45 draws, ~11 ms
     // each: frames of 400-900 ms). A draw takes a round per stage it lacks, and one for its
-    // pipeline. SHADGT_ONE_OFF_SHADERS_UNLOCKED=0: under the lock, as before.
-    static const bool shaders_unlocked = [] {
-        const char* env = std::getenv("SHADGT_ONE_OFF_SHADERS_UNLOCKED");
-        return !(env && env[0] == '0');
-    }();
+    // pipeline.
     bool found = false;
-    for (u32 round = 0; unlocked && round < 8; ++round) {
+    for (u32 round = 0; round < 8; ++round) {
         decltype(pipeline_cache.TakeSkippedBuild()) build;
         std::function<bool(std::chrono::steady_clock::time_point)> shader_wait; // FIX-GT7-109
         {
             std::scoped_lock lk{pipeline_cache.LookupMutex()};
             pipeline_cache.SetWaitForShaders(true);
-            pipeline_cache.SetShadersUnlocked(shaders_unlocked);
             pipeline = pipeline_cache.GetGraphicsPipeline(params);
-            pipeline_cache.SetShadersUnlocked(false);
             pipeline_cache.SetWaitForShaders(false);
             if (pipeline) {
                 // As AcquireGraphicsPipeline: the recorder keeps the pipeline alive and always
@@ -290,9 +279,8 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipelineWaiting(
             return nullptr; // FIX-GT7-109
         }
     }
-    if (!found && bounded && unlocked) {
-        // FIX-GT7-109: never a wait without a deadline in play. (SHADGT_ONE_OFF_UNLOCKED=0 waits
-        // under the lock as before, deadline or not: it never skipped a one-off draw.)
+    if (!found && bounded) {
+        // FIX-GT7-109: never a wait without a deadline in play.
         return nullptr;
     }
     if (!found) {

@@ -17,7 +17,6 @@
 #include "common/light_wait.h"
 #include "common/prefetch.h"
 #include "common/slow_stage.h"
-#include "common/read_once.h"
 #include "common/logging/log.h"
 #include "common/nvtx.h"
 #include "common/perf_monitor.h"
@@ -640,25 +639,20 @@ void DrawPipe::Run(std::stop_token stop) {
             RunFast(); // PERF-GT7-398: all of it that was pushed before this job
             Work work = std::move(batch[at++]);
             const size_t left = batch.size() - at;
-            // PERF-GT7-124 (SHADGT_JOB_PREFETCH=0 off): the next job's captures were written by the
+            // PERF-GT7-124: the next job's captures were written by the
             // command thread on another core: the register delta, the extents and the selected
             // pipeline with each stage's user data, about 1 KB. Asked for now, they arrive
             // while this job is recorded; their first reads were ~8% of the recorder's busy
             // time in a 20-car race (the job itself, InstallDrawStages and the selection's move).
-            READ_ONCE(bool, prefetch_next_once);
-            const bool prefetch_next = prefetch_next_once([] {
-                const char* env = std::getenv("SHADGT_JOB_PREFETCH");
-                return !(env && env[0] == '0');
-            });
             // PERF-GT7-126: the job after it gets its captures asked for too, so that by the
             // time it is next, its hints (the selection and the register delta, behind
             // pointers since PERF-GT7-125) can be read and asked for in turn.
-            if (prefetch_next && left > 2) {
+            if (left > 2) {
                 // PERF-GT7-424: one job earlier than that; a repeat takes a microsecond.
                 batch[at + 2].Prefetch(512);
                 batch[at + 1].PrefetchHints();
                 batch[at].Peek(); // PERF-GT7-925: its hints have had a job's time to arrive
-            } else if (prefetch_next && left != 0) {
+            } else if (left != 0) {
                 batch[left > 1 ? at + 1 : at].Prefetch(512);
                 batch[at].PrefetchHints();
             }

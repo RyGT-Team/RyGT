@@ -1416,10 +1416,10 @@ GraphicsPipeline::GraphicsPipeline(
     const auto compile_policy = amd_policy
         ? SharedPipelinePolicy::SelectAmd(
               SharedPipelineLibrariesEnabled(instance.IsGraphicsPipelineLibrarySupported(), instance.IsWholePrewarm(), preloading),
-              tessellated && (AmdWholeTessellation() || !Mr14SharedTessellationEnabled()))
+              tessellated && AmdWholeTessellation())
         : SharedPipelinePolicy::Select(
               SharedPipelineLibrariesEnabled(instance.IsGraphicsPipelineLibrarySupported(), instance.IsWholePrewarm(), preloading),
-              (tessellated && (Common::PerfFeatureEnabled(80) || !Mr14SharedTessellationEnabled())) ||
+              (tessellated && (Common::PerfFeatureEnabled(80))) ||
                   (infos[u32(Shader::SwStage::Geometry)] && WholeGeometryPipelines(instance.GetVendorID(), instance.GetDriverVersion())),
               tessellated);
     if (compile_policy.libraries) {

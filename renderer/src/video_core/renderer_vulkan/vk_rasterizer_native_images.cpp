@@ -575,7 +575,6 @@ vk::Sampler NativeRenderer::SamplerFor(const AmdGpu::Sampler& original,
     const float resolution_bias = TemporalSamplerBias(sharp, is_depth, explicit_lod);
     static thread_local std::array<CachedSampler, 256> cached{};
     static_assert(sizeof(AmdGpu::Sampler) == sizeof(std::array<u64, 2>));
-    CachedSampler* cache = nullptr;
     std::array<u64, 2> raw;
     std::memcpy(raw.data(), &sharp, sizeof(raw));
     const bool custom = sharp.border_color_type == AmdGpu::BorderColor::Custom;
@@ -583,28 +582,21 @@ vk::Sampler NativeRenderer::SamplerFor(const AmdGpu::Sampler& original,
     const u64 extra = (is_depth ? 1u : 0u) | (custom ? u64(border.Address()) << 1 : 0) |
                       (explicit_lod ? u64{1} << 63 : 0);
     const u64 recycle_epoch = sampler_epoch.load(std::memory_order_acquire);
-    // PERF-SGT-047 (SHADGT_SAMPLER_CACHE=0 off): without it every sampler took MakeSampler's hash, memo and lock:
+    // PERF-SGT-047: without it every sampler took MakeSampler's hash, memo and lock:
     // SamplerFor was 2.3% of GT7's recorder (Pro mode, Tokyo, nsys, 20-11), 0.6% with this cache.
-    static const bool cache_on = [] {
-        const char* env = std::getenv("SHADGT_SAMPLER_CACHE");
-        return !(env && env[0] == '0');
-    }();
-    if (cache_on) {
-        cache = &cached[MemoHash(raw.data(), raw.size(), extra) & (cached.size() - 1)];
-        if (cache->sampler && cache->owner == this &&
-            cache->epoch == sampler_cache_epoch.load(std::memory_order_acquire) &&
-            cache->recycle_epoch == recycle_epoch && cache->sharp == raw &&
-            cache->extra == extra && cache->resolution_bias == resolution_bias) {
-            return cache->sampler;
-        }
+    CachedSampler* const cache =
+        &cached[MemoHash(raw.data(), raw.size(), extra) & (cached.size() - 1)];
+    if (cache->sampler && cache->owner == this &&
+        cache->epoch == sampler_cache_epoch.load(std::memory_order_acquire) &&
+        cache->recycle_epoch == recycle_epoch && cache->sharp == raw &&
+        cache->extra == extra && cache->resolution_bias == resolution_bias) {
+        return cache->sampler;
     }
     // FIX-GTS-503: the cache epoch read before the lookup: a drop during it moves the epoch on,
     // and the entry stored here then never matches.
     const u64 cache_epoch = sampler_cache_epoch.load(std::memory_order_acquire);
     const vk::Sampler sampler = MakeSampler(sharp, border, is_depth, resolution_bias);
-    if (cache) {
-        *cache = {raw, extra, sampler, this, cache_epoch, resolution_bias, recycle_epoch};
-    }
+    *cache = {raw, extra, sampler, this, cache_epoch, resolution_bias, recycle_epoch};
     return sampler;
 }
 

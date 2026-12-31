@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
-#include <cstdlib>
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/ir_emitter.h"
@@ -24,14 +23,6 @@ struct FormatInfo {
 /// the one 4-bit value buffers don't use) reads as a null buffer instead of failing the whole
 /// translation: GT7 leaves other data in descriptor slots it doesn't read. The key records the
 /// V#'s format (an instruction's is in the code), so a real format gets its own translation.
-/// SHADGT_NULL_UNKNOWN_BUFFER_FORMAT=0: the translation fails, as before.
-static bool NullUnknownBufferFormat() {
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_NULL_UNKNOWN_BUFFER_FORMAT");
-        return !(env && env[0] == '0');
-    }();
-    return enabled;
-}
 
 static bool IsLoweredBufferFormat(AmdGpu::DataFormat data_format) {
     switch (data_format) {
@@ -261,7 +252,7 @@ static void LowerBufferFormatInst(IR::Block& block, IR::Inst& inst, Info& info) 
         .num_components = AmdGpu::NumComponents(data_format),
     };
 
-    const bool unknown_format = !IsLoweredBufferFormat(data_format) && NullUnknownBufferFormat();
+    const bool unknown_format = !IsLoweredBufferFormat(data_format);
     if (data_format == AmdGpu::DataFormat::FormatInvalid || unknown_format) {
         if (unknown_format) {
             LogUnknownBufferFormat(info, inst.Arg(0).U32(), data_format, is_inst_typed);

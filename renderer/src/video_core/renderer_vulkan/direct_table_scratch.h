@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
-#include <algorithm>
 #include <array>
 #include <cstdint>
-#include <cstdlib>
 #include <span>
 #include <vector>
 
@@ -16,11 +14,11 @@ public:
     static_assert(sizeof(Row) == 16);
 
     std::span<Row> Begin(std::size_t count, bool can_bind_direct) {
-        if (single && !can_bind_direct) {
+        if (!can_bind_direct) {
             return {};
         }
-        rows.assign(count + std::size_t(single), Row{});
-        return std::span{rows}.subspan(std::size_t(single));
+        rows.assign(count + 1, Row{}); // PERF-SGT-219: the header's place first
+        return std::span{rows}.subspan(1);
     }
 
     template <class Memory>
@@ -33,23 +31,16 @@ public:
         const auto zero = memory->ZeroPageAddress();
         const Row header{std::uint32_t(l1), std::uint32_t(l1 >> 32),
                          std::uint32_t(zero), std::uint32_t(zero >> 32)};
-        if (single && !entries.empty()) {
+        if (!entries.empty()) {
             rows.front() = header;
             return rows;
         }
         packed.assign(count + 1, Row{});
         packed.front() = header;
-        std::copy(entries.begin(), entries.end(), packed.begin() + 1);
         return packed;
     }
 
 private:
-    static bool Enabled() {
-        const char* env = std::getenv("SHADGT_SINGLE_DIRECT_TABLE"); // PERF-SGT-219
-        return !(env && env[0] == '0' && env[1] == '\0');
-    }
-
-    const bool single = Enabled();
     std::vector<Row> rows;
     std::vector<Row> packed;
 };

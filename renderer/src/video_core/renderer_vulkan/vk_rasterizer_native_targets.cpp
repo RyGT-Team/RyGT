@@ -1,5 +1,4 @@
 // REFACTOR-SGT-308: NativeRenderer's render targets, wide UI and stage binding, moved from vk_rasterizer_native.cpp.
-#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 #include "ryty_gpu/gt7_menu_layout.h"
@@ -530,12 +529,7 @@ void NativeRenderer::KeepPass(const Targets& targets, bool whole) {
 bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,
                                     Targets& out) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Targets}; // DIAG-SGT-023
-    READ_ONCE(bool, reuse_once);
-    const bool reuse = reuse_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_REUSE");
-        return !(env && env[0] == '0');
-    });
-    const bool memo = reuse && Native::WatchedTextures().empty() && !r.FrameDumpActive();
+    const bool memo = Native::WatchedTextures().empty() && !r.FrameDumpActive();
     Ctx().pass_kept = memo && PassIsKept(regs, pipeline); // FEAT-SGT-089
     if (Ctx().pass_kept) {
         if (!Native::g_setup_verify.load(std::memory_order_relaxed)) {
@@ -798,15 +792,6 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
 void NativeRenderer::BindStagesStable(std::span<const Shader::Info* const> stages,
                                       const AmdGpu::Regs& regs, bool compute, DrawBindings& b) {
     DropDuePerFrameRegions(); // FIX-GT7-122: before this work binds anything
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_STABLE_BINDINGS");
-        return !env || env[0] != '0';
-    });
-    if (!enabled) {
-        BindStages(stages, regs, compute, b);
-        return;
-    }
     if (BindRegionsStable([&] { return regions_taken_in; }, [&] {
             BindStages(stages, regs, compute, b);
             return !b.failed;

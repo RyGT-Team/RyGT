@@ -1,16 +1,8 @@
 #pragma once
 #include <cstdlib>
 namespace Vulkan {
-// Port of MR14 PERF-GT7-040: enabled by default.
-inline bool Mr14SharedTessellationEnabled() {
-    static const bool enabled = [] {
-        const char* env=std::getenv("SHADGT_GPL");
-        return !(env && env[0]=='0');
-    }();
-    return enabled;
-}
-// AMD-320 (from RyGTS's former CI overlay): the same libraries and fast link as above, but
-// AMD's compiler keeps its optimizer for tessellated libraries. AMD-322: no link-time data and
+// AMD-320 (from RyGTS's former CI overlay): the shared policy's libraries and fast link
+// (SharedPipelinePolicy, below), but AMD's compiler keeps its optimizer for tessellated libraries. AMD-322: no link-time data and
 // no second, optimized link: on an RX 7600 they made each menu pipeline take 0.4-0.7 s and
 // filled pipeline memory (4.4 GB, then trimming and rebuilding pipelines in a loop).
 // SHADGT_AMD_PIPELINE_POLICY=0 uses the shared policy.

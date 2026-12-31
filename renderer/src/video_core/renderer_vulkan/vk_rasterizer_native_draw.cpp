@@ -2651,17 +2651,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         // missing: a later read of that layout would otherwise read guest memory. At a Scapes
         // photo's first frames that was the scratch pool's other pictures (RGBA8 menu pictures read
         // as RGBA16F: huge values, NaN) and the photo's average kept them to the end.
-        static const bool empty_target = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_ONE_OFF_LAYOUT");
-            return !(env && env[0] == '0');
-        }();
         // FIX-SGT-048: each existing picture the draw writes notes the skip; if one was read in a
         // frame whose draws into it were all skipped, the pipeline is looked up again below.
-        const bool skipped_read_first = PipelineCache::SkippedReadFirst();
         bool promote = false;
         bool fresh_cleared = false; // FIX-SGT-307: a target with no picture at all, just cleared
-        if ((empty_target || skipped_read_first) &&
-            regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Disable) {
+        if (regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Disable) {
             for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
                 const auto& col_buf = regs.color_buffers[cb];
                 if (!col_buf || regs.color_target_mask.GetMask(cb) == 0) {
@@ -2680,12 +2674,12 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                                      e.info.tile_mode == info.tile_mode &&
                                      e.info.num_samples == info.num_samples;
                           });
-                if (existing && skipped_read_first) {
+                if (existing) {
                     last_skip_frame.store(frame, std::memory_order_relaxed); // PERF-GT7-922
                     existing->skipped_frame.store(frame, std::memory_order_relaxed);
                     promote |= existing->read_after_skip.load(std::memory_order_relaxed);
                 }
-                if (!empty_target || info.num_samples != 1 || existing) {
+                if (info.num_samples != 1 || existing) {
                     continue;
                 }
                 Native::ImageEntry* const made = registry->FindOrMake(info, true, frame);
@@ -2771,13 +2765,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         // 360x203, drawn once as the screen opens) — and skipping it leaves them empty for every
         // later read, which is the flat grey card. Wait for the pipeline and draw it, as the
         // FIX-GT7-130/135 cases do. Out of play the wait has no budget; in play it keeps the
-        // frame's (FIX-GT7-109). SHADGT_NATIVE_FRESH_TARGET_WAIT=0: as before.
+        // frame's (FIX-GT7-109).
         if (fresh_cleared) {
-            static const bool fresh_wait = [] {
-                const char* env = std::getenv("SHADGT_NATIVE_FRESH_TARGET_WAIT");
-                return !(env && env[0] == '0');
-            }();
-            if (fresh_wait && !PipelineCache::RaceNeverWaits()) {
+            if (!PipelineCache::RaceNeverWaits()) {
                 pipeline = r.AcquireGraphicsPipelineWaiting(
                     params,
                     g_game_in_play.load(std::memory_order_relaxed)
@@ -3186,8 +3176,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if (layer.composite_frame != frame) {
             // FIX-GT7-861: keep the pair during navigation, then retire it
             // through the same native and presenter ticks as resized HUDs.
-            if ((layer.dialog[0] || layer.dialog[1]) && frame - layer.dialog_frame > 120 &&
-                TemporalRetirementEnabled()) {
+            if ((layer.dialog[0] || layer.dialog[1]) && frame - layer.dialog_frame > 120) {
                 for (auto& image : layer.dialog) {
                     if (image) {
                         RetireTemporalPicture(image);
@@ -3563,15 +3552,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         // RGBA16F input described at the guest output's size (2560x1440) over memory the game
         // allocated for the scene (1280x720): it read other resources' data, a dark band across
         // the screen. Taken at the scene's size there, as the game has it without the output
-        // patch (all zeros). SHADGT_DLSS_COMPOSITION_CLAMP=0: as before.
-        READ_ONCE(bool, composition_clamp_once);
-        const bool composition_clamp = composition_clamp_once([] {
-            const char* env = std::getenv("SHADGT_DLSS_COMPOSITION_CLAMP");
-            return !(env && env[0] == '0');
-        });
+        // patch (all zeros).
         auto& clamp = VideoCore::g_texture_extent_clamp;
         clamp = {};
-        if (composition_clamp && Common::IsGt7() && RytyUpscale::GuestOutputDlss()) {
+        if (Common::IsGt7() && RytyUpscale::GuestOutputDlss()) {
             const auto& layout = RytyUpscale::DlssLayout();
             const Shader::Info* cfs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
             if (cfs && cfs->pgm_hash == 0xdf75f23b && layout.scene.width &&
@@ -3940,24 +3924,16 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // and an op other than Keep), not for every stencil test. GT7's full-screen passes test the
     // stencil with Keep ops and sample the depth (RDNA2 iGPU, Tokyo rain replay: ~42 a frame);
     // without the feedback-loop extensions (AMD's Windows driver) each of them copied the whole
-    // 1920x1080 depth-stencil target first. SHADGT_STENCIL_KEEP_READ_ONLY=0: every stencil
-    // test counts as a write, as before.
-    READ_ONCE(bool, stencil_keep_read_only_once);
-    const bool stencil_keep_read_only = stencil_keep_read_only_once([] {
-        const char* env = std::getenv("SHADGT_STENCIL_KEEP_READ_ONLY");
-        return !(env && env[0] == '0');
-    });
+    // 1920x1080 depth-stencil target first.
     const auto& dc = regs.depth_control;
     const auto& sc = regs.stencil_control;
     const bool stencil_writes = db_feedback.has_stencil &&
-        (stencil_keep_read_only
-             ? Native::StencilMayWrite(dc.stencil_enable, dc.backface_enable,
+        (Native::StencilMayWrite(dc.stencil_enable, dc.backface_enable,
                    u32(sc.stencil_fail_front), u32(sc.stencil_zpass_front),
                    u32(sc.stencil_zfail_front), u32(sc.stencil_fail_back),
                    u32(sc.stencil_zpass_back), u32(sc.stencil_zfail_back),
                    regs.stencil_ref_front.stencil_write_mask,
-                   regs.stencil_ref_back.stencil_write_mask)
-             : bool(dc.stencil_enable));
+                   regs.stencil_ref_back.stencil_write_mask));
     const bool depth_writes = db_feedback.depth_clear || db_feedback.stencil_clear ||
         (dc.depth_enable && dc.depth_write_enable) || stencil_writes;
     const auto depth_feedback = Native::DecideDepthFeedback(
@@ -4301,11 +4277,6 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         // NAT-140: a full barrier only when the draw reads what was written since the last
         // one, or draws into what was read since; a pass that draws into pictures earlier
         // passes drew waits for their attachment writes only; other passes don't wait.
-        READ_ONCE(bool, pass_barriers_once);
-        const bool pass_barriers = pass_barriers_once([] {
-            const char* env = std::getenv("SHADGT_NATIVE_PASS_BARRIERS");
-            return !(env && env[0] == '0');
-        });
         bool pass_change =
             !s.rendering || !(s.render == (hud_black_state ? *hud_black_state : targets.state));
         // FIX-183 (diagnosis, SHADGT_NATIVE_DRAW_BARRIER=1): a full barrier before every draw.
@@ -4383,11 +4354,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
         // FEAT-SGT-095: a repeat is given up there too.
         if (reads_written || !s.rendering || b.region_writeback) check_repeat = false;
-        if (!pass_barriers) {
-            if (pass_change || reads_written || reads_arguments) {
-                GlobalBarrier();
-            }
-        } else if (reads_written || reads_arguments || (pass_change && targets_read())) {
+        if (reads_written || reads_arguments || (pass_change && targets_read())) {
             GlobalBarrier();
         } else if (pass_change && targets_in(s.attach_dirty)) {
             PassBarrier();
@@ -4403,7 +4370,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // FEAT-SGT-089: the draw before did, and nothing was written since.
     const bool parts_synced = PassStillKept(targets);
     const bool sync_verify = parts_synced && Native::g_setup_verify.load(std::memory_order_relaxed);
-    if (PartSyncOn() && !covered && (!parts_synced || sync_verify)) {
+    if (!covered && (!parts_synced || sync_verify)) {
         SetupClock setup{Ctx().setup_timed, Native::MemoSetupTargetTicks};
         const u64 copies_before = stats.source_copies;
         const u64 sources_serial = Ctx().stream.resource_recording_serial; // DIAG-SGT-023
@@ -4539,7 +4506,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         !r.FrameDumpActive() && !SceneTrace::Id() && !Native::GpuCheckpoints::Requested() && !GpuMarkers::On() &&
         !native_fsr_composition &&
         b.push.quad_sample_mask[0] == ~0u && b.push.quad_sample_mask[1] == ~0u;
-    const bool lds_batch_candidate = lds_proposed_size && LdsBatchOn() && lds_safe_draw &&
+    const bool lds_batch_candidate = lds_proposed_size && lds_safe_draw &&
                                      !pipeline->UsesShaderObjects();
     if (!s.lds_readers.empty() && (!lds_batch_candidate || s.lds_readers.size() >= 1024 ||
         s.lds_bytes + lds_proposed_size->size > (32ull << 20))) FlushLdsReaders(0);

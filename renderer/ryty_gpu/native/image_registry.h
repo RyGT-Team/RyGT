@@ -307,7 +307,6 @@ public:
     // Recorder-only. Reuse is ordered by barriers on the same graphics queue.
     Rhi::Buffer* AcquireUploadGatherScratch(Rhi::CommandList& list, u64 size);
 
-
     /// NAT-100: images are made by `factory` instead of from the RHI description (native mode
     /// makes them as the texture cache does: its formats and usage).
     void SetImageFactory(ImageFactory factory, ImageUnused unused = {}) {
@@ -465,7 +464,7 @@ public:
     /// NAT-120: uploads the image from guest memory before its next use.
     // Admission happens on actual image use, not on each intermediate streaming write.
     // Duplicate requests are harmless: RecordUploads atomically consumes needs_upload.
-    /// PERF-GTS-384 (SHADGT_UPLOAD_ONCE_A_FRAME=1): whether a stale texture is uploaded at this
+    /// PERF-GTS-384: whether a stale texture is uploaded at this
     /// use. GT Sport streams a track's 4096x4096 textures (21 MB with their mips) in while draws
     /// already sample them: each write made the texture stale and the next draw uploaded all of
     /// it again, up to four times a frame (85 MB), in frames of 45 to 57 ms. A large texture
@@ -476,11 +475,7 @@ public:
         if (!entry.needs_upload.load(std::memory_order_acquire)) {
             return false;
         }
-        static const bool once_a_frame = [] {
-            const char* env = std::getenv("SHADGT_UPLOAD_ONCE_A_FRAME");
-            return !env || !*env || env[0] == '1'; // PERF-GTS-407: on unless set to something else
-        }();
-        if (!once_a_frame || !entry.from_cpu || entry.info.guest_size < (4ull << 20) ||
+        if (!entry.from_cpu || entry.info.guest_size < (4ull << 20) ||
             entry.force_upload.load(std::memory_order_relaxed)) {
             return true;
         }
@@ -507,7 +502,6 @@ public:
     /// FIX-GT7-027 (diagnosis, frame dumps): how many layers' memory differs from their upload
     /// now (-1: their upload's hashes aren't known).
     int LayersDifferingFromUpload(const ImageEntry& entry) const;
-    static bool SmallRewritesOn();
     static constexpr u64 SmallRewriteSize = 64 * 1024;
 
     /// NAT-109: CPU writes to [address, address + size) (a page fault: the page stops being
@@ -721,9 +715,6 @@ SourcePlace PlaceOf(const VideoCore::ImageInfo& target, const VideoCore::ImageIn
 /// FIX-197: where `part` (a target of one mip) is a mip or layers of `whole` (a target of several
 /// mips or layers); mip -1: it isn't.
 SourcePlace PartOf(const VideoCore::ImageInfo& part, const VideoCore::ImageInfo& whole);
-
-/// FIX-197: SHADGT_NATIVE_TARGET_PARTS=0 turns target-of-targets links off (diagnosis).
-bool TargetPartsOn();
 
 /// FEAT-SGT-084: the bind memos' answers stay good while nothing over their own range changed,
 /// not while nothing anywhere did (SHADGT_RANGE_MEMOS=0: as before; SHADGT_RANGE_AB=1 with

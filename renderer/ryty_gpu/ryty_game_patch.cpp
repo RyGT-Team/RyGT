@@ -8620,7 +8620,7 @@ void InstallScopedMenuCompiles(u8* base) {
 // is not a photo, and a race never reads them (photos are taken in the photo project, out of
 // races). A count the game never brings back keeps the editor waiting for new pipelines, as every
 // menu did before the scoped capture guard, until photo mode ends (Scapes) or for good (replay
-// photo mode); races are not affected. SHADGT_PHOTO_PIPELINE_WAIT=0: off.
+// photo mode); races are not affected.
 std::atomic<const u8*> g_photo_handle_slot{nullptr};
 using StagePhotoFn = void(PS4_SYSV_ABI*)(u64, u64);
 StagePhotoFn g_stage_take_photo{};
@@ -8641,12 +8641,7 @@ void PS4_SYSV_ABI StageTakePhoto(u64 self, u64 args) {
 }
 
 void InstallPhotoCaptureWatch(u8* base) {
-    const char* enabled = std::getenv("SHADGT_PHOTO_PIPELINE_WAIT");
     const bool gts = Common::CurrentGameSerial() == "CUSA03220";
-    if (enabled && enabled[0] == '0') {
-        if (gts) std::fprintf(stderr, "[patch] FIX-SGT-049 photo capture wait off (SHADGT_PHOTO_PIPELINE_WAIT=0)\n");
-        return;
-    }
     const auto matches = [&](u64 rva, std::span<const u8> expected) {
         std::array<u8, 16> actual{};
         return expected.size() <= actual.size() &&

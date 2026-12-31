@@ -14,22 +14,6 @@
 namespace Vulkan {
 
 
-// FIX-123: ranges a shader wrote recently are not read in place. The written bytes live in the
-// buffer cache's copy until they are read back, and the GPU-written mark of a range can be gone
-// before guest memory has them: GT Sport's compute shader 0xa82d2fe writes 64-byte records that
-// dozens of later shaders read, and read in place they saw stale bytes (car screens: the car
-// view blown out to white, the dashboard panel white or magenta, the white frame after picking a
-// car). Writes are remembered for 250 ms by 1 KB block (reads up to 64 KB) and by 1 MB block
-// (larger reads), in direct-mapped tables. -DisablePerf 145 reads them in place as before.
-static bool DirectReadsRecently() {
-    static const bool enabled = Common::PerfFeatureEnabled(147);
-    if (!enabled) {
-        return true;
-    }
-    const u32 last = g_last_direct_read_ms.load(std::memory_order_relaxed);
-    return last != 0 && u32(NowMs() - last) < 500;
-}
-
 void NoteHeldLabelAbFlip() {
 #ifdef RYTY_GPU
     const int mode = HeldLabelMode();
@@ -323,51 +307,11 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
     // -DisablePerf 68 signals other addresses at once as before.
     static const bool keep_order = Common::PerfFeatureEnabled(68);
     const bool earlier_deferred = keep_order && deferred_fences.load() != 0;
-    // D3: with direct memory the GPU reads guest memory in place, so the game may only reuse
-    // it once the GPU has finished: graphics fences wait for the GPU.
-    // EXP-129 (SHADGT_DIRECT_NOHOLD=1, measurement only, may render wrong): no hold.
-    // =<seconds>: only after that many seconds (the race, past menus and loading).
-    static const u64 no_hold_after = [] {
-        const char* env = Common::DiagEnv("SHADGT_DIRECT_NOHOLD");
-        return env && *env ? std::strtoull(env, nullptr, 10) : ~u64{0};
-    }();
-    static const auto hold_start = std::chrono::steady_clock::now();
-    const bool no_hold =
-        no_hold_after != ~u64{0} &&
-        std::chrono::steady_clock::now() - hold_start > std::chrono::seconds(no_hold_after);
-    // DIAG-130 (SHADGT_DIRECT_HOLD_COMPUTE=1): compute-queue fences wait for the GPU too.
-    static const bool hold_compute = [] {
-        const char* env = std::getenv("SHADGT_DIRECT_HOLD_COMPUTE");
-        return env && env[0] == '1';
-    }();
-    // FIX-126: only the labels written between draws (EOS, WRITE_DATA) wait for the GPU; the
-    // end-of-pipe fences (EOP, which pass flush) are signaled as before. Held EOPs made GT Sport's
-    // frosted-glass top bar lose its blur on about one frame in five on the pre-race screen
-    // (a race, so FIX-125 still holds there); races render the same without them.
-    // -DisablePerf 148 holds both. DIAG-136 (SHADGT_DIRECT_HOLD_KIND=eop|labels|all) picks.
-    static const int hold_kind = [] {
-        const char* env = std::getenv("SHADGT_DIRECT_HOLD_KIND");
-        if (env && *env) {
-            return env[0] == 'e' ? 1 : env[0] == 'l' ? 2 : 0;
-        }
-        return Common::PerfFeatureEnabled(148) ? 2 : 0;
-    }();
-    const bool kind_held = hold_kind == 0 || (hold_kind == 1) == flush;
-    // FIX-127: no waits while the menu bar is on screen, even when a few in-place reads slipped
-    // through (planned ahead before the bar was drawn): they kept the waits on all along.
-    bool direct_hold = !no_hold && (!compute_queue || hold_compute) && kind_held &&
-                             GetDirectMemory() != nullptr &&
-                             DirectReadsRecently() && !MenuBarShown(); // FIX-125, FIX-127
-#ifdef RYTY_GPU
-    // Native compute also reads guest memory in place and writes counters consumed by the CPU.
-    // Publish its fences only after GPU completion, so the guest cannot recycle those inputs
-    // or consume stale particle counters. Early compute fences caused stretched spark geometry.
-    static const bool native_hold_compute = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_HOLD_COMPUTE");
-        return !(env && env[0] == '0');
-    }();
-    direct_hold = direct_hold || (native && (!compute_queue || native_hold_compute));
-#endif
+    // D3: the GPU reads guest memory in place, so the game may only reuse it once the GPU has
+    // finished: graphics fences wait for the GPU. Native compute also reads guest memory in place
+    // and writes counters consumed by the CPU: early compute fences let the guest recycle those
+    // inputs or read stale particle counters, which stretched spark geometry.
+    const bool direct_hold = native != nullptr;
     if (direct_hold && MenuBarShown()) {
         // DIAG-141: fences held while the menu bar is on screen.
         static const bool diag = [] {

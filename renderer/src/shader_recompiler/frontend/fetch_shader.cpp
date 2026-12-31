@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstdlib>
 #include <cstring>
 #include <utility>
 #include <fmt/format.h>
@@ -298,12 +297,7 @@ bool ParseFetchShader(const Shader::Info& info, FetchShaderData& out_fetch_data)
     }
     const auto* code = GetFetchShaderCode(info, info.fetch_shader_sgpr_base);
 #ifdef RYTY_GPU
-    static const bool reuse = [] {
-        const char* value = std::getenv("SHADGT_REUSE_FETCH_LAYOUT"); // PERF-SGT-220
-        const bool enabled = !(value && std::strcmp(value, "0") == 0);
-        return enabled;
-    }();
-    if (reuse && !t_fetch_code_snapshots && !t_replay && !Common::t_guest_read_log) {
+    if (!t_fetch_code_snapshots && !t_replay && !Common::t_guest_read_log) {
         static thread_local LastFetch last{};
         if (last.count && last.address == code && last.user_words == info.user_data.size() &&
             Core::RytyMemory::GuardedMatchWords(code, last.words.data(), last.count)) {

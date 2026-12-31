@@ -618,13 +618,7 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
 // FIX-GT7-139: bound catch-up after a host stall to six vblank periods on either clock.
 static void LimitVblankCatchUp(std::chrono::steady_clock::time_point& deadline,
                                std::chrono::nanoseconds period) {
-    static const bool limit = [] {
-        const char* env = std::getenv("SHADGT_VBLANK_CATCHUP");
-        return !(env && env[0] == '0');
-    }();
-    if (limit) {
-        deadline = std::max(deadline, std::chrono::steady_clock::now() - period * 6);
-    }
+    deadline = std::max(deadline, std::chrono::steady_clock::now() - period * 6);
 }
 
 void VideoOutDriver::PresentThread(std::stop_token token) {

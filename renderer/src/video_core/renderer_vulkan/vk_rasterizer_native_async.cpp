@@ -1073,7 +1073,7 @@ bool NativeRenderer::RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u3
     const u32 rows_before = direct_rows;
     const auto take = [&](u32 i) {
         b.buffers.push_back(was.buffers[i]);
-        b.AppendStorageWrite(binding.unified++, true);
+        b.AppendStorageWrite(binding.unified++);
         b.write_sets.push_back(set);
         ++binding.buffer;
     };

@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "common/read_once.h"
 #include "ryty_gpu/native/ordered_timing.h"
 #include "ryty_gpu/ryty_vr_in_place.h"
 #include <stop_token>
@@ -366,10 +365,7 @@ u64 DirectMemory::ImportedViewEpoch() {
 }
 
 DirectMemory::DirectMemory(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_)
-    : instance{instance_}, scheduler{scheduler_}, imported_coverage{[] {
-          const char* flag = std::getenv("SHADGT_IMPORT_COVERAGE_SUMMARY"); // PERF-SGT-224
-          return !(flag && std::strcmp(flag, "0") == 0);
-      }()} {
+    : instance{instance_}, scheduler{scheduler_} {
     imported_view_epoch.fetch_add(1, std::memory_order_acq_rel);
     l1 = std::make_unique<Buffer>(instance, 0, L1Entries * sizeof(u64), MemoryType::Stream,
                                   "D1 page table L1");
@@ -507,18 +503,13 @@ bool DirectMemory::Covered(VAddr address, u64 size) const {
 
 std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindBuffer(VAddr address,
                                                                      u64 size) const {
-    // PERF-GT7-127 (SHADGT_DIRECT_FIND_RECENT=0 off): in a 20-car race the recorder asked for a
+    // PERF-GT7-127: in a 20-car race the recorder asked for a
     // view ~10,000 times a frame, each time under the lock and down the map (2.5% of its busy
     // time in the map walk alone), almost always for one of a few dozen views. The thread's
     // own memo of the views it found is checked before the lock: it is this thread's alone,
     // and a view only goes when imported_view_epoch moves on.
-    READ_ONCE(bool, recent_on_once);
-    const bool recent_on = recent_on_once([] {
-        const char* env = std::getenv("SHADGT_DIRECT_FIND_RECENT");
-        return !(env && env[0] == '0');
-    });
     static thread_local Native::EpochRangeMemo<const Buffer*> memo;
-    if (recent_on) {
+    {
         const auto epoch = imported_view_epoch.load(std::memory_order_acquire);
         if (const auto found = memo.Find(this, epoch, address, size))
             return std::make_pair(found->value, found->offset);

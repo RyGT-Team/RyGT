@@ -28,6 +28,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <map>
@@ -343,8 +344,6 @@ public:
 
     /// PERF-GT7-010 (on by default, PERF-419-GTS): whether the native threads run above normal priority.
     static bool BoostOn();
-    /// PERF-GT7-018: whether new lists are recorded by the scheduler's command thread.
-    static bool RingOn();
     /// PERF-GT7-008 (B): on the recorder when it runs out of work, the next list is begun.
     void BeginAhead();
 
@@ -413,7 +412,7 @@ private:
         Pipeline::WriteSets write_sets; ///< SHD-002: the set of each write
         std::array<std::span<const vk::WriteDescriptorSet>, Shader::Backend::MaxDescriptorSets> grouped_writes{};
         bool groups_ready = false;
-        void AppendStorageWrite(u32 slot, bool in_place);
+        void AppendStorageWrite(u32 slot);
         void PrepareWriteGroups();
         vk::PipelineLayout key_layout{};
         void PrepareDescriptorKeys(const Pipeline& pipeline);
@@ -616,7 +615,7 @@ private:
         std::unique_ptr<BindPart> bind = std::make_unique<BindPart>(); ///< never null (PERF-GT7-422)
         std::unique_ptr<Native::Rhi::CommandList> wrapped_list;
         Native::Rhi::CommandList* list = nullptr;
-        /// PERF-GT7-018: into the command thread's ring for a list it records (RingOn).
+        /// PERF-GT7-018: into the command thread's ring for a list it records (RingEnabled).
         CmdBuf cmd{};
         bool rendering = false;
         RenderState render{};
@@ -1006,7 +1005,6 @@ private:
     void RetireTemporalPicture(std::shared_ptr<TemporalScratchImage>& slot);
     void SealTemporalPictures(u64 tick);
     void CollectTemporalPictures(u64 completed);
-    static bool TemporalRetirementEnabled();
     void ReleaseTemporalPicture(std::shared_ptr<TemporalScratchImage>& picture);
     void ClearTemporalPictures();
     /// DLSS-GT7-001: the HUD split for this frame: a wide screen's, or a frame with the pass.
@@ -1140,7 +1138,6 @@ private:
     LongSets long_sets;
     static constexpr size_t LongSetLimit = 200000;
     alignas(64) std::atomic<bool> long_sets_over_limit{false};
-    bool skip_empty_long_sets_upkeep = false;
     /// FEAT-SGT-022: the binder looks sets up and makes them too: then everything of `long_sets` is read and changed under this.
     alignas(64) std::mutex long_sets_mutex;
     /// The recorder: dead handles' sets dropped, the table flushed when it is too large.
@@ -1188,23 +1185,17 @@ private:
                    })->first < to;
         }
 
-        void MarkDownloadPage(VAddr page, bool deduplicate) {
-            if (deduplicate) {
-                const VAddr number = page >> 18;
-                const u64 bit = u64{1} << ((page >> 12) & 63);
-                auto& group = recent_downloads[number % recent_downloads.size()];
-                if (group.number == number && (group.bits & bit)) return;
-                dirty_pages.push_back(page);
-                if (group.number != number) group = {number, 0};
-                group.bits |= bit;
-            } else {
-                dirty_pages.push_back(page);
-            }
+        void MarkDownloadPage(VAddr page) { // PERF-SGT-231: a page marked lately is in the list
+            const VAddr number = page >> 18;
+            const u64 bit = u64{1} << ((page >> 12) & 63);
+            auto& group = recent_downloads[number % recent_downloads.size()];
+            if (group.number == number && (group.bits & bit)) return;
+            dirty_pages.push_back(page);
+            if (group.number != number) group = {number, 0};
+            group.bits |= bit;
             dirty_sorted = false;
         }
     };
-    bool read_clean_sources = false;
-    bool dedup_download_pages{};
     std::map<VAddr, Region> regions; ///< by begin; guarded by mutex
     /// PERF-SGT-046: `regions` as flat sorted arrays for RegionOver (about 230 regions in a GT7
     /// race fit in L1; the tree's nodes are scattered). Rebuilt after every change of `regions`,
@@ -1918,9 +1909,6 @@ private:
     std::map<std::array<u64, 3>, GpuKind> gpu_time_kinds;
     u64 gpu_time_first_frame = 0;
     u32 gpu_time_trace = 0;
-    /// OPT-013..015 (SHADGT_NATIVE_REUSE=0 turns them off): work the previous draws of the list
-    /// already did is not done again.
-    static bool ReuseOn();
     /// DIAG-GT7-003 (SHADGT_NATIVE_AB=1): the change under test alternates with the defaults
     /// every 10 s report window (A the defaults without PERF-GT7-018, B with it), each window's
     /// cost logged.
@@ -2272,9 +2260,6 @@ private:
         bool indexed = false;
         u32 count = 0, instances = 0, vertex_offset = 0, first_instance = 0;
     };
-    /// PERF-GT7-060 (on; SHADGT_NATIVE_LDS_BATCH=0 off): the FIX-227 draws of a
-    /// run share one barrier.
-    static bool LdsBatchOn();
     static bool CaptureLdsReader(LdsReader& reader, const DrawBindings& bindings);
     void BindGraphics(Stream& s, const GraphicsPipeline& pipeline,
                       const std::shared_ptr<const void>& owner);
@@ -2661,13 +2646,11 @@ private:
     void WrittenSubresources(const Native::ImageEntry* entry, u64 at, const DrawnRange* range);
     /// FIX-208: the version of one subresource (the picture's when it keeps none of its own).
     static u64 SubVersion(Native::ImageEntry& entry, u32 mip, u32 layer);
-    static bool SubVersionsOn();
     /// NAT-104: copies the newer pictures of the render targets a texture is made of into it.
     void RefreshSources(Native::ImageEntry& texture);
     void CheckAndRefreshSources(Native::ImageEntry& texture);
     /// FIX-212: a depth target and a colour target of its layout at its address (D16/R16,
-    /// D32/R32) are one picture: the other's newer one is copied in before either is used
-    /// (SHADGT_NATIVE_DEPTH_TWINS=0 off).
+    /// D32/R32) are one picture: the other's newer one is copied in before either is used.
     void SyncDepthTwin(Native::ImageEntry& entry);
     /// PERF-GT7-734 (SHADGT_VR_SHADOW_TILE): the R16 picture holds only these tiles newer than its depth twin;
     /// the rest of it is old. Any other use of it first brings the depth picture up to date.
@@ -2689,9 +2672,8 @@ private:
     void CarryShadowTiles(Native::ImageEntry& depth, Native::ImageEntry& color, ShadowTiles& tiles);
     /// FIX-210: before a draw into a target that is mips or layers of a larger one (FIX-197),
     /// the subresources of the drawn view that the larger one holds newer pictures for are
-    /// copied in (SHADGT_NATIVE_PART_SYNC=0 off).
+    /// copied in.
     void SyncPartFromWholes(Native::ImageEntry& part, const DrawnRange& range);
-    static bool PartSyncOn();
     /// PERF-GT7-867: the cube's level and face over the memory of `part`, the small picture a T# resolved to, ready to be
     /// bound in its place and noted in b.cube_parts; none: the small picture is bound, as before.
     std::optional<CubePart> CubePartOf(Native::ImageEntry& part, const AmdGpu::Image& tsharp,
@@ -2747,7 +2729,6 @@ private:
     /// Regions and mirrors are added and removed under it (exclusive); others look them up under it (shared).
     std::shared_mutex buffer_map_mutex;
     std::atomic<u64> shared_frame{0}; ///< `frame`, for threads other than the recorder
-    const bool in_place_storage_writes;
     std::unique_ptr<Native::Rhi::Device> device;
     std::shared_ptr<OneOffObserver> one_off_observer;
     std::unique_ptr<AsyncMirrorPool<Native::Rhi::Buffer>> mirror_preparation;
@@ -3332,7 +3313,6 @@ private:
     RecordContext& Ctx() {
         return main_record_context;
     }
-    static bool BufferOrderOn(); ///< PERF-SGT-120
     static u64 BufferOrderHash(const std::array<u64, 3>& key);
     void BufferOrderFrame(); ///< PERF-SGT-120: at the frame's end
     const RecordContext& Ctx() const {
@@ -3617,10 +3597,8 @@ private:
     std::array<std::unique_ptr<Native::Rhi::ImageView>, 2> depth_stand_in_views;
     std::array<std::atomic<VkImageView>, 2> depth_stand_in_handles{};
     /// FIX-GT7-133: the stand-in's view (made, and the image cleared, on the recorder only when
-    /// `may_create`); none when off or not made yet.
+    /// `may_create`); none when not made yet.
     vk::ImageView DepthStandIn(bool array, bool may_create);
-    /// FIX-GT7-133: SHADGT_NATIVE_DEPTH_STAND_IN is not 0.
-    static bool DepthStandInOn();
     /// Color targets by their CMASK address, depth targets by their HTILE address (so a clear
     /// of the metadata can be told from a clear of a picture).
     tsl::robin_set<VAddr, Common::AddressHash> known_meta; // PERF-GT7-721
@@ -3818,7 +3796,6 @@ private:
 #else
     std::chrono::steady_clock::time_point last_report{};
 #endif
-    bool copy_literal_samplers = false;
 };
 
 struct NativeRenderer::SectionBook::Begun {

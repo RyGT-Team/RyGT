@@ -5,9 +5,7 @@
 
 #include <atomic>
 #include <cstddef>
-#include <cstdlib>
 #include <cstring>
-#include "common/read_once.h"
 #include "common/types.h"
 #include "shader_recompiler/ir/type.h"
 #include "video_core/amdgpu/resource.h"
@@ -175,34 +173,16 @@ struct BufferResource {
 };
 using BufferResourceList = boost::container::static_vector<BufferResource, NUM_BUFFERS>;
 
-/// FIX-GT7-043: whether the key tells an FMask from anything else. SHADGT_FMASK_KEY=0: as before.
-inline bool FMaskKeyEnabled() {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_FMASK_KEY");
-        return !(env && env[0] == '0');
-    });
-    return enabled;
-}
-
 /// FIX-GT7-125: an MSAA array T# (Color2DMsaaArray, kept by array instructions) is translated:
 /// samples and loads read it as a multisampled array, its size is queried without a level. The
 /// translation stopped at the image type before (no SPIR-V type, no sample coordinates for it),
 /// and GT7's draws with such a T# were queued again and again and never drawn (one failed
-/// translation every 2 s in quiet race stretches of 11-08). SHADGT_MSAA_ARRAY_SAMPLE=0: as before.
-inline bool MsaaArrayEnabled() {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_MSAA_ARRAY_SAMPLE");
-        return !(env && env[0] == '0');
-    });
-    return enabled;
-}
+/// translation every 2 s in quiet race stretches of 11-08).
 
 /// FIX-GT7-125: the multisampled view types the translation handles.
 inline bool IsMsaaView(AmdGpu::ImageType type) {
     return type == AmdGpu::ImageType::Color2DMsaa ||
-           (type == AmdGpu::ImageType::Color2DMsaaArray && MsaaArrayEnabled());
+           (type == AmdGpu::ImageType::Color2DMsaaArray);
 }
 
 /// FIX-SGT-193: the program of the compute pipeline the recorder bound last (0 before any), for
@@ -248,7 +228,7 @@ struct ImageResource {
         }
         if (!image.Valid()) {
             image = AmdGpu::Image::Null(is_depth);
-        } else if (!image && AmdGpu::IsFmask(image.GetDataFmt()) && FMaskKeyEnabled()) {
+        } else if (!image && AmdGpu::IsFmask(image.GetDataFmt())) {
             // FIX-GT7-043: float data GT7 leaves in a slot, not an FMask: an empty slot. As an
             // FMask, its code would have no address to tell it from a T# that isn't one, and each
             // such slot would make a variant (27 on one launch instead of 2).
@@ -290,16 +270,6 @@ struct ImageResource {
 };
 using ImageResourceList = boost::container::static_vector<ImageResource, NUM_IMAGES>;
 
-/// FIX-215: whether samplers of cube maps clamp at the faces' edges (SHADGT_CUBE_SAMPLER_CLAMP=0 off).
-inline bool CubeSamplerClampEnabled() {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_CUBE_SAMPLER_CLAMP");
-        return !(env && env[0] == '0');
-    });
-    return enabled;
-}
-
 struct SamplerResource {
     SharpFetch<AmdGpu::Sampler> sharp_fetch{};
     SharpFetchPostOp post_op{};
@@ -330,7 +300,7 @@ struct SamplerResource {
             sampler.max_aniso.Assign(AmdGpu::AnisoRatio::One);
             sampler.aniso_threshold.Assign(0);
         }
-        if (is_cube && CubeSamplerClampEnabled()) {
+        if (is_cube) {
             // FIX-215: the hardware samples a cube map seamlessly whatever the sampler's address
             // modes; here its faces are layers of a 2D array, so a wrapping sampler filtered the
             // texels of a face's far edge into its near one: a bright line where the sky cube's

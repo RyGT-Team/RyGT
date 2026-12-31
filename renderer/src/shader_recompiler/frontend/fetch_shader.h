@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <cstdlib>
 #include "common/perf_monitor.h"
 #include "common/small_vector.h"
 #include "common/types.h"
@@ -59,14 +58,10 @@ struct VertexAttribute {
 
     /// FIX-GT7-054: the V# code is made from. Code made from a garbage V# followed its swizzle
     /// under the key of plain floats, and a real attribute of four floats then matched it: GT7's
-    /// map markers read R, G, B, R or nothing at all. SHADGT_GARBAGE_VSHARP_PLAIN=0: as before.
+    /// map markers read R, G, B, R or nothing at all.
     AmdGpu::Buffer GetSharpForCode(const Shader::Info& info) const noexcept {
-        static const bool plain = [] {
-            const char* env = std::getenv("SHADGT_GARBAGE_VSHARP_PLAIN");
-            return !(env && env[0] == '0');
-        }();
         auto buffer = GetSharp(info);
-        if (plain && IsGarbage(buffer)) {
+        if (IsGarbage(buffer)) {
             buffer.data_format = static_cast<u32>(AmdGpu::DataFormat::Format32_32_32_32);
             buffer.num_format = static_cast<u32>(AmdGpu::NumberFormat::Float);
             buffer.dst_sel_x = static_cast<u32>(AmdGpu::CompSwizzle::Red);

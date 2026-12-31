@@ -335,13 +335,6 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                 }
                 return GetStoreGpuFamily() != StoreGpuFamily::AmdRdna3;
             }(),
-        // FIX-GT7-138: SHADGT_MED3_NAN=0 turns the rule off. Shaders already in the store keep the
-        // rule they were translated with: compare in a store of their own (SHADGT_SHADER_STORE_TAG).
-        .med3_nan_rule =
-            [] {
-                const char* env = std::getenv("SHADGT_MED3_NAN");
-                return !(env && env[0] == '0');
-            }(),
         .supports_quad_derivatives = instance_.IsQuadDerivativesSupported(), // AMD-306
         .vertex_order_check = instance_.IsVertexOrderCheckEnabled(),         // AMD-307
         // AMD-315: on AMD's explicit vertex path a V_INTERP_MOV makes the whole attribute
@@ -460,16 +453,14 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     // FIX-GT7-897: before anything asks for a stored pipeline.
     try { CheckDriverBase(); }
     catch (const std::exception& e) { LOG_WARNING(Render_Vulkan, "FIX-GT7-897: check of the stored pipelines stopped: {}", e.what()); }
-    if (WarmComputeOn()) {
-        try {
-            warm_compute_thread = std::jthread([this](std::stop_token stop) {
-                try { WarmComputePipelines(stop); }
-                catch (const std::exception& e) { LOG_WARNING(Render_Vulkan, "Warm compute stopped: {}", e.what()); }
-                catch (...) { LOG_WARNING(Render_Vulkan, "Warm compute stopped unexpectedly"); }
-            });
-        } catch (const std::exception& e) {
-            LOG_WARNING(Render_Vulkan, "Warm compute unavailable: {}", e.what());
-        }
+    try {
+        warm_compute_thread = std::jthread([this](std::stop_token stop) {
+            try { WarmComputePipelines(stop); }
+            catch (const std::exception& e) { LOG_WARNING(Render_Vulkan, "Warm compute stopped: {}", e.what()); }
+            catch (...) { LOG_WARNING(Render_Vulkan, "Warm compute stopped unexpectedly"); }
+        });
+    } catch (const std::exception& e) {
+        LOG_WARNING(Render_Vulkan, "Warm compute unavailable: {}", e.what());
     }
     // PERF-GT7-108: the compile pack's start-up compile (SHADGT_COMPILE_PACK=1, off by default).
     static const bool so_cache = [] {
@@ -592,8 +583,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                     LOG_WARNING(Render_Vulkan, "PERF-GT7-117: pre-translation unavailable: {}", e.what());
                 }
             }
-            const char* readers = std::getenv("SHADGT_STORE_READERS");
-            if (use_stored_shaders && !(readers && readers[0] == '0')) {
+            if (use_stored_shaders) {
                 try { store_readers = std::make_unique<StoreReaders>(8, *this); }
                 catch (const std::exception& e) {
                     LOG_WARNING(Render_Vulkan, "Shader store readers unavailable, using synchronous reads: {}", e.what());

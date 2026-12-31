@@ -11,11 +11,6 @@
 
 namespace Common {
 
-inline bool RytyMountedMetadataEnabled() {
-    const char* setting = std::getenv("SHADGT_HDR_MOUNTED_METADATA");
-    return !setting || std::string_view(setting) != "0";
-}
-
 // FIX-SGT-058: resolve the metadata as Ryty mounts /app0. The startup reader also runs
 // in DllMain, before the guest filesystem API can be called. Ryty's native resolver
 // returns a libstdc++ filesystem::path, which cannot cross into the renderer's MSVC STL.
@@ -26,7 +21,6 @@ inline std::filesystem::path RytyParamSfoPath(const std::filesystem::path& root)
     const fs::path top = App0Folder(root) / relative;
     std::error_code ec;
     if (fs::exists(top, ec)) return top;
-    if (!RytyMountedMetadataEnabled()) return top;
 
     const auto app0 = fs::weakly_canonical(root / "app0", ec);
     const auto find = [&](const fs::path& layer) -> fs::path {

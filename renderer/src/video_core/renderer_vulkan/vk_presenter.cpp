@@ -1809,12 +1809,8 @@ void Presenter::WaitFrameDrawn(const Frame* frame) {
     // the GPU drew that frame let GT7 refill the frame's UI vertex data while the GPU had yet
     // to read it: on the title screen, the background picture or its blurred copy drawn back
     // over it went missing on about one frame in four (the World Map scene behind it or black
-    // showing). SHADGT_NATIVE_FLIP_WAIT=0 reports flips at once as before (diagnosis).
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_FLIP_WAIT");
-        return !(env && env[0] == '0');
-    }();
-    if (!enabled || !frame || !frame->ready_scheduler || !rasterizer->Native()) {
+    // showing).
+    if (!frame || !frame->ready_scheduler || !rasterizer->Native()) {
         return;
     }
     frame->ready_scheduler->GetWorkSemaphore()->Wait(frame->ready_tick);

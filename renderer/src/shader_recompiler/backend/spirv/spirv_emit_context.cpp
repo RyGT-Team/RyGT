@@ -798,14 +798,8 @@ void EmitContext::DefineVertexBlock() {
     // shader and a less-or-equal depth test, relying on bit-identical positions. A shader object
     // and a pipeline are compiled separately, so without Invariant their positions could differ
     // in the last bits: with one of the two on shader objects, the garage floor z-fought (flickered
-    // or vanished). SHADGT_INVARIANT_POSITION=0 leaves the decoration out.
-    static const bool invariant_position = [] {
-        const char* env = std::getenv("SHADGT_INVARIANT_POSITION");
-        return !(env && env[0] == '0');
-    }();
-    if (invariant_position) {
-        Decorate(output_position, spv::Decoration::Invariant);
-    }
+    // or vanished).
+    Decorate(output_position, spv::Decoration::Invariant);
     // AMD-307: the stage that feeds the rasterizer also writes the position to two locations the
     // pixel shader reads interpolated and per vertex (see DefineAmdPerVertexAttribs).
     // PERF-SGT-126: a plain vertex shader puts them right after its exports.
@@ -1255,9 +1249,6 @@ Id ImageType(EmitContext& ctx, const ImageResource& desc, Id sampled_type) {
     case AmdGpu::ImageType::Color2DMsaa:
         return ctx.TypeImage(sampled_type, spv::Dim::Dim2D, false, false, true, sampled, format);
     case AmdGpu::ImageType::Color2DMsaaArray:
-        if (!MsaaArrayEnabled()) {
-            break;
-        }
         // FIX-GT7-125: a multisampled array; a storage one needs ImageMSArray.
         if (sampled == 2) {
             ctx.AddCapability(spv::Capability::ImageMSArray);

@@ -10,7 +10,6 @@
 // leaves floats in their slots while it is, and each launch translated new variants of it.
 
 #include <algorithm>
-#include <cstdlib>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -25,16 +24,6 @@
 #include "shader_recompiler/resource.h"
 
 namespace Shader::Optimization {
-
-/// SHADGT_BRANCH_OFF_DESCRIPTORS=0: descriptors are copied whatever their branch, as before. The
-/// shader store then has a version of its own (cache_storage.cpp): the walkers are stored.
-inline bool BranchOffDescriptorsEnabled() {
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_BRANCH_OFF_DESCRIPTORS");
-        return !(env && env[0] == '0');
-    }();
-    return enabled;
-}
 
 /// Descriptor words that nothing reads unless a branch on a word of the same flattened buffer is
 /// taken. That word is the one the shader itself branches on, from the walker's copy; when the

@@ -244,9 +244,6 @@ public:
     void SetWaitForShaders(bool on) {
         wait_for_shaders = on;
     }
-    void SetShadersUnlocked(bool on) {
-        shaders_unlocked = on;
-    }
     std::shared_ptr<PipelineBuild> TakeSkippedBuild() {
         return std::move(skipped_build);
     }
@@ -479,8 +476,6 @@ public:
     /// Waits come back during an offline pause, after the finish and in GT Sport's replays.
     static bool RaceNeverWaits();
     static bool IsGt7ThumbnailDraw(const AmdGpu::Regs& regs); // FIX-GT7-913
-    /// FIX-SGT-048: pipelines of skipped draws into a picture then read are built first.
-    static bool SkippedReadFirst();
     /// FIX-SGT-048: while one lives on a thread, the pipeline lookups there that skip a draw move
     /// its build to the front of the queue (PromoteSkippedBuild).
     struct PromoteSkippedScope {
@@ -912,7 +907,6 @@ private:
     u32 unlocked_required_waits{}; // Protected by lookup_mutex.
     bool force_wait{};       ///< shadgt7 FIX-198 (lookup lock held)
     bool wait_for_shaders{}; ///< shadgt7 PERF-GT7-020 (lookup lock held)
-    bool shaders_unlocked{}; ///< shadgt7 PERF-GT7-036 (lookup lock held)
     std::shared_ptr<PipelineBuild> skipped_build; ///< shadgt7 PERF-GT7-020 (FIX-GTS-517)
 
     /// FIX-078: a shader the read-ahead found with no matching translation is translated on a
@@ -967,13 +961,13 @@ private:
     bool HarvestTranslations(u64 hash, bool wait, Shader::HwStage hw_stage,
                              Shader::SwStage sw_stage, const Shader::RuntimeInfo& runtime_info,
                              const Shader::Backend::Bindings& binding, bool budgeted = false);
-    /// FIX-078 (lookup lock held): a ready translation made for the inputs of this lookup. A draw
-    /// (`insert`) adds it as a permutation; the read-ahead only learns it exists. Translations
-    /// no draw matches (made from read-ahead states that were never drawn) are dropped later.
+    /// FIX-078 (lookup lock held): a ready translation made for the inputs of this lookup, by a
+    /// draw or the read-ahead, is added as a permutation. Translations no lookup matches (made
+    /// from read-ahead states that were never drawn) are dropped later.
     bool TakeReadyTranslation(Shader::HwStage hw_stage, Shader::SwStage sw_stage, u64 hash,
                               Program& program, const Shader::ShaderParams& params,
                               const Shader::RuntimeInfo& runtime_info,
-                              const Shader::Backend::Bindings& binding, bool insert);
+                              const Shader::Backend::Bindings& binding);
 #ifndef NDEBUG
     /// DIAG-GT7-013 (port, Debug builds): why a worker's translation becomes a new permutation.
     void LogNewPermutation(const Program& program, Shader::HwStage hw_stage,
@@ -1031,7 +1025,7 @@ private:
     std::unordered_map<u64, std::shared_future<StoredListing>> pending_listings;
     std::unique_ptr<StoreReaders> store_readers;
     /// PERF-GT7-118: a stored permutation's module, made by a store reader from the SPIR-V it
-    /// read ahead (SHADGT_PREFETCH_MODULES=0: not made); LoadStoredModule takes it.
+    /// read ahead; LoadStoredModule takes it.
     void PrefetchStoredModule(u64 pgm_hash, size_t perm_idx, const std::vector<u32>& words);
     /// The module a store reader made of it, no longer the readers' (null: none).
     vk::ShaderModule TakePrefetchedModule(u64 pgm_hash, size_t perm_idx);

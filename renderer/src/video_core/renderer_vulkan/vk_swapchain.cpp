@@ -79,10 +79,6 @@ static bool RecoverSwapchainTimeout(vk::Result result, const char* operation) {
     if (result != vk::Result::eTimeout) {
         return false;
     }
-    const char* setting = std::getenv("SHADGT_SWAPCHAIN_TIMEOUT_RECOVERY");
-    if (setting && setting[0] == '0' && setting[1] == '\0') {
-        return false;
-    }
     LOG_WARNING(Render_Vulkan, "Swapchain {} timed out; recreating the swapchain", operation);
     return true;
 }

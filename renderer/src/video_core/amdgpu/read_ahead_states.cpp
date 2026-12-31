@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstring>
-#include <cstdlib>
 
 #include <xxhash.h>
 
@@ -44,21 +43,7 @@ u64 ReadAheadStates::PipelineStateHash(std::span<const u32> regs) {
     return XXH3_64bits_withSeed(primitive.data(), sizeof(primitive), hash);
 }
 
-static bool DropReachedDefault() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("SHADGT_READ_AHEAD_DROP_REACHED");
-        if (value) return value[0] != '0';
-#ifdef RYTY_GPU
-        return true;
-#else
-        return false;
-#endif
-    }();
-    return enabled;
-}
-
-ReadAheadStates::ReadAheadStates(size_t capacity_, std::optional<bool> drop_reached_override)
-    : capacity{capacity_}, drop_reached{drop_reached_override.value_or(DropReachedDefault())} {
+ReadAheadStates::ReadAheadStates(size_t capacity_) : capacity{capacity_} {
     retired_hashes.reserve(capacity + 1);
     retired_scratch.reserve(capacity + 1);
     free_states.reserve(capacity + 1);
@@ -138,7 +123,7 @@ bool ReadAheadStates::Take(std::span<u32> regs
         std::scoped_lock lk{mutex};
         if (queue.empty()) return false;
         auto& front = queue.front();
-        if (drop_reached && front.sequence &&
+        if (front.sequence &&
             front.sequence <= recorder_started.load(std::memory_order_acquire)) {
             if (retired_hashes.size() < retired_hashes.capacity())
                 retired_hashes.push_back({front.hash, front.epoch});
