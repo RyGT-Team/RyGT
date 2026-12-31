@@ -47,6 +47,7 @@
 #include "core/libraries/videoout/driver.h"
 #include "core/memory.h"
 #include "core/platform.h"
+#include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/amdgpu/ce_de_counter.h"
 #include "video_core/amdgpu/draw_pipe.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -452,11 +453,7 @@ bool Liverpool::DirectNestedResume() {
         if (env && *env) {
             return env[0] == '1';
         }
-#ifdef RYTY_GPU
-        return Vulkan::NativeModeRequested(); // PERF-GTS-407: on by default in native mode.
-#else
-        return false; // FIX-SGT-070: the standalone target has no native renderer.
-#endif
+        return true; // PERF-GTS-407
     });
     return on;
 }
@@ -650,7 +647,7 @@ bool Liverpool::InFastLane() const {
         return !(env && env[0] == '0');
     }();
     if (fast_cull != 0 && u32(curr_qid) == fast_cull) return true;
-    return on && curr_qid > 0 && curr_qid < 32 && !early_fences_mode && !draw_pipe->HasStage() &&
+    return on && curr_qid > 0 && curr_qid < 32 && !early_fences_mode &&
            (asc_lanes[curr_qid] != 0 ||
             ((Vulkan::AsyncCompute::guest_queues.load(std::memory_order_relaxed) & ~1u) >> curr_qid & 1)) &&
            Vulkan::RytyVr::SceneRuns();
@@ -666,7 +663,7 @@ void Liverpool::ChooseCullLane() {
     }();
     if (!asked || curr_qid <= 0 || curr_qid >= 32) return;
     const bool wanted = u32(curr_qid) == Vulkan::AsyncCompute::cull_queue.load(std::memory_order_relaxed) && !early_fences_mode &&
-                        !draw_pipe->HasStage() && Vulkan::RytyVr::SceneRuns() && Vulkan::RytyVr::Ab::Side('f');
+                        Vulkan::RytyVr::SceneRuns() && Vulkan::RytyVr::Ab::Side('f');
     if (wanted && fast_cull != u32(curr_qid)) {
         fast_after = std::max(fast_after, draw_pipe->PushedJobs()); // not before what this queue left in the other lane
         fast_cull = curr_qid;
@@ -695,7 +692,6 @@ void Liverpool::Record(Common::UniqueFunction<void>&& work, const char* reason) 
         UnsafeWindow(reason);
     }
     if (draw_pipe) {
-        DrawPipe::SetPushTag(reason ? reason : "record"); // DIAG-069
         if (InFastLane()) {
             draw_pipe->PushFast(std::move(work), fast_after);
             return;
@@ -709,31 +705,6 @@ void Liverpool::Record(Common::UniqueFunction<void>&& work, const char* reason) 
 void Liverpool::RecordDma(Common::UniqueFunction<void>&& work, VAddr src, u64 src_bytes,
                           VAddr dst, u64 dst_bytes) {
     const bool writes_memory = dst != 0 && dst_bytes != 0;
-    // PERF-083: with the buffer stage, a copy does not stop it either (PERF-082): a planned
-    // buffer the copy writes into is obtained again by the recorder. -DisablePerf 96 keeps
-    // copies as barriers.
-    static const bool dmas_neutral = Common::PerfFeatureEnabled(96);
-    if (!early_fences_mode && draw_pipe && draw_pipe->HasStage() && dmas_neutral) {
-        u64 seq = 0;
-        if (writes_memory) {
-            seq = labels_pushed.load(std::memory_order_relaxed) + 1;
-            auto& record = label_ring[seq % label_ring.size()];
-            record.address = dst;
-            record.size = dst_bytes;
-            record.seq.store(seq, std::memory_order_release);
-            labels_pushed.store(seq, std::memory_order_release);
-        }
-        draw_pipe->Push(
-            [this, seq, work = std::move(work)]() mutable {
-                RecorderParts::Scope part{RecorderParts::Part::Dmas}; // DIAG-GT7-005
-                work();
-                if (seq != 0) {
-                    labels_done.store(seq, std::memory_order_release);
-                }
-            },
-            DrawPipe::JobKind::Neutral);
-        return;
-    }
     if (!early_fences_mode || !draw_pipe || !rasterizer) {
         Record(std::move(work), "dma");
         return;
@@ -752,7 +723,6 @@ void Liverpool::RecordDma(Common::UniqueFunction<void>&& work, VAddr src, u64 sr
         return;
     }
     // Covered by the window's capture, but a barrier for the buffer stage (it changes buffers).
-    DrawPipe::SetPushTag("captured dma"); // DIAG-069
     draw_pipe->Push([this, work = std::move(work), capture = window_capture]() mutable {
         RecorderParts::Scope part{RecorderParts::Part::Dmas}; // DIAG-GT7-005
         rasterizer->SetReadCapture(capture.get());
@@ -766,7 +736,7 @@ void Liverpool::RecordSafe(Common::UniqueFunction<void>&& work) {
         draw_pipe->PushFast(std::move(work), fast_after);
     } else if (draw_pipe) {
         CutSection(); // PERF-SGT-516
-        draw_pipe->Push(std::move(work), DrawPipe::JobKind::Neutral);
+        draw_pipe->Push(std::move(work));
     } else {
         work();
     }
@@ -1347,23 +1317,17 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     if (compute) ChooseCullLane();
     if (compute && InFastLane()) { // PERF-GT7-398: with its own registers only; the graphics' stay as they are
         Vulkan::Rasterizer::SelectedPipelinePtr picked;
-        const u32 epoch = VideoCore::g_upload_epoch.load(std::memory_order_acquire);
         if (direct_draw && rasterizer->SelectsPipelinesAhead()) {
             picked = rasterizer->SelectComputePipelineAhead();
-            if (picked) {
-                rasterizer->HashDrawPagesAhead(*picked, epoch);
-            }
         }
         JOB_LOG(Kind('c', curr_qid, GetCsRegs().Address<VAddr>())); // DIAG-SGT-522
         draw_pipe->PushFast(
-            [this, cs = GetCsRegs(), picked = std::move(picked), draw = std::move(draw), epoch]() mutable {
+            [this, cs = GetCsRegs(), picked = std::move(picked), draw = std::move(draw)]() mutable {
                 RecorderParts::Scope part{RecorderParts::Part::DrawJobs};
                 const ComputeProgram before = std::exchange(recorder->cs, cs);
                 rasterizer->SetDrawRepeats(false, ~u64{0});
                 rasterizer->SetSelectedPipeline(picked.get());
-                rasterizer->SetDrawEpoch(picked ? epoch : 0);
                 draw();
-                rasterizer->SetDrawEpoch(0);
                 rasterizer->SetSelectedPipeline(nullptr);
                 recorder->cs = before;
                 if (picked) {
@@ -1585,12 +1549,6 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     }
     // PERF-SGT-299: the pipeline selected ahead is built; read-ahead would only find it again.
     const bool built_ahead = selected && !selected->is_compute && selected->pipeline != nullptr;
-    // PERF-062: the upload epoch this draw is decoded in; its pages are hashed now, on this
-    // thread, and the recorder uses those hashes for this draw.
-    const u32 decode_epoch = VideoCore::g_upload_epoch.load(std::memory_order_acquire);
-    if (selected && !indirect_selected) {
-        rasterizer->HashDrawPagesAhead(*selected, decode_epoch);
-    }
     // PERF-063: the pages the draw reads that the CPU can rewrite without a fault are copied
     // now; the recorder reads the copies.
     std::shared_ptr<Common::ReadCapture> capture;
@@ -1624,66 +1582,16 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                                    : "draw not selected ahead");
         }
     }
-    // PERF-067: with the buffer stage, the selection and the buffers obtained for it are shared
-    // by the stage's work and the recorder's.
-    struct StagedDraw {
-        Vulkan::Rasterizer::SelectedPipelinePtr selected;
-        Vulkan::Rasterizer::BufferPlan plan;
-    };
-    std::shared_ptr<StagedDraw> staged;
-    DrawPipe::Prepare prepare;
-    // MT-005: an indexed direct draw's index buffer, as BindIndexBuffer obtains it.
-    VAddr staged_index_address = 0;
-    u32 staged_index_bytes = 0;
-    if (staged_index_offset && !compute) {
-        const u32 index_size = regs.index_buffer_type.index_type == IndexType::Index16 ? 2 : 4;
-        staged_index_address = regs.index_base_address.Address<VAddr>() +
-                               u64(*staged_index_offset) * index_size;
-        staged_index_bytes = regs.num_indices * index_size;
-    }
     staged_index_offset.reset();
-    if (draw_pipe->HasStage() && selected && !indirect_selected) {
-        staged = std::make_shared<StagedDraw>();
-        staged->selected = std::move(selected);
-        selected.reset();
-        prepare = [this, staged, staged_index_address, staged_index_bytes] {
-            return rasterizer->PrepareBuffersAhead(*staged->selected, staged->plan,
-                                                   staged_index_address, staged_index_bytes);
-        };
-    }
-    // A draw whose buffers the stage does not obtain is obtained by the recorder: the stage
-    // must not run past it.
-    // EXP-122 (SHADGT_FILTERED_NEUTRAL=1): clears, resolves and depth copies (filtered draws,
-    // no pipeline selected) do not stop the buffer stage.
-    static const bool filtered_neutral = [] {
-        const char* env = std::getenv("SHADGT_FILTERED_NEUTRAL");
-        return env && env[0] == '1';
-    }();
-    const bool neutral_filtered =
-        filtered_neutral && !staged && direct_draw && !compute && FilteredDraw(regs);
-    const auto kind = staged || neutral_filtered ? DrawPipe::JobKind::Neutral
-                                                 : DrawPipe::JobKind::Barrier;
 #ifndef NDEBUG
-    if (trace_id) GeometryTrace::Record("queue", trace_id, decode_epoch,
-        bool(staged || selected), false, bool(capture));
-    if (trace_id) GeometryTrace::Record("queue_flags", trace_id,
-        u64(kind == DrawPipe::JobKind::Neutral), compute, direct_draw, bool(staged));
+    if (trace_id) GeometryTrace::Record("queue", trace_id, bool(selected), bool(capture), compute, direct_draw);
 #endif
-    if (!staged) {
-        // DIAG-069
-        DrawPipe::SetPushTag(compute ? (direct_draw ? "dispatch not selected" : "indirect dispatch")
-                                     : (direct_draw ? "draw not selected" : "indirect draw"));
-    }
-    DrawPipe::Work order;
-    if (staged) {
-        order = [this, staged] { rasterizer->OrderBuffersAhead(*staged->selected, staged->plan); };
-    }
     // PERF-GT7-126: what the job reads first through its pointers, for the recorder to ask for
     // one job ahead: the selection's stages and the register delta.
     // PERF-SGT-491: of a selection its front, the stages the draw has (the first ones with the front, then the next
     // that lie together: the vertex stage's, as a rule) and its vertex V#s.
     std::pair<const void*, size_t> front_hint{}, stages_hint{}, vertices_hint{};
-    if (auto* const chosen = staged ? staged->selected.get() : selected.get()) {
+    if (auto* const chosen = selected.get()) {
         using Selected = Vulkan::Rasterizer::SelectedPipeline;
         chosen->NoteContents();
         const auto spans = Vulkan::SpansOf(chosen->present);
@@ -1698,7 +1606,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     }
     // PERF-GT7-921 (SHADGT_PIPELINE_PREFETCH=0: off): and the pipeline object of a draw that is recorded in full.
     const Vulkan::GraphicsPipeline* pipeline_hint = nullptr;
-    if (const auto* const chosen = staged ? staged->selected.get() : selected.get(); chosen && !chosen->is_compute && !chosen->repeats && !chosen->is_quad_list) {
+    if (const auto* const chosen = selected.get(); chosen && !chosen->is_compute && !chosen->repeats && !chosen->is_quad_list) {
         static const bool pipeline_prefetch = [] { const char* const env = std::getenv("SHADGT_PIPELINE_PREFETCH"); return !(env && env[0] == '0'); }();
         if (pipeline_prefetch && Vulkan::RytyVr::Ab::Side('+')) pipeline_hint = chosen->pipeline;
     }
@@ -1709,11 +1617,11 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         const char* const env = std::getenv("SHADGT_RETURN_JOBS");
         return !(env && env[0] == '0');
     }();
-    const bool comes_back = return_jobs && !staged && !expected && !capture;
+    const bool comes_back = return_jobs && !expected && !capture;
     // FEAT-SGT-091, PERF-GT7-424: and the first stages' user data. The job itself asks for it as it installs the
     // stages (PERF-GT7-122), which was too late: its first V# still took 0.35 ms a frame to arrive.
     std::array<std::pair<const void*, size_t>, 3> data_hints{};
-    if (const auto* const chosen = staged ? staged->selected.get() : selected.get();
+    if (const auto* const chosen = selected.get();
         chosen && ((!compute && (Common::BufferParts() & Common::BufferPlans)) || Vulkan::Rasterizer::RepeatsDraws())) {
         const u32 most = vertices_hint.first ? 2 : 3; // (the third one's place is the vertex V#s')
         u32 hints = 0;
@@ -1733,13 +1641,13 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         return !(env && env[0] == '0') && (!Common::BindlessOn() || Vulkan::RytyVr::BindlessPairs()); // PERF-GT7-1155
     }();
     join_ahead = joins_ahead && join_offset && repeats && direct_draw && !compute && selected && selected->repeats &&
-                 selected->other_eye && !staged && !expected && !capture && rasterizer->Native();
+                 selected->other_eye && !expected && !capture && rasterizer->Native();
 #endif
     DrawPipe::Work job{[this, delta = std::move(delta), repeats, join_ahead, join_at = join_offset.value_or(0),
                      cs, cb_extent = last_cb_extent,
                      db_extent = last_db_extent, expected = std::move(expected),
                      selected = std::move(selected), draw = std::move(draw),
-                     decode_epoch, capture = std::move(capture), staged, indirect_selected, ahead_sequence,
+                     capture = std::move(capture), indirect_selected, ahead_sequence,
                      comes_back, came_back = false
 #ifndef NDEBUG
                      , trace_id, pair_token
@@ -1763,11 +1671,11 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         if (pair_token) ReadAheadPair::NoteRecorderStarted(pair_token);
         if (trace_id) GeometryTrace::Record("recorder_begin", trace_id);
 #endif
-        auto& sel = staged ? staged->selected : selected;
+        auto& sel = selected;
 #ifndef NDEBUG
         if (trace_id && sel) GeometryTrace::Record("selected", trace_id,
             reinterpret_cast<std::uintptr_t>(sel->pipeline),
-            reinterpret_cast<std::uintptr_t>(sel->compute), indirect_selected, bool(staged));
+            reinterpret_cast<std::uintptr_t>(sel->compute), indirect_selected);
 #endif
         auto& state = *recorder;
         rasterizer->SetDrawRepeats(repeats, draw_pipe->FinishedJobs() + draw_pipe->FastRan()); // PERF-GT7-384
@@ -1809,16 +1717,12 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             return;
         }
 #endif
-        rasterizer->SetDrawEpoch(sel && !indirect_selected ? decode_epoch : 0);
         rasterizer->SetReadCapture(capture.get());
-        rasterizer->SetBufferPlan(staged ? &staged->plan : nullptr);
         draw();
 #ifndef NDEBUG
         if (trace_id) GeometryTrace::Record("recorder_end", trace_id);
 #endif
-        rasterizer->SetBufferPlan(nullptr);
         rasterizer->SetReadCapture(nullptr);
-        rasterizer->SetDrawEpoch(0);
         rasterizer->SetSelectedPipeline(nullptr);
         rasterizer->SetDrawRepeats(false, ~u64{0}); // PERF-GT7-384
         if (comes_back) {
@@ -1846,7 +1750,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         if (data_hints[i].first) job.SetPrefetchHint(2 + i, data_hints[i].first, data_hints[i].second);
     }
     JOB_LOG(Kind(compute ? 'c' : 'd', curr_qid, compute ? GetCsRegs().Address<VAddr>() : 0)); // DIAG-SGT-522
-    draw_pipe->Push(std::move(job), kind, std::move(prepare), std::move(order));
+    draw_pipe->Push(std::move(job));
     if (read_ahead_states && !compute) {
         OfferDrawState(ahead_sequence, built_ahead
 #ifndef NDEBUG
@@ -2045,26 +1949,9 @@ void Liverpool::RecordLabelWrite(VAddr address, std::vector<u8> value,
         // PERF-GT7-411: the fast lane keeps its order, so what comes after its write needs nothing more.
         pending_labels[address] = PendingLabel{std::move(value), job, InFastLane() ? fast_after : ~u64{0}};
     }
-    // PERF-082: with the buffer stage, a label write does not stop it: the recorder redoes a
-    // planned buffer the label lands in. -DisablePerf 95 keeps label writes as barriers.
-    static const bool labels_neutral = Common::PerfFeatureEnabled(95);
-    const bool neutral = labels_neutral && draw_pipe->HasStage();
-    u64 label_seq = 0;
-    if (neutral) {
-        label_seq = labels_pushed.load(std::memory_order_relaxed) + 1;
-        auto& record = label_ring[label_seq % label_ring.size()];
-        record.address = address;
-        record.size = label_size;
-        record.seq.store(label_seq, std::memory_order_release);
-        labels_pushed.store(label_seq, std::memory_order_release);
-    }
-    DrawPipe::SetPushTag("label write"); // DIAG-069
-    DrawPipe::Work label_job{[this, address, job, label_seq, work = std::move(work)] {
+    DrawPipe::Work label_job{[this, address, job, work = std::move(work)] {
         RecorderParts::Scope part{RecorderParts::Part::Labels}; // DIAG-GT7-005
         work();
-        if (label_seq != 0) {
-            labels_done.store(label_seq, std::memory_order_release);
-        }
         if (early_fences_mode) {
             fences_delivered.fetch_add(1, std::memory_order_release);
         }
@@ -2080,7 +1967,7 @@ void Liverpool::RecordLabelWrite(VAddr address, std::vector<u8> value,
         return;
     }
     CutSection(); // PERF-SGT-516
-    draw_pipe->Push(std::move(label_job), neutral ? DrawPipe::JobKind::Neutral : DrawPipe::JobKind::Barrier);
+    draw_pipe->Push(std::move(label_job));
     if (Vulkan::RytyVr::SceneRuns()) { // PERF-GT7-411: this job's place in the order
         std::scoped_lock lk{pending_labels_mutex};
         if (const auto it = pending_labels.find(address); it != pending_labels.end() && it->second.job == job) {
@@ -2108,24 +1995,6 @@ void Liverpool::FastAfterLabel(const PM4CmdWaitRegMem& wait) {
     fast_after = std::max(fast_after, exact ? std::min(after, pushed) : pushed);
 }
 
-bool Liverpool::LabelWrittenOver(u64 done, u64 pushed, VAddr address, u64 size) const {
-    if (pushed <= done) {
-        return false;
-    }
-    if (pushed - done >= label_ring.size()) {
-        return true; // Too many to look at: assume one did.
-    }
-    for (u64 seq = done + 1; seq <= pushed; ++seq) {
-        const auto& record = label_ring[seq % label_ring.size()];
-        if (record.seq.load(std::memory_order_acquire) != seq) {
-            return true; // Overwritten meanwhile.
-        }
-        if (record.address < address + size && address < record.address + record.size) {
-            return true;
-        }
-    }
-    return false;
-}
 
 bool Liverpool::PendingLabelSatisfies(const PM4CmdWaitRegMem& wait, u64* after) {
     CutSection(); // PERF-SGT-516: asked before any turn of a wait that is not over (see CutAtWait)
@@ -2273,16 +2142,6 @@ void Liverpool::ReportDrawPipe() {
                 seconds, stats.pushed, stats.recorder_busy_us / (seconds * 1e4), stats.max_queued,
                 stats.push_waits, waits_moved, stats.drains, stats.drains_that_waited,
                 stats.drain_wait_us / 1000.0, reasons, read_ahead);
-    if (draw_pipe->HasStage()) {
-        LOG_WARNING(Render,
-                    "PERF-067 buffer stage in {:.1f} s: {} draws prepared ahead, {} waits for the "
-                    "recorder to catch up ({} at barrier jobs); DIAG-084 stage time: idle {} ms, "
-                    "preparing {} ms, held back by the lead limit {} ms, waiting after barriers "
-                    "{} ms",
-                    seconds, stats.stage_prepared, stats.stage_syncs, stats.stage_barriers,
-                    stats.stage_idle_us / 1000, stats.stage_prepare_us / 1000,
-                    stats.stage_lead_us / 1000, stats.stage_sync_us / 1000);
-    }
     for (size_t q = 0; q < wait_drains.size(); ++q) { // DIAG-SGT-027
         const auto& t = wait_drains[q];
         if (t.packets == 0) continue;
@@ -2442,7 +2301,7 @@ void Liverpool::Process(std::stop_token stoken) {
 
     while (!stoken.stop_requested()) {
 #ifdef RYTY_GPU
-        native_priority.Update(Vulkan::NativeModeRequested() && Common::NativeCpuPriorityRequested());
+        native_priority.Update(Common::NativeCpuPriorityRequested());
 #endif
         if (draw_pipe) {
             draw_pipe->ReleaseExclusive(); // PERF-050: idle; urgent work may run on the recorder

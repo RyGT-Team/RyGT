@@ -442,7 +442,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         const bool native_cube = native_cube_env && *native_cube_env ? native_cube_env[0] != '0'
                                                                      : !instance.IsAmdGcn();
         profile.native_cube_sampling =
-            NativeModeRequested() && instance.IsImageCubeArraySupported() && native_cube;
+            instance.IsImageCubeArraySupported() && native_cube;
         LOG_INFO(Render_Vulkan, "FIX-GTS-364 (FIX-GT7-151): native cube sampling {}{}",
                  profile.native_cube_sampling ? "on" : "off",
                  native_cube_env && *native_cube_env ? " (SHADGT_NATIVE_CUBE)"

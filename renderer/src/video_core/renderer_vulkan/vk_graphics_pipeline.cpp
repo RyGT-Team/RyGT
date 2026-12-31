@@ -1,3 +1,4 @@
+#include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/renderer_vulkan/shader_capture.h" // FEAT-SGT-324
 #include "video_core/renderer_vulkan/compile_cpu_batch.h"
 #include "video_core/renderer_vulkan/fragment_descriptor_policy.h"
@@ -114,7 +115,6 @@ std::counting_semaphore<64>& HeavyPipelineGate() {
     return semaphore;
 }
 #ifdef RYTY_GPU
-bool NativeModeRequested();
 #endif
 
 #ifdef _WIN32
@@ -2706,7 +2706,7 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
     static const bool dynamic_requested = [] {
         const char* env = std::getenv("SHADGT_DYNAMIC_BUFFER_OFFSETS");
         // PERF-GTS-407: on unless set to something else
-        return (!env || !*env || env[0] == '1') && NativeModeRequested();
+        return !env || !*env || env[0] == '1';
     }();
     if (dynamic_requested) {
         static const u32 dynamic_limit = instance.GetPhysicalDevice()

@@ -7847,8 +7847,7 @@ bool RytyWideScene() {
         if (const char* env = std::getenv("SHADGT_WIDE_SCENE")) {
             return env[0] == '1';
         }
-        return ConfigFlag("wide_scene", false) && ConfigFlag("ui_hires", false) &&
-               ConfigFlag("native_renderer", false);
+        return ConfigFlag("wide_scene", false) && ConfigFlag("ui_hires", false);
     }();
     return wide;
 }
@@ -7863,7 +7862,7 @@ bool RytyWideScene() {
 // The game keeps its vertical field of view, so the race view loses a little at the sides.
 // Not GT7 (its taller screens go through its own path). RYGT_TALL_SCREEN=0 keeps GTS-009's
 // stretched picture. Decided once; WIDE-001's own switches (SHADGT_WIDE_SCENE, GPU.wide_scene,
-// ui_hires, native_renderer) still apply.
+// ui_hires) still apply.
 bool RytyTallScreen() {
     static const bool tall = [] {
         const float aspect = RytyDisplayAspect();

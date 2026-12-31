@@ -327,17 +327,6 @@ public:
         bool in_cmd_buffer{};
     };
     static std::optional<TessSubmitRecord> FindTessSubmit(VAddr base);
-    /// PERF-082: label writes the buffer stage runs past. The stage notes how far the recorder
-    /// was when it planned a draw; the recorder redoes a planned buffer a label written since
-    /// lies in.
-    u64 LabelsPushed() const {
-        return labels_pushed.load(std::memory_order_acquire);
-    }
-    u64 LabelsDone() const {
-        return labels_done.load(std::memory_order_acquire);
-    }
-    /// Whether a label pushed after `done` and up to `pushed` overlaps the range.
-    bool LabelWrittenOver(u64 done, u64 pushed, VAddr address, u64 size) const;
     /// DIAG-062: the indirect buffer decoded last differed from its contents at submission.
     static bool CurrentIbChangedSinceSubmit();
     /// DIAG-066: how many EOPs were signaled, and which submission the last one ended.
@@ -835,15 +824,6 @@ private:
     std::array<ConstDumpRecord, 256> recent_cmd_buffers{};
     u64 cmd_buffer_sequence{};
     std::atomic<u64> submitted_count{}; // DIAG-061
-    // PERF-082
-    struct LabelRecord {
-        std::atomic<u64> seq{};
-        VAddr address{};
-        u64 size{};
-    };
-    std::array<LabelRecord, 4096> label_ring{};
-    std::atomic<u64> labels_pushed{};
-    std::atomic<u64> labels_done{};
     std::atomic<u64> decoding_submit{};
     // FIX-GT7-1193
     static constexpr u32 ColorViewReg = 0xA31B, DepthViewReg = 0xA002;

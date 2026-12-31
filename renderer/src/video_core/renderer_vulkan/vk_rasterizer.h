@@ -325,47 +325,6 @@ public:
     /// (an early fence) and that reads the page is not recorded yet.
     void WaitForEarlyFences(VAddr page);
 
-    /// PERF-067: the shader buffers of a draw or dispatch, obtained on the buffer stage
-    /// thread ahead of the recorder, in the order BindBuffers obtains them.
-    struct BufferPlan {
-        struct Entry {
-            VAddr address;
-            u32 size;
-            bool written;
-            bool texel;
-            const VideoCore::Buffer* buffer;
-            u64 offset;
-            bool overlapped; // PERF-079: images lie over it
-        };
-        std::vector<Entry> entries;
-        VideoCore::BufferCache::AheadUploads uploads;
-        u64 generation{};
-        size_t next{};
-        u64 labels_done{};   // PERF-082: label writes the recorder had run when planned
-        u64 labels_pushed{}; // and the ones pushed by then
-        bool vertices{};     // MT-004: the vertex buffers lead the entries
-        bool index{};        // MT-005: then the index buffer
-        u64 seq{};           // MT-007: the stage's number for the job
-    };
-    /// PERF-067 (buffer stage thread): obtains what it can of the selected draw's shader
-    /// buffers. False when it stopped early (the recorder obtains the rest, and must have
-    /// recorded this draw before the stage goes on).
-    bool PrepareBuffersAhead(const SelectedPipeline& selected, BufferPlan& plan,
-                             VAddr index_address = 0, u32 index_bytes = 0,
-                             bool order_only = false);
-    /// R5 (stage dispatcher, in job order): numbers the job and lists the ranges it writes.
-    void OrderBuffersAhead(const SelectedPipeline& selected, BufferPlan& plan);
-    /// PERF-067 (recorder): around the draw the plan was made for.
-    void SetBufferPlan(BufferPlan* plan) {
-        BufferPlan*& current = Rec().buffer_plan;
-        if (!plan && current && current->seq) {
-            // MT-007: this job's writes are registered now.
-            // FEAT-SGT-022 step 3: an ordered-post step (two recorders must not move it back).
-            recorded_seq.store(current->seq, std::memory_order_release);
-        }
-        current = plan;
-    }
-
     /// PERF-063 (recorder): the capture of the job being recorded, or null.
     void SetReadCapture(const Common::ReadCapture* capture) {
         read_capture = capture;
@@ -373,10 +332,6 @@ public:
         Common::t_read_capture = capture;
     }
 
-    /// PERF-062 (recorder): the upload epoch of the draw being recorded (0 after it).
-    void SetDrawEpoch(u32 epoch) {
-        buffer_cache.SetDrawEpoch(epoch);
-    }
     /// PERF-047: on the recorder thread, around the draw it selected the pipeline for.
     /// PERF-GT7-384 (SHADGT_DRAW_REPEAT=0 off): the recorder's job (its number) and whether its
     /// registers are the last draw job's but for user data. ~0: not in a draw job.
@@ -428,7 +383,6 @@ public:
 
     void ScopeMarkerBegin(const std::string_view& str, bool from_guest = false);
     void ScopeMarkerEnd(bool from_guest = false);
-    void ScopedMarkerInsert(const std::string_view& str, bool from_guest = false);
     void ScopedMarkerInsertColor(const std::string_view& str, const u32 color,
                                  bool from_guest = false);
 
@@ -497,11 +451,6 @@ public:
     /// How long at most, in us; 0: never (SHADGT_VR_KEEP_PASS).
     static u32 KeepPassWait() noexcept;
     bool CardWorksOn(u64 tick) noexcept;
-    /// PERF-GT7-008: the recorder ran out of work (the native renderer begins its next list).
-    void OnRecorderIdle();
-    /// D6: the imported guest memory holding a range read in place, when direct mode can.
-    std::optional<std::pair<const VideoCore::Buffer*, u64>> DirectReadBuffer(VAddr address,
-                                                                             u64 size);
     /// FIX-019: a WRITE_DATA packet whose guest write was deferred also writes the GPU copy of
     /// the memory now, in command order, as hardware does.
     void InlineDeferredWrite(VAddr address, std::span<const u8> data);
@@ -524,7 +473,6 @@ public:
     void SubmitAsyncCompute();
     /// FEAT-GT7-300 (recorder): the guest queue whose job runs passed a wait for this label.
     void NoteAsyncWait(VAddr address);
-    void SubmitChunkIfNeeded();
     void RecordDeferredFenceLatency(std::chrono::steady_clock::time_point deferred_at);
 
     PipelineCache& GetPipelineCache() {
@@ -610,7 +558,6 @@ public:
     void FrameDumpDispatch(const Shader::Info& cs, const AmdGpu::ComputeProgram& program,
                            bool indirect);
 
-    std::thread::id GetGpuCommandProcessorThread();
     /// The command processor thread or the draw pipe's recorder thread (PERF-031).
     bool IsGpuThread() const;
     void OnGpuThreadFault();
@@ -619,7 +566,6 @@ public:
     bool IsGpuThreadTid(u32 tid) const;
 #endif
 #ifdef __linux__
-    u32 GetGpuCommandProcessorThreadId();
 #endif
 
 private:
@@ -631,14 +577,9 @@ private:
         return t_dynamic_state ? *t_dynamic_state : scheduler.GetDynamicState();
     }
 
-    void PrepareRenderState(const GraphicsPipeline* pipeline);
-    RenderState BeginRendering(const GraphicsPipeline* pipeline);
     void Resolve();
-    void DepthStencilCopy(bool is_depth, bool is_stencil);
     void EliminateFastClear();
 
-    void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed,
-                            bool quad_triangles = false) const;
     /// FEAT-SGT-088: all of these for a draw, but for the parts whose registers are as they were
     /// when DynState() was last made from them.
     void UpdateChangedState(const GraphicsPipeline* pipeline, bool is_indexed,
@@ -653,37 +594,8 @@ private:
                                                    SampleLocations::Why* why = nullptr) const;
     void UpdateColorBlendingState(const GraphicsPipeline* pipeline) const;
 
-    bool FilterDraw();
 
-    void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
-                     Shader::PushData& push_data);
-    void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding);
-    void LogInvalidTextureContext(const Shader::Info& stage, u32 sharp_offset);
-    /// Copies flattened constants whose guest source is GPU-modified from the buffer cache into
-    /// the uploaded flat buffer, so the shader sees them in GPU execution order.
-    void RefreshGpuWrittenConstants(const Shader::Info& stage, const VideoCore::Buffer& flat_buffer,
-                                    u64 flat_offset);
-    /// FIX-SGT-115: calls run(begin, end, address) for each run of flattened words that
-    /// RefreshGpuWrittenConstants copies again, until run returns true; true then.
-    template <typename Run>
-    bool ForEachGpuWrittenRun(std::span<const u64> sources, Run&& run);
-    /// FIX-SGT-115 (Shader::g_flat_sources_probe): whether RefreshGpuWrittenConstants would
-    /// replace any of the words read from these sources.
-    static bool FlatSourcesMayChange(const void* rasterizer, std::span<const u64> sources);
-    void RebindTextures(bool is_compute, u32 num_color_targets);
-    void FinalizeTextureLayouts(RenderState* render_state = nullptr);
-    bool BindResources(const Pipeline* pipeline);
 
-    void BindVertexBuffers(const GraphicsPipeline* pipeline);
-    void BindIndexBuffer(u32 index_offset = 0);
-    bool CanDrawQuadListAsTriangles(bool is_indexed, u32 index_offset);
-    u32 BindQuadListIndices(bool is_indexed, u32 index_offset);
-
-    void ResetBindings(bool is_compute);
-
-    bool IsComputeMetaClear(const Pipeline* pipeline);
-    bool IsComputeImageCopy(const Pipeline* pipeline);
-    bool IsComputeImageClear(const Pipeline* pipeline);
 
 private:
     friend class VideoCore::BufferCache;
@@ -733,7 +645,6 @@ private:
         // PERF-065: the last shadow found for a canonical info, direct-mapped by its address.
         std::array<std::pair<const Shader::Info*, ShadowInfo*>, 512> shadow_lookup{};
         SelectedPipeline* selected_pipeline{}; ///< PERF-047
-        BufferPlan* buffer_plan{};             ///< PERF-067
         bool same_registers{};                 ///< PERF-GT7-384
         u64 job = ~u64{0};
         u64 pixel_run{}; ///< FEAT-SGT-094: SelectedStage::run of the draw's pixel stage
@@ -778,10 +689,6 @@ private:
     u64 stage_seq{};
     std::atomic<u64> recorded_seq{};
     std::array<std::atomic<u64>, 4> plan_refusals{};
-    std::optional<std::pair<const VideoCore::Buffer*, u64>> TakePlannedBuffer(VAddr address,
-                                                                               u32 size,
-                                                                               bool written,
-                                                                               bool texel);
     struct {
         u64 used;
         u64 redone;
@@ -838,7 +745,6 @@ private:
     /// FIX-046: whether the address is inside the guest address space.
     bool IsMappedStart(VAddr address);
 
-
     struct BoundTexture {
         u32 descriptor_index;
         VideoCore::ImageId image_id;
@@ -893,20 +799,10 @@ private:
     };
 #ifdef RYTY_GPU
     GtsDlssPass temporalDlss;
-    void applyTemporalDlss(const GraphicsPipeline* pipeline, const RenderState& state,
-                           GtsSceneBinding* scene_binding = nullptr);
-    void prepareNativeHud(RenderState& state);
 #endif
-    bool TemporalOwnsDisplay();
-    /// DIAG-041: buffers and images of the current draw that were bound empty.
-    /// DIAG-044: records the current draw or dispatch in the dependency history.
-    void RecordDiagHistory(const Pipeline* pipeline, bool compute, u32 count);
-    /// DIAG-044: logs and dumps everything the image's current contents were made from.
-    void TraceImageDependencies(VideoCore::ImageId image_id);
     VideoCore::ImageId diag_trace_source{};
     std::string diag_trace_tag{"thumb"};
     /// DIAG-045: images of the current draw or dispatch bound for writing (storage).
-
 
     u32 invalid_texture_context_count{};
     std::unordered_set<u64> logged_gpu_constant_shaders;
@@ -954,7 +850,6 @@ private:
         u32 guest_queue;
     };
     std::unordered_map<VAddr, FenceSide> pending_fence_side;
-    Shader::FlatSourcesProbe flat_sources_probe{&FlatSourcesMayChange, this}; // FIX-SGT-115
     u64 gpu_constant_refresh_count{};
     u64 next_gpu_constant_refresh_report{1000};
     // NAT-116
@@ -987,8 +882,6 @@ private:
     std::array<u32, 2> exposure_last{};
     std::atomic<bool> exposure_dump_requested{false};
     std::vector<std::pair<VideoCore::ImageId, u64>> frame_dump_old; // image, uid
-    void FrameDumpNoteOld();
-    void FrameDumpWriteOld();
     std::mutex frame_dump_mutex; // NAT-117
     struct FrameDumpEntry {
         std::string key;    ///< what merges consecutive draws (targets, clears)

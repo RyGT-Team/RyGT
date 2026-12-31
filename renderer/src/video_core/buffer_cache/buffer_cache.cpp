@@ -27,6 +27,7 @@
 #include "common/io_file.h"
 #include "common/perf_monitor.h"
 #include "core/emulator_settings.h"
+#include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/buffer_cache/fault_download_ranges.h"
 #include "video_core/buffer_cache/hot_page_prehasher.h"
 #include "common/thread.h"
@@ -55,7 +56,6 @@
 
 #ifdef RYTY_GPU
 namespace Vulkan {
-bool NativeModeRequested();
 }
 #endif
 

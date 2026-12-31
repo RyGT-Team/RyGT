@@ -1028,6 +1028,8 @@ add_executable(shadps4_settings_test ${SETTINGS_TEST_SOURCES})
 add_executable(shadps4_ngs2_test ${NGS2_TEST_SOURCES})
 add_executable(shadps4_gcn_test ${GCN_TEST_SOURCES})
 # PERF-SGT-477, 479: the forms behind switches that are read once.
+add_test(NAME bindless_reads_fragment_walk COMMAND shadps4_gcn_test --gtest_filter=BindlessReads.*)
+set_tests_properties(bindless_reads_fragment_walk PROPERTIES ENVIRONMENT "SHADGT_FRAGMENT_IN_PLACE=0")
 add_test(NAME bindless_reads_switched COMMAND shadps4_gcn_test --gtest_filter=BindlessReads.*)
 set_tests_properties(bindless_reads_switched PROPERTIES ENVIRONMENT
     "SHADGT_BINDLESS=1;SHADGT_JOINED_MAD=1")

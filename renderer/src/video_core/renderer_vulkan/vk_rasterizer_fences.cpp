@@ -30,26 +30,6 @@ static bool DirectReadsRecently() {
     return last != 0 && u32(NowMs() - last) < 500;
 }
 
-std::optional<std::pair<const VideoCore::Buffer*, u64>> Rasterizer::DirectReadBuffer(VAddr address,
-                                                                                    u64 size) {
-    // D6: a range only the CPU writes, read by the GPU in place (vertex and index buffers).
-    auto* direct = buffer_cache.GetDirectMemory();
-    if (!direct || size == 0 || direct->IsVolatile(address, size) ||
-        !direct->EnsureImported(address, size) || buffer_cache.IsRegionGpuModified(address, size) ||
-        WrittenRecently(address, size) || !DirectReadsHere() || // FIX-123, FIX-124
-        buffer_cache.DirectReadHitsImage(address, size)) { // FIX-122
-        return std::nullopt;
-    }
-    if (DirectHazardDiag()) {
-        CheckInPlaceHazard("vertex/index", address, size, 0);
-    }
-    auto found = direct->FindBuffer(address, size);
-    if (found) {
-        NoteDirectRead(); // FIX-125
-    }
-    return found;
-}
-
 void NoteHeldLabelAbFlip() {
 #ifdef RYTY_GPU
     const int mode = HeldLabelMode();
@@ -98,7 +78,7 @@ void NoteHeldLabelAbFlip() {
 void Rasterizer::AfterReplay(void (*call)(u64), u64 number) {
     // FIX-GT7-764: the particle programs read their emitters where the game wrote them (cs 67aa3f3c, by turns two lists),
     // so the frame's compute lists have to be done on the card too. They come first in a frame.
-    AsyncCompute* const lists = native ? native->Async() : nullptr;
+    AsyncCompute* const lists = native->Async();
     if (lists) native->SubmitAsync(); // PERF-GT7-769: one still open is the frame's too
     u64 value = lists ? lists->OpenValue() - 1 : 0;
 #ifdef RYGT_VR_DEV
@@ -183,7 +163,7 @@ bool Rasterizer::CardWorksOn(u64 tick) noexcept {
 
 void Rasterizer::FlushWhenIdle() {
 #if defined(RYTY_GPU) && defined(RYGT_VR_DEV)
-    if (native && deferred_unflushed.load(std::memory_order_acquire)) { // DIAG-GT7-1176
+    if (deferred_unflushed.load(std::memory_order_acquire)) { // DIAG-GT7-1176
         const bool sent = scheduler.CurrentTick() > unflushed_tick.load(std::memory_order_relaxed) && !native->SideOpen();
         PassEnds::Because(sent ? PassEnds::QueueEmptySent : PassEnds::QueueEmpty);
     }
@@ -198,7 +178,7 @@ void Rasterizer::FlushDeferredFences() {
     if (deferred_unflushed.exchange(false, std::memory_order_acq_rel)) {
         scheduler.Flush();
 #ifdef RYTY_GPU
-        if (native && NativeFenceBatchInterval() > 0) last_native_fence_submit_ns.store(
+        if (NativeFenceBatchInterval() > 0) last_native_fence_submit_ns.store(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count(),
             std::memory_order_relaxed);
@@ -208,9 +188,7 @@ void Rasterizer::FlushDeferredFences() {
 
 void Rasterizer::SubmitAsyncCompute() {
 #ifdef RYTY_GPU
-    if (native) {
-        native->SubmitAsync();
-    }
+    native->SubmitAsync();
 #endif
 }
 
@@ -232,20 +210,6 @@ void Rasterizer::NoteAsyncWait(VAddr address) {
         }
     }
     if (side != 0) native->AsyncAfterSide(side); // not under that lock: it may send a list out (FIX-GT7-891)
-#endif
-}
-
-void Rasterizer::OnRecorderIdle() {
-#ifdef RYTY_GPU
-    if (native) {
-        native->SubmitAsync(); // FEAT-GT7-300
-    }
-    if (native && NativeFenceBatchInterval() > 0) {
-        FlushDeferredFences();
-    }
-    if (native) {
-        native->BeginAhead(); // PERF-GT7-008
-    }
 #endif
 }
 
@@ -486,7 +450,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
         std::scoped_lock lk{deferred_fences_mutex};
         deferred_labels.Add(address, value);
 #ifdef RYTY_GPU
-        if (native && native->Async()) { // FEAT-GT7-300
+        if (native->Async()) { // FEAT-GT7-300
             auto& label = graphics_fence_ticks[address];
             ++label.first;
             label.second = scheduler.CurrentTick();
@@ -525,7 +489,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
 #endif
 #ifdef RYTY_GPU
     // FIX-SGT-266: the work's results reach guest memory before the game sees this fence.
-    if (native) native->QueueCpuWritebacks(scheduler.CurrentTick());
+    native->QueueCpuWritebacks(scheduler.CurrentTick());
 #endif
     scheduler.DeferSignal(
         [this, address,
@@ -592,7 +556,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
     bool submit_now =
         flush || hold_flush || held_flush || readbacks_pending || address_pending || !direct_hold;
 #ifdef RYTY_GPU
-    if (native && NativeFenceBatchInterval() > 0 && (submit_now || flush)) {
+    if (NativeFenceBatchInterval() > 0 && (submit_now || flush)) {
         const s64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         submit_now = SubmitNativeFence(liverpool && liverpool->Pipelined(), flush, hold_flush || held_flush, readbacks_pending, address_pending,

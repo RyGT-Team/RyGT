@@ -4,211 +4,7 @@
 namespace Vulkan {
 
 
-RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
-    ctx->dlssNativeDraw = false;
-    ctx->attachment_feedback_loop = {};
-    const auto& regs = liverpool->DrawRegs();
-    const auto& key = pipeline->GetGraphicsKey();
-    RenderState state;
-    state.width = instance.GetMaxFramebufferWidth();
-    state.height = instance.GetMaxFramebufferHeight();
-    state.num_layers = std::numeric_limits<u16>::max();
-    state.num_color_attachments = std::bit_width(key.mrt_mask);
-    for (auto cb = 0u; cb < state.num_color_attachments; ++cb) {
-        auto& [image_id, desc] = ctx->cb_descs[cb];
-        if (!image_id) {
-            state.color_attachments[cb] = {};
-            continue;
-        }
-        auto* image = &texture_cache.GetImage(image_id);
-        if (image->binding.needs_rebind) {
-            image_id = ctx->bound_images.emplace_back(texture_cache.FindImage(desc));
-            image = &texture_cache.GetImage(image_id);
-        }
-        texture_cache.UpdateImage(image_id);
-        runtime.SetBackingSamples(image, key.color_samples[cb]);
-        const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
-        const auto slice = image_view.info.range.base.layer;
-        const auto mip = image_view.info.range.base.level;
-
-        {
-            // DIAG-139: render targets in GT Sport's frosted-glass scratch memory.
-            static const bool diag_frosted = [] {
-                const char* env = Common::DiagEnv("SHADGT_DIAG_FROSTED");
-                return env && env[0] == '1';
-            }();
-            if (cb == 0) {
-                t_frosted_rt = diag_frosted && image->info.guest_address == 0x1009bc0000 &&
-                               image->info.size.width == 960 && image->info.size.height == 200;
-            }
-            if (diag_frosted && image->info.guest_address == 0x1009bc0000 &&
-                image->info.size.width == 960) {
-                static auto last = std::chrono::steady_clock::now();
-                static u32 in_window = 0;
-                const auto now = std::chrono::steady_clock::now();
-                if (now - last > std::chrono::milliseconds(250)) {
-                    last = now;
-                    in_window = 0;
-                }
-                if (RytyGtsInRace() || in_window++ < 4) {
-                    LOG_WARNING(Render_Vulkan,
-                                "DIAG-139: frame {} render target image {} at {:#x} {}x{} fmt {} "
-                                "contents {} race {}",
-                                g_prepared_frames.load(std::memory_order_relaxed), image_id.index, image->info.guest_address, image->info.size.width,
-                                image->info.size.height, u32(image->info.pixel_format),
-                                image->contents_version, RytyGtsInRace());
-                }
-            }
-        }
-        const auto& col_buf = regs.color_buffers[cb];
-        const bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
-        texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
-        if (DiagHistoryEnabled() && image->info.size.width >= 128 &&
-            (image->info.pixel_format == vk::Format::eR16G16B16A16Sfloat ||
-             image->info.pixel_format == vk::Format::eB10G11R11UfloatPack32 ||
-             image->info.pixel_format == vk::Format::eR16Sfloat)) {
-            // DIAG-105: the first draws into each float render target: whether its CMASK said
-            // cleared, for GT Sport's pink effect rectangles.
-            static std::mutex mutex;
-            static std::unordered_map<u64, u32> seen;
-            std::scoped_lock lock{mutex};
-            if (seen.size() < 20000 && seen[image->image_uid]++ < 2) {
-                LOG_WARNING(Render_Vulkan,
-                            "DIAG-105: uid {} {:#x} {}x{} {} cmask {:#x} fast clear {} "
-                            "clear {} cleared {} ver {}",
-                            image->image_uid, image->info.guest_address, image->info.size.width,
-                            image->info.size.height, vk::to_string(image->info.pixel_format),
-                            col_buf.CmaskAddress(), bool(col_buf.info.fast_clear),
-                            is_clear, seen[image->image_uid], image->contents_version);
-            }
-        }
-
-        if (image->binding.is_bound) {
-            ASSERT_MSG(!image->binding.force_general,
-                       "Having image both as storage and render target is unsupported");
-            runtime.FlushBarriers();
-            ctx->needs_barrier |=
-                runtime.Transit(image,
-                                instance.IsAttachmentFeedbackLoopLayoutSupported()
-                                    ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
-                                    : vk::ImageLayout::eGeneral,
-                                vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                                vk::AccessFlagBits2::eColorAttachmentWrite |
-                                    vk::AccessFlagBits2::eColorAttachmentRead);
-            ctx->attachment_feedback_loop |= vk::ImageAspectFlagBits::eColor;
-        } else {
-            ctx->needs_barrier |= runtime.Transit(image, vk::ImageLayout::eColorAttachmentOptimal,
-                                             vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                                             vk::AccessFlagBits2::eColorAttachmentWrite |
-                                                 vk::AccessFlagBits2::eColorAttachmentRead,
-                                             desc.view_info.range);
-        }
-
-        state.width = std::min<u32>(state.width, std::max(image->info.size.width >> mip, 1u));
-        state.height = std::min<u32>(state.height, std::max(image->info.size.height >> mip, 1u));
-        state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
-
-        const auto clear_value =
-            is_clear ? LiverpoolToVK::ColorBufferClearValue(col_buf) : vk::ClearValue{};
-        auto& attachment = state.color_attachments[cb];
-        attachment.image_view = *image_view.image_view;
-        attachment.image_layout = image->backing->state.layout;
-        attachment.clear_value = clear_value.color.uint32;
-        attachment.is_clear = is_clear;
-
-        image->usage.render_target = 1u;
-    }
-    for (u32 cb = state.num_color_attachments; cb < state.color_attachments.size(); ++cb) {
-        state.color_attachments[cb] = {};
-    }
-
-    if (auto image_id = ctx->db_desc.first; image_id) {
-        auto& desc = ctx->db_desc.second;
-        const auto htile_address = regs.depth_htile_data_base.GetAddress();
-        const auto& image_view = texture_cache.FindDepthTarget(image_id, desc);
-        auto& image = texture_cache.GetImage(image_id);
-
-        const auto slice = image_view.info.range.base.layer;
-        const auto clear_aspects = DepthStencilClearAspects(
-            regs.depth_buffer, regs.depth_control, regs.depth_render_control,
-            texture_cache.IsMetaCleared(htile_address, slice));
-        const bool is_depth_clear = bool(clear_aspects & vk::ImageAspectFlagBits::eDepth);
-        const bool is_stencil_clear = bool(clear_aspects & vk::ImageAspectFlagBits::eStencil);
-        texture_cache.TouchMeta(htile_address, slice, false);
-        ASSERT(desc.view_info.range.extent.levels == 1 && !image.binding.needs_rebind);
-
-        const bool has_stencil = image.info.props.has_stencil;
-        // Stencil writes can be enabled while depth writes are off.
-        const bool stencil_write =
-            has_stencil &&
-            (is_stencil_clear || (regs.depth_control.stencil_enable && !desc.view_info.is_storage));
-        const auto new_layout = DepthAttachmentLayout(
-            has_stencil, desc.view_info.is_storage || is_depth_clear, stencil_write,
-            image.binding.is_bound, instance.IsAttachmentFeedbackLoopLayoutSupported());
-        if (image.binding.is_bound &&
-            (desc.view_info.is_storage || is_depth_clear || stencil_write)) {
-            ctx->attachment_feedback_loop |= image.aspect_mask;
-        }
-        ctx->needs_barrier |=
-            runtime.Transit(&image, new_layout,
-                            vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-                                vk::PipelineStageFlagBits2::eLateFragmentTests |
-                                (image.binding.is_bound ? vk::PipelineStageFlagBits2::eAllGraphics
-                                                        : vk::PipelineStageFlagBits2::eNone),
-                            vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
-                                vk::AccessFlagBits2::eDepthStencilAttachmentRead |
-                                (image.binding.is_bound ? vk::AccessFlagBits2::eShaderRead
-                                                        : vk::AccessFlagBits2::eNone),
-                            desc.view_info.range);
-
-        state.width = std::min<u32>(state.width, image.info.size.width);
-        state.height = std::min<u32>(state.height, image.info.size.height);
-        state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
-
-        auto& attachment = state.depth_stencil_attachment;
-        attachment.image_view = *image_view.image_view;
-        attachment.image_layout = image.backing->state.layout;
-        attachment.clear_value = {};
-        attachment.is_clear = 0;
-
-        if (regs.depth_buffer.DepthValid()) {
-            attachment.clear_value[0] = is_depth_clear ? std::bit_cast<u32>(regs.depth_clear) : 0u;
-            attachment.has_depth = true;
-            attachment.depth_clear = is_depth_clear;
-        }
-        if (regs.depth_buffer.StencilValid()) {
-            attachment.clear_value[1] = is_stencil_clear ? regs.stencil_clear : 0u;
-            attachment.has_stencil = true;
-            attachment.stencil_clear = is_stencil_clear;
-        }
-
-        image.usage.depth_target = true;
-    } else {
-        state.depth_stencil_attachment = {};
-    }
-
-    if (state.num_layers == std::numeric_limits<u16>::max()) {
-        state.num_layers = 1;
-    }
-
-    return state;
-}
-
 #ifdef RYTY_GPU
-void Rasterizer::prepareNativeHud(RenderState& state) {
-    if (!temporalDlss.Enabled() || !ctx->cb_descs[0].image_id) return;
-    auto& display = texture_cache.GetImage(ctx->cb_descs[0].image_id);
-    const u64 frame = g_prepared_frames.load(std::memory_order_relaxed);
-    if (state.num_color_attachments == 1 && !ctx->db_desc.first) {
-        ctx->dlssNativeDraw = temporalDlss.OverrideHud(frame, display.image_uid, state);
-    } else {
-        temporalDlss.FallbackHud(frame, display, state.color_attachments[0].image_layout);
-    }
-    if (ctx->dlssNativeDraw) {
-        ctx->dlssNativeUid = display.image_uid;
-        ctx->attachment_feedback_loop &= ~vk::ImageAspectFlagBits::eColor;
-    }
-}
 #endif
 
 void Rasterizer::Resolve() {
@@ -234,172 +30,33 @@ void Rasterizer::Resolve() {
     ScopeMarkerEnd();
 }
 
-void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
-    auto& regs = liverpool->DrawRegs();
-
-    auto read_desc = VideoCore::TextureCache::ImageDesc(
-        regs.depth_buffer, regs.depth_view, regs.depth_control,
-        regs.depth_htile_data_base.GetAddress(), liverpool->DrawDbExtent(), false);
-    auto write_desc = VideoCore::TextureCache::ImageDesc(
-        regs.depth_buffer, regs.depth_view, regs.depth_control,
-        regs.depth_htile_data_base.GetAddress(), liverpool->DrawDbExtent(), true);
-
-    auto& read_image = texture_cache.GetImage(texture_cache.FindImage(read_desc));
-    auto& write_image = texture_cache.GetImage(texture_cache.FindImage(write_desc));
-
-    VideoCore::SubresourceRange sub_range;
-    sub_range.base.layer = liverpool->DrawRegs().depth_view.slice_start;
-    sub_range.extent.layers = liverpool->DrawRegs().depth_view.NumSlices() - sub_range.base.layer;
-
-    ScopeMarkerBegin(fmt::format(
-        "DepthStencilCopy:DR={:#x}:SR={:#x}:DW={:#x}:SW={:#x}", regs.depth_buffer.DepthAddress(),
-        regs.depth_buffer.StencilAddress(), regs.depth_buffer.DepthWriteAddress(),
-        regs.depth_buffer.StencilWriteAddress()));
-
-    runtime.CopyDepthStencil(&read_image, &write_image, sub_range);
-
-    ScopeMarkerEnd();
-}
-
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
     if (num_bytes == 0) {
         return;
     }
-#ifdef RYTY_GPU
-    if (native) {
-        native->FillBuffer(address, num_bytes, value, is_gds); // NAT-100
-        return;
-    }
-#endif
-    ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
-               "FillBuffer address and size must be a multiple of 4 bytes");
-    if (!is_gds) {
-        const bool meta = texture_cache.ClearMeta(address);
-        if (FrameDumpActive()) {
-            FrameDumpEvent(fmt::format("fill {:#x}+{:#x} = {:#x}{}", address, num_bytes, value,
-                                       meta ? " (metadata clear)" : ""));
-        }
-        if (DiagHistoryEnabled()) {
-            // DIAG-105: fills, and whether they cleared a known CMASK/HTILE.
-            static std::atomic<u32> logged{};
-            if (logged++ < 3000) {
-                LOG_WARNING(Render_Vulkan, "DIAG-105: fill {:#x}+{:#x} value {:#x} meta {}",
-                            address, num_bytes, value, meta);
-            }
-        }
-        const bool cpu_path = !buffer_cache.IsRegionGpuModified(address, num_bytes) &&
-                              !buffer_cache.HasGpuImageAlias(address, num_bytes);
-        if (cpu_path) {
-            u32* buffer = std::bit_cast<u32*>(address);
-            Core::MemoryManager::NoteEmulatorWrite(address, num_bytes, &value);
-            std::fill(buffer, buffer + (num_bytes / sizeof(u32)), value);
-            VideoCore::BumpUploadEpoch();
-            return;
-        }
-    }
-    const auto [buffer, offset] = [&] -> std::pair<const VideoCore::Buffer*, u64> {
-        if (is_gds) {
-            return {buffer_cache.GetGdsBuffer(), address};
-        }
-        VideoCore::g_gpu_write_kind = "FillBuffer";
-        VideoCore::g_gpu_write_tag = value;
-        return buffer_cache.ObtainBuffer(address, num_bytes, true);
-    }();
-    if (!is_gds) {
-        texture_cache.InvalidateMemoryFromGPU(address, num_bytes);
-    }
-    runtime.FillBuffer(buffer, offset, num_bytes, value);
+    native->FillBuffer(address, num_bytes, value, is_gds); // NAT-100
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
     if (num_bytes == 0) {
         return;
     }
-#ifdef RYTY_GPU
-    if (native) {
-        native->CopyBuffer(dst, src, num_bytes, dst_gds, src_gds); // NAT-100
-        return;
-    }
-#endif
-    if (FrameDumpActive()) {
-        FrameDumpEvent(fmt::format("copy {:#x}{} <- {:#x}{} ({:#x} bytes)", dst,
-                                   dst_gds ? " (GDS)" : "", src, src_gds ? " (GDS)" : "",
-                                   num_bytes)); // NAT-117
-    }
-    if (!dst_gds && !buffer_cache.IsRegionGpuModified(dst, num_bytes) &&
-        !buffer_cache.HasGpuImageAlias(dst, num_bytes)) {
-        if (!src_gds && !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
-            !buffer_cache.HasGpuImageAlias(src, num_bytes)) {
-            // Both buffers were not transferred to GPU yet. Can safely copy in host memory.
-            std::memcpy(std::bit_cast<void*>(dst), std::bit_cast<void*>(src), num_bytes);
-            VideoCore::BumpUploadEpoch();
-            return;
-        }
-    }
-    const auto* gds_buffer = buffer_cache.GetGdsBuffer();
-    const auto [src_buffer, src_offset] = [&] -> std::pair<const VideoCore::Buffer*, u64> {
-        if (src_gds) {
-            return {gds_buffer, src};
-        }
-        return buffer_cache.ObtainBuffer(src, num_bytes, false, true);
-    }();
-    const auto [dst_buffer, dst_offset] = [&] -> std::pair<const VideoCore::Buffer*, u64> {
-        if (dst_gds) {
-            return {gds_buffer, dst};
-        }
-        VideoCore::g_gpu_write_kind = src_gds ? "CopyBuffer from GDS" : "CopyBuffer from";
-        VideoCore::g_gpu_write_tag = src;
-        return buffer_cache.ObtainBuffer(dst, num_bytes, true, true);
-    }();
-    if (!dst_gds) {
-        texture_cache.InvalidateMemoryFromGPU(dst, num_bytes);
-    }
-    const vk::BufferCopy copy = {
-        .srcOffset = src_offset,
-        .dstOffset = dst_offset,
-        .size = num_bytes,
-    };
-    runtime.CopyBuffer(src_buffer, dst_buffer, std::span{&copy, 1});
-    if (src_gds && !dst_gds) {
-        // PERF-009: GT Sport copies GDS counters to memory that its CPU then touches every frame.
-        buffer_cache.RecordGdsReadback(dst, src, num_bytes);
-    }
+    native->CopyBuffer(dst, src, num_bytes, dst_gds, src_gds); // NAT-100
 }
 
 u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {
-#ifdef RYTY_GPU
-    if (native) {
-        return native->ReadGds(gds_offset); // NAT-100
-    }
-#endif
-    auto* gds_buf = buffer_cache.GetGdsBuffer();
-    u32 value;
-    std::memcpy(&value, gds_buf->mapped_data.data() + gds_offset, sizeof(u32));
-    return value;
+    return native->ReadGds(gds_offset); // NAT-100
 }
 
 void Rasterizer::OnCpuStack(VAddr addr, u64 size) {
-#ifdef RYTY_GPU
-    if (native) {
-        native->OnCpuStack(addr, size);
-        return;
-    }
-#endif
-    InvalidateMemory(addr, size);
+    native->OnCpuStack(addr, size);
 }
 bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks, u64 exact_write_size) {
     if (!IsMapped(addr, size)) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
     }
-#ifdef RYTY_GPU
-    if (native) {
-        native->OnCpuWrite(addr, size, exact_write_size); // NAT-105, NAT-109
-        return true;
-    }
-#endif
-    buffer_cache.InvalidateMemory(addr, size, assume_locks, exact_write_size);
-    texture_cache.InvalidateMemory(addr, size);
+    native->OnCpuWrite(addr, size, exact_write_size); // NAT-105, NAT-109
     return true;
 }
 
@@ -412,16 +69,7 @@ void Rasterizer::WaitForGuard(VAddr page) {
 }
 
 bool Rasterizer::CanWriteThrough(VAddr addr, u64 size) {
-#ifdef RYTY_GPU
-    if (native) {
-        return false; // NAT-105: writes to watched pages always reach OnCpuWrite
-    }
-#endif
-    const VAddr page = Common::AlignDown(addr, VAddr{4096});
-    if (texture_cache.AnyImageInRegion(page, 4096)) {
-        return false;
-    }
-    return buffer_cache.CanWriteThrough(addr, size);
+    return false; // NAT-105: writes to watched pages always reach OnCpuWrite
 }
 
 void Rasterizer::FinishWriteThrough(VAddr page, std::span<const u8> before, VAddr store,
@@ -464,11 +112,7 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
 void Rasterizer::MapMemory(VAddr addr, u64 size) {
     if (size && Common::GuestMappingWritebackGate().ProtocolAvailable()) {
         tsharp_epoch.fetch_add(1, std::memory_order_release);
-#ifdef RYTY_GPU
-        if (native) native->OnNewMapping(addr, size);
-        else
-#endif
-        if (auto* direct = buffer_cache.GetDirectMemory()) direct->OnUnmap(addr, size);
+        native->OnNewMapping(addr, size);
         buffer_cache.InvalidateNewMapping(addr, size);
     }
     buffer_cache.NoteArenaMapping(addr, size);
@@ -532,9 +176,7 @@ void Rasterizer::OnNewMapping(VAddr addr, u64 size) {
             // FIX-GT7-086: UnmapMemory marks the textures before direct->OnUnmap drops the views,
             // so an upload recorded in between read the old pages and took the mark. They are
             // marked again now that the views are gone.
-            if (native) {
-                native->OnNewMapping(addr, size);
-            }
+            native->OnNewMapping(addr, size);
 #endif
         }
         return;
@@ -543,9 +185,7 @@ void Rasterizer::OnNewMapping(VAddr addr, u64 size) {
         return;
     }
 #ifdef RYTY_GPU
-    if (native) {
-        native->OnNewMapping(addr, size);
-    }
+    native->OnNewMapping(addr, size);
 #endif
 }
 
@@ -563,9 +203,7 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     }();
     if (any_counts || g_code_pages.Touches(addr, size)) g_code_unmaps.fetch_add(1, std::memory_order_seq_cst);
 #ifdef RYTY_GPU
-    if (native) {
-        native->OnUnmap(addr, size); // NAT-100
-    }
+    native->OnUnmap(addr, size); // NAT-100
 #endif
     trace.Next(1);
     if (auto* direct = buffer_cache.GetDirectMemory()) {

@@ -23,7 +23,7 @@ inline bool BindlessAsked() {
         return v[0] == '1';
     }
 #ifdef RYTY_GPU
-    return VideoCore::CurrentTitleDefaults().bindless && Vulkan::NativeModeRequested();
+    return VideoCore::CurrentTitleDefaults().bindless;
 #else
     return false;
 #endif

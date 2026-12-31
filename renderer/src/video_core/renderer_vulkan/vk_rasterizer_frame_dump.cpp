@@ -4,19 +4,6 @@
 namespace Vulkan {
 
 
-void Rasterizer::FrameDumpNoteOld() {
-    const auto note = [&](VideoCore::ImageId id) {
-        if (id && std::ranges::find(frame_dump_old, id, &std::pair<VideoCore::ImageId, u64>::first) ==
-                      frame_dump_old.end()) {
-            frame_dump_old.emplace_back(id, texture_cache.GetImage(id).image_uid);
-        }
-    };
-    for (const auto& binding : ctx->cb_descs) {
-        note(binding.image_id);
-    }
-    note(ctx->db_desc.first);
-}
-
 bool Rasterizer::ExposureLogOn() {
     static const bool on = [] {
         const char* env = Common::DiagEnv("SHADGT_EXPOSURE_LOG");
@@ -295,10 +282,8 @@ void Rasterizer::FrameDumpFlip() {
     frame_dump_done = true;
 #ifdef RYTY_GPU
     Native::g_watch_window = false;
-    const char* const mode = native ? "native" : "old";
-#else
-    const char* const mode = "old";
 #endif
+    const char* const mode = "native";
     const auto dir = debug_frame_dump_active
                          ? debug_frame_dump_dir
                          : Common::FS::GetUserPath(Common::FS::PathType::LogDir) /
@@ -312,15 +297,7 @@ void Rasterizer::FrameDumpFlip() {
     FrameDumpWriteEvents(dir);
     frame_dump_mem_dir = dir; // FIX-153 (diagnosis)
     frame_dump_mem_wait = 0;
-#ifdef RYTY_GPU
-    if (native) {
-        native->DumpFrame(dir);
-        return;
-    }
-#endif
-    // Copies recorded at the flip crashed the driver; the next draw writes them.
-    frame_dump_dir = dir;
-    frame_dump_write_old = true;
+    native->DumpFrame(dir);
 #endif
 }
 
@@ -582,61 +559,6 @@ void Rasterizer::FrameDumpWriteEvents(const std::filesystem::path& dir) {
     frame_dump_events.clear();
 }
 
-void Rasterizer::FrameDumpWriteOld() {
-    frame_dump_write_old = false;
-    u32 index = 0, written = 0;
-    for (const auto& [id, uid] : frame_dump_old) {
-        const u32 order = index++;
-        if (!texture_cache.IsImageAlive(id, uid)) {
-            continue;
-        }
-        const auto& info = texture_cache.GetImage(id).info;
-        if (info.num_samples > 1) {
-            LOG_WARNING(Render_Vulkan, "NAT-116: {:#x} {}x{} has {} samples, not dumped",
-                        info.guest_address, info.size.width, info.size.height, info.num_samples);
-            continue;
-        }
-        if (texture_cache.DumpImage(
-                id, frame_dump_dir / fmt::format("{:03}_{:x}_{}x{}_{}{}.bin", order,
-                                                 info.guest_address, info.size.width,
-                                                 info.size.height, u32(info.pixel_format),
-                                                 info.props.is_depth ? "_depth" : ""))) {
-            ++written;
-        }
-    }
-    LOG_WARNING(Render_Vulkan, "NAT-116: {} of {} render targets of the frame dumped to {}",
-                written, frame_dump_old.size(), frame_dump_dir.string());
-    frame_dump_old.clear();
-    // NAT-123: the GPU-written textures the frame sampled, and the image each one read.
-    std::string list;
-    u32 textures = 0;
-    for (const auto& [key, id, uid] : frame_dump_textures) {
-        if (!texture_cache.IsImageAlive(id, uid)) {
-            continue;
-        }
-        const auto& info = texture_cache.GetImage(id).info;
-        list += fmt::format("{} -> image {:#x} {}x{} mips {} layers {} {}{}\n", key,
-                            info.guest_address, info.size.width, info.size.height,
-                            info.resources.levels, info.resources.layers,
-                            vk::to_string(info.pixel_format),
-                            info.num_samples > 1 ? " (multisampled, not dumped)" : "");
-        if (info.num_samples == 1 &&
-            u64(info.size.width) * info.size.height <= 4096ull * 4096 &&
-            texture_cache.DumpImage(id, frame_dump_dir / fmt::format("tex_{}{}.bin", key,
-                                                                     info.props.is_depth
-                                                                         ? "_depth"
-                                                                         : ""))) {
-            ++textures;
-        }
-    }
-    if (std::FILE* file = std::fopen((frame_dump_dir / "textures.txt").string().c_str(), "w")) {
-        std::fwrite(list.data(), 1, list.size(), file);
-        std::fclose(file);
-    }
-    LOG_WARNING(Render_Vulkan, "NAT-123: {} GPU-written textures of the frame dumped", textures);
-    frame_dump_textures.clear();
-}
-
 std::string Rasterizer::FrameDumpTextureKey(const VideoCore::ImageInfo& info) {
     return fmt::format("{:x}_{}x{}_m{}_l{}_f{}", info.guest_address, info.size.width,
                        info.size.height, info.resources.levels, info.resources.layers,
@@ -645,39 +567,12 @@ std::string Rasterizer::FrameDumpTextureKey(const VideoCore::ImageInfo& info) {
 
 #ifdef RYTY_GPU
 bool Rasterizer::NativeInlineWrite(VAddr address, std::span<const u8> data) {
-    return native && native->InlineWrite(address, data);
+    return native->InlineWrite(address, data);
 }
 #endif
 
 void Rasterizer::InlineDeferredWrite(VAddr address, std::span<const u8> data) {
-#ifdef RYTY_GPU
-    if (native) {
-        return; // NAT-100: native mode writes WRITE_DATA on the GPU in order (NativeInlineWrite)
-    }
-#endif
-    // FIX-019: hardware performs WRITE_DATA in command order, so work after it reads the new
-    // value. A deferred write reaches guest memory only after the GPU completes, through the
-    // backing (no write fault, so nothing uploads it), and the GPU copy kept the old value for
-    // every later draw and dispatch: counters and tables reset that way stayed stale.
-    // -DisablePerf 30 restores the old behavior.
-    static const bool enabled = Common::PerfFeatureEnabled(30);
-    constexpr u64 TrackedAddressLimit = 1ULL << VideoCore::MemoryTracker::MAX_CPU_PAGE_BITS;
-    if (!enabled || data.empty() || address % 4 != 0 || data.size() % 4 != 0 ||
-        data.size() > 65536 || address + data.size() > TrackedAddressLimit ||
-        !IsMapped(address, data.size())) {
-        return;
-    }
-    static std::atomic<u64> count{};
-    if (const u64 n = ++count; n <= 40 || n % 1000 == 0) {
-        u32 first = 0;
-        std::memcpy(&first, data.data(), sizeof(first));
-        LOG_WARNING(Render_Vulkan,
-                    "FIX-019: deferred WRITE_DATA {} at {:#x}+{:#x} (first dword {:#x}) written to "
-                    "the GPU copy in order; GPU-modified={}",
-                    n, address, data.size(), first,
-                    buffer_cache.IsRegionGpuModified(address, data.size()));
-    }
-    buffer_cache.InlineGuestWrite(address, data);
+    return; // NAT-100: native mode writes WRITE_DATA on the GPU in order (NativeInlineWrite)
 }
 
 std::optional<u32> Rasterizer::PendingFenceDword(VAddr address) {
@@ -691,9 +586,6 @@ std::optional<u32> Rasterizer::PendingFenceDword(VAddr address) {
 
 void Rasterizer::TookPendingFence(VAddr address, u32 guest_queue) {
 #ifdef RYTY_GPU
-    if (!native) {
-        return;
-    }
     FenceSide side{};
     {
         std::scoped_lock lk{deferred_fences_mutex};
@@ -755,52 +647,13 @@ void Rasterizer::RecordDeferredFenceLatency(std::chrono::steady_clock::time_poin
 #endif
 }
 
-void Rasterizer::SubmitChunkIfNeeded() {
-    // PERF-003: with readback on, the guest waits for GPU completion at fences. Submitting in
-    // chunks lets the GPU run the frame while it is still being recorded.
-    // PERF-007: chunks only help while a fence will wait for GPU completion, that is while
-    // readbacks or deferred fences are pending. Otherwise each extra submit is pure overhead
-    // (about 14% of the GPU thread in GT Sport), so batch normally.
-    static constexpr u32 DrawsPerSubmit = 128;
-    // PERF-059 (experiment, SHADGT_CHUNK_DRAWS=N): submit every N draws whatever is pending. GT
-    // Sport waits for each submission's GPU completion before it submits the next (DIAG-051), so
-    // GPU work that starts only after the whole submission is recorded adds to every frame.
-    static const u32 always_chunk = [] {
-        const char* env = std::getenv("SHADGT_CHUNK_DRAWS");
-        return env && *env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
-    }();
-    if (always_chunk != 0) {
-        if (++draws_since_submit >= always_chunk) {
-            draws_since_submit = 0;
-            scheduler.Flush();
-        }
-        return;
-    }
-    if (!texture_cache.ReadbackLinearImages()) {
-        return;
-    }
-    if (++draws_since_submit < DrawsPerSubmit) {
-        return;
-    }
-    // PERF-016: a CPU access that drains the GPU waits for everything recorded so far. While
-    // such drains keep happening (GT Sport: once per race frame), submitting in chunks lets the
-    // GPU run ahead so less is left to wait for.
-    static const bool chunk_for_drains = Common::PerfFeatureEnabled(16);
-    if (deferred_fences.load() == 0 && !texture_cache.HasPendingReadbacks() &&
-        !(chunk_for_drains && buffer_cache.DrainedRecently())) {
-        return;
-    }
-    draws_since_submit = 0;
-    scheduler.Flush();
-}
-
 void Rasterizer::FlushForDeferredFences() {
     // A GPU-side wait may depend on a deferred fence (directly or through the guest CPU). Submit
     // any recorded work so the deferred operations can complete instead of deadlocking.
     if (deferred_fences.load() != 0) {
         scheduler.Flush();
 #ifdef RYTY_GPU
-        if (native && NativeFenceBatchInterval() > 0) last_native_fence_submit_ns.store(
+        if (NativeFenceBatchInterval() > 0) last_native_fence_submit_ns.store(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count(),
             std::memory_order_relaxed);

@@ -7,59 +7,6 @@
 namespace Vulkan {
 void RytyWatchWrites(std::uint64_t address, std::uint32_t ms, std::string label); // DIAG-067
 
-bool NativeModeRequested() {
-    // NAT-160: the launcher's renderer choice (GPU.native_renderer in the game's settings, so
-    // GTSport.exe started on its own follows it too); SHADGT_NATIVE=1 or =0 overrides it.
-    static const bool requested = [] {
-        // FIX-230: logged, with where the choice came from (GT7 does not boot without it).
-        if (const char* env = std::getenv("SHADGT_NATIVE"); env && *env) {
-            const bool on = env[0] == '1';
-            LOG_WARNING(Render_Vulkan, "FIX-230: native renderer {} (SHADGT_NATIVE={})",
-                        on ? "on" : "off", env);
-            return on;
-        }
-        const auto value = Common::RytyGameConfigValue("native_renderer");
-#ifdef _WIN32
-        // FIX-231: GT7 does not run on the old renderer (a tester's launches without the setting
-        // hung or stopped at "protect region as write-only"), so GT7.exe always gets the native
-        // renderer unless SHADGT_NATIVE=0 says otherwise.
-        wchar_t exe[MAX_PATH] = {};
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        const std::wstring name{exe};
-        const std::wstring file = name.substr(name.find_last_of(L"\\/") + 1);
-        if (Common::RytyGameConfigText().empty()) {
-            // FIX-231: the launcher's settings were not found where the renderer looks.
-            const std::wstring path = Common::RytyGameConfigPathW();
-            std::string narrow(path.size() * 3 + 1, '\0');
-            narrow.resize(std::max(0, WideCharToMultiByte(CP_UTF8, 0, path.c_str(),
-                                                          static_cast<int>(path.size()),
-                                                          narrow.data(),
-                                                          static_cast<int>(narrow.size()),
-                                                          nullptr, nullptr)));
-            LOG_WARNING(Render_Vulkan,
-                        "FIX-231: the launcher's settings file was not found at {} (start GT7 "
-                        "with RyGT7.exe from its own folder); the game's defaults apply",
-                        narrow);
-        }
-        if (Common::IsGt7ExeFile(file)) { // FEAT-RT-082: either name
-            LOG_WARNING(Render_Vulkan, "FIX-231: native renderer on (GT7 always uses it; the "
-                                       "settings say {})",
-                        value ? *value : std::string{"nothing"});
-            return true;
-        }
-#endif
-        const bool on = value && *value == "true";
-        // GAME-005: the settings file is the game's own (Common::GameSettingsSerial).
-        LOG_WARNING(Render_Vulkan, "FIX-230: native renderer {} ({}{})", on ? "on" : "off",
-                    value ? "native_renderer in user\\custom_configs\\"
-                    : Common::RytyGameConfigText().empty()
-                        ? "the launcher's settings file could not be read: default off"
-                        : "no native_renderer setting: default off",
-                    value ? std::string{Common::GameSettingsSerial()} + ".json" : std::string{});
-        return on;
-    }();
-    return requested;
-}
 
 void NativeRenderer::ChangeLog::Note(VAddr begin, VAddr end) {
     const u64 next = seq.load(std::memory_order_relaxed) + 1;
