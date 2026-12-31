@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <string>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -331,6 +332,13 @@ public:
                !soon.empty() || !tessellated.empty() || !normal.empty() || !background.empty();
     }
 
+    /// DIAG-GT7-1187: what runs now, of which kind, and the limits.
+    std::string Running() {
+        std::scoped_lock lk{mutex};
+        return "asked for " + std::to_string(running_foreground) + " (limit " + std::to_string(ForegroundLimit()) + "), read ahead " +
+               std::to_string(running_background) + ", stored " + std::to_string(running_stored) + ", a race's stored " + std::to_string(running_preload) +
+               " (limit " + std::to_string(preload_limit) + "), extra " + std::to_string(extra_running) + (boost.load(std::memory_order_relaxed) ? ", BOOST" : "");
+    }
     void SetForegroundLimit(u32 limit) {
         { std::scoped_lock lk{mutex}; max_foreground = std::max(1u, limit); }
         cv.notify_all();

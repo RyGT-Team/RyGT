@@ -63,7 +63,7 @@ bool IsWheelHandle(int handle) {
 constexpr std::uint8_t CapabilityShifter = 0x04;
 
 bool HasG29Shifter() {
-    return !Pad::Wheel().IsFanatec() && !Pad::Wheel().IsT300() && Pad::WheelHasShifter();
+    return !Pad::Wheel().IsFanatec() && !Pad::Wheel().IsT300() && !Pad::Wheel().IsMoza() && Pad::WheelHasShifter();
 }
 
 void FillControllerInformation(PadControllerInformation* info, int slot, int handle) {

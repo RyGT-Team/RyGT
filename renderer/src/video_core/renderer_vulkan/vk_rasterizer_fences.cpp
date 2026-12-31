@@ -2,6 +2,8 @@
 #include "ryty_gpu/ryty_vr_ab.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
+#include "video_core/renderer_vulkan/pass_ends.h"
+#include "ryty_gpu/ryty_vr.h"
 #include "video_core/amdgpu/guest_dispatch.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
 
@@ -111,6 +113,83 @@ void Rasterizer::AfterReplay(void (*call)(u64), u64 number) {
         then();
     }
 }
+namespace {
+s64 SteadyNs() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+/// PERF-GT7-1177 (SHADGT_VR_KEEP_PASS=0: off): a list sent in the middle of the eyes' pass ends it, and the next draw begins it anew, 14 us of
+/// the card's time. When the recorder's queue runs empty with signals not sent yet, it looks for the next job for up to
+/// SHADGT_VR_KEEP_PASS_US first, while the card has an earlier list to do. By turns with RYGT_VR_AB=%.
+bool KeepPassOn() noexcept {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_VR_KEEP_PASS");
+        return !(env && env[0] == '0') && Common::IsGt7() && RytyVr::Requested();
+    }();
+    return on;
+}
+/// No signal is kept back once it is this old, whatever the batching of ends of pipe is set to.
+s64 KeepPassAge() noexcept {
+    static const s64 ns = [] {
+#ifdef RYGT_VR_DEV
+        if (const char* const env = std::getenv("SHADGT_VR_KEEP_PASS_AGE_US"); env && *env) return s64(std::min(std::strtoul(env, nullptr, 10), 1000ul)) * 1000;
+#endif
+        return s64{250'000};
+    }();
+    return ns;
+}
+} // namespace
+
+u32 Rasterizer::KeepPassWait() noexcept {
+    static const u32 us = [] {
+        const char* const env = std::getenv("SHADGT_VR_KEEP_PASS_US");
+        return env && *env ? u32(std::min(std::strtoul(env, nullptr, 10), 250ul)) : 20u;
+    }();
+    return KeepPassOn() ? us : 0;
+}
+
+[[gnu::noinline]] u64 Rasterizer::MayKeepPass() noexcept {
+#ifdef RYTY_GPU
+    if (!native || !deferred_unflushed.load(std::memory_order_acquire) || !RytyVr::SceneRuns() || !RytyVr::Ab::Side('%') ||
+        SteadyNs() - unflushed_since_ns.load(std::memory_order_relaxed) >= KeepPassAge() || !native->EyesPassOpen()) {
+        return 0;
+    }
+    // The card needs this list only once it is through with the one before.
+    const u64 tick = scheduler.CurrentTick();
+    return tick > 1 && !scheduler.IsOwnDone(tick - 1) ? tick - 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+bool Rasterizer::CardWorksOn(u64 tick) noexcept {
+    return !scheduler.IsOwnDone(tick);
+}
+
+[[gnu::noinline]] void Rasterizer::NoteUnflushed() noexcept {
+    const u64 tick = scheduler.CurrentTick();
+    bool first = !deferred_unflushed.load(std::memory_order_relaxed);
+#ifdef RYTY_GPU
+    // Those before went out with a list sent for another reason: their age is not this one's.
+    first |= native && tick > unflushed_tick.load(std::memory_order_relaxed) && !native->SideOpen();
+#endif
+    if (first) unflushed_since_ns.store(SteadyNs(), std::memory_order_relaxed);
+    unflushed_tick.store(tick, std::memory_order_relaxed);
+}
+
+void Rasterizer::FlushWhenIdle() {
+#if defined(RYTY_GPU) && defined(RYGT_VR_DEV)
+    if (native && deferred_unflushed.load(std::memory_order_acquire)) { // DIAG-GT7-1176
+        const bool sent = scheduler.CurrentTick() > unflushed_tick.load(std::memory_order_relaxed) && !native->SideOpen();
+        PassEnds::Because(sent ? PassEnds::QueueEmptySent : PassEnds::QueueEmpty);
+    }
+#endif
+    FlushDeferredFences();
+#ifdef RYGT_VR_DEV
+    PassEnds::Because(nullptr);
+#endif
+}
+
 void Rasterizer::FlushDeferredFences() {
     if (deferred_unflushed.exchange(false, std::memory_order_acq_rel)) {
         scheduler.Flush();
@@ -248,7 +327,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
     bool address_pending;
     {
         std::scoped_lock lk{deferred_fences_mutex};
-        address_pending = deferred_fence_addresses.contains(address);
+        address_pending = deferred_labels.Contains(address);
     }
 #ifdef RYTY_GPU
     // FEAT-GT7-300: a fence behind work on the compute queue waits for that queue only.
@@ -268,12 +347,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
             auto token = Common::GuestMappingWritebackGate().Capture(
                 address, value.empty() ? 8 : value.size());
             std::scoped_lock lk{deferred_fences_mutex};
-            ++deferred_fence_addresses[address];
-            if (value.empty()) {
-                pending_fence_bytes.erase(address);
-            } else {
-                pending_fence_bytes[address].assign(value.begin(), value.end());
-            }
+            deferred_labels.Add(address, value);
             ++deferred_fences;
             WatchGridOrder(compute_queue, signal);
             last_lane_fence[async_queue] = async_fence_numbers[address] = native->Async()->Defer(
@@ -286,9 +360,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
                     signal();
                     {
                         std::scoped_lock lk{deferred_fences_mutex};
-                        if (--deferred_fence_addresses[address] == 0) {
-                            deferred_fence_addresses.erase(address);
-                            pending_fence_bytes.erase(address);
+                        if (deferred_labels.Done(address)) {
                             async_fence_numbers.erase(address);
                         }
                     }
@@ -398,12 +470,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
 #endif
     {
         std::scoped_lock lk{deferred_fences_mutex};
-        ++deferred_fence_addresses[address];
-        if (value.empty()) {
-            pending_fence_bytes.erase(address);
-        } else {
-            pending_fence_bytes[address].assign(value.begin(), value.end());
-        }
+        deferred_labels.Add(address, value);
 #ifdef RYTY_GPU
         if (native && native->Async()) { // FEAT-GT7-300
             auto& label = graphics_fence_ticks[address];
@@ -475,9 +542,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
 #endif
             {
                 std::scoped_lock lk{deferred_fences_mutex};
-                if (--deferred_fence_addresses[address] == 0) {
-                    deferred_fence_addresses.erase(address);
-                    pending_fence_bytes.erase(address);
+                if (deferred_labels.Done(address)) {
                     pending_fence_side.erase(address); // PERF-SGT-496
                 }
 #ifdef RYTY_GPU
@@ -534,9 +599,13 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
             g_held_ab_submits[HeldLabelAbArm()].fetch_add(1, std::memory_order_relaxed);
         }
 #endif
+#ifdef RYGT_VR_DEV
+        PassEnds::BecauseOfSignal(readbacks_pending, address_pending, hold_flush || held_flush, flush && Gt7SpunLabel(address), !direct_hold, flush);
+#endif
         scheduler.Flush();
         deferred_unflushed.store(false, std::memory_order_relaxed);
     } else {
+        NoteUnflushed();
         deferred_unflushed.store(true, std::memory_order_release);
         ++g_defer_unflushed;
     }

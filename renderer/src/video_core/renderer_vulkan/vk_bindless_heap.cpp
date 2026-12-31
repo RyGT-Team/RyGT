@@ -442,6 +442,36 @@ u32 BindlessHeap::KeptWindow(vk::Buffer buffer, u64 offset, u64 range) {
     return slot;
 }
 
+u32 BindlessHeap::OwnSlot(Kind kind, u64 handle) {
+    if (handle == 0 || (kind != Sampled && kind != Storage && kind != Buffer)) return 0;
+    std::scoped_lock lock{mutex};
+    // As KeptWindow: no retiring slot is looked at, for only the recorder knows the ticks. Its owner stays 0 (Drop, FreeOwn).
+    const u32 slot = Allocate(kind, 0, [](u64) { return false; });
+    if (slot == 0) {
+        ++stats.full;
+        return 0;
+    }
+    const vk::DescriptorImageInfo image{.imageView = vk::ImageView{reinterpret_cast<VkImageView>(handle)},
+                                        .imageLayout = vk::ImageLayout::eGeneral};
+    const vk::DescriptorBufferInfo buffer{vk::Buffer{reinterpret_cast<VkBuffer>(handle)}, 0, VK_WHOLE_SIZE};
+    vk::WriteDescriptorSet write{.dstSet = set,
+                                 .dstBinding = u32(kind),
+                                 .dstArrayElement = slot,
+                                 .descriptorCount = 1,
+                                 .descriptorType = Types[kind]};
+    if (kind == Buffer) write.pBufferInfo = &buffer;
+    else write.pImageInfo = &image;
+    device.updateDescriptorSets(1u, &write, 0, nullptr);
+    ++stats.written;
+    return slot;
+}
+
+void BindlessHeap::FreeOwn(Kind kind, u32 slot) {
+    if (slot == 0) return;
+    std::scoped_lock lock{mutex};
+    free[kind].push_back(slot);
+}
+
 BindlessHeap::Stats BindlessHeap::TakeStats() {
     std::scoped_lock lock{mutex};
     Stats taken = stats;

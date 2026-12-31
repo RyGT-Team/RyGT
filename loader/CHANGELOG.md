@@ -9,6 +9,23 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-RT-185: the launcher names GT7 and GT Sport files (`gt*.vol`) that are missing or empty: on the
+  Game page, in Set up's log, and with a question at Play. Without some of them GT7 starts, but races stay on the
+  loading screen forever (#218, #455). For GT7 1.71 and 1.73 and GT Sport 1.69 files with the wrong size are named too, and
+  the new button "Check game files" compares samples from every file in a few seconds, or on request all of them (SHA-256).
+* FEAT-GT7-1282: GT7's Display page has "Play on": the monitor or the VR headset (`SHADGT_VR`); it was on the Advanced page only.
+  With a renderer built without OpenXR the page says that VR is missing. The arrow keys work on it.
+* FEAT-RT-182: the Advanced page is now part of a developer mode. Seven clicks on the line with the launcher's version on
+  the About page turn it on, as Android's developer options; the switch under Logging is gone. Who had the page showing
+  keeps it. About > Developer mode turns it off again.
+* FEAT-GT7-1284: "Foveated rendering" is a switch in GT7's VR headset section (`SHADGT_VR_FOCUS`); it was on the Advanced page only.
+* FEAT-GT7-1283: GT7's VR headset section has color correction: brightness, contrast, gamma, saturation, temperature and tint (`SHADGT_VR_COLOR`).
+  The sliders also work while the game runs.
+* FEAT-GT7-1233: GT7's VR headset section can show the focus area's outline (`SHADGT_VR_FOCUS_OUTLINE`).
+* FEAT-GT7-1222: GT7's Graphics page: "Hidden objects", a switch for what wet roads mirror.
+* FEAT-GT7-917: GT7 US 1.73 can show menus in Thai. Choose Thai on the Display page and run Set up once.
+  GT7 also accepts Thai letters in local player names up to 16 UTF-8 bytes.
+* FEAT-GT7-1291: "Hide driver" and "Hide steering wheel" are switches on GT7's Graphics page (`SHADGT_GT7_HIDE_DRIVER`, `SHADGT_GT7_HIDE_WHEEL`), on the monitor and in VR, both off by default.
 * The Rig page is now called "Wheel & Pedals", in the menu and on the page: not everyone knew what a rig is.
 * FIX-RT-178: Detect switches "Invert" on by itself for a pedal that reads the middle of its range at first and goes down
   when pressed, as reported with Logitech G25 pedals. Until now that had to be done by hand. The jump such Logitech pedals
@@ -28,6 +45,17 @@ release here and `Version.cs` disagree.
     every other wheel. You can still change it. "Pad reports as the wheel", a test
     switch that takes the game's forces away, is now "Gamepad stands in for the wheel": only shown where it is on, with what
     it does, to turn it off.
+* FEAT-RT-177: "Game sees" on GT7's Rig page has MOZA (experimental) with GT7 1.73: the game drives the wheel through its own
+  MOZA support, with any wheel that has force feedback. Its stream of vibrations, and its spring, damper and friction
+  effects, are played; without a spring from the game the wheel keeps its centering spring. The vibration stream is
+  read as 32-bit floats only; any chunk that is not valid floats is silent. The vibration stream has a gain of 2 by
+  default, so its small samples are felt without flooding the wheel; FfbVibration tunes it in ryty-wheel.ini and as
+  Vibration on GT7's Rig page, in percent (0-400, default 200 = gain 2; 0 turns it off). The wheel's Strength,
+  Damping, Road detail, Smoothing and Vibration sliders move in 1 % steps for finer tuning. The 2000 Hz stream is separate from the force effects: stopping all
+  effects or pausing does not stop it, and continuing resumes the force; the log shows its scale and each start and stop.
+  FfbGain does not scale the MOZA centering spring, so it stays at RTY_WHEEL_SPRING (30 % by default) at FfbGain 200.
+  With the smooth force (a Fanatec wheel, and MOZA), FfbGain does not raise the damping above 100 %, so FfbDamping 10
+  is not doubled at FfbGain 200; Fanatec wheels get less damping there than before.
 * FEAT-RT-173: both games' Graphics pages have the same Picture card: texture sharpness, shadow resolution, wet road
   reflections, car reflections and spectators, and in GT7 shadow distance. New are lower steps for weak graphics cards
   (shadows 512, car reflections 64 and 128, wet road reflections off or at half size, in GT7 shadows at half the distance),
@@ -42,6 +70,16 @@ release here and `Version.cs` disagree.
   far lamps on a wet road no longer come and go as the car moves; from 16x the reflections are sharper too
   (SHADGT_GT7_WET_MIRROR_SMOOTH).
 * FEAT-GT7-899: GT7's Graphics page has a VR headset section: car detail (3.4 by default) and scenery detail.
+* FEAT-GT7-938: "Fill in missing pictures" in GT7's VR headset section is a choice of Off, Guess ahead and Blend
+  (`SHADGT_VR_FILL` 0, 1 and 2). It was a switch; one that was on shows as Guess ahead.
+* FEAT-GT7-1195: that list has a fourth line, Blend at half rate (`SHADGT_VR_FILL=3`).
+* FEAT-GT7-1196: GT7's VR headset card has Send pictures to the headset with: Vulkan (the default) or Direct3D 11, which
+  supports overlays of other programs (`SHADGT_VR_DIRECT3D`).
+* FEAT-GT7-938: the mouse wheel no longer changes a list's choice while the list is closed, on any page; it scrolls the page.
+* FEAT-GT7-1191: GT7's VR headset section has "Show the game on the monitor too". Off, the game's window stays black while
+  the headset runs (`SHADGT_VR_MONITOR_EVERY=0`). On by default.
+* PERF-GT7-1178: while a game runs, the home view's pictures stand still; they were painted 30 times a second and took a part
+  of the graphics card from the game. They move on when it ends (`RYGT_LAUNCHER_STILL=0` in the launcher's environment: as before).
 * FIX-GT7-330: Play keeps a GT7 1.73 executable that a mod has edited. It ran Set up again and replaced the mod
   every time. A changed dump, update or offline profile still runs Set up again, which removes such a mod.
 * FEAT-GT7-317: GT7's Race frame rate (Graphics page and RecompLauncher) also offers 90, 120, 144 and 240 fps.
@@ -53,6 +91,10 @@ release here and `Version.cs` disagree.
 * FEAT-GT7-850: the Rig page can leave the engine's rumble out of the ActivePedal in GT7.
 * FIX-GT7-851: SimHub's fans work from the first drive: GT7 is registered as soon as its switch is on, not only when the
   game starts, which was too late for SimHub to see it. Sensit Cockpit gets this PC's address for GT7 when it has none.
+* FEAT-GT7-1102: GT7's wheel settings have "Grip feel": the wheel pulls into a slide of the rear as it begins, and goes
+  light bit by bit as the front runs out of grip. Off at first. The force sliders take effect in a running game.
+* FIX-GT7-1107: A strong wheel no longer swings to and fro in GT7's menus: the game's spring to the middle is left out there.
+  A wheel that keeps still on it can have it back: "Menu spring" on the "Wheel & Pedals" page.
 * FIX-RT-169: a Simucube 3 (Simucube Link Hub) is recognised as a wheel, with its force feedback, without setting
   anything by hand.
 * GFX-GT7-452 to 456: GT7 in VR: signs seen through other cars' windows no longer smear while the cars turn, clear lamp covers show the lamp behind them in the sharp view (the Prius's rear lights were scrambled), opponents' turning rims blur instead of flickering, what a quick glance uncovers no longer starts as streaks, and trees on distant hills throw shadows in their own shape instead of squares (`SHADGT_GT7_FAR_SHADOW`, about 128 MB of video memory a map).

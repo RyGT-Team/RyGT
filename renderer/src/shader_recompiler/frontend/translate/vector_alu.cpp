@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "common/game_title.h"
 #include "shader_recompiler/frontend/opcodes.h"
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/attribute.h"
@@ -753,18 +752,13 @@ void Translator::V_BFM_B32(const GcnInst& inst) {
     SetDst(inst.dst[0], ir.ShiftLeftLogical(ones, src1));
 }
 
-// FIX-GT7-912
-static bool NeedsSeparateMad(const Info& info) {
-    return info.sw_stage == SwStage::Vertex &&
-           (info.pgm_hash == 0xe2352221 || info.pgm_hash == 0xfb48e7ef ||
-            info.pgm_hash == 0xaa11f7b2) &&
-           Common::IsGt7();
-}
-
-// a * b + c as V_MAC_F32 and its kin give it.
+// a * b + c as V_MAC_F32 and its kin give it. FIX-SGT-574: joined in pixel shaders only. GT7 draws depth first and
+// then colour where the depth is equal, with two programs that may work the same position out by different
+// instructions (a V_MAC here, a V_MUL and a V_ADD there): on the PS4 they agree to the last bit. With the V_MAC
+// joined they did not, and the colour was left out: spectators drew black (FIX-GT7-912 for three programs).
 static IR::F32 MulAdd(IR::IREmitter& ir, const Info& info, const IR::F32& a, const IR::F32& b,
                       const IR::F32& c) {
-    if (JoinedMad() && info.sw_stage != SwStage::Compute && !NeedsSeparateMad(info)) { // PERF-SGT-479
+    if (JoinedMad() && info.sw_stage == SwStage::Fragment) { // PERF-SGT-479
         return IR::F32{ir.FPFma(a, b, c)};
     }
     return IR::F32{ir.FPAdd(ir.FPMul(a, b), c)};

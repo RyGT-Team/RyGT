@@ -530,8 +530,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         // startup worker, SetCompileCoresWide) while it runs. Its builds are made after the
         // splash, so the workers are there. FEAT-SGT-401: its translations too.
         ShaderCapture::SetTourBoost([this](bool on) {
-            if (build_workers) {
-                build_workers->SetBoost(on);
+            {
+                std::scoped_lock lk{catch_up_mutex}; // PERF-GT7-1188: UpdateCatchUp switches the boost too, on other threads
+                tour_boost = on;
+                if (!on) splash_boost = false; // as before: after a part of the tour the usual cores
+                if (build_workers) build_workers->SetBoost(on);
             }
             if (translate_workers) {
                 translate_workers->SetWide(on);

@@ -181,6 +181,7 @@ std::pair<vk::Buffer, u64> NativeRenderer::UploadBytes(u32 slot, const void* dat
 }
 
 void NativeRenderer::DrawBindings::Clear() {
+    ++cleared, clean_sets = 0; // PERF-GT7-992
     writes.clear();
     write_sets.clear();
     grouped_writes = {};
@@ -208,7 +209,7 @@ void NativeRenderer::DrawBindings::Clear() {
     failed = false;
     diag_records = 0;
     num_flats = 0;
-    right_eye = {};
+    right_eye = {}, right_other = 0, right_shared = 0;
     cube_parts.clear(); // PERF-GT7-867
     noted_job = 0; // PERF-SGT-503
     pixel = {}; // FEAT-SGT-094
@@ -634,7 +635,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     }
     const char* skip_upkeep = std::getenv("SHADGT_SKIP_EMPTY_DESCRIPTOR_UPKEEP"); // PERF-SGT-234
     skip_empty_long_sets_upkeep = !(skip_upkeep && std::strcmp(skip_upkeep, "0") == 0);
-    DecideGtsCpuWritebackNow(); // FIX-GTS-529: before the game sets up its save memory
+    DecideGtsCpuWritebackNow(); // FIX-GTS-538
     SnapshotLease::BackingProtocol::Initialize(r.instance.GetVendorID());
     sampler_cache_epoch.fetch_add(1, std::memory_order_acq_rel);
     if(PreparedSampledProofRequested())try {prepared_proof_contexts.Register(this);} catch(...) {}
@@ -1038,7 +1039,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
             }
         }
     }
-    mirror_preparation = std::make_unique<AsyncMirrorBuffer<Native::Rhi::Buffer>>(
+    mirror_preparation = std::make_unique<AsyncMirrorPool<Native::Rhi::Buffer>>(
         [this](auto request) -> std::unique_ptr<Native::Rhi::Buffer> {
             if (request.generation != unmap_generation.load()) return {};
             auto* direct = r.buffer_cache.GetDirectMemory();

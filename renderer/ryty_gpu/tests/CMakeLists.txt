@@ -410,6 +410,15 @@ add_custom_command(
     DEPENDS extract_inline_continuation.py "${NATIVE_RASTERIZER_ALL}" VERBATIM)
 target_sources(parallel_inline_continuation_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/inline-continuation-under-test.inc")
 add_test(NAME parallel_inline_continuation COMMAND parallel_inline_continuation_test)
+add_executable(async_mirror_pool_test async_mirror_pool_test.cpp) # PERF-GT7-917
+target_compile_features(async_mirror_pool_test PRIVATE cxx_std_23)
+target_include_directories(async_mirror_pool_test PRIVATE "${SHADGT_ROOT}/src")
+add_test(NAME async_mirror_pool_test COMMAND async_mirror_pool_test)
+
+add_executable(pending_labels_test pending_labels_test.cpp) # PERF-GT7-924
+target_compile_features(pending_labels_test PRIVATE cxx_std_23)
+target_include_directories(pending_labels_test PRIVATE "${SHADGT_ROOT}/src" "${SHADGT_ROOT}/externals/robin-map/include")
+add_test(NAME pending_labels_test COMMAND pending_labels_test)
 add_executable(async_mirror_buffer_test async_mirror_buffer_test.cpp)
 target_compile_features(async_mirror_buffer_test PRIVATE cxx_std_23)
 target_include_directories(async_mirror_buffer_test PRIVATE "${SHADGT_ROOT}/src" "${CMAKE_CURRENT_BINARY_DIR}")

@@ -22,6 +22,9 @@
 #include "sdl_window.h"
 #include "texture_manager.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#ifdef RYTY_GPU
+#include "ryty_gpu/ryty_vr.h"
+#endif
 
 static void CheckVkResult(const vk::Result err) {
     LOG_ERROR(ImGui, "Vulkan error {}", vk::to_string(err));
@@ -178,6 +181,28 @@ void Shutdown(const vk::Device& device) {
 }
 
 bool ProcessEvent(SDL_Event* event) {
+#ifdef RYTY_GPU
+    // FEAT-GT7-1191: nothing is drawn, so nothing here takes input, and none piles up for later.
+    if (::Vulkan::RytyVr::MonitorHidden()) {
+        switch (event->type) {
+        case SDL_EVENT_MOUSE_MOTION:
+        case SDL_EVENT_MOUSE_WHEEL:
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_TEXT_INPUT:
+        case SDL_EVENT_KEY_DOWN:
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        case SDL_EVENT_GAMEPAD_BUTTON_UP:
+        case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+        case SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN:
+        case SDL_EVENT_GAMEPAD_TOUCHPAD_UP:
+        case SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION:
+        case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
+            return false;
+        default:
+            break;
+        }
+    }
+#endif
     Sdl::ProcessEvent(event);
     switch (event->type) {
     // Don't block release/up events
@@ -185,8 +210,9 @@ bool ProcessEvent(SDL_Event* event) {
     case SDL_EVENT_MOUSE_WHEEL:
     case SDL_EVENT_MOUSE_BUTTON_DOWN: {
         const auto& io = GetIO();
-        return io.WantCaptureMouse && io.Ctx->NavWindow != nullptr &&
-               (io.Ctx->NavWindow->Flags & ImGuiWindowFlags_NoNav) == 0;
+        const ImGuiWindow* const nav = io.Ctx->NavWindow; // once: the present thread may clear it
+        return io.WantCaptureMouse && nav != nullptr &&
+               (nav->Flags & ImGuiWindowFlags_NoNav) == 0;
     }
     case SDL_EVENT_TEXT_INPUT:
     case SDL_EVENT_KEY_DOWN: {
@@ -197,8 +223,9 @@ bool ProcessEvent(SDL_Event* event) {
             return false;
         }
         const auto& io = GetIO();
-        return io.WantCaptureKeyboard && io.Ctx->NavWindow != nullptr &&
-               io.Ctx->NavWindow->ID != dock_id;
+        const ImGuiWindow* const nav = io.Ctx->NavWindow; // once: the present thread may clear it
+        return io.WantCaptureKeyboard && nav != nullptr &&
+               nav->ID != dock_id;
     }
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
     case SDL_EVENT_GAMEPAD_BUTTON_UP:
@@ -213,7 +240,8 @@ bool ProcessEvent(SDL_Event* event) {
             return false;
         }
         const auto& io = GetIO();
-        return io.NavActive && io.Ctx->NavWindow != nullptr && io.Ctx->NavWindow->ID != dock_id;
+        const ImGuiWindow* const nav = io.Ctx->NavWindow; // once: the present thread may clear it
+        return io.NavActive && nav != nullptr && nav->ID != dock_id;
     }
     default:
         return false;
@@ -236,7 +264,10 @@ ImGuiID NewFrame(bool is_reusing_frame) {
     }
 
     Sdl::NewFrame(is_reusing_frame);
-    ImGui::NewFrame();
+    {
+        const std::scoped_lock events{Sdl::InputEventsMutex()}; // FIX-GT7-953: "Unknown event!" closed a race
+        ImGui::NewFrame();
+    }
     SetKeyOwner(ImGuiKey_GamepadFaceUp, ImHashStr("shadps4/pad"));
 
     ImGuiWindowFlags flags =
@@ -257,7 +288,7 @@ ImGuiID NewFrame(bool is_reusing_frame) {
 }
 
 void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
-            const vk::Extent2D& extent) {
+            const vk::Extent2D& extent, bool black) {
     ImGui::Render();
     ImDrawData* draw_data = GetDrawData();
     // Font atlas uploads are recorded ahead of the render pass that samples them.
@@ -290,7 +321,9 @@ void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
     render_info.colorAttachmentCount = 1;
     render_info.pColorAttachments = color_attachments;
     cmdbuf.beginRendering(render_info);
-    Vulkan::RenderDrawData(*draw_data, cmdbuf);
+    if (!black) {
+        Vulkan::RenderDrawData(*draw_data, cmdbuf);
+    }
     cmdbuf.endRendering();
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.endDebugUtilsLabelEXT();

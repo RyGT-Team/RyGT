@@ -57,7 +57,7 @@ namespace Vulkan::PipelineCacheFiles {
 
 /// FIX-SGT-309: raised when keys change, so a finished precompile's record (which says what the
 /// files hold) is not trusted across it: "files2" in PipelineCache::PrecompiledFingerprint.
-inline constexpr u32 KeyVersion = 3; // 3: FIX-GT7-863, files from before NVIDIA's cache began anew
+inline constexpr u32 KeyVersion = 3; // 3: FIX-GT7-928, files from before NVIDIA's cache began anew
 
 namespace detail {
 
@@ -71,6 +71,29 @@ inline VkResult Make(vk::Device device, VkPipelineCache cache,
                      const VkComputePipelineCreateInfo& info, VkPipeline* pipeline) {
     return VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines(device, cache, 1, &info,
                                                                   nullptr, pipeline);
+}
+
+/// FIX-GT7-928: what the driver gives for a pipeline that it makes without any stored data. The driver hands a file it did not
+/// take back as it was, with nothing new in it, so that file can only be replaced by what a second cache holds. The pipeline
+/// itself is known to the driver by now and goes at once: 2.5 ms as a rule. Empty: it gave no more than for no pipeline at all.
+template <class RawInfo>
+std::vector<u8> DataFromNothing(vk::Device device, const RawInfo& raw) {
+    const auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
+    const VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, nullptr, 0, 0, nullptr};
+    VkPipelineCache cache = VK_NULL_HANDLE;
+    std::vector<u8> out;
+    if (d.vkCreatePipelineCache(device, &info, nullptr, &cache) != VK_SUCCESS) return out;
+    VkPipeline again = VK_NULL_HANDLE;
+    std::size_t none = 0, size = 0;
+    if (d.vkGetPipelineCacheData(device, cache, &none, nullptr) == VK_SUCCESS && Make(device, cache, raw, &again) == VK_SUCCESS &&
+        d.vkGetPipelineCacheData(device, cache, &size, nullptr) == VK_SUCCESS && size > none) {
+        out.resize(size);
+        if (d.vkGetPipelineCacheData(device, cache, &size, out.data()) != VK_SUCCESS) size = 0;
+        out.resize(size);
+    }
+    if (again != VK_NULL_HANDLE) d.vkDestroyPipeline(device, again, nullptr);
+    d.vkDestroyPipelineCache(device, cache, nullptr);
+    return out;
 }
 
 struct Stats {
@@ -464,18 +487,24 @@ inline std::atomic<u32>& Generation() {
 
 // FIX-GT7-897: the driver takes none of the stored files, and nothing is built anew at this start
 // (no room on the disk, say). Create then leaves the refused files as they are: removing them
-// (FIX-GT7-863) would only empty the generation, until its record is refused and a whole build
+// (FIX-GT7-928) would only empty the generation, until its record is refused and a whole build
 // is made that writes nothing. Set by PipelineCache::CheckDriverBase, before the first Create.
 inline std::atomic<bool>& KeepRefused() {
     static std::atomic<bool> keep{};
     return keep;
 }
 
-/// FIX-GT7-911: files this thread has taken away because the driver refused them and gave the same bytes back. A build that did
+/// FIX-GT7-911: files this thread has taken away because the driver refused them and gave nothing new for them. A build that did
 /// so has no file until its next one: PipelineCache::FinishBuild takes its name out of the precompile's record.
 inline u32& DroppedHere() {
     static thread_local u32 dropped{};
     return dropped;
+}
+
+/// DIAG-GT7-1185: this thread builds a stored pipeline again for a test: its files are neither read nor written.
+inline bool& BuildsAgainHere() {
+    static thread_local bool again{};
+    return again;
 }
 
 inline std::string IndexName(u64 key, u32 generation = Generation().load(std::memory_order_relaxed)) {
@@ -878,10 +907,11 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
     };
     const auto t_read = TraceClock::now();
 #endif
-    bool had_file = ReadFile(pack, folder, key, data);
+    const bool again = BuildsAgainHere();
+    bool had_file = !again && ReadFile(pack, folder, key, data);
 #ifdef RYGT_VR_DEV
     const std::vector<u8> old = data;
-    if (static const bool fresh = std::getenv("RYGT_TEST_CACHE_FRESH") != nullptr; fresh) { // DIAG-GT7-863: the driver starts with nothing
+    if (static const bool fresh = std::getenv("RYGT_TEST_CACHE_FRESH") != nullptr; fresh) { // DIAG-GT7-928: the driver starts with nothing
         data.clear(), had_file = false;
     }
 #endif
@@ -936,7 +966,7 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
         } else {
             ShaderWork::built.fetch_add(1, std::memory_order_relaxed);
             // A miss, or a driver that doesn't say: write the file unless it has all of it.
-            // FIX-GT7-863 (SHADGT_CACHE_FILE_COMPARE=0: by the size alone): NVIDIA's data can be as long as the file's and still be
+            // FIX-GT7-928 (SHADGT_CACHE_FILE_COMPARE=0: by the size alone): NVIDIA's data can be as long as the file's and still be
             // other data, after its own cache of shaders began anew. Such a file missed at every start and was never replaced.
             // Other drivers' feedback may not say it that way (FIX-SGT-255): NVIDIA only.
             static const bool compare = [&instance] {
@@ -945,8 +975,8 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
             }();
             // FIX-GT7-897: a compute pipeline without a file gets none either: the check at the next start would find it
             // taken, call the store good and never notice this loss again.
-            const bool leave = KeepRefused().load(std::memory_order_relaxed) &&
-                               (had_file || std::is_same_v<RawInfo, VkComputePipelineCreateInfo>);
+            const bool leave = again || (KeepRefused().load(std::memory_order_relaxed) &&
+                               (had_file || std::is_same_v<RawInfo, VkComputePipelineCreateInfo>));
             std::size_t size = 0;
             if (!leave && d.vkGetPipelineCacheData(device, cache, &size, nullptr) == VK_SUCCESS &&
                 size != 0 && !(had_file && size == data.size() && !(compare && valid))) {
@@ -962,22 +992,36 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
                         std::fprintf(stderr, "[cache] %016llx old %zu, new %zu, the same up to %zu%s\n", (unsigned long long)key, old.size(), out.size(), same, out == old ? " (equal)" : "");
                 }
 #endif
-                if (got && had_file && out == data) {
-                    ++GetStats().unchanged;
-                    // The driver gives back what it was started with, so nothing new can be written now. Without its file
-                    // this pipeline starts with an empty cache next time, and what that gives is good again.
+                bool refused_whole = got && had_file && out == data;
+#ifdef RYGT_VR_DEV
+                same_contents = refused_whole;
+#endif
+                bool replaces = false;
+                // Dropped: without its file the pipeline starts with an empty cache next time, and what that gives is good again.
+                const auto drop = [&] {
                     if (pack && pack->Writable()) pack->Remove(IndexName(key));
                     std::error_code gone;
                     std::filesystem::remove(folder / IndexName(key), gone);
                     ++DroppedHere();
-#ifdef RYGT_VR_DEV
-                    same_contents = true;
-#endif
+                };
+                // A file in a pack that another process holds stays the one that is read, whatever is written beside it.
+                if (refused_whole && !(pack && !pack->Writable() && pack->Has(IndexName(key)))) {
+                    // The driver gives back what it was started with. Its file is made anew right here, or the next start
+                    // would have to build the pipeline once more.
+                    if (std::vector<u8> fresh = DataFromNothing(device, raw); !fresh.empty() && fresh != data) {
+                        out = std::move(fresh);
+                        refused_whole = false, replaces = true;
+                    }
+                }
+                if (refused_whole) {
+                    ++GetStats().unchanged;
+                    drop();
                 } else if (got) {
                     const bool wrote = WriteFile(pack, folder, key, out);
                     ++(wrote ? GetStats().written : GetStats().write_failed);
                     // FEAT-SGT-324: for the tour step that drew it: failed, or read back at the end.
                     if (!wrote) {
+                        if (replaces) drop();
                         ShaderCapture::NoteTourFailure();
                     } else {
                         ShaderCapture::NoteTourWrite(

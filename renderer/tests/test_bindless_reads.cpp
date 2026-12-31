@@ -482,7 +482,7 @@ TEST(BindlessReads, ConstantsByAddress) {
     EXPECT_EQ(sets.raw_loads, 0u);
 }
 
-// PERF-SGT-479: V_MAC, V_MAD and V_MADMK as one operation in graphics stages, two in compute.
+// PERF-SGT-479: V_MAC, V_MAD and V_MADMK as one operation in pixel shaders; two where positions are made (FIX-SGT-574) and in compute.
 TEST(BindlessReads, MultiplyAddsJoined) {
     const auto translate = [](HwStage hw, SwStage sw, u64 hash = 0) {
         Info info{};
@@ -523,15 +523,15 @@ TEST(BindlessReads, MultiplyAddsJoined) {
     const std::array<u32, 3> two{0, 3, 3}, one{3, 0, 0};
     EXPECT_EQ(translate(HwStage::Compute, SwStage::Compute), two);
     EXPECT_EQ(translate(HwStage::Fragment, SwStage::Fragment), JoinedMad() ? one : two);
-    EXPECT_EQ(translate(HwStage::Hull, SwStage::TessellationControl), JoinedMad() ? one : two);
-    // FIX-GT7-912
-    EXPECT_EQ(translate(HwStage::Vertex, SwStage::Vertex, 0xe2352221), JoinedMad() ? one : two);
-    Common::test_title = Common::GameTitle::Gt7;
-    for (const u64 hash : {0xe2352221u, 0xfb48e7efu, 0xaa11f7b2u}) {
-        EXPECT_EQ(translate(HwStage::Vertex, SwStage::Vertex, hash), two);
+    for (const auto title : {Common::GameTitle::Gt7, Common::GameTitle::GtSport}) {
+        Common::test_title = title;
+        EXPECT_EQ(translate(HwStage::Fragment, SwStage::Fragment), JoinedMad() ? one : two);
+        EXPECT_EQ(translate(HwStage::Vertex, SwStage::Vertex), two);
+        EXPECT_EQ(translate(HwStage::Export, SwStage::Vertex), two);
+        EXPECT_EQ(translate(HwStage::Local, SwStage::Vertex), two);
+        EXPECT_EQ(translate(HwStage::Geometry, SwStage::Geometry), two);
+        EXPECT_EQ(translate(HwStage::Hull, SwStage::TessellationControl), two);
+        EXPECT_EQ(translate(HwStage::Vertex, SwStage::TessellationEval), two);
     }
-    EXPECT_EQ(translate(HwStage::Vertex, SwStage::Vertex), JoinedMad() ? one : two);
-    EXPECT_EQ(translate(HwStage::Fragment, SwStage::Fragment, 0xfb48e7ef), JoinedMad() ? one : two);
-    Common::test_title = Common::GameTitle::GtSport;
 }
 } // namespace

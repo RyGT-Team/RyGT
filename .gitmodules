@@ -182,3 +182,7 @@
 	path = renderer/externals/imgui
 	url = https://github.com/shadexternals/imgui.git
 	branch = docking
+[submodule "externals/openxr-sdk"]
+	path = renderer/externals/openxr-sdk
+	url = https://github.com/KhronosGroup/OpenXR-SDK.git
+	shallow = true

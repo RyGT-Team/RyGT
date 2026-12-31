@@ -18,6 +18,7 @@
 #include "video_core/renderer_vulkan/compiler_worker_budget.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "common/bindless_switch.h"
+#include "common/vr_switch.h"
 #include "video_core/renderer_vulkan/vk_bindless_heap.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binary_store.h" // FIX-SGT-192
@@ -309,8 +310,9 @@ bool ComputePipeline::WarmFromWords(const Instance& instance, const Shader::Prof
                                     vk::PipelineCache cache, std::span<const u32> words,
                                     std::stop_token stop, bool (*wanted)(), const RecipeUse& instead) {
     // FIX-SGT-506: with bindless every compute pipeline has the heap's layout (the constructor), whatever sets the
-    // recipe names; nothing was built ahead with it on. FIX-GT7-897's check stays without an answer there, as before.
-    if (Common::BindlessOn() && instead) {
+    // recipe names; nothing was built ahead with it on. FIX-GT7-897's check stays without an answer on a monitor, as before;
+    // in the headset it asks (CheckDriverBase, base-bindless.txt).
+    if (Common::BindlessOn() && instead && !Common::VrAsked()) {
         return false;
     }
     BindlessHeap* const heap = BindlessHeap::Get(instance.GetDevice());

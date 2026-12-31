@@ -193,6 +193,8 @@ struct Info : InfoPersistent {
     bool translation_failed{};
     /// PERF-GT7-714: its SPIR-V reads the flat words of the right eye this many words on (0: it doesn't).
     u16 eye_words{};
+    /// FIX-GT7-998 (bindless): the game's temporal anti-aliasing, and the pipeline runs vr_taa.frag in its place. Noted at each draw as eye_words.
+    bool own_smoothing{};
 
     // FIX-043: which bound-resource properties translation read, so StageSpecialization keys a
     // permutation only on those. Set by the resource patching pass; false for a shader loaded

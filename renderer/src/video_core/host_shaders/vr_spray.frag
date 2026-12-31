@@ -12,6 +12,13 @@
 #version 450
 #extension GL_EXT_fragment_shader_barycentric : require
 #extension GL_EXT_samplerless_texture_functions : require
+#ifdef VR_HEAP // FIX-GT7-997
+#extension GL_GOOGLE_include_directive : require
+#include "vr_heap.glsl"
+#define light heap_pictures[AT(3u)]
+#define depths heap_pictures[AT(4u)]
+#define places heap_pictures[AT(5u)]
+#else
 
 layout(push_constant) uniform Push {
     layout(offset = 16) uvec4 offsets;
@@ -20,13 +27,16 @@ layout(set = 0, binding = 0, std430) readonly buffer Constants { uint words[]; }
 layout(set = 0, binding = 3) uniform texture2D light;  // and how much it covers
 layout(set = 0, binding = 4) uniform texture2D depths; // the picture's
 layout(set = 0, binding = 5) uniform texture2D places; // how far away the small picture's texels are, below 0
+#endif
 
 layout(location = 0) pervertexEXT in vec4 corners[3];
 layout(location = 0) out vec4 shown;
 
+#ifndef VR_HEAP
 float C(uint index) {
     return uintBitsToFloat(words[index + (bitfieldExtract(offsets.x, 0, 8) >> 2)]);
 }
+#endif
 
 void main() {
     const vec2 place = corners[0].xy + (corners[1].xy - corners[0].xy) * gl_BaryCoordEXT.y +

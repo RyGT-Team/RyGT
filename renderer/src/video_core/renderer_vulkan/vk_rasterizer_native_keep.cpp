@@ -17,6 +17,7 @@
 // Both hold inside one command list only, and compare with the draw this recorder recorded last.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "common/bindless_switch.h"
+#include "ryty_gpu/ryty_vr_focus.h"
 #include "common/buffer_parts.h"
 #include "video_core/renderer_vulkan/vk_bindless_heap.h"
 
@@ -63,6 +64,7 @@ NativeRenderer::PixelStamps NativeRenderer::PixelStampsNow(const AmdGpu::Regs& r
 bool NativeRenderer::KeepAllowed() const {
 #if defined(NDEBUG)
     static const bool allowed = Common::BindlessOn() && !Common::DiagnosticsBuilt &&
+                                !RytyVr::BindlessPairs() && // PERF-GT7-1155: a kept stage's words would not be each draw's own
                                 !ParallelRecordingRequested() &&
                                 !RetainedDrawsOn() && SnapshotBelow() == 0;
 #else

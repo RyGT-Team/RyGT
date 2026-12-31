@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include "ryty_gpu/ryty_wheel_feel.h"
 
 namespace RytyWheel {
 
@@ -30,7 +31,7 @@ struct ForceSettings {
 
 class ForceShaper { // times in seconds, forces -1..1, steering in degrees
 public:
-    explicit ForceShaper(const ForceSettings& s) : settings{s} {}
+    explicit ForceShaper(const ForceSettings& s) : settings{s}, gain{s.gain} {}
 
     /// A force from the game. `playing`: false once the game has stopped it.
     void Force(double time, float value, bool playing) {
@@ -57,6 +58,14 @@ public:
         places[newest] = degrees;
     }
 
+    /// FEAT-GT7-1102: what the car's motion says about its grip, after each step of the game.
+    /// `driving`: false in a pause, a replay or a menu. The game never ends its force there, so this is how the wheel gets free (FIX-GT7-1107).
+    void Car(double time, const Feel& now, bool driving = true) {
+        feel = now, felt = time;
+        if (driving) driven = time;
+        told = true;
+    }
+
     /// The force to play now; call it at a steady pace.
     float Output(double time) {
         const float dt = float(std::clamp(time - last, 0.0, 0.02));
@@ -68,25 +77,49 @@ public:
 
         slow += (smooth - slow) * Share(dt, 0.12f);
         const float detail = (smooth - slow) * settings.detail + (smooth - quick) * settings.kerb * std::min(settings.smoothing * 2.0f, 1.0f);
-        const float road = Calm(smooth + detail, dt);
-
+        float road = Calm(smooth + detail, dt);
+        // Runs to each new value within a step, like the force; without news of the car it lets go.
+        const bool news = time - felt < 0.1;
+        push += ((news ? feel.push : 0.0f) - push) * Share(dt, news ? 0.008f : 0.05f);
+        weight += ((news ? feel.weight : 1.0f) - weight) * Share(dt, news ? 0.008f : 0.05f);
         speed += (Speed(time) - speed) * Share(dt, 0.004f);
+        // A wheel that already runs the way of the pull gets less of it, one held against it all: so the pull takes swing out of the wheel
+        // and never adds any.
+        const float along = push > 0.0f ? -speed : speed;
+        road = road * weight + push * alive * (1.0f - std::clamp((along - 60.0f) / 240.0f, 0.0f, 1.0f));
+
         // The game's force has the sign of the steering it works against, so damping has the sign of the speed. It comes some 15 ms after
         // the movement: against a quick shake it would push at the wrong time and feed it. So a slow wheel gets less than its share.
         const float pace = std::fabs(speed);
         const float damping = std::clamp(speed * (pace / (pace + 15.0f)) / 90.0f * 0.33f * settings.damping, -0.5f, 0.5f);
 
         // Fades out when the game no longer drives the wheel or no longer reads it (paused, stuck, closing).
-        const float want = active && time - read < 0.25 ? 1.0f : 0.0f;
+        const bool idle = told && time - driven > 0.3; // no news of a car for so long is a menu, too
+        const float want = active && !idle && time - read < 0.25 ? 1.0f : 0.0f;
         alive += std::clamp(want - alive, -dt / 0.15f, dt / 0.3f);
         // A force the game has ended runs out along its line; only the damping needs the fade then.
         const float there = time - read < 0.25 ? 1.0f : 0.0f;
         reading += std::clamp(there - reading, -dt / 0.15f, dt / 0.3f);
-        return std::clamp((road * reading + damping * alive) * settings.gain, -1.0f, 1.0f);
+        gain += (settings.gain - gain) * Share(dt, 0.2f); // the slider may move during a race
+        // FfbGain below 100 % lowers the damping; above it does not raise it, so FfbGain 200 does not double the damping.
+        const float dampGain = std::clamp(gain, -1.0f, 1.0f);
+        return std::clamp(road * reading * gain + damping * alive * dampGain, -1.0f, 1.0f);
     }
 
     /// From nothing up to the full force in 0.3 s (FIX-GT7-790: after the wheel was gone).
     void FadeIn() { alive = reading = 0.0f; }
+
+    /// 0..1: the share of the force that is left, 0 once the game no longer reads the wheel.
+    float Reading() const { return reading; }
+
+    /// The gain in use: moves to a new FfbGain over 0.2 s (FEAT-GT7-1102: the sliders work during a race).
+    float Gain() const { return gain; }
+
+    /// Forgets everything but the settings.
+    void Restart() {
+        const ForceSettings kept = settings;
+        *this = ForceShaper{kept};
+    }
 
     ForceSettings settings;
 
@@ -97,7 +130,10 @@ private:
     /// size of the last seconds; up to `news` times that only the share `texture` stays, from `whole` times on all of it.
     float Calm(float value, float dt) {
         const float time = settings.calm * settings.smoothing;
-        if (time < 0.0005f) return value;
+        if (time < 0.0005f) { // off; ready for the slider to be moved up again
+            base1 = base2 = value, level = size1 = size2 = 0.0f, share = 1.0f;
+            return value;
+        }
         base1 += (value - base1) * Share(dt, time);
         base2 += (base1 - base2) * Share(dt, time);
         const float rest = value - base2;
@@ -134,7 +170,10 @@ private:
     float target{}, from{}, line{}, smooth{}, quick{}, slow{}, speed{}, alive{}, reading{};
     float base1{}, base2{}, level{}, size1{}, size2{}, shake1{}, usual{}, share{1.0f};
     float step = 0.0125f, length{};
-    double changed{}, begun{}, last{}, read{-1.0};
+    double changed{}, begun{}, last{}, read{-1.0}, felt{-1.0}, driven{-1.0};
+    bool told{}; ///< the car's data comes at all
+    Feel feel{};
+    float push{}, weight{1.0f}, gain{1.0f};
     bool active{};
     std::array<double, 32> times{};
     std::array<float, 32> places{};

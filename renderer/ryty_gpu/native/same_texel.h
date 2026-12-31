@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2026 RyGT Project
+// SPDX-FileCopyrightText: Copyright 2027 RyGT Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once

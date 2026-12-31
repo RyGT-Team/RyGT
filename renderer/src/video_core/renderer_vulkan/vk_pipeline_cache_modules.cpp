@@ -81,6 +81,7 @@ vk::ShaderModule PipelineCache::LoadStoredModule(u64 pgm_hash, size_t perm_idx,
                     loaded);
     }
 #endif
+    g_diag_program = pgm_hash;
     return CompileSPV(spv, instance.GetDevice(), instance.IsShaderObjectEnabled());
 }
 
@@ -127,6 +128,7 @@ void PipelineCache::PrefetchStoredModule(u64 pgm_hash, size_t perm_idx,
         }
     }
     const vk::Device device = instance.GetDevice();
+    g_diag_program = pgm_hash;
     const auto module = CompileSPV(words, device, instance.IsShaderObjectEnabled());
     if (!module) {
         return;

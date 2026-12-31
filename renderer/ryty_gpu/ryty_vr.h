@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <optional>
@@ -70,6 +71,9 @@ std::chrono::nanoseconds RaceTickShift(std::chrono::steady_clock::time_point due
 /// The most pictures a second in a race: half the headset's refreshes with SHADGT_VR_HALF_RATE=1, each
 /// shown for two of them, so that motion is even where the full rate is out of reach. 0: no limit.
 u32 RacePictureLimit();
+/// FEAT-GT7-1195 (SHADGT_VR_FILL=3): the game is to make a picture for every second refresh, and the headset gets one made from the two
+/// around it for each between.
+bool EverySecond();
 
 /// The Vulkan extensions the OpenXR runtime needs (called while the renderer creates them).
 void AddInstanceExtensions(std::vector<const char*>& extensions);
@@ -113,22 +117,28 @@ inline bool IsMirrorPicture(u32 width, u32 height, u32 layers) {
 void StarsNext(const StarBox& seen);
 /// The game draws both eyes for the headset now: a race, not the menus. From any thread.
 bool InStereo();
+/// The width (an eye) of the picture a wet road mirrors, twice its height: 512, in the headset by GFX-GT7-941.
+u32 WetViewWidth();
 #ifdef RYGT_VR_DEV
 /// Test words on the small tessellated quads drawn into the eyes; state: what tells one run of them from another.
 bool SkipGlowDraw(u32 width, u32 height, u64 colour, u64 depth, u32 blend, u32 depth_control, u64 shader, u32 count);
+/// DIAG-GT7-965 (RYGT_TEST_CUBE_LOG=1): counts the game's draws into its reflection cubes, frame by frame.
+void CountCubeDraw(u32 width, u32 height, u64 colour, u32 first, u32 last, bool depth_only);
 #endif
 
-/// SHADGT_VR_MONITOR_EVERY=n (PERF-GT7-317): in stereo the desktop window shows every n-th picture, 0: none.
+/// SHADGT_VR_MONITOR_EVERY=n (PERF-GT7-317): in stereo the desktop window shows every n-th picture.
 /// Asked once for each picture it would show.
 bool MonitorPictureDue();
+/// SHADGT_VR_MONITOR_EVERY=0 (FEAT-GT7-1191): while the headset runs, menus too, the window is black.
+bool MonitorHidden();
 
 /// GFX-GT7-433: width to height of the game's monitor picture while it shows both eyes side by side; 0: its own shape.
 float MonitorAspect();
 /// The commands of RecordFrame were submitted and signal `tick`.
 void FrameSubmitted(Scheduler& scheduler, u64 tick);
 
-/// Foveated rendering (SHADGT_VR_FOVEATION, on by default): fewer pixel shader runs away from where
-/// the eyes look. Every game pipeline must then allow a shading rate attachment.
+/// Block rates (SHADGT_VR_RATES, 0 by default; SHADGT_VR_FOVEATION=0: never): fewer pixel shader runs away from where
+/// the eyes look. Every game pipeline must then allow a shading rate attachment. The focus area is another thing.
 bool WantsFoveation();
 /// The shading rates for a pass that draws both eyes' scene; nothing for any other pass. Passes without
 /// depth put the finished picture together: cheap, and coarse there turns every edge into blocks. From
@@ -178,6 +188,9 @@ inline std::chrono::nanoseconds RaceTickShift(std::chrono::steady_clock::time_po
 inline u32 RacePictureLimit() {
     return 0;
 }
+inline bool EverySecond() {
+    return false;
+}
 inline void AddInstanceExtensions(std::vector<const char*>&) {}
 inline void AddDeviceExtensions(vk::Instance, vk::PhysicalDevice,
                                 const std::function<bool(std::string_view)>&) {}
@@ -186,6 +199,9 @@ inline bool WantsQueue() {
 }
 inline void Start(const Instance&, u32, u32, u32, u32) {}
 inline void RecordFrame(NativeRenderer&, Scheduler&, vk::Image, u32, u32, vk::Format, vk::Format) {}
+inline bool MonitorHidden() {
+    return false;
+}
 inline bool MonitorPictureDue() {
     return true;
 }
@@ -198,6 +214,9 @@ inline bool SkipMirrorDraw(u32, u32) {
 }
 inline bool InStereo() {
     return false;
+}
+inline u32 WetViewWidth() {
+    return 512;
 }
 inline void StarsNext(const StarBox&) {}
 inline bool SkipGlowDraw(u32, u32, u64, u64, u32, u32, u64, u32) {
@@ -231,6 +250,10 @@ inline bool SoftProgram(u32) {
 /// or a replay. For what was made for the headset and serves a monitor as well: the short waits between the game's queues and
 /// the lanes past the graphics work. In the menus those queues carry other programs, with pictures. From any thread.
 bool SceneRuns();
+
+/// FEAT-GT7-954: refreshes of the headset with a new picture of the game's, and with a made-up one, ever; for the counter on the monitor.
+/// They stand still without frame generation and without a headset.
+inline std::atomic<u64> g_shown_real{}, g_shown_made{};
 
 /// The game draws the night sky's 123160 stars at any hour, by day too, a few stars a draw: some 280 draws for
 /// each eye or for the monitor, most of them behind the viewer or under the ground. True: none of this draw's stars can be

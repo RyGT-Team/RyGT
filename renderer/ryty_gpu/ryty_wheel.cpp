@@ -35,7 +35,10 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 #include "common/game_title.h"
+#include "ryty_gpu/ryty_rig_core.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_wheel.h"
 #include "ryty_gpu/ryty_wheel_force.h"
@@ -74,7 +77,10 @@ double Seconds() {
 
 struct Record { // 32 bytes
     s64 time;
-    u32 kind; ///< 0: the clock's rate, 1: force report, 3: wheel read, 7: force played (s32 of 10000, 1 if from here), 8: effect made
+    u32 kind; ///< 0: the clock's rate, 1: force report, 3: wheel read, 7: force played (s32 of 10000, 1 if from here), 8: effect made,
+              ///< 9: what the car's motion adds (Feel, 4 floats), 10: force of a MOZA base (floats: force, playing),
+              ///< 11: its wave (floats: shape, size, offset, period; size -1: ended), 12: its degrees,
+              ///< 13: its vibration chunk (floats: frequency, samples, playing)
     u32 thread;
     u8 bytes[16];
 };
@@ -95,12 +101,17 @@ std::mutex g_shaper_mutex;
 ForceShaper g_shaper{ForceSettings{}};
 std::atomic<bool> g_smooth{};   ///< this file plays the constant force
 std::atomic<bool> g_reports{};  ///< the game has sent one
+std::atomic<bool> g_game_playing{}; ///< FEAT-RT-183: the force the game asks for, before FfbGain
+std::atomic<float> g_game_force{};
+std::atomic<bool> g_menu_spring{}; ///< FfbMenuSpring: the game's spring in menus and pauses stays
 struct Slot {
     int level{};
     bool playing{};
 };
 std::array<Slot, 16> g_slots;
 float g_range = 900.0f;         ///< lock to lock, as the game set it
+float g_hand = 0.0f;            ///< where the wheel is, degrees, + right (with g_shaper_mutex)
+CarFeel g_feel;                 ///< FEAT-GT7-1102, with g_shaper_mutex
 
 /// The commands of a Fanatec wheel, as in libScePad's FanatecReport and DecodeFanatec; only the constant force matters here.
 void Report(const u8* r, u64 length) {
@@ -120,7 +131,10 @@ void Report(const u8* r, u64 length) {
     int sum = 0;
     bool playing = false;
     for (const Slot& s : g_slots) sum += s.level, playing |= s.playing;
-    g_shaper.Force(Seconds(), float(std::clamp(sum, -32767, 32767)) / 32767.0f, playing);
+    const float force = float(std::clamp(sum, -32767, 32767)) / 32767.0f;
+    g_game_force.store(force, std::memory_order_relaxed);
+    g_game_playing.store(playing, std::memory_order_relaxed);
+    g_shaper.Force(Seconds(), force, playing);
     g_reports = true;
 }
 
@@ -128,11 +142,87 @@ int PS4_SYSV_ABI OutputHook(u64 handle, u64 id, u64 report, u64 length) {
     if (int(handle) == WheelHandle && id == 0x30 && report > 0x10000 && length >= 2 && length <= 64) {
         const auto* const bytes = reinterpret_cast<const u8*>(report);
         Trace(1, bytes, length);
-        std::scoped_lock lock{g_shaper_mutex};
-        Report(bytes, length);
+        {
+            std::scoped_lock lock{g_shaper_mutex};
+            Report(bytes, length);
+        }
+        // FIX-GT7-1107: in menus and pauses the game plays a spring to the middle, as stiff as it goes and held to a tenth of the wheel's
+        // force. A strong direct drive wheel can swing to and fro on it. Unless the player wants it (FfbMenuSpring), the wheel gets the
+        // command the game itself sends for driving: no stiffness.
+        if (g_smooth && !g_menu_spring && length >= 8 && (bytes[1] & 0x0f) == 1 && bytes[2] == 0x0b && bytes[5]) {
+            u8 calm[64];
+            std::memcpy(calm, bytes, length);
+            calm[5] = 0;
+            return g_output(handle, id, reinterpret_cast<u64>(calm), length);
+        }
     }
     return g_output(handle, id, report, length);
 }
+
+/// FEAT-GT7-1101: the player's car, as of the game's last step.
+std::mutex g_car_mutex;
+RytyRig::Car g_car;
+double g_car_time = -1.0;
+
+/// DIAG-GT7-1101 (RYGT_WHEEL_LINE=<file of floats x, z, speed in m/s, along a lap>): a driver that follows a recorded line. In the
+/// RYGT_WHEEL_FAKE file the first word is then "line", behind it: <share of the line's speed> <gas at least> <degrees added to the
+/// steering> <share of the steering it gives against a slide>. It drives as badly as it is told to, corner after corner the same.
+struct LineDriver {
+    std::vector<std::array<float, 3>> line;
+    size_t at{};
+    float hand{}, aim{}, gas{}, brake{};
+
+    LineDriver() {
+        const char* const path = std::getenv("RYGT_WHEEL_LINE");
+        std::FILE* const file = path && *path ? std::fopen(path, "rb") : nullptr;
+        if (!file) return;
+        std::array<float, 3> point;
+        while (std::fread(point.data(), sizeof(point), 1, file) == 1) line.push_back(point);
+        std::fclose(file);
+        std::fprintf(stderr, "[wheel] test: a line of %zu points\n", line.size());
+    }
+    void Drive(const RytyRig::Car& car, float dt, const std::array<float, 4>& how) {
+        if (line.size() < 10 || !car.Driving()) return;
+        const size_t n = line.size();
+        const auto away = [&](size_t i) { return std::hypot(line[i % n][0] - car.position[0], line[i % n][1] - car.position[2]); };
+        // The nearest point: near the last one, or anywhere when that is far away.
+        size_t best = at;
+        for (size_t i = 0; i < 80; ++i)
+            if (away(at + i) < away(best)) best = (at + i) % n;
+        if (away(best) > 40.0f)
+            for (size_t i = 0; i < n; ++i)
+                if (away(i) < away(best)) best = i;
+        at = best;
+        const auto ahead = [&](float metres) {
+            size_t i = at;
+            for (float gone = 0; gone < metres; i = (i + 1) % n) {
+                const size_t next = (i + 1) % n;
+                gone += std::max(0.05f, std::hypot(line[next][0] - line[i][0], line[next][1] - line[i][1]));
+            }
+            return i;
+        };
+        const float speed = std::max(car.forward, 1.0f);
+        const auto& goal = line[ahead(6.0f + speed * 0.45f)];
+        const float dx = goal[0] - car.position[0], dz = goal[1] - car.position[2]; // north is -z, yaw clockwise
+        float turn = std::atan2(dx, -dz) - (car.yaw + std::atan2(car.right, speed));
+        turn = std::remainder(turn, 6.2831853f);
+        const float bend = 2.0f * std::sin(turn) / std::max(std::hypot(dx, dz), 3.0f), yaw_want = bend * speed;
+        // Only what the rear tyres slip more than in a clean corner is a slide.
+        const float rear = std::atan2(car.right - 1.25f * car.yaw_rate, std::max(speed, 5.0f)) * 57.29578f, slide = rear - std::clamp(rear, -4.0f, 4.0f);
+        // The wheel turns some 15 times as far as the front wheels: what the bend needs, what is missing of the turn, and against a slide.
+        const float want = std::clamp(15.0f * (bend * 2.6f * 57.29578f * (1.0f + speed * speed / 2500.0f) + (yaw_want - car.yaw_rate) * 57.29578f * 0.12f + slide * how[3]) + how[2], -400.0f, 400.0f);
+        aim += (want - aim) * (1.0f - std::exp(-dt / 0.05f)); // arms, not a machine: nothing above some 3 Hz
+        hand += std::clamp((aim - hand) * (1.0f - std::exp(-dt / 0.05f)), -600.0f * dt, 600.0f * dt);
+        float pace = line[ahead(speed * 0.35f)][2] * how[0];
+        if (away(at) > 12.0f) pace = std::min(pace, 14.0f); // beside the road: back to it first
+        const float over = speed - pace;
+        // The gas of somebody who feels the driven wheels spin; `how[1]` is somebody who doesn't.
+        const float spin = std::max(car.wheel[2] * car.radius[2], car.wheel[3] * car.radius[3]) / speed - 1.06f;
+        const float feels = std::clamp(1.0f - spin * 6.0f - std::fabs(slide) * 0.08f, 0.0f, 1.0f);
+        const float gas_want = std::max(std::clamp(0.4f - over * 0.5f, 0.0f, feels), how[1]), brake_want = how[1] > 0.0f ? 0.0f : std::clamp(over * 0.35f - 0.3f, 0.0f, 1.0f);
+        gas += std::clamp(gas_want - gas, -8.0f * dt, 2.0f * dt), brake += std::clamp(brake_want - brake, -8.0f * dt, 6.0f * dt);
+    }
+};
 
 /// The file holds "<gas 0-1> <brake 0-1> <degrees> <seconds a swing takes> <degrees to hold>" and is read again twice a second;
 /// the wheel goes to a new swing over a second. An empty file: nobody drives.
@@ -144,14 +234,19 @@ void Fake(u8* data) {
     static std::mutex mutex;
     static double read, last, phase;
     static float want[5]{}, have[5]{0.0f, 0.0f, 0.0f, 4.0f, 0.0f};
-    static bool there = false;
+    static bool there = false, follows = false;
+    static LineDriver driver;
+    static std::array<float, 4> how{1.0f, 0.0f, 0.0f, 0.5f};
     std::scoped_lock lock{mutex};
     const double now = Seconds();
     if (now - read > 0.5) {
         read = now, there = false;
         if (std::FILE* const file = std::fopen(path, "r")) {
             float next[5];
-            if (std::fscanf(file, "%f %f %f %f %f", next, next + 1, next + 2, next + 3, next + 4) == 5) std::memcpy(want, next, sizeof(want)), there = true;
+            follows = std::fscanf(file, " line %f %f %f %f", &how[0], &how[1], &how[2], &how[3]) == 4;
+            if (!follows) std::rewind(file);
+            if (follows) there = true;
+            else if (std::fscanf(file, "%f %f %f %f %f", next, next + 1, next + 2, next + 3, next + 4) == 5) std::memcpy(want, next, sizeof(want)), there = true;
             std::fclose(file);
         }
     }
@@ -162,7 +257,16 @@ void Fake(u8* data) {
     static const bool brake_jumps = Set("RYGT_TEST_BRAKE_STEP");
     if (brake_jumps) have[1] = want[1];
     phase += dt / std::max(have[3], 0.1f);
-    const float degrees = have[4] + have[2] * float(std::sin(phase * 6.283185307));
+    float degrees = have[4] + have[2] * float(std::sin(phase * 6.283185307));
+    if (follows) {
+        RytyRig::Car car;
+        {
+            std::scoped_lock look{g_car_mutex};
+            car = g_car;
+        }
+        driver.Drive(car, dt, how);
+        degrees = driver.hand, have[0] = want[0] = driver.gas, have[1] = want[1] = driver.brake;
+    }
     const auto pedal = [](float v) { return u16(0xffff - u32(3276.0f + std::clamp(v, 0.0f, 1.0f) * 62259.0f)); };
     const u16 steering = u16(std::clamp(32768.0f + degrees / 450.0f * 32768.0f, 0.0f, 65535.0f)), gas = pedal(have[0]), brake = pedal(have[1]);
     std::memcpy(data, &steering, 2);
@@ -176,7 +280,8 @@ void Read(u8* data) {
     u16 steering;
     std::memcpy(&steering, data, 2);
     std::scoped_lock lock{g_shaper_mutex};
-    g_shaper.Steering(Seconds(), (float(steering) - 32768.0f) / 65536.0f * g_range);
+    g_hand = (float(steering) - 32768.0f) / 65536.0f * g_range;
+    g_shaper.Steering(Seconds(), g_hand);
 }
 
 /// FEAT-GT7-789: Options held for 0.7 s, on a controller or a wheel, makes where the head is the middle of the headset's view.
@@ -295,6 +400,11 @@ std::atomic<bool> g_running{};             ///< it has been started
 std::atomic<bool> g_busy{};                ///< our thread is setting it
 std::atomic<bool> g_lost{};                ///< another program has the wheel (FIX-GT7-790)
 std::atomic<double> g_refused{-10.0};      ///< when the wheel last refused a force from here: SDL2 then has it, and gets the wheel back
+// FEAT-RT-183: what the Play thread last set on the wheel, for the in-game Wheel & FFB window.
+std::atomic<bool> g_out_playing{};
+std::atomic<float> g_out_shaper{}, g_out_wave{}, g_out_vibration{}, g_out_force{};
+std::atomic<int> g_out_magnitude{};
+std::atomic<int> g_cfg_gain{100}, g_cfg_damping{10}, g_cfg_detail{0}, g_cfg_smoothing{50};
 
 bool Patch(void** slot, void* to) {
     DWORD old = 0;
@@ -517,9 +627,77 @@ bool HookDevices(HMODULE dinput, REFIID iid) {
 }
 
 /// Sets the force 500 times a second.
+/// FEAT-RT-177: the wave GT7 plays on a MOZA base on top of the constant force, as libScePad's Pad::ForceWave.
+struct ForceWave {
+    int shape;
+    float size, offset, phase;
+    int period;
+};
+ForceWave g_wave{};        ///< with g_shaper_mutex
+bool g_wave_plays = false; ///< with g_shaper_mutex
+double g_wave_since = 0.0; ///< when it began, with g_shaper_mutex
+
+/// Call with g_shaper_mutex held.
+float Wave(double time) {
+    if (!g_wave_plays || g_wave.period <= 0) return 0.0f;
+    const double turns = (time - g_wave_since) * 1000.0 / g_wave.period + g_wave.phase;
+    const float at = float(turns - std::floor(turns));
+    float value = 0.0f;
+    switch (g_wave.shape) {
+    case 0: value = at < 0.5f ? 1.0f : -1.0f; break;
+    case 1: value = std::sin(at * 6.2831853f); break;
+    case 2: value = at < 0.25f ? at * 4.0f : at < 0.75f ? 2.0f - at * 4.0f : at * 4.0f - 4.0f; break;
+    case 3: value = at * 2.0f - 1.0f; break;
+    case 4: value = 1.0f - at * 2.0f; break;
+    }
+    return g_wave.offset + g_wave.size * value;
+}
+
+/// FEAT-RT-177: the vibration stream GT7 plays on a MOZA base (Pad::PlayVibration): samples of -1..1 at its frequency.
+constexpr int VibCapacity = 8192;       // samples kept, a power of two
+std::array<float, VibCapacity> g_vib{}; ///< with g_shaper_mutex
+float g_vib_last = 0.0f;                ///< the last value played, held in a small gap, with g_shaper_mutex
+double g_vib_base = 0.0;                ///< index of g_vib's oldest sample, with g_shaper_mutex
+double g_vib_end = 0.0;                 ///< index of the next sample, with g_shaper_mutex
+double g_vib_play = 0.0;                ///< index being played, with g_shaper_mutex
+double g_vib_heard = 0.0;               ///< when the last chunk came, with g_shaper_mutex
+double g_vib_time = 0.0;                ///< when the last tick was, with g_shaper_mutex
+int g_vib_frequency = 0;                ///< with g_shaper_mutex
+bool g_vib_plays = false;               ///< with g_shaper_mutex
+
+/// Call with g_shaper_mutex held. Plays the samples in order at the stream's rate, averaging those of one tick (2 ms).
+float Vibration(double time) {
+    if (!g_vib_plays || g_vib_frequency <= 0) return 0.0f;
+    const double dt = std::clamp(time - g_vib_time, 0.0, 0.02);
+    g_vib_time = time;
+    if (time - g_vib_heard > 0.15) { // the game has stopped sending samples
+        g_vib_last = 0.0f;
+        g_vib_play = g_vib_end;
+        return 0.0f;
+    }
+    // FEAT-RT-183: after a long hold-up more than 0.1 s of samples can wait. Skip ahead to the newest
+    // 0.02 s, so the delay does not stay and add up.
+    if (g_vib_end - g_vib_play > 0.1 * g_vib_frequency) {
+        g_vib_play = std::max(g_vib_base, g_vib_end - 0.02 * g_vib_frequency);
+    }
+    const double want = g_vib_play + dt * g_vib_frequency;
+    const double from = std::max(g_vib_play, g_vib_base);
+    const double to = std::min(want, g_vib_end);
+    double sum = 0.0;
+    int count = 0;
+    for (double i = std::floor(from); i < to; i += 1.0) {
+        sum += g_vib[static_cast<size_t>(static_cast<s64>(i)) & (VibCapacity - 1)];
+        ++count;
+    }
+    if (count > 0) g_vib_last = float(sum / count);
+    g_vib_play = std::clamp(want, g_vib_base, g_vib_end);
+    return g_vib_last;
+}
+
 void Play() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     SetThreadDescription(GetCurrentThread(), L"RyGT wheel force");
+    g_out_playing.store(true, std::memory_order_relaxed);
     const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     s32 played = 0x7fffffff;
     IDirectInputEffect* before = nullptr;
@@ -536,10 +714,36 @@ void Play() {
         float force;
         {
             std::scoped_lock lock{g_shaper_mutex};
-            force = g_shaper.Output(Seconds());
+            const double now = Seconds();
+            const float shaper = g_shaper.Output(now);
+            const float wave = Wave(now);
+            const float vibration = Vibration(now);
+            // FIX-GT7-1110: no such number is known to get here, but the filters would keep it, and the wheel is strong: no force, and all
+            // begins again from nothing. The next step of the game brings its force back, faded in.
+            if (!std::isfinite(shaper) || !std::isfinite(wave) || !std::isfinite(vibration)) {
+                force = 0.0f;
+                g_shaper.Restart();
+                g_feel.Restart();
+                g_out_shaper.store(0.0f, std::memory_order_relaxed);
+                g_out_wave.store(0.0f, std::memory_order_relaxed);
+                g_out_vibration.store(0.0f, std::memory_order_relaxed);
+                g_out_force.store(0.0f, std::memory_order_relaxed);
+                static u32 broken = 0;
+                if (++broken <= 5) std::fprintf(stderr, "[wheel] FIX-GT7-1110: a force that is no number was left out, the filters start again\n");
+            } else {
+                // FEAT-RT-183: the wave and vibration follow the gain in use, also while a slider moves during a race.
+                const float scale = g_shaper.Reading() * g_shaper.Gain();
+                force = std::clamp(shaper + (wave + vibration) * scale, -1.0f, 1.0f);
+                // FEAT-RT-183: for the in-game Wheel & FFB window.
+                g_out_shaper.store(shaper, std::memory_order_relaxed);
+                g_out_wave.store(wave * scale, std::memory_order_relaxed);
+                g_out_vibration.store(vibration * scale, std::memory_order_relaxed);
+                g_out_force.store(force, std::memory_order_relaxed);
+            }
         }
         if (!g_reports || Seconds() - g_refused < 1.0) continue;
         const s32 magnitude = s32(std::lround(force * 10000.0f));
+        g_out_magnitude.store(magnitude, std::memory_order_relaxed);
         IDirectInputEffect* effect;
         {
             std::scoped_lock lock{g_effect_mutex};
@@ -582,10 +786,101 @@ void Play() {
     }
 }
 
+/// The file with the wheel's settings, which libScePad reads too (the launcher's wheel page), and a number that tells one version of it from
+/// another. The launcher writes the game's own file; an older, shared one counts as long as that doesn't exist.
+struct SettingsFile {
+    std::string path;
+    u64 version{}; ///< 0: no file
+};
+SettingsFile FindSettings() {
+    char path[MAX_PATH]{};
+    GetModuleFileNameA(nullptr, path, MAX_PATH);
+    std::string folder = path;
+    folder.resize(folder.find_last_of("\\/") + 1);
+    u64 which = 1;
+    // FEAT-RT-176: the running game's own file; GT Sport was given GT7's.
+    for (const std::string& name : {std::string(Common::CurrentGameSerial()) + ".ryty-wheel.ini", std::string("ryty-wheel.ini")}) {
+        WIN32_FILE_ATTRIBUTE_DATA about{};
+        if (GetFileAttributesExA((folder + name).c_str(), GetFileExInfoStandard, &about) && !(about.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            return {folder + name, ((u64{about.ftLastWriteTime.dwHighDateTime} << 32 | about.ftLastWriteTime.dwLowDateTime) ^ u64{about.nFileSizeLow} << 48 ^ which << 62) | 1};
+        ++which;
+    }
+    return {};
+}
+std::atomic<bool> g_fanatec{true}; ///< the game is told it has a Fanatec wheel (Present)
+std::atomic<bool> g_moza{false};   ///< FEAT-RT-177: or a MOZA base, whose force comes from libScePad's MozaBridge without reports
+u64 g_settings_version = 0; ///< of the settings in use; only the start and then the guard's thread touch it
+
+/// `whole`: false if a line that the launcher always writes is missing, as in a file still being written.
+ForceSettings Settings(const std::string& path, float& feel, bool& menu_spring, bool& whole) {
+    ForceSettings result;
+    bool gain_said = false, invert_said = false;
+    std::ifstream file{path};
+    bool invert = false;
+    std::string line;
+    while (std::getline(file, line)) {
+        line = line.substr(0, line.find_first_of("#;"));
+        const size_t equals = line.find('=');
+        if (equals == std::string::npos) continue;
+        std::string key;
+        for (const char c : line.substr(0, equals))
+            if (!std::isspace(u8(c))) key += char(std::tolower(u8(c)));
+        const int value = std::atoi(line.c_str() + equals + 1);
+        if (key == "present") {
+            const unsigned long vendor = std::strtoul(line.c_str() + equals + 1, nullptr, 16) & 0xffff;
+            g_fanatec = vendor == 0x0eb7;
+            g_moza = vendor == 0x346e;
+        }
+        if (key == "ffbgain") result.gain = float(std::clamp(value, 0, 200)) / 100.0f, gain_said = true;
+        else if (key == "ffbinvert") invert = value != 0, invert_said = true;
+        else if (key == "ffbdamping") result.damping = float(std::clamp(value, 0, 100)) / 100.0f;
+        else if (key == "ffbdetail") result.detail = float(std::clamp(value, 0, 200)) / 100.0f;
+        else if (key == "ffbfeel") feel = float(std::clamp(value, 0, 100)) / 100.0f;
+        else if (key == "ffbmenuspring") menu_spring = value != 0;
+        else if (key == "ffbsmoothing") result.smoothing = float(std::clamp(value, 0, 100)) / 100.0f;
+    }
+    whole = gain_said && invert_said;
+    if (invert) result.gain = -result.gain;
+    return result;
+}
+void Say(const ForceSettings& now, float feel) {
+    std::fprintf(stderr, "[wheel] strength %.0f %%, damping %.0f %%, road detail %.0f %%, smoothing %.0f %%, grip feel %.0f %%, menu spring %s%s\n", std::fabs(now.gain) * 100, now.damping * 100,
+                 now.detail * 100, now.smoothing * 100, feel * 100, g_menu_spring ? "on" : "off", now.gain < 0.0f ? ", reversed" : "");
+}
+
+/// FEAT-GT7-1102: the launcher's sliders during a race: looks once a second whether there is another version of the file.
+void Reread() {
+    static u64 seen = 0;
+    static int turn = 0, still = 0;
+    if (++turn % 20) return;
+    const SettingsFile file = FindSettings();
+    if (!file.version || file.version == g_settings_version) return;
+    still = std::exchange(seen, file.version) == file.version ? still + 1 : 0;
+    if (still < 1) return; // it may still be being written
+    float feel = 0.0f;
+    bool menu_spring = false, whole = false;
+    const ForceSettings now = Settings(file.path, feel, menu_spring, whole);
+    // Half a file would mean full strength, and the wrong way round for a reversed wheel. One written by hand may lack those lines: it counts
+    // once it has stayed the same for some seconds.
+    if ((!whole && still < 4) || FindSettings().version != file.version) return;
+    g_settings_version = file.version;
+    g_menu_spring = menu_spring;
+    Say(now, feel);
+    std::scoped_lock lock{g_shaper_mutex};
+    g_shaper.settings = now;
+    g_feel.amount = feel;
+    // FEAT-RT-183: the Wheel & FFB window shows the settings in use, also when they move during a race.
+    g_cfg_gain.store(static_cast<int>(std::lround(std::fabs(now.gain) * 100.0f)));
+    g_cfg_damping.store(static_cast<int>(std::lround(now.damping * 100.0f)));
+    g_cfg_detail.store(static_cast<int>(std::lround(now.detail * 100.0f)));
+    g_cfg_smoothing.store(static_cast<int>(std::lround(now.smoothing * 100.0f)));
+}
+
 /// FIX-GT7-790: sees to it that the constant force plays while it should, whoever sets it.
 void Guard() {
     SetThreadDescription(GetCurrentThread(), L"RyGT wheel guard");
     for (;; Sleep(50)) {
+        Reread();
         IDirectInputEffect* effect;
         {
             std::scoped_lock lock{g_effect_mutex};
@@ -611,46 +906,90 @@ void Guard() {
     }
 }
 
-bool g_fanatec = true; ///< the game is told it has a Fanatec wheel (Present)
-
-/// The wheel's settings, from the file libScePad reads (the launcher's wheel page).
-ForceSettings Settings() {
-    ForceSettings result;
-    char path[MAX_PATH]{};
-    GetModuleFileNameA(nullptr, path, MAX_PATH);
-    std::string folder = path;
-    folder.resize(folder.find_last_of("\\/") + 1);
-    std::ifstream file;
-    // FEAT-RT-176: the running game's own file; GT Sport was given GT7's.
-    for (const std::string& name : {std::string(Common::CurrentGameSerial()) + ".ryty-wheel.ini", std::string("ryty-wheel.ini")}) {
-        file.open(folder + name);
-        if (file) break;
-        file.clear();
-    }
-    bool invert = false;
-    std::string line;
-    while (std::getline(file, line)) {
-        line = line.substr(0, line.find_first_of("#;"));
-        const size_t equals = line.find('=');
-        if (equals == std::string::npos) continue;
-        std::string key;
-        for (const char c : line.substr(0, equals))
-            if (!std::isspace(u8(c))) key += char(std::tolower(u8(c)));
-        const int value = std::atoi(line.c_str() + equals + 1);
-        if (key == "present") g_fanatec = (std::strtoul(line.c_str() + equals + 1, nullptr, 16) & 0xffff) == 0x0eb7;
-        if (key == "ffbgain") result.gain = float(std::clamp(value, 0, 200)) / 100.0f;
-        else if (key == "ffbinvert") invert = value != 0;
-        else if (key == "ffbdamping") result.damping = float(std::clamp(value, 0, 100)) / 100.0f;
-        else if (key == "ffbdetail") result.detail = float(std::clamp(value, 0, 200)) / 100.0f;
-        else if (key == "ffbsmoothing") result.smoothing = float(std::clamp(value, 0, 100)) / 100.0f;
-    }
-    std::fprintf(stderr, "[wheel] strength %.0f %%, damping %.0f %%, road detail %.0f %%, smoothing %.0f %%%s\n", result.gain * 100, result.damping * 100,
-                 result.detail * 100, result.smoothing * 100, invert ? ", reversed" : "");
-    if (invert) result.gain = -result.gain;
-    return result;
+void PlainForce(float force, bool playing) {
+    const float said[2]{force, playing ? 1.0f : 0.0f};
+    Trace(10, said, sizeof(said));
+    const float value = std::clamp(force, -1.0f, 1.0f);
+    g_game_force.store(value, std::memory_order_relaxed);
+    g_game_playing.store(playing, std::memory_order_relaxed);
+    std::scoped_lock lock{g_shaper_mutex};
+    g_shaper.Force(Seconds(), value, playing);
+    g_reports = true;
 }
-
+void PlainWave(const ForceWave& wave, bool playing) {
+    const float said[4]{float(wave.shape), playing ? wave.size : -1.0f, wave.offset, float(wave.period)};
+    Trace(11, said, sizeof(said));
+    std::scoped_lock lock{g_shaper_mutex};
+    if (playing && !g_wave_plays) g_wave_since = Seconds();
+    g_wave = wave;
+    g_wave_plays = playing;
+}
+void PlainSteering(float degrees) {
+    Trace(12, &degrees, sizeof(degrees));
+    std::scoped_lock lock{g_shaper_mutex};
+    g_shaper.Steering(Seconds(), degrees);
+}
+void PlainVibration(const float* samples, int count, int frequency, bool playing) {
+    const float said[4]{float(frequency), float(count), playing ? 1.0f : 0.0f, 0.0f};
+    Trace(13, said, sizeof(said));
+    std::scoped_lock lock{g_shaper_mutex};
+    if (!playing || samples == nullptr || count <= 0 || frequency <= 0) {
+        g_vib_plays = false;
+        g_vib_frequency = 0;
+        g_vib_base = g_vib_end = g_vib_play = 0.0;
+        g_vib_last = 0.0f;
+        return;
+    }
+    const double now = Seconds();
+    if (!g_vib_plays || g_vib_frequency != frequency) {
+        g_vib_plays = true;
+        g_vib_frequency = frequency;
+        g_vib_base = g_vib_end = g_vib_play = 0.0;
+        g_vib_last = 0.0f;
+        g_vib_time = now;
+        std::fprintf(stderr, "[wheel] FEAT-RT-177: the vibration stream is played at %d Hz\n", frequency);
+    }
+    g_vib_heard = now;
+    for (int i = 0; i < count; ++i) {
+        g_vib[static_cast<size_t>(static_cast<s64>(g_vib_end)) & (VibCapacity - 1)] = samples[i];
+        g_vib_end += 1.0;
+    }
+    if (g_vib_end - g_vib_base > VibCapacity) g_vib_base = g_vib_end - VibCapacity;
+    if (g_vib_play < g_vib_base) g_vib_play = g_vib_base;
+}
 } // namespace
+
+void CarData(const u8* packet, double seconds) {
+#ifdef RYGT_VR_DEV
+    // DIAG-GT7-977 (RYGT_TEST_CAR=1): once a second what the player's car does, to see whether a test race drives like a player
+    static const bool tell = Set("RYGT_TEST_CAR");
+    static double told = 0;
+    if (RytyRig::Car seen; tell && seconds - told >= 1.0 && RytyRig::Decode(packet, seen)) {
+        told = seconds;
+        std::fprintf(stderr, "[wheel] DIAG-GT7-977: %.0f km/h, gear %d, %.0f of %.0f rpm, place %d, gas %.2f, brake %.2f, lap %d, model %d\n", seen.speed * 3.6f, seen.gear,
+                     double(seen.rpm), double(seen.max_rpm), seen.place, seen.throttle, seen.brake, seen.laps_done + 1, int(seen.model));
+    }
+#endif
+    if (!g_smooth && !std::getenv("RYGT_WHEEL_LINE")) return;
+    RytyRig::Car car;
+    if (!RytyRig::Decode(packet, car)) return;
+    {
+        std::scoped_lock lock{g_car_mutex};
+        g_car = car;
+        g_car_time = seconds;
+    }
+    if (!g_smooth) return;
+    Feel now;
+    float hand;
+    {
+        std::scoped_lock lock{g_shaper_mutex};
+        hand = g_hand;
+        now = g_feel.Step(seconds, car, hand);
+        g_shaper.Car(Seconds(), now, car.Driving());
+    }
+    const float said[4]{now.push, now.weight, now.rear, now.front};
+    Trace(9, said, sizeof(said));
+}
 
 void Start(u8* exe_base) {
     const char* const off = std::getenv("RYGT_WHEEL_SMOOTH");
@@ -663,7 +1002,18 @@ void Start(u8* exe_base) {
         QueryPerformanceFrequency(&rate);
         Trace(0, &rate, 8);
     }
-    g_shaper.settings = Settings();
+    const SettingsFile file = FindSettings();
+    bool menu_spring = false, whole = false;
+    g_shaper.settings = Settings(file.path, g_feel.amount, menu_spring, whole);
+    g_menu_spring = menu_spring;
+    Say(g_shaper.settings, g_feel.amount);
+    // If the launcher was writing it just now, the guard reads it again.
+    g_settings_version = FindSettings().version == file.version && whole ? file.version : 0;
+    // FEAT-RT-183: the settings the Wheel & FFB window shows.
+    g_cfg_gain.store(static_cast<int>(std::lround(std::fabs(g_shaper.settings.gain) * 100.0f)));
+    g_cfg_damping.store(static_cast<int>(std::lround(g_shaper.settings.damping * 100.0f)));
+    g_cfg_detail.store(static_cast<int>(std::lround(g_shaper.settings.detail * 100.0f)));
+    g_cfg_smoothing.store(static_cast<int>(std::lround(g_shaper.settings.smoothing * 100.0f)));
     const HMODULE dinput = LoadLibraryExA("dinput8.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     const bool narrow = dinput && HookDevices<0, IDirectInput8A>(dinput, IID_IDirectInput8A);
     const bool wide = dinput && HookDevices<1, IDirectInput8W>(dinput, IID_IDirectInput8W);
@@ -677,9 +1027,27 @@ void Start(u8* exe_base) {
         }
     }
     // FEAT-RT-176: Report reads a Fanatec wheel's commands. For a G29 or a T300RS the force stays with libScePad, which knows theirs.
-    g_smooth = smooth && g_fanatec && narrow && wide;
+    g_smooth = smooth && (g_fanatec || g_moza) && narrow && wide;
     if (g_smooth) std::thread(Play).detach();
     if (narrow || wide) std::thread(Guard).detach();
+    if (g_moza) {
+        std::thread([] {
+            for (u32 i = 0; i < 6000; ++i, Sleep(10)) {
+                const HMODULE pad = GetModuleHandleA("libScePad.prx");
+                if (!pad) continue;
+                using Listen = void (*)(void (*)(float, bool), void (*)(float), void (*)(const ForceWave&, bool));
+                const auto listen = reinterpret_cast<Listen>(GetProcAddress(pad, "0lpVxbs1Mrs")); // PadSetForceListener
+                if (listen && g_smooth) listen(&PlainForce, &PlainSteering, &PlainWave);
+                else g_smooth = false;
+                // FEAT-RT-177: the vibration stream of GT7's MOZA driver, if this libScePad plays it.
+                using ListenVibration = void (*)(void (*)(const float*, int, int, bool));
+                if (const auto listenVibration = reinterpret_cast<ListenVibration>(GetProcAddress(pad, "58dlM2KP5HQ"))) // PadSetVibrationListener
+                    listenVibration(&PlainVibration);
+                std::fprintf(stderr, "[wheel] FEAT-RT-177: a MOZA base's force, %s\n", g_smooth ? "smoothed here" : "as it comes");
+                return;
+            }
+        }).detach();
+    }
     std::thread([exe_base] {
         // The loader fills the game's table while this looks: one part was there and the other not, and the smooth force stayed off
         // for a whole drive (FIX-GT7-790). So it looks on until it has both, and a few times more for the rest of them.
@@ -703,6 +1071,38 @@ void Start(u8* exe_base) {
         g_smooth = false;
         std::fprintf(stderr, "[wheel] the game's wheel functions were not found: the force stays as it is\n");
     }).detach();
+}
+
+// FEAT-RT-183: libScePad's live wheel and force feedback snapshot (PadWheelTelemetry, NID from
+// the name, as the other exports of libScePad: E1A7Zf0tCCc).
+bool ReadPadTelemetry(PadTelemetry& out) {
+    using Fetch = void (*)(PadTelemetry*);
+    static Fetch fetch = nullptr;
+    if (fetch == nullptr) {
+        const HMODULE pad = GetModuleHandleA("libScePad.prx");
+        if (pad == nullptr) return false;
+        fetch = reinterpret_cast<Fetch>(GetProcAddress(pad, "E1A7Zf0tCCc"));
+        if (fetch == nullptr) return false;
+    }
+    fetch(&out);
+    return true;
+}
+
+OutputTelemetry Output() {
+    OutputTelemetry out;
+    out.playing = g_out_playing.load(std::memory_order_relaxed);
+    out.shaper = g_out_shaper.load(std::memory_order_relaxed);
+    out.wave = g_out_wave.load(std::memory_order_relaxed);
+    out.vibration = g_out_vibration.load(std::memory_order_relaxed);
+    out.force = g_out_force.load(std::memory_order_relaxed);
+    out.magnitude = g_out_magnitude.load(std::memory_order_relaxed);
+    out.gamePlaying = g_game_playing.load(std::memory_order_relaxed);
+    out.gameForce = g_game_force.load(std::memory_order_relaxed);
+    out.gainPercent = g_cfg_gain.load(std::memory_order_relaxed);
+    out.dampingPercent = g_cfg_damping.load(std::memory_order_relaxed);
+    out.detailPercent = g_cfg_detail.load(std::memory_order_relaxed);
+    out.smoothingPercent = g_cfg_smoothing.load(std::memory_order_relaxed);
+    return out;
 }
 
 } // namespace RytyWheel

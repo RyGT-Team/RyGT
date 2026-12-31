@@ -21,6 +21,7 @@
 // SHADGT_SEEN_VERIFY=1: every hit also runs the full selection and counts differences (it draws
 // with the full one). SHADGT_SEEN_STATS=1: a line every 5 s. SHADGT_SEEN_AB=<s>: phases of <s>
 // seconds in cycles of off, on, off, on, verify for the whole run, with a line at each phase's end.
+#include "common/prefetch.h"
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
 #include "common/bindless_switch.h"
@@ -456,9 +457,9 @@ PlanAnswer CheckByPlans(const SeenRecord& rec, const AmdGpu::Regs& regs, Rasteri
                         u64& key, bool numbers) {
     if (rec.plan_patches != Shader::SrtWalkerPatches()) return PlanAnswer::Stale;
     for (u32 i = 0; i < rec.num_stages; ++i) { // three lines a stage, most of them seen last a frame ago
-        _mm_prefetch(reinterpret_cast<const char*>(rec.plans[i]), _MM_HINT_T0);
-        _mm_prefetch(static_cast<const char*>(rec.plans[i]->Next()), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(&rec.infos[i]->identity), _MM_HINT_T0);
+        Common::FetchRead(reinterpret_cast<const char*>(rec.plans[i]));
+        Common::FetchRead(static_cast<const char*>(rec.plans[i]->Next()));
+        Common::FetchRead(reinterpret_cast<const char*>(&rec.infos[i]->identity));
     }
     for (auto& stage : selected.stages) {
         stage.present = false;

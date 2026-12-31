@@ -52,6 +52,29 @@ static int running_gt7(void) {
 }'''
 
 
+# FEAT-RT-177: libMozaSDK-PS4 hands each call on to libScePad's MozaBridge when the player lets the game see a MOZA wheel. The
+# exports are plain jumps, so every argument arrives as the game passed it. The game asks for the SDK's version before anything else;
+# that is when the functions are looked up. Without the setting, or with an older libScePad, the placeholders (d0, d1, ...) stay.
+MOZA = 'libMozaSDK-PS4'
+MOZA_VERSION = 't+PsixMYrJ8'
+MOZA_LOOKUP = 'fLyEdY5S4QQ'  # PadMozaFunction
+
+
+def moza_bridge(entries):
+    count = len(entries)
+    lines = [f'const void* volatile moza_functions[{count}] = {{' + ','.join(f'd{i}' for i in range(count)) + '};',
+             'static void moza_connect(void) {',
+             '    HMODULE pad = GetModuleHandleA("libScePad.prx");',
+             '    const void* (*lookup)(const char*) = pad ? (const void* (*)(const char*))GetProcAddress(pad, "' + MOZA_LOOKUP + '") : 0;',
+             f'    for (int i = 0; lookup && i < {count}; ++i) {{',
+             '        const void* function = lookup(names[i] + sizeof("' + MOZA + '"));',
+             '        if (function) moza_functions[i] = function;',
+             '    }',
+             '}']
+    lines += [f'__asm__(".text\\n.globl s{i}\\n.p2align 4\\ns{i}:\\n    jmpq *moza_functions+{8 * i}(%rip)\\n");' for i in range(count)]
+    return lines
+
+
 def main(listing, source, definition):
     library = Path(listing).stem
     entries = []
@@ -78,10 +101,13 @@ def main(listing, source, definition):
                      'fputs(names[i], stderr); fputc(10, stderr); fflush(stderr); } }')
         if any(value is not None for _, _, value, _ in entries):
             lines.append(GAME_CHECK)
+        prefix = 'd' if library == MOZA else 's'
+        if library == MOZA:
+            lines.append('static void moza_connect(void);')
         for i, (_, nid, value, wait) in enumerate(entries):
             # FEAT-GT7-275: Moza_InitTelemetryData initializes a 35-byte packet even with no wheel.
             if library == 'libMozaSDK-PS4' and nid == 'orJl-aX4XkU':
-                lines.append(f'__attribute__((sysv_abi)) void s{i}(uint8_t* data) {{ note({i}); '
+                lines.append(f'__attribute__((sysv_abi)) void {prefix}{i}(uint8_t* data) {{ note({i}); '
                              'if (!data) return; '
                              'for (int j = 0; j < 16; j += 4) { data[j] = data[j+1] = 0; '
                              'data[j+2] = 0xc0; data[j+3] = 0x7f; } '
@@ -94,7 +120,10 @@ def main(listing, source, definition):
                              'if (ms < 1) ms = 1; if (ms > 100) ms = 100; } Sleep((DWORD)ms); return 0; }')
                 continue
             result = '(int32_t)0' if value is None else f'running_gt7() ? (int32_t)0x{value:X}u : (int32_t)0'
-            lines.append(f'__attribute__((sysv_abi)) int64_t s{i}(void) {{ note({i}); return {result}; }}')
+            connect = 'moza_connect(); ' if library == MOZA and nid == MOZA_VERSION else ''
+            lines.append(f'__attribute__((sysv_abi)) int64_t {prefix}{i}(void) {{ note({i}); {connect}return {result}; }}')
+        if library == MOZA:
+            lines += moza_bridge(entries)
     keep_empty_export = not entries or library == 'libMozaSDK-PS4'
     if keep_empty_export:
         lines.append('__attribute__((sysv_abi)) int64_t ryty_stub_none(void) { return 0; }')

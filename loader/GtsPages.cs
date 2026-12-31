@@ -950,6 +950,8 @@ namespace RyGT
             Log("Game version: " + (version ?? "unknown"));
             if (version != null && version != "01.69")
                 throw new Exception("This build is for update 1.69, but the game is " + version + ". Pick the 1.69 update folder too.");
+            LogMissingArchives(GameKind.GTSport, name => // FEAT-RT-185
+                new[] { updateDir, baseDir }.Where(f => f != null).Select(f => Path.Combine(f, name)).FirstOrDefault(File.Exists));
 
             string fontDir, font2Dir;
             fontDir = font2Dir = null;
@@ -1164,6 +1166,7 @@ namespace RyGT
                                 "Check that the game and update folders on the Game page still exist, then press Set up again.");
                 return;
             }
+            if (!ConfirmArchives()) return; // FEAT-RT-185
             if (!ConfirmPageFile()) return; // FEAT-RT-080
             // The one-time steps below can take minutes (copying shaders, preparing them), so they run
             // beside the window, which keeps showing their progress.

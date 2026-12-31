@@ -1,0 +1,6 @@
+# Messages of Vulkan's validation layer that are known. check-vulkan.ps1 lists them apart from new ones.
+# <message ID> | <what it is>. Take a line out once its cause is fixed, so that it counts as new again.
+VALIDATION-SETTINGS | The layer about its own settings.
+Undefined-Value-ShaderOutputNotConsumed-DynamicRendering | A shader writes a colour nothing takes. Harmless: the games do it.
+VUID-vkCmdDraw-None-09600 | Pictures read before anything is in them. Both games, NVIDIA and AMD; not traced yet.
+VUID-vkCmdDrawIndexed-magFilter-04553 | Smooth filtering of whole-number pictures (RyGT #366). Seen without bindless.

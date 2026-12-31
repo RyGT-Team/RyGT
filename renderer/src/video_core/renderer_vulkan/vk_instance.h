@@ -212,6 +212,11 @@ public:
         return pipeline_cache_files;
     }
 
+    /// PERF-GT7-865: the driver keeps nothing it compiles on the disk.
+    bool IsDriverCacheOff() const {
+        return driver_cache_off;
+    }
+
     /// FIX-SGT-192: on AMD the files are chosen by the single cache file's size, which the
     /// pipeline cache reads at its start, before any pipeline is built.
     bool IsPipelineCacheFilesBySize() const {
@@ -230,6 +235,11 @@ public:
     /// Returns true if VK_EXT_attachment_feedback_loop_layout is supported
     bool IsAttachmentFeedbackLoopLayoutSupported() const {
         return attachment_feedback_loop;
+    }
+
+    /// PERF-GT7-1160: VK_EXT_dynamic_rendering_unused_attachments is on (GT7 with a headset only; PassFold::Wanted)
+    bool IsUnusedAttachmentsOn() const {
+        return unused_attachments;
     }
 
     /// Returns true when VK_EXT_custom_border_color is supported
@@ -931,6 +941,7 @@ private:
     mutable u64 anti_lag_frame{};
     mutable std::mutex anti_lag_mutex;
     bool attachment_feedback_loop{};
+    bool unused_attachments{}; // PERF-GT7-1160
     bool image_2d_view_of_3d{};
     bool image_view_min_lod{};
     bool shader_clock{};

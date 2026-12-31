@@ -512,6 +512,21 @@ namespace RyGT
         public int Compare(object a, object b) { return compare((DataGridViewRow)a, (DataGridViewRow)b); }
     }
 
+    static class DeveloperMode
+    {
+        /// FEAT-RT-182: so many clicks on About's version line show the Advanced page.
+        public const int Clicks = 7;
+
+        /// What the line under it says after that many clicks; empty: nothing yet.
+        public static string Say(bool on, int clicks)
+        {
+            if (on) return "No need, you are already a developer.";
+            int left = Clicks - clicks;
+            if (left <= 0) return "Congrats! You're now a developer!";
+            return left > 4 ? "" : "You are now " + left + (left == 1 ? " step" : " steps") + " away from being a developer.";
+        }
+    }
+
     static class AdvancedPage
     {
         [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]

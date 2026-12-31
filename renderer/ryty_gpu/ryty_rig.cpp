@@ -17,6 +17,7 @@
 #include "ryty_rig.h"
 #include "ryty_rig_core.h"
 #include "ryty_gpu/ryty_vr_places.h"
+#include "ryty_gpu/ryty_wheel.h"
 
 namespace RytyRig {
 namespace {
@@ -352,6 +353,12 @@ void Run(std::size_t which, std::string setting) {
 // first at one place (InstallAbs): the second is asked there too.
 int g_tcs_slot = 0x270; // the ABS one is the next, then two for the trace; 1.73: 0x280 (FEAT-GT7-821)
 using CarReading = int(PS4_SYSV_ABI*)(void*);
+// FEAT-GT7-967: the levels the driver has set, further on in the same class. Both versions have them equally far
+// from the one above.
+constexpr int BalanceSlot = 0x528, TcLevelSlot = 0x540, AbsLevelSlot = 0x548, FuelMapSlot = 0x1f0,
+              WiperSlot = 0x108;
+using CarLevel = s8(PS4_SYSV_ABI*)(void*);
+using CarShare = float(PS4_SYSV_ABI*)(void*);
 u8* g_base{};
 Aids g_aids;
 u8 g_raw_aids[4]{};
@@ -361,6 +368,12 @@ int PS4_SYSV_ABI AskCar(void* car) {
     const auto ask = [&](int slot) { return Read<CarReading>(table, slot)(car); };
     const int state = ask(g_tcs_slot);
     g_aids.abs = ask(g_tcs_slot + 8);
+    const auto level = [&](int slot) -> int { return Read<CarLevel>(table, g_tcs_slot + slot)(car); };
+    g_aids.tc_level = level(TcLevelSlot);
+    g_aids.abs_level = level(AbsLevelSlot);
+    g_aids.brake_balance = level(BalanceSlot);
+    g_aids.wipers = level(WiperSlot) & 1;
+    g_aids.fuel_map = FuelMap(Read<CarShare>(table, g_tcs_slot + FuelMapSlot)(car));
     if (g_trace) {
         g_raw_aids[0] = static_cast<u8>(state);
         g_raw_aids[1] = static_cast<u8>(g_aids.abs);
@@ -375,6 +388,44 @@ int PS4_SYSV_ABI AskCar(void* car) {
         }
     }
     return state;
+}
+
+// ---- The place along the lap ----
+// Not in the packet either. The update asks the player's place in the race for its flags (InstallLap): the
+// metres along the course are asked there too. The course's length is seen when a race is set up.
+constexpr int EntryFlagSlot = 0x108, EntryCourseSlot = 0xc0;
+using EntryFlag = bool(PS4_SYSV_ABI*)(void*);
+using EntryMetres = float(PS4_SYSV_ABI*)(void*);
+using CourseReading = float(PS4_SYSV_ABI*)(void*);
+CourseReading g_course_reading{};
+Course g_course; // under g_mutex
+LapPart g_lap;
+
+bool PS4_SYSV_ABI AskEntry(void* entry) {
+    const u8* const table = Read<u8*>(static_cast<const u8*>(entry), 0);
+    const float at = Read<EntryMetres>(table, EntryCourseSlot)(entry);
+    Course course;
+    {
+        std::lock_guard lock(g_mutex);
+        course = g_course;
+    }
+    g_aids.lap_part = g_lap.Next(at, course);
+    g_aids.course = course.length;
+    return Read<EntryFlag>(table, EntryFlagSlot)(entry);
+}
+
+float PS4_SYSV_ABI SeeCourse(void* course) {
+    Course next;
+    if (const u8* const data = Read<u8*>(static_cast<const u8*>(course), 0)) {
+        next = {Read<float>(data, 0x14), Read<float>(data, 0x18), Read<float>(data, 0x1c), (data[0x10] & 1) != 0};
+        std::fprintf(stderr, "[rig] the lap: %.1f m, start at %.1f, finish at %.1f%s\n", next.length, next.start,
+                     next.finish, next.open ? ", open" : "");
+    }
+    {
+        std::lock_guard lock(g_mutex);
+        g_course = next;
+    }
+    return g_course_reading(course);
 }
 
 bool Is(const u8* at, std::initializer_list<u8> bytes) {
@@ -396,6 +447,30 @@ bool Write(u8* at, T value) {
     return true;
 }
 
+// A jump to a function of ours within a call's reach.
+u8* Stub(u64 target) {
+    static u8 *page{}, *next{};
+    for (u64 at = reinterpret_cast<u64>(g_base) - 0x10000, tries = 0; !page && tries < 0x4000; ++tries, at -= 0x10000)
+        next = page = static_cast<u8*>(
+            VirtualAlloc(reinterpret_cast<void*>(at), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    if (!page) return nullptr;
+    constexpr u8 Jump[] = {0xff, 0x25, 0, 0, 0, 0}; // jmp [rip]
+    u8* const stub = next;
+    next += 16;
+    std::memcpy(stub, Jump, sizeof(Jump));
+    std::memcpy(stub + sizeof(Jump), &target, sizeof(target));
+    FlushInstructionCache(GetCurrentProcess(), stub, 16);
+    return stub;
+}
+
+// Instead of a call of six bytes.
+void Call(u8* at, const u8* stub) {
+    std::array<u8, 6> code{0xe8, 0, 0, 0, 0, 0x90}; // call stub; nop
+    const s32 rel = static_cast<s32>(stub - (at + 5));
+    std::memcpy(code.data() + 1, &rel, sizeof(rel));
+    Write(at, code);
+}
+
 void InstallAbs(u8* base) {
     g_base = base;
     if (Is173()) g_tcs_slot = 0x280;
@@ -404,20 +479,25 @@ void InstallAbs(u8* base) {
         std::fputs("[rig] the ABS state was not found: it is judged by the wheels\n", stderr);
         return;
     }
-    // A jump to AskCar within the call's reach.
-    u8* stub{};
-    for (u64 at = reinterpret_cast<u64>(base) - 0x10000, tries = 0; !stub && tries < 0x4000; ++tries, at -= 0x10000)
-        stub = static_cast<u8*>(VirtualAlloc(reinterpret_cast<void*>(at), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
-    if (!stub) return;
-    constexpr u8 Jump[] = {0xff, 0x25, 0, 0, 0, 0}; // jmp [rip]
-    const auto target = reinterpret_cast<u64>(&AskCar);
-    std::memcpy(stub, Jump, sizeof(Jump));
-    std::memcpy(stub + sizeof(Jump), &target, sizeof(target));
-    FlushInstructionCache(GetCurrentProcess(), stub, 16);
-    std::array<u8, 6> code{0xe8, 0, 0, 0, 0, 0x90}; // call stub; nop
-    const s32 rel = static_cast<s32>(stub - (call + 5));
-    std::memcpy(code.data() + 1, &rel, sizeof(rel));
-    Write(call, code);
+    if (u8* const stub = Stub(reinterpret_cast<u64>(&AskCar))) Call(call, stub);
+}
+
+void InstallLap(u8* base) {
+    u8* const ask = base + (Is173() ? 0x1b2c545 : 0x1d11756);   // call [rax+EntryFlagSlot], six bytes
+    u8* const setup = base + (Is173() ? 0x1d71808 : 0x1f707fd); // call of a reading of the course, five bytes
+    const int reach = Is173() ? 0x23893 : 0x2437e;
+    if (!Is(ask, {0xff, 0x90, EntryFlagSlot & 255, 0x01, 0, 0, 0x84, 0xc0, 0x41, 0xb7, 0x01}) ||
+        !Is(setup, {0xe8, static_cast<u8>(reach), static_cast<u8>(reach >> 8), static_cast<u8>(reach >> 16), 0, 0x48, 0x8b,
+                    0x8b, 0x48, 0x17, 0, 0})) {
+        std::fputs("[rig] the place along the lap was not found: no lap delta\n", stderr);
+        return;
+    }
+    u8* const see = Stub(reinterpret_cast<u64>(&SeeCourse));
+    u8* const entry = Stub(reinterpret_cast<u64>(&AskEntry));
+    if (!see || !entry) return;
+    g_course_reading = reinterpret_cast<CourseReading>(setup + 5 + reach);
+    const s32 rel = static_cast<s32>(see - (setup + 5));
+    if (Write(setup + 1, rel)) Call(ask, entry);
 }
 
 // Tests: the game's own ports for these programs moved by so many, so that no real belt, seat or fan
@@ -463,6 +543,7 @@ void Install(u8* base) {
     if (simhub.empty() && pedal.empty() && trace.empty()) return;
     if (!trace.empty()) g_trace = std::fopen(trace.c_str(), "wb");
     InstallAbs(base);
+    InstallLap(base);
     g_on = true;
     const std::array settings{simhub, pedal};
     for (std::size_t i = 0; i < settings.size(); ++i) {
@@ -480,8 +561,9 @@ void BeforeUpdate() {
 }
 
 void Publish(const u8* packet) {
-    if (!g_on.load(std::memory_order_relaxed)) return;
     const double now = Now();
+    RytyWheel::CarData(packet, now); // FEAT-GT7-1101
+    if (!g_on.load(std::memory_order_relaxed)) return;
     {
         std::lock_guard lock(g_mutex);
         std::memcpy(g_latest.packet.data(), packet, PacketSize);

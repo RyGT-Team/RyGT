@@ -8,6 +8,7 @@
 #include <chrono>
 #include <functional>
 #include <thread>
+#include <vector>
 #include "common/renderer_cores.h"
 #include "common/types.h"
 
@@ -44,6 +45,21 @@ void PreferEfficiencyCores();
 /// of core, the compile cores (the last third of the cores, both hardware threads of each).
 void PreferCompileCores();
 void ReleaseCompileCores();
+
+/// PERF-GT7-1184: where compile work runs while the renderer's threads have cores of their own (GT7's race in the
+/// headset, ThreadPlaces in ryty_vr.cpp, which sets the process's default CPU sets meanwhile: the placements above
+/// take those for a choice made outside and leave everything as it is). CPU set ids.
+struct CompileHome {
+    std::vector<unsigned long> builders;        ///< pipeline builds and translations; empty: where they were
+    std::vector<unsigned long> driver;          ///< the driver's compiler threads; empty: the process's default
+    std::vector<unsigned long> process_default; ///< the process's default meanwhile; empty: no such time
+    bool driver_low = false;                    ///< the driver's below normal priority as the compiles are
+};
+/// Before a new process default is set, and after it is gone. The driver's threads move at once, the others when they
+/// begin their next job. Returns how many of the driver's are known.
+u32 SetCompileHome(CompileHome home);
+/// A compile thread between two jobs: moves it when the home has changed. `usual`: it has the compile cores otherwise.
+void FollowCompileHome(bool usual);
 
 /// Undoes PreferPerformanceCores/PreferEfficiencyCores for the calling thread.
 void UpdateCoreOwner(u32 slot, bool wanted); ///< PERF-GT7-048

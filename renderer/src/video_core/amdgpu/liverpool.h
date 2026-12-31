@@ -711,7 +711,31 @@ private:
                 return;
             }
         }
-        std::memcpy(to, values, count * sizeof(u32));
+#ifdef RYGT_VR_DEV
+        static const bool count_packets = std::getenv("RYGT_TEST_DECODER_COUNT") != nullptr; // DIAG-GT7-1236
+        if (count_packets) {
+            static u64 packets = 0, same = 0;
+            same += std::memcmp(to, values, count * sizeof(u32)) == 0;
+            if (++packets % 20'000'000 == 0) {
+                std::fprintf(stderr, "[decoder count] of %llu register packets %.1f %% bring nothing new\n",
+                             (unsigned long long)packets, 100.0 * same / packets);
+            }
+        }
+#endif
+        // PERF-GT7-1236: most packets have 1 to 16 values, for which a call of the library's copy costs more than the copy.
+        if (count == 1) {
+            *to = *values;
+        } else if (count == 2) {
+            std::memcpy(to, values, 8);
+        } else if (count >= 4 && count <= 8) {
+            std::memcpy(to, values, 16);
+            std::memcpy(to + count - 4, values + count - 4, 16);
+        } else if (count > 8 && count <= 16) {
+            std::memcpy(to, values, 32);
+            std::memcpy(to + count - 8, values + count - 8, 32);
+        } else {
+            std::memcpy(to, values, count * sizeof(u32));
+        }
         MarkRegs(first, count);
     }
     template <typename T>
@@ -736,6 +760,10 @@ private:
     std::atomic<u64> labels_pushed{};
     std::atomic<u64> labels_done{};
     std::atomic<u64> decoding_submit{};
+    // FIX-GT7-1193
+    static constexpr u32 ColorViewReg = 0xA31B, DepthViewReg = 0xA002;
+    bool RightEyesLamps();
+    std::array<u32, 16> right_eyes_lamps{}; ///< matrices of the draw the game named the right eye's layer for
     /// OPT-012: the draw packet RecordDraw records (direct draws), for the prepared-draw check.
     const void* decode_draw_packet{};
     /// FIX-GTS-492: the command memory decoded since the last end-of-pipe interrupt (begin, end):

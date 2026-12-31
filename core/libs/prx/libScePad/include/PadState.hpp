@@ -49,6 +49,53 @@ struct PadOutputState {
     int vibrationMode = 0;
 };
 
+// FEAT-RT-183: live wheel and force feedback numbers for the in-game Wheel & FFB window
+// (ryty_wheel_overlay.cpp in the renderer reads them through PadWheelTelemetry). The renderer
+// keeps a copy of this layout (ryty_wheel.h, RytyWheel::PadTelemetry): keep both the same.
+struct WheelTelemetry {
+    int connected;           // 1: a wheel is connected
+    int steering;            // raw wheel reading, -32768..32767 over the configured rotation
+    int steeringGame;        // as the game is given it (car lock applied)
+    int rotation;            // configured degrees lock to lock
+    int gameRange;           // degrees the game set for this car, 0 = none
+    int throttle, brake, clutch, handbrake; // 0..65535
+    int gear;                // H-shifter bit mask, 0 = neutral
+    int buttons;
+    int vendor, product;
+    int moza, fanatec, t300; // which driver path plays the wheel
+    int ffbGain, ffbDamping, ffbDetail, ffbVibration;
+    // GT7 1.73's own MOZA driver (MozaBridge.cpp)
+    int mozaPaused;          // 1: Moza_FfDevicePause until Moza_FfDeviceContinue
+    float mozaStrength;      // 0..1 (Moza_FfSetDeviceGain)
+    int constantPlaying;
+    float constantForce;     // -1..1 the game asks for, after its strength
+    int waveShape;           // -1: none; 0 square, 1 sine, 2 triangle, 3/4 sawtooth up/down
+    float waveSize, waveOffset; // after gain and strength
+    int wavePeriod;          // ms
+    int wavePlaying;
+    int conditionCount;
+    int conditionType[8];    // 0 spring, 1 damper, 2 inertia, 3 friction
+    float conditionOffset[8];
+    float conditionPositive[8];
+    float conditionNegative[8];
+    float conditionPositiveSaturation[8];
+    float conditionNegativeSaturation[8];
+    float conditionDeadBand[8];
+    int streamFrequency;     // Hz, 0 = off
+    float streamScale;       // Moza_FfSetHighFreqForceScaleFactor
+    float streamRawPeak;     // last chunk's raw peak (before FfbVibration)
+    float streamOutPeak;     // last chunk's peak sent to the wheel
+    // What goes to the wheel through WheelInput (WheelForces)
+    int forcesActive;
+    int forceConstant;       // -32767..32767
+    int forceSpring, forceDamper, forceFriction; // 0..32767
+    // What is set on the wheel's haptic (WheelInput): after FfbGain, detail and damping.
+    int playedActive;
+    int playedConstant;      // -32767..32767
+    int playedSpring, playedDamper, playedFriction; // 0..32767
+};
+static_assert(sizeof(WheelTelemetry) == 400);
+
 constexpr int PAD_MAX_PLAYERS = 4;
 // Players the game sees (GT Sport's Split Screen is for 2). The input bridge still feeds all
 // PAD_MAX_PLAYERS slots; players 3 and 4 are never connected.
@@ -101,6 +148,33 @@ void WheelReport(const std::uint8_t* report, std::size_t length);
 // A Fanatec wheel's configuration (feature report 0x31), as the title's Fanatec SDK reads it.
 // Returns false when the wheel is not presented as a Fanatec wheel.
 bool WheelFeatureReport(int reportId, std::uint8_t* report, std::size_t length);
+// FEAT-RT-177: the rotation the game wants for this car, and a constant force of -1..1 without a report of a make.
+// ConstantForceRead: the game has read the wheel, `degrees` from the middle. When it stops reading, the force ends.
+void SetGameRange(int degrees);
+void PlayConstantForce(float force, bool playing);
+void ConstantForceRead(float degrees);
+// A wave on top of that force, at most one: only the renderer plays it. `shape`: 0 square, 1 sine, 2 triangle, 3 and 4 a sawtooth up
+// and down; `size` 0..1 around `offset`, `phase` 0..1 of a wave, `period` in ms.
+struct ForceWave {
+    int shape;
+    float size, offset, phase;
+    int period;
+};
+void PlayWave(const ForceWave& wave, bool playing);
+// FEAT-RT-177: a condition effect GT7 plays on a MOZA base. `type`: 0 spring, 1 damper, 2 inertia,
+// 3 friction. The values are a DirectInput condition in -1..1: offset, positive coefficient, negative
+// coefficient, positive saturation, negative saturation, dead band.
+struct ForceCondition {
+    int type;
+    float offset, positiveCoefficient, negativeCoefficient, positiveSaturation, negativeSaturation, deadBand;
+};
+// The conditions the game plays, as the wheel's own spring, damper and friction effects; an empty list stops them.
+void PlayConditions(const ForceCondition* conditions, int count);
+// FEAT-RT-177: the vibration stream of GT7's own MOZA driver: `count` samples of -1..1 at `frequency` Hz.
+// Only the renderer plays it, on top of the constant force. `playing` false ends the stream.
+void PlayVibration(const float* samples, int count, int frequency, bool playing);
+// FEAT-RT-183: fills the MOZA part of the wheel overlay's snapshot (MozaBridge.cpp).
+void FillMozaTelemetry(WheelTelemetry& out);
 // Waits up to the given time for the wheel thread's first sample; false if it is not ready.
 bool WaitForWheel(int milliseconds);
 
@@ -132,6 +206,8 @@ struct WheelSettings {
     // FEAT-RT-031: native T300RS identity presented to the guest's Thrustmaster SDK.
     bool IsT300() const { return vendor == 0x044f && product == 0xb66d; }
     bool IsFanatec() const { return vendor == 0x0eb7; }
+    // FEAT-RT-177: GT7 1.73's own MOZA library (MozaBridge.cpp); the wheel is then not on scePad at all.
+    bool IsMoza() const { return vendor == 0x346e; }
     int capability = 0;          // steering-wheel capability bits reported to the game
     int ffbGain = 100;           // force feedback strength in percent
     bool ffbInvert = false;      // reverse the direction of the title's constant forces
@@ -139,6 +215,8 @@ struct WheelSettings {
     int ffbDamping = 10;
     // Extra strength for quick changes in the title's force (kerbs, bumps), 0-200 percent.
     int ffbDetail = 0;
+    // FEAT-RT-177: strength of GT7 1.73's MOZA vibration stream in percent (0-400); 200 is gain 2.
+    int ffbVibration = 200;
     // FEAT-RT-176: starts the constant force again 20 times a second. Some wheels stop an endless
     // force by themselves; on others each start can be felt, so it is off by default.
     bool ffbRestart = false;
@@ -173,6 +251,15 @@ extern "C" int PadSetRaceViewFov_nid_postfix(float percent);
 // FIX-RT-156: closes the wheels so no force outlives the game; the renderer calls it before it
 // ends the process with TerminateProcess, which runs no cleanup. Waits at most 100 ms.
 extern "C" void PadStopWheelForces_nid_postfix();
+// FEAT-RT-177: the function of GT7's MOZA library with this NID, or null (libMozaSDK-PS4.prx asks).
+extern "C" const void* PadMozaFunction_nid_postfix(const char* nid);
+// FEAT-RT-177: tells the renderer, which plays the force smoothly, of every PlayConstantForce, ConstantForceRead and PlayWave.
+extern "C" void PadSetForceListener_nid_postfix(void (*force)(float force, bool playing), void (*steering)(float degrees),
+                                                void (*wave)(const Pad::ForceWave& wave, bool playing));
+// FEAT-RT-177: the renderer's listener for the vibration stream of GT7's own MOZA driver.
+extern "C" void PadSetVibrationListener_nid_postfix(void (*vibration)(const float* samples, int count, int frequency, bool playing));
+// FEAT-RT-183: fills the live wheel and force feedback numbers of the in-game Wheel & FFB window.
+extern "C" void PadWheelTelemetry_nid_postfix(WheelTelemetry* out);
 
 // DIAG-RT-039: a wheel log line, on stderr while RYGT_WHEEL_LOG is on (APS5_LOG_* from General.hpp).
 #define PAD_WHEEL_LOG(fmt, ...) (Pad::WheelLog() ? APS5_LOG_ERR(fmt, __VA_ARGS__) : APS5_LOG_OUT(fmt, __VA_ARGS__))

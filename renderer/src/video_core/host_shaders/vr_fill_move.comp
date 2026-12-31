@@ -1,0 +1,99 @@
+// SPDX-FileCopyrightText: Copyright 2026 RyGT Team
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// PERF-GT7-930: where each pixel of the last picture is some steps later. The nearest of those that come to one place keeps it.
+// And the last picture without the display's panels, so that vr_fill_show.comp has one picture to read.
+// PERF-GT7-1170 (BLEND): the same for a picture between two real ones, from either of them; `steps` is below 0 for the later one.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2DArray way;
+layout(set = 0, binding = 1, r32ui) uniform uimage2DArray came;            // by place: nearness, and from where
+layout(set = 0, binding = 2, r32ui) uniform writeonly uimage2DArray gone;  // by pixel: how far, in 1/64 pixel
+layout(set = 0, binding = 3, rgba8) uniform readonly image2DArray last;
+layout(set = 0, binding = 4, rgba8) uniform readonly image2DArray under;
+layout(set = 0, binding = 5, rgba8) uniform writeonly image2DArray clean;
+layout(push_constant) uniform Push {
+    vec4 eyes[2];  // tangents of a pixel: xy + zw * pixel
+    vec4 shift[2]; // PERF-GT7-949: how far the eye has gone since, seen from itself; w: the own car is to follow it too
+#ifdef BLEND
+    vec4 onto[2]; // as `eyes`, of the picture to be made
+    vec4 turn[2]; // from this picture's eye to that one's
+#endif
+    float steps;
+};
+
+const uint STILL = 0x80008000u; // the own car
+shared float away[144];         // of the group and two pixels around it
+#ifdef BLEND
+vec3 Turned(vec4 q, vec3 v) {
+    const vec3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+#endif
+
+void main() {
+    const ivec3 at = ivec3(gl_GlobalInvocationID);
+    const ivec2 size = imageSize(way).xy, from = ivec2(gl_WorkGroupID.xy) * 8 - 2;
+    for (uint i = gl_LocalInvocationIndex; i < 144u; i += 64u) {
+        away[i] = imageLoad(way, ivec3(clamp(from + ivec2(i % 12u, i / 12u), ivec2(0), size - 1), at.z)).w;
+    }
+    barrier();
+    if (any(greaterThanEqual(at.xy, size))) return;
+    const vec4 lies = imageLoad(under, at);
+    imageStore(clean, at, lies.a > 0.5 ? lies : imageLoad(last, at));
+
+    // The nearest within two pixels: a thing's smoothed and sharpened edge goes with it. Left behind, it was a thin dark line beside the
+    // windows' frames and the poles.
+    const ivec2 own = ivec2(gl_LocalInvocationID.xy) + 2;
+    ivec2 nearest = own;
+    float z = away[own.y * 12 + own.x];
+    for (int y = -2; y <= 2; ++y) {
+        for (int x = -2; x <= 2; ++x) {
+            if (abs(x) + abs(y) == 4) continue;
+            const float beside = away[(own.y + y) * 12 + own.x + x];
+            if (beside > 0.0 && beside < z * 0.98) z = beside, nearest = own + ivec2(x, y);
+        }
+    }
+    if (away[own.y * 12 + own.x] == 0.0 || (z <= 1.3 && shift[at.z].w == 0.0)) {
+        imageStore(gone, at, uvec4(STILL));
+        return;
+    }
+    const vec3 goes = imageLoad(way, ivec3(clamp(from + nearest, ivec2(0), size - 1), at.z)).xyz;
+    const vec4 eye = eyes[at.z];
+    const vec2 pixel = vec2(at.xy) + 0.5;
+#ifdef BLEND
+    const vec3 there = Turned(turn[at.z], vec3((eye.xy + eye.zw * pixel) * z, -z) + goes * steps) - shift[at.z].xyz;
+#else
+    const vec3 there = vec3((eye.xy + eye.zw * pixel) * z, -z) + goes * steps - shift[at.z].xyz;
+#endif
+    vec2 off = vec2(0.0);
+    const bool passed = there.z > (z <= 1.3 ? -0.05 : -0.3); // beside or behind the head by then
+    if (passed && z <= 1.3) { // a pillar at the wearer's temple
+        imageStore(gone, at, uvec4(STILL));
+        return;
+    }
+    if (!passed) {
+#ifdef BLEND
+        off = (there.xy / -there.z - onto[at.z].xy) / onto[at.z].zw - pixel;
+#else
+        off = (there.xy / -there.z - eye.xy) / eye.zw - pixel;
+#endif
+        if (max(abs(off.x), abs(off.y)) < 0.25) off = vec2(0.0);
+    }
+    const ivec2 fixed_off = clamp(ivec2(round(off * 64.0)), ivec2(-32000), ivec2(32000));
+    imageStore(gone, at, uvec4(uint(fixed_off.x) & 0xffffu | uint(fixed_off.y) << 16));
+#ifdef BLEND
+    if (max(abs(off.x), abs(off.y)) > 499.0) return; // the sharp views of the two lie further apart: held at that, it would come to a wrong place
+#endif
+    const ivec2 to = ivec2(floor(pixel + vec2(fixed_off) / 64.0)), way_there = to - at.xy;
+    if (passed || any(lessThan(to, ivec2(0))) || any(greaterThanEqual(to, size)) || max(abs(way_there.x), abs(way_there.y)) > 511) return;
+    // Scenery seen through a rival's windows has its own motion, but the glass's distance: it slid over the car's body. As near as each other
+    // (some 6 %), what goes along with us wins: the scenery then moves within the window only.
+    const float along = 17.0 * clamp(1.0 - length(goes) / 0.6, 0.0, 1.0);
+    const float lies_on = z <= 1.3 && goes != vec3(0.0) ? 12.0 : 0.0; // PERF-GT7-952: a gauge's needle, as far off as its dial, stays on top of it (more than the 9 of vr_fill_show.comp: no holes)
+    const uint nearness = 4095u - uint(clamp(log2(-there.z / 0.04) * 199.0 - along - lies_on, 0.0, 4094.0));
+    imageAtomicMax(came, ivec3(to, at.z), nearness << 20 | uint(way_there.x + 512) << 10 | uint(way_there.y + 512));
+}

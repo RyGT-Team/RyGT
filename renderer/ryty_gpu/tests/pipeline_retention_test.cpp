@@ -38,6 +38,13 @@ int main() {
     assert(!SystemCommitNearlyGone(2 * GiB, 45 * GiB));
     assert(SystemCommitNearlyGone(2 * GiB - 1, 45 * GiB));
     assert(!SystemCommitNearlyGone(0, 0));
+    // FIX-SGT-572: the player's setting decides; without one, only while memory is short outside a spared race.
+    using Vulkan::ReleasesIdleModules;
+    assert(ReleasesIdleModules(true, false, true));
+    assert(!ReleasesIdleModules(false, true, false));
+    assert(ReleasesIdleModules(std::nullopt, true, false));
+    assert(!ReleasesIdleModules(std::nullopt, true, true));
+    assert(!ReleasesIdleModules(std::nullopt, false, false));
     // FIX-SGT-524: a race's pause is not time unused.
     {
         using namespace std::chrono;

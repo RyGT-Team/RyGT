@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -37,14 +38,25 @@ struct Car {
     bool on_track{};  // the player's race, practice or time trial; false in menus and replays
     bool paused{}, loading{};
     bool abs{}, tc{};
+    // What the driver has set (FEAT-GT7-967); -1 where the game did not say.
+    int tc_level = -1;  // 0 off to 5
+    int abs_level = -1; // 0 off, then its strength
+    int fuel_map = -1;  // 1 the most power to 6 the least fuel
+    int brake_balance{}; // -5 to 5, as in the game's own display
+    int wipers = -1;     // 0 off, 1 on
+    bool lights{}, high_beam{}, low_beam{};
     u32 packet{};
+    s32 model{};           // which car it is
     float rpm{}, shift_rpm{}, max_rpm{};
     float speed{};         // what the speedometer shows
     float ground_speed{};  // how fast the car moves
     float boost{};         // bar above the air's own pressure
     float fuel{}, fuel_max{};
     int gear{};            // -1 reverse, 0 neutral, 1..
-    int laps_done{}, laps{}, place{};
+    int laps_done{}, laps{}, place{}, cars{};
+    float day_time{};      // the track's own time, seconds since midnight
+    float lap_part = -1;   // how much of the lap is driven: 0 at the line up to 1, -1 unknown
+    float course{};        // the length of the lap, metres, 0 unknown
     float lap_time{}, last_lap{}, best_lap{}; // 0 = none
     float throttle{}, brake{}, clutch{}, handbrake{};
     float steering{};      // + right
@@ -54,6 +66,7 @@ struct Car {
     float yaw_rate{}, pitch_rate{}, roll_rate{};    // the same directions
     std::array<float, 3> position{};
     std::array<float, 4> wheel{};       // rad/s, + rolling forward
+    std::array<float, 4> radius{};      // m, 0 = unknown
     std::array<float, 4> slip{};        // 0 none, 1 complete: locked or spinning
     std::array<float, 4> lock{};        // the locked part of it
     std::array<float, 4> suspension{};  // the wheel's height against the body, m
@@ -68,7 +81,58 @@ struct Car {
 // What the game knows of the driving aids beyond the packet (ryty_rig.cpp).
 struct Aids {
     int abs = -1; // 0 off, 1 ready, 2 braking with it, -1 unknown
+    int tc_level = -1, abs_level = -1, fuel_map = -1; // as in Car
+    int brake_balance{};
+    int wipers = -1;
+    float lap_part = -1, course{}; // as in Car
 };
+
+// The course's own numbers, metres along it. An open one has a start and a finish, the others one line.
+struct Course {
+    float length{}, start{}, finish{};
+    bool open{};
+};
+
+// How much of the lap is driven, from the game's place along the course.
+class LapPart {
+public:
+    float Next(float at, const Course& course) {
+        const float now = Part(at, course);
+        // The game draws between two moments and takes the mean of both, also of the end and the start of a
+        // lap: one picture somewhere on the course. A jump counts once a second picture is there too.
+        const bool jump = now >= 0 && last >= 0 && Apart(now, last, course.open) > Near;
+        const bool there = seen >= 0 && now >= 0 && Apart(now, seen, course.open) <= Near;
+        seen = now;
+        if (jump && !there) return last;
+        return last = now;
+    }
+
+private:
+    static constexpr float Near = 0.05f;
+    float last = -1, seen = -1;
+
+    static float Part(float at, const Course& course) {
+        if (!std::isfinite(at) || !std::isfinite(course.length) || course.length < 100) return -1;
+        const auto on = [&](float v) { return std::isfinite(v) && v >= 0 && v <= course.length; };
+        if (course.open) {
+            if (!on(course.start) || !on(course.finish) || course.finish - course.start < 100) return -1;
+            return std::clamp((at - course.start) / (course.finish - course.start), 0.0f, 1.0f);
+        }
+        if (at < -course.length || at > 2 * course.length) return -1; // some other course's
+        const float part = (at - (on(course.finish) ? course.finish : 0)) / course.length;
+        return part - std::floor(part);
+    }
+    static float Apart(float a, float b, bool open) {
+        const float d = std::abs(a - b);
+        return open ? d : std::min(d, 1 - d);
+    }
+};
+
+// The game says how much of the fuel the map lets through: 1 for map 1, then 0.2 less for each up to 0 for map 6.
+inline int FuelMap(float share) {
+    if (!std::isfinite(share) || share < -0.01f || share > 1.01f) return -1;
+    return 1 + static_cast<int>(std::lround((1 - share) * 5));
+}
 
 inline float Bounded(float value, float most) {
     return std::isfinite(value) ? std::clamp(value, -most, most) : 0.0f;
@@ -88,7 +152,19 @@ inline bool Decode(const u8* data, Car& car, const Aids& aids = {}) {
         speed = rpm = 0;
     }
     car.tc = flags & 0x800;
+    car.tc_level = aids.tc_level >= 0 && aids.tc_level <= 5 ? aids.tc_level : -1;
+    car.abs_level = aids.abs_level >= 0 && aids.abs_level <= 3 ? aids.abs_level : -1;
+    car.fuel_map = aids.fuel_map;
+    car.brake_balance = std::clamp(aids.brake_balance, -5, 5);
+    car.wipers = aids.wipers;
+    car.lap_part = aids.lap_part;
+    car.course = std::max(0.0f, Bounded(aids.course, 100'000));
+    // The game: any light, high beam or a flash of it, low beam.
+    car.lights = flags & 0x80;
+    car.high_beam = flags & 0x100;
+    car.low_beam = flags & 0x200;
     car.packet = Read<u32>(data, 0x70);
+    car.model = Read<s32>(data, 0x124);
     car.rpm = rpm;
     car.shift_rpm = Read<u16>(data, 0x88);
     car.max_rpm = Read<u16>(data, 0x8a);
@@ -101,17 +177,19 @@ inline bool Decode(const u8* data, Car& car, const Aids& aids = {}) {
     car.laps_done = std::max<int>(0, Read<std::int16_t>(data, 0x74) - 1);
     car.laps = Read<std::int16_t>(data, 0x76);
     car.place = std::max<int>(0, Read<std::int16_t>(data, 0x84));
+    car.cars = std::max<int>(0, Read<std::int16_t>(data, 0x86));
     const auto seconds = [&](std::size_t offset) {
         return std::max(0, Read<s32>(data, offset)) / 1000.0f;
     };
     car.best_lap = seconds(0x78);
     car.last_lap = seconds(0x7c);
     car.lap_time = seconds(0x15c);
+    car.day_time = std::min(seconds(0x80), 86400.0f);
     car.throttle = data[0x91] / 255.0f;
     car.brake = data[0x92] / 255.0f;
     car.clutch = std::clamp(Bounded(Read<float>(data, 0xf4), 1), 0.0f, 1.0f);
     car.handbrake = flags & 0x40 ? 1.0f : 0.0f;
-    car.steering = Bounded(Read<float>(data, 0x128), 30);
+    car.steering = -Bounded(Read<float>(data, 0x128), 30);
 
     // Crashes and resets can give any number: more than about 10 g is of no use to a rig.
     car.surge = Bounded(Read<float>(data, 0x138), 100);
@@ -150,6 +228,7 @@ inline bool Decode(const u8* data, Car& car, const Aids& aids = {}) {
         const float omega = -Bounded(Read<float>(data, 0xa4 + 4 * i), 2000),
                     radius = std::clamp(Bounded(Read<float>(data, 0xb4 + 4 * i), 2), 0.0f, 2.0f);
         car.wheel[i] = omega;
+        car.radius[i] = radius;
         car.suspension[i] = Bounded(Read<float>(data, 0xc4 + 4 * i), 2);
         car.tyre_heat[i] = Bounded(Read<float>(data, 0x60 + 4 * i), 1000);
         car.surface[i] = static_cast<char>(data[0x158 + i]);
@@ -174,6 +253,23 @@ inline Car Still(const Car& from) {
     car.paused = from.paused;
     car.loading = from.loading;
     car.packet = from.packet;
+    // Settings, not movement: a dashboard may go on showing them.
+    car.tc_level = from.tc_level;
+    car.abs_level = from.abs_level;
+    car.fuel_map = from.fuel_map;
+    car.brake_balance = from.brake_balance;
+    car.wipers = from.wipers;
+    car.lights = from.lights;
+    car.high_beam = from.high_beam;
+    car.low_beam = from.low_beam;
+    if (from.on_track) {
+        car.place = from.place;
+        car.cars = from.cars;
+        car.day_time = from.day_time;
+        car.lap_part = from.lap_part;
+        car.course = from.course;
+        car.position = from.position;
+    }
     return car;
 }
 
@@ -235,9 +331,11 @@ constexpr std::string_view Id = "b6d0a3b4-5a0e-4c0c-9d5b-7a1f5e7c1071";
 constexpr u16 DefaultPort = 33760;
 constexpr std::size_t HeaderSize = 55;
 
-enum class Type { U8 = 2, U16 = 4, S32 = 5, U32 = 6, F32 = 8, F64 = 9, Text8 = 10 };
+enum class Type { S8 = 1, U8 = 2, S16 = 3, U16 = 4, S32 = 5, U32 = 6, F32 = 8, F64 = 9, Text8 = 10, Text128 = 11 };
 
-// SimHub's standard fields: name in the definition file, its number, its type.
+// SimHub's standard fields: name in the definition file, its number, its type. Own: a field of ours, which dashboards
+// find as DataCorePlugin.GameRawData.Custom_ and its name.
+constexpr int Own = -1;
 struct Field {
     const char* name;
     int id;
@@ -258,6 +356,7 @@ inline constexpr Field Fields[] = {
     {"LocalVelocityUpMps", 11, Type::F32},
     {"SpeedKmh", 16, Type::F32},
     {"GroundSpeedKmh", 17, Type::F32},
+    {"EngineIgnitionOn", 23, Type::U8},
     {"EngineStarted", 24, Type::U8},
     {"EngineRpm", 25, Type::F32},
     {"EngineMaxRpm", 26, Type::F32},
@@ -268,6 +367,8 @@ inline constexpr Field Fields[] = {
     {"Clutch", 33, Type::F32},
     {"SteeringWheelAngleDegrees", 137, Type::F32},
     {"Handbrake", 34, Type::F32},
+    {"BrakeBias", 35, Type::F32},
+    {"EngineMap", 36, Type::S32},
     {"Gear", 38, Type::Text8},
     {"CompletedLaps", 49, Type::U32},
     {"TotalLaps", 50, Type::S32},
@@ -294,11 +395,27 @@ inline constexpr Field Fields[] = {
     {"TyreTemperatureRearLeft", 97, Type::F32},
     {"TyreTemperatureRearRight", 98, Type::F32},
     {"AbsActive", 115, Type::U8},
+    {"AbsSettingLevel", 116, Type::U16},
     {"TcActive", 117, Type::U8},
+    {"TcSettingLevel", 118, Type::U16},
     {"WheelLockFrontLeft", 132, Type::F32},
     {"WheelLockFrontRight", 133, Type::F32},
     {"WheelLockRearLeft", 134, Type::F32},
     {"WheelLockRearRight", 135, Type::F32},
+    {"WiperLevel", 148, Type::S16},
+    {"HeadlightsActive", 149, Type::S8},
+    {"HighBeamActive", 151, Type::S8},
+    {"LowBeamActive", 152, Type::S8},
+    {"TimeOfDay", 181, Type::F64},
+    {"TrackProgression", 46, Type::F32}, // the fuel per lap; -1 unknown: a missing one is 0, always at the line
+    // The lap delta: SimHub looks up when the best lap was at the same place. It keeps the laps by the track.
+    {"VehiclePositionNorth", 12, Type::F64},
+    {"VehiclePositionEast", 13, Type::F64},
+    {"VehiclePositionUp", 14, Type::F64},
+    {"TrackLength", 37, Type::F64},
+    {"EnvironmentId", 21, Type::Text128},
+    // SimHub has no field for it and counts one car.
+    {"CarsInRace", Own, Type::S32},
 };
 
 // SimHub makes both numbers from the definition file and takes no datagram with others.
@@ -306,9 +423,14 @@ inline u32 GameSignature() { return Crc32(Id); }
 inline u32 TelemetrySignature() {
     std::string text = "ProtocolVersion:1";
     for (const Field& field : Fields) {
+        if (field.id == Own) {
+            text += std::string("|Custom;") + field.name + ";" + std::to_string(static_cast<int>(field.type));
+            continue;
+        }
         text += "|Standard;" + std::to_string(field.id) + ";";
-        text += field.type == Type::Text8 ? std::string("s:8")
-                                          : "n:" + std::to_string(static_cast<int>(field.type));
+        text += field.type == Type::Text8     ? std::string("s:8")
+                : field.type == Type::Text128 ? std::string("s:128")
+                                              : "n:" + std::to_string(static_cast<int>(field.type));
     }
     return Crc32(text);
 }
@@ -323,6 +445,15 @@ inline u16 Surface(char kind) {
     }
 }
 
+// The front's part of the braking, as SimHub wants it. The game's own tables (1.73): from -5 to 5 the front goes from
+// 0.9 to 0.6 and the rear from 0.3 to 0.6. 0: the game did not say.
+inline float FrontShare(const Car& car) {
+    if (car.tc_level < 0) return 0;
+    const float front = 0.75f - 0.03f * static_cast<float>(car.brake_balance);
+    const float rear = 0.45f + 0.03f * static_cast<float>(car.brake_balance);
+    return front / (front + rear);
+}
+
 struct Session {
     u64 emitter{}, id{};
     u64 packets{};
@@ -332,7 +463,7 @@ struct Session {
 
 inline std::vector<u8> Datagram(const Car& real, const Session& session) {
     std::vector<u8> out;
-    out.reserve(320);
+    out.reserve(512);
     const auto put = [&](auto value) {
         const auto* bytes = reinterpret_cast<const u8*>(&value);
         out.insert(out.end(), bytes, bytes + sizeof(value));
@@ -341,7 +472,7 @@ inline std::vector<u8> Datagram(const Car& real, const Session& session) {
     put(game);
     put(telemetry);
     put(u16{1}); // the definition's LayoutMajorVersion and LayoutMinorVersion
-    put(u16{0});
+    put(u16{3});
     put(session.emitter);
     put(u8{0});
     put(session.packets);
@@ -372,6 +503,7 @@ inline std::vector<u8> Datagram(const Car& real, const Session& session) {
     put(car.up);
     put(car.speed * 3.6f);
     put(car.ground_speed * 3.6f);
+    put(u8{real.on_track}); // the ignition; GT7 stops an engine only by itself
     put(u8{car.rpm > 0});
     put(car.rpm);
     put(car.max_rpm);
@@ -382,6 +514,8 @@ inline std::vector<u8> Datagram(const Car& real, const Session& session) {
     put(car.clutch);
     put(car.steering * Degrees);
     put(car.handbrake);
+    put(FrontShare(car));
+    put(s32{car.fuel_map});
     std::array<char, 8> gear{};
     const std::string name = car.gear < 0 ? "R" : car.gear == 0 ? "N" : std::to_string(car.gear);
     std::copy_n(name.begin(), std::min<std::size_t>(name.size(), 7), gear.begin());
@@ -399,8 +533,25 @@ inline std::vector<u8> Datagram(const Car& real, const Session& session) {
     for (const char v : car.surface) put(Surface(v));
     for (const float v : car.tyre_heat) put(v);
     put(u8{car.abs});
+    put(static_cast<u16>(std::max(car.abs_level, 0)));
     put(u8{car.tc});
+    put(static_cast<u16>(std::max(car.tc_level, 0)));
     for (const float v : car.lock) put(v);
+    put(static_cast<std::int16_t>(car.wipers));
+    put(static_cast<std::int8_t>(car.lights));
+    put(static_cast<std::int8_t>(car.high_beam));
+    put(static_cast<std::int8_t>(car.low_beam));
+    put(double{car.day_time});
+    put(car.lap_part);
+    put(-double{car.position[2]});
+    put(double{car.position[0]});
+    put(double{car.position[1]});
+    put(double{car.course});
+    // The game's name for the course is not at hand: the length tells them apart, but not a course from its reverse.
+    std::array<char, 128> track{};
+    std::snprintf(track.data(), track.size(), car.course > 0 ? "GT7 %.1f m" : "GT7", car.course);
+    put(track);
+    put(s32{car.cars});
     return out;
 }
 

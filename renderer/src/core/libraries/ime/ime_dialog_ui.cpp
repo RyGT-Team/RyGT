@@ -654,6 +654,16 @@ void ImeDialogUi::FinishDialog(OrbisImeDialogEndStatus endstatus, bool restore_o
     Free();
 }
 
+void ImeDialogUi::FinishUnseen() {
+    std::unique_lock<std::mutex> lock{draw_mutex};
+    if (!state) {
+        return;
+    }
+    const bool empty = state->current_text.size() == 0;
+    FinishDialog(empty ? OrbisImeDialogEndStatus::UserCanceled : OrbisImeDialogEndStatus::Ok, empty,
+                 "not on the monitor");
+}
+
 void ImeDialogUi::Draw() {
     std::unique_lock<std::mutex> lock{draw_mutex};
 

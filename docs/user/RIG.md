@@ -36,6 +36,12 @@ SimHub's own *Gran Turismo 7* is for a console on the network and is not needed.
 
 SimHub then drives everything that is set up and switched on in it, not only the fans.
 
+Dashboards also get what you set in the car: the TC and ABS levels, the fuel map (as the engine map) and the brake
+balance. SimHub shows the brake balance as the front's part of the braking: 75 % for GT7's -5, 62.5 % for 0, 50 % for 5.
+They also get the lights, high beam, low beam and wipers, and the track's time of day. SimHub knows only your own car,
+so your position and the number of cars are at `DataCorePlugin.GameRawData.RacePosition` and
+`DataCorePlugin.GameRawData.Custom_CarsInRace`. GT7 gives no tyre pressures.
+
 ## Simucube ActivePedal: Simucube Tuner
 
 Switch on *Send the car's data to Simucube Tuner* and keep Tuner (3.2 or later) running. The pedal plays the effects

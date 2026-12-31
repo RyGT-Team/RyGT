@@ -1035,7 +1035,7 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
 }
 
 Frame* Presenter::PrepareLastFrame() {
-    if (last_submit_frame == nullptr) {
+    if (last_submit_frame == nullptr || last_submit_frame->hidden) { // FEAT-GT7-1191
         return nullptr;
     }
 
@@ -1717,6 +1717,57 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
         .imageMemoryBarrierCount = static_cast<u32>(barriers.size()),
         .pImageMemoryBarriers = barriers.data(),
     });
+    // The end of every way through here: the frame's commands go out, and who waits for them is told.
+    const auto finish = [&] {
+        if (pending_screenshot) { // DIAG-164 (release), FIX-228 (debug)
+            draw_scheduler.DeferPriorityOperation(
+                [deferred_screenshot = std::move(pending_screenshot)]() mutable {
+                    auto& readback = deferred_screenshot.value();
+                    readback.buffer.Invalidate(0, readback.buffer.mapped_data.size());
+                    SavePendingScreenshot(readback);
+                });
+        }
+        frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
+        frame->ready_scheduler = &draw_scheduler;
+        SubmitInfo info{};
+        frame->ready_tick = draw_scheduler.Flush(info);
+        RytyVr::FrameSubmitted(draw_scheduler, frame->ready_tick); // FEAT-GT7-300
+        native.NoteTemporalRead(*display, frame->ready_tick);
+    };
+    if (frame->hidden) {
+        // FEAT-GT7-1191: nobody sees this picture, so the passes that make it are left out. Both
+        // images go to the general layout, as those passes leave them.
+        const std::array<vk::ImageMemoryBarrier2, 2> unused{{
+            {
+                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .image = frame->image,
+                .subresourceRange = barriers[0].subresourceRange,
+            },
+            {
+                .srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader |
+                                vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderRead,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .dstAccessMask =
+                    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+                .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .image = display->image,
+                .subresourceRange = single,
+            },
+        }};
+        draw_scheduler.CommandBuffer().pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = static_cast<u32>(unused.size()),
+            .pImageMemoryBarriers = unused.data(),
+        });
+        finish();
+        return frame;
+    }
     vk::Extent2D image_size{display->width, display->height};
     expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
     vk::ImageView image_view = display->view;
@@ -1953,20 +2004,7 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     }
     DebugState.game_resolution = {image_size.width, image_size.height};
     DebugState.output_resolution = {frame->width, frame->height};
-    if (pending_screenshot) { // DIAG-164 (release), FIX-228 (debug)
-        draw_scheduler.DeferPriorityOperation(
-            [deferred_screenshot = std::move(pending_screenshot)]() mutable {
-                auto& readback = deferred_screenshot.value();
-                readback.buffer.Invalidate(0, readback.buffer.mapped_data.size());
-                SavePendingScreenshot(readback);
-            });
-    }
-    frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
-    frame->ready_scheduler = &draw_scheduler;
-    SubmitInfo info{};
-    frame->ready_tick = draw_scheduler.Flush(info);
-    RytyVr::FrameSubmitted(draw_scheduler, frame->ready_tick); // FEAT-GT7-300
-    native.NoteTemporalRead(*display, frame->ready_tick);
+    finish();
     return frame;
 }
 #endif
@@ -2133,9 +2171,33 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
         }
     };
 
+    const auto note_frame = [&] {
+        if (!is_reusing_frame && is_game_frame) {
+            DebugState.IncFlipFrameNum();
+            Common::NoteGameFrameCadence();
+            Common::NoteGameFrame();
+            RyDiag::FrameShown();
+        }
+    };
+
 #ifdef RYTY_GPU
     if (!RytyVr::MonitorPictureDue()) {
         free_frame();
+        note_frame(); // the game made it all the same
+        return;
+    }
+    // FEAT-GT7-1191: the window is made black once, then nothing is drawn there, dialogs neither.
+    if (RytyVr::MonitorHidden()) {
+        // Asked here only: both keep a state of their own that belongs to this thread.
+        const bool export_shown = RytyVideoExportState(nullptr) != 0;
+        video_wants_pictures.store(RytyReplayVideoWanted() || export_shown,
+                                   std::memory_order_relaxed);
+    }
+    static bool dark = false; // the black picture is up
+    dark &= frame->hidden;
+    if (dark) {
+        free_frame();
+        note_frame();
         return;
     }
     if (swapchain.FrameGenStartDue()) {
@@ -2283,7 +2345,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
 
 #ifdef RYTY_GPU
         // GTS-015: while a replay plays, each new game frame is copied for the replay video.
-        if (RytyReplayVideoWanted() && is_game_frame && !is_reusing_frame &&
+        if (RytyReplayVideoWanted() && is_game_frame && !is_reusing_frame && !frame->hidden &&
             !Libraries::SystemService::IsSplashVisible() && frame->width != 0 && frame->height != 0) {
             // FIX-SGT-057: capture the packing and transfer of this frame, including across an HDR switch.
             auto& readback = video_readback.emplace(
@@ -2419,7 +2481,8 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
         {
             const CmdBuf marked{cmdbuf};
             const CommandMark mark{marked, "window frame", std::source_location::current(), {}};
-            ImGui::Core::Render(cmdbuf, swapchain_image_view, swapchain.GetExtent());
+            ImGui::Core::Render(cmdbuf, swapchain_image_view, swapchain.GetExtent(),
+                                frame->hidden); // FEAT-GT7-1191: black
         }
 
         // Not of a minimized window (a 0x0 swapchain: a 0-byte readback buffer stopped the game).
@@ -2764,17 +2827,15 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
         if (!presented) {
             swapchain.Recreate(window.GetWidth(), window.GetHeight());
         }
+#ifdef RYTY_GPU
+        dark = presented && frame->hidden;
+#endif
         steps.Lap(6);
     }
     steps.Report();
 
     free_frame();
-    if (!is_reusing_frame && is_game_frame) {
-        DebugState.IncFlipFrameNum();
-        Common::NoteGameFrameCadence();
-        Common::NoteGameFrame();
-        RyDiag::FrameShown();
-    }
+    note_frame();
 }
 
 Frame* Presenter::GetRenderFrame() {
@@ -2847,6 +2908,9 @@ Frame* Presenter::GetRenderFrame() {
 #ifdef RYTY_GPU
     frame->framegen_scene.inputs = {}; // never reuse another scene's metadata on a blank frame
     frame->framegen_scene.hudless_scene_valid = false;
+    // FEAT-GT7-1191: not while the start-up screen shows, nor while a replay is made into a video.
+    frame->hidden = RytyVr::MonitorHidden() && !Libraries::SystemService::IsSplashVisible() &&
+                    !video_wants_pictures.load(std::memory_order_relaxed);
 #endif
 
     if (frame->width != expected_frame_width || frame->height != expected_frame_height ||

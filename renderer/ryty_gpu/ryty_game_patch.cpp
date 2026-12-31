@@ -64,6 +64,7 @@
 #include "ryty_gpu/ryty_vr_places.h" // FEAT-GT7-821
 #include "ryty_gpu/ryty_wheel.h"
 #include "ryty_gpu/ryty_rig.h"
+#include "ryty_gpu/ryty_vr_stats.h"
 #include "ryty_gpu/ryty_sophy.h"
 #include "ryty_gpu/native/menu_snapshot_session.h"
 #include "ryty_gpu/native/menu_capture_compile_guard.h"
@@ -706,6 +707,76 @@ void InstallGt7RivalCars(u8* base) {
     }
 }
 
+#ifdef RYGT_VR_DEV
+// TEST-GT7-979 (test builds): RYGT_TEST_SKY=a,b,c gives every new race the sky of an earlier one: the three
+// numbers of "WeatherRandom" in that race's replay. At a race's start the game copies the parameters' own seeds
+// (WeatherParameter.FixedRandomSeed, 0 for an ordinary race) into the state that the weather and the replay are
+// made from; those still 0 are rolled right after. Seeds that aren't 0 there are kept. Course, weather preset,
+// start time and time speed have to be those of the earlier race too.
+constexpr Gt7Place kGt7SkySeedsCall{0x1ec0b9e, 0x1cde68e};  // the only call
+constexpr Gt7Place kGt7SkySeeds{0x1ec0be0, 0x1cde6d0};      // bool (state, shared_ptr<race parameters>*)
+constexpr Gt7Place kGt7SkySeedsStore{0x1ec0c55, 0x1cde756}; // in it: parameters +0x264.. to state +0, +4, +8
+using Gt7SkySeedsFn = bool(PS4_SYSV_ABI*)(u32*, void*);
+Gt7SkySeedsFn g_gt7_sky_seeds = nullptr;
+u32 g_gt7_test_sky[3]{};
+
+bool PS4_SYSV_ABI Gt7SkySeeds(u32* state, void* params) {
+    const u32 last[3] = {state[0], state[1], state[2]};
+    const bool fresh = g_gt7_sky_seeds(state, params);
+    if (!fresh) { // the seeds of this setup were taken already, or it's no race that takes any
+        std::fprintf(stderr, "[patch] TEST-GT7-979: no new sky here, seeds stay %u,%u,%u\n", state[0], state[1],
+                     state[2]);
+        return fresh;
+    }
+    const u32 own[3] = {state[0], state[1], state[2]};
+    std::memcpy(state, g_gt7_test_sky, sizeof(g_gt7_test_sky));
+    std::fprintf(stderr,
+                 "[patch] TEST-GT7-979: sky seeds %u,%u,%u instead of the race's own %u,%u,%u (0: random), "
+                 "before it %u,%u,%u\n",
+                 state[0], state[1], state[2], own[0], own[1], own[2], last[0], last[1], last[2]);
+    return fresh;
+}
+
+void InstallGt7TestSky(u8* base) {
+    const char* const text = std::getenv("RYGT_TEST_SKY");
+    if (!text || !text[0]) {
+        return;
+    }
+    u32 seeds[3]{};
+    char more = 0;
+    // 0 means "roll one" to the game, so it can't be asked for.
+    if (std::sscanf(text, "%u,%u,%u%c", &seeds[0], &seeds[1], &seeds[2], &more) != 3 || !seeds[0] || !seeds[1] ||
+        !seeds[2]) {
+        std::fprintf(stderr, "[patch] TEST-GT7-979: RYGT_TEST_SKY=%s isn't three numbers above 0, not applied\n",
+                     text);
+        return;
+    }
+    constexpr u8 kStart[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56,
+                             0x41, 0x55, 0x41, 0x54, 0x53, 0x50, 0x48, 0x8b};
+    constexpr u8 kStore[] = {0x41, 0x8b, 0x87, 0x6c, 0x02, 0x00, 0x00,  // mov eax, [r15+0x26c]
+                             0x41, 0x89, 0x46, 0x08,                    // mov [r14+8], eax
+                             0x49, 0x8b, 0x87, 0x64, 0x02, 0x00, 0x00,  // mov rax, [r15+0x264]
+                             0x41, 0xb7, 0x01, 0x49, 0x89, 0x06};       // mov r15b, 1; mov [r14], rax
+    u8* const call = base + kGt7SkySeedsCall + kTextRvaShift;
+    u8* const target = base + kGt7SkySeeds + kTextRvaShift;
+    u8* const store = base + kGt7SkySeedsStore + kTextRvaShift;
+    if (!ReadableRange(call, 5) || !ReadableRange(target, sizeof(kStart)) || !ReadableRange(store, sizeof(kStore)) ||
+        std::memcmp(target, kStart, sizeof(kStart)) != 0 || std::memcmp(store, kStore, sizeof(kStore)) != 0) {
+        std::fprintf(stderr, "[patch] TEST-GT7-979: the code of the weather seeds differs, not applied\n");
+        return;
+    }
+    u8* const stub = AllocNear(base);
+    if (!stub) {
+        std::fprintf(stderr, "[patch] TEST-GT7-979: no memory near the game, not applied\n");
+        return;
+    }
+    std::memcpy(g_gt7_test_sky, seeds, sizeof(seeds));
+    g_gt7_sky_seeds = reinterpret_cast<Gt7SkySeedsFn>(target);
+    RedirectCall(base, stub, kGt7SkySeedsCall, kGt7SkySeeds, reinterpret_cast<void*>(&Gt7SkySeeds),
+                 "TEST-GT7-979 the race's sky"); // checks the call and logs when it differs
+}
+#endif // RYGT_VR_DEV
+
 
 void InstallLewisChallenge(u8* base) {
     const char* env = std::getenv("SHADGT_LEWIS");
@@ -1199,7 +1270,7 @@ constexpr std::array<const char*, 76> kAdhocOperands = [] {
     std::array<const char*, 76> a{};
     a[2] = "s";    a[3] = "S";   a[4] = "s";   a[5] = "s";   a[6] = "i";   a[7] = "sS";  a[8] = "";
     a[9] = "i";    a[10] = "sF"; a[11] = "Sss"; a[12] = "i"; a[13] = "i";  a[14] = "i";  a[15] = "i";
-    a[20] = "sF";  a[21] = "S";  a[22] = "";   a[23] = "";   a[25] = "i";  a[26] = "S";  a[28] = "s";
+    a[20] = "sF";  a[21] = "S";  a[22] = "";   a[23] = "";   a[25] = "i";  a[26] = "";   a[28] = "s";
     a[29] = "s";   a[30] = "i";  a[31] = "";   a[32] = "i";  a[33] = "s";  a[34] = "s";  a[35] = "S";
     a[36] = "Si";  a[37] = "S";  a[38] = "Si"; a[39] = "s";  a[40] = "F";  a[41] = "F";  a[43] = "q";
     a[44] = "";    a[45] = "ib"; a[47] = "s";  a[48] = "s";  a[49] = "ii"; a[50] = "i";  a[51] = "";
@@ -1303,6 +1374,14 @@ public:
         Eval({array}, slot);
         Int(index);
         Op(62);
+    }
+    // TEST-GT7-947: the end of what a jump of kind 32 (a try) covers; `live` locals stay, as before it.
+    void EndTry(u32 live) {
+        Op(49);
+        U32(1);
+        U32(live);
+        Op(55);
+        bytes_.push_back(0);
     }
     // A jump to fill in later; returns where its target goes.
     size_t Jump(u8 op) {
@@ -3553,6 +3632,410 @@ const ArcadeSite kPrepareTourSites[] = {
     {"gt7/menu/system/projects.swift", "Finalize", 35, 1, 2, 0, MakeTourSceneRelease, 0, 0, 12, 3, 9, 38},
 };
 
+#ifdef RYGT_VR_DEV
+// TEST-GT7-947 (test builds): RYGT_TEST_RACE=<course label>,<condition>[,<difficulty>] goes from the game's boot
+// straight into loading the Quick Race that World Circuits would start, with the garage's current car. The
+// condition is its place on the conditions page (0..4) or, above that, a preset's own number; the difficulty is
+// 0 easy (12 cars, what the page has picked), 1 normal (14) or 2 hard (20). RYGT_TEST_RACE=list writes every
+// course's label, name and conditions to rygt_course_labels.txt instead, and so does a label no course has.
+//
+// Two places in the scripts. The boot screen's onBootSequenceDone takes the way the game has for builds that
+// aren't products: the display settings are applied, and the boot ends without films, first-time pages and title.
+// boot_target still says product, so the rest of the boot is a player's. Then main_loop, which starts the first
+// project (the world map), gets the race's project in its place, with what WorldCircuit's StartArcadeProject
+// gives it. The race's project makes the mode (OfflineMode) and starts the parameters itself when it is given
+// no mode. The map stays below it in the list of projects, so leaving the race leads there. If anything
+// throws or is missing, the map starts as always and the log says why.
+struct TestRace {
+    bool on = false;
+    std::string label; // empty: only the list
+    s32 condition = 0;
+    s32 difficulty = 0;
+};
+TestRace g_test_race;
+constexpr const char* kTestRaceFile = "/APP_DATA/rygt_test_race.txt"; // what the script says, for the log
+constexpr const char* kTestRaceLabelsFile = "/APP_DATA/rygt_course_labels.txt";
+constexpr s32 kTestRaceConditions = 5; // from here on a number is a preset's own
+
+TestRace ParseTestRace(const char* text) {
+    TestRace race;
+    if (!text || !text[0]) {
+        return race;
+    }
+    const std::string_view all{text};
+    const size_t comma = all.find(',');
+    const std::string_view label = all.substr(0, comma);
+    const bool valid = !label.empty() && std::all_of(label.begin(), label.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    });
+    int condition = 0;
+    int difficulty = 0;
+    if (comma != std::string_view::npos &&
+        std::sscanf(text + comma, ",%d,%d", &condition, &difficulty) < 1) {
+        condition = -1;
+    }
+    if (!valid || condition < 0 || difficulty < 0 || difficulty > 2) {
+        std::fprintf(stderr, "[patch] TEST-GT7-947: RYGT_TEST_RACE=%s isn't <label>,<condition>[,<difficulty 0..2>] "
+                             "or list: the game starts as always\n", text);
+        return race;
+    }
+    race.on = true;
+    race.label = label == "list" ? std::string_view{} : label;
+    race.condition = condition;
+    race.difficulty = difficulty;
+    return race;
+}
+
+// if (ctrl.IsProduct()) onProductBootSequenceDone(...) else <there> onSimpleBootSequenceDone(context)
+void MakeTestRaceBoot(AdhocCode& code, const ArcadeSite& site) {
+    code.JumpToOriginal(13, site.after);
+}
+
+constexpr u32 kTestRaceLocals = 16;
+constexpr u32 kTestRaceStatics = 24;
+
+// main_loop: [top_project_name, params] = SequenceUtil::getTopProject(); <here> SequenceUtil::startProject(
+// context, top_project_name, nil, nil, params)
+void MakeTestRaceStart(AdhocCode& code, const ArcadeSite& site) {
+    // main_loop's own locals here: self, update_context, id, context, top_project_name, params.
+    constexpr u32 kTopName = 4;
+    constexpr u32 kTopParams = 5;
+    constexpr u32 kLive = 6;
+    u32 next = site.locals;
+    const u32 it = next++, nick = next++, text = next++, sky_it = next++, sky = next++, skies = next++;
+    const u32 sky_id = next++, ctrl = next++, gp = next++, car = next++, pm = next++, race = next++;
+    const u32 error = next++, caught = next++;
+    // A name from outside the function: its parts and the whole, with a slot of its own.
+    std::vector<std::string> statics;
+    const auto global = [&](std::initializer_list<std::string_view> path) {
+        std::string whole;
+        for (const auto part : path) {
+            whole += whole.empty() ? "" : "::";
+            whole += part;
+        }
+        const auto known = std::find(statics.begin(), statics.end(), whole);
+        const u32 slot = static_cast<u32>(known - statics.begin());
+        if (known == statics.end()) {
+            statics.push_back(whole);
+        }
+        code.Op(38);
+        code.U32(static_cast<u32>(path.size()) + 1);
+        for (const auto part : path) {
+            code.Sym(part);
+        }
+        code.Sym(whole);
+        code.U32(site.statics + slot);
+    };
+    const auto write = [&](const char* file, const auto& value) { // pdistd::WriteFile(file, value)
+        global({"pdistd", "WriteFile"});
+        code.Text(file);
+        value();
+        code.Call(2);
+        code.Op(54);
+    };
+    const auto join = [&](u32 parts) { // the last `parts` values as one text
+        code.Op(30);
+        code.U32(parts);
+    };
+    const auto note = [&](const std::string& words) { write(kTestRaceFile, [&] { code.Text(words); }); };
+    const auto conditions = [&](const auto& label) {
+        global({"DMSAccessor", "CourseDataAccessor", "GetCourseConditionList(String,Bool)"});
+        label();
+        code.Bool(true);
+        code.Call(2);
+    };
+    const auto layouts = [&] { // for (nick of every layout) ...; returns the loop's start and the jump out of it
+        global({"DMSAccessor", "CourseDataAccessor", "GetCourseLayoutIDListAll"});
+        code.Call(0);
+        code.Get("iterator");
+        code.Store("rygt_in", it);
+        const u32 loop = code.Here();
+        code.Eval({"rygt_in"}, it);
+        code.Get("fetch_next");
+        const size_t done = code.Jump(15);
+        global({"DMSAccessor", "CourseDataAccessor", "GetCourseLayoutNickName"});
+        code.Eval({"rygt_in"}, it);
+        code.Op(8);
+        code.Call(1);
+        code.Store("rygt_nick", nick);
+        return std::pair{loop, done};
+    };
+    const TestRace& want = g_test_race;
+    std::vector<size_t> to_end;
+    const size_t attempt = code.Jump(32); // try
+
+    // Is there such a course? The accessors aren't asked about a label they don't know.
+    std::optional<size_t> found;
+    if (!want.label.empty()) {
+        const auto [loop, done] = layouts();
+        code.Eval({"rygt_nick"}, nick);
+        code.Text(want.label);
+        code.Binary("__eq__");
+        code.Land(code.Jump(15), loop);
+        found = code.Jump(13);
+        code.Land(done, code.Here());
+    }
+
+    // The list: a line per layout, label, name and conditions (number, time of day, time, weather, * the default).
+    code.Text("");
+    code.Store("rygt_text", text);
+    {
+        const auto [loop, done] = layouts();
+        code.Eval({"rygt_nick"}, nick); // the tour's rule: layouts named test* never finish loading
+        code.Get("beginWith");
+        code.Text("test");
+        code.Call(1);
+        const size_t usable = code.Jump(15);
+        code.Land(code.Jump(13), loop);
+        code.Land(usable, code.Here());
+        code.Eval({"rygt_text"}, text);
+        code.Eval({"rygt_nick"}, nick);
+        code.Text("\t");
+        global({"DMSAccessor", "CourseDataAccessor", "GetTextCourseName"});
+        code.Eval({"rygt_nick"}, nick);
+        code.Call(1);
+        join(4);
+        code.Store("rygt_text", text);
+        conditions([&] { code.Eval({"rygt_nick"}, nick); });
+        code.Get("iterator");
+        code.Store("rygt_sky_in", sky_it);
+        const u32 sky_loop = code.Here();
+        code.Eval({"rygt_sky_in"}, sky_it);
+        code.Get("fetch_next");
+        const size_t skies_done = code.Jump(15);
+        code.Eval({"rygt_sky_in"}, sky_it);
+        code.Op(8);
+        code.Store("rygt_sky", sky);
+        code.Eval({"rygt_text"}, text);
+        code.Text("\t");
+        code.Eval({"rygt_sky"}, sky);
+        code.Get("ID");
+        for (const char* field : {"TimeOfDayName", "StartTime", "StartWeather"}) {
+            code.Text(" ");
+            code.Eval({"rygt_sky"}, sky);
+            code.Get(field);
+        }
+        join(9);
+        code.Store("rygt_text", text);
+        code.Eval({"rygt_sky"}, sky);
+        code.Get("DefaultSky");
+        code.Land(code.Jump(15), sky_loop);
+        code.Eval({"rygt_text"}, text);
+        code.Text("*");
+        join(2);
+        code.Store("rygt_text", text);
+        code.Land(code.Jump(13), sky_loop);
+        code.Land(skies_done, code.Here());
+        code.Eval({"rygt_text"}, text);
+        code.Text("\n");
+        join(2);
+        code.Store("rygt_text", text);
+        code.Land(code.Jump(13), loop);
+        code.Land(done, code.Here());
+    }
+    write(kTestRaceLabelsFile, [&] { code.Eval({"rygt_text"}, text); });
+    note(want.label.empty() ? "the list of courses is in rygt_course_labels.txt; the world map starts\n"
+                            : "NO RACE: no course has the label " + want.label +
+                                  "; the labels are in rygt_course_labels.txt; the world map starts\n");
+    to_end.push_back(code.Jump(13));
+
+    if (found) {
+        code.Land(*found, code.Here());
+        // sky_id = Int(GetCourseConditionList(label, true)[condition].ID), as the conditions page
+        std::optional<size_t> no_sky;
+        if (want.condition < kTestRaceConditions) {
+            conditions([&] { code.Text(want.label); });
+            code.Store("rygt_skies", skies);
+            code.Eval({"rygt_skies"}, skies);
+            code.Get("size");
+            code.Int(want.condition);
+            code.Binary("__gt__");
+            no_sky = code.Jump(15);
+            code.Element(want.condition, "rygt_skies", skies);
+            code.Store("rygt_sky", sky);
+            global({"Int"});
+            code.Eval({"rygt_sky"}, sky);
+            code.Get("ID");
+            code.Call(1);
+        } else {
+            code.Int(want.condition);
+        }
+        code.Store("rygt_sky_id", sky_id);
+        // gp = ctrl.GetSingleRaceGP(renderContext (unused), label, sky_id, no Sophy), then the difficulty's grid,
+        // laps and prizes, as DifficultyListBoxEvent.on_initialize. Neither asks the control for its context.
+        global({"main", "gt7", "WorldCircuit", "WorldCircuitControl"});
+        code.Call(0);
+        code.Store("rygt_ctrl", ctrl);
+        code.Eval({"rygt_ctrl"}, ctrl);
+        code.Get("GetSingleRaceGP");
+        code.Op(22);
+        code.Text(want.label);
+        code.Eval({"rygt_sky_id"}, sky_id);
+        code.Bool(false);
+        code.Call(4);
+        code.Store("rygt_gp", gp);
+        code.Eval({"rygt_gp"}, gp);
+        code.Op(22);
+        code.Binary("__ne__");
+        const size_t no_gp = code.Jump(15);
+        static constexpr const char* kDifficulties[] = {
+            "SetupQuickRaceDifficultyToEasy", "SetupQuickRaceDifficultyToNormal", "SetupQuickRaceDifficultyToHard"};
+        code.Eval({"rygt_ctrl"}, ctrl);
+        code.Get(kDifficulties[want.difficulty]);
+        code.Eval({"rygt_gp"}, gp);
+        code.Bool(true);
+        code.Call(2);
+        code.Op(54);
+        global({"Music", "InjectParameterForArcade"}); // it finds the region by the course itself
+        code.Eval({"rygt_gp"}, gp);
+        code.Int(0);
+        code.Call(2);
+        code.Op(54);
+        // The car: World Circuits checks the regulations with a dialog service of its page first; Arcade and the
+        // demo set the car this way, which needs none.
+        code.Eval({"rygt_ctrl"}, ctrl);
+        code.Method("GetRidingGarageCar");
+        code.Store("rygt_car", car);
+        global({"GTGameSystem", "Race", "MSystemBehavior"});
+        code.Call(0);
+        code.Get("SetUntestedCar(GTParameter.GameParameter,GTCarParameter.Car,UInt)");
+        code.Eval({"rygt_gp"}, gp);
+        code.Eval({"rygt_car"}, car);
+        code.Op(58); // UInt 0
+        code.U32(0);
+        code.Call(3);
+        const size_t no_car = code.Jump(15);
+        global({"main", "gt7", "GT7RaceSingle", "GT7RaceSingleParams"}); // type_ is Arcade by itself
+        code.Call(0);
+        code.Store("rygt_race", race);
+        code.Eval({"rygt_gp"}, gp);
+        code.Eval({"rygt_race"}, race);
+        code.Attr(3, "gameParameter_");
+        code.Op(57);
+        // The map as the project below: project_call_array[0] = [name, nil, params, nil], project_call_level = 1
+        global({"SequenceUtil", "getInstance"});
+        code.Call(0);
+        code.Store("rygt_pm", pm);
+        code.Op(50);
+        code.U32(4);
+        code.Eval({"top_project_name"}, kTopName);
+        code.Op(51);
+        code.Op(22);
+        code.Op(51);
+        code.Eval({"params"}, kTopParams);
+        code.Op(51);
+        code.Op(22);
+        code.Op(51);
+        code.Eval({"rygt_pm"}, pm);
+        code.Get("project_call_array");
+        code.Int(0);
+        code.Op(61);
+        code.Op(57);
+        code.Int(1);
+        code.Eval({"rygt_pm"}, pm);
+        code.Attr(3, "project_call_level");
+        code.Op(57);
+        // Whatever throws before this leaves the map in place.
+        code.Text("gt7_race_single");
+        code.Store("top_project_name", kTopName);
+        code.Eval({"rygt_race"}, race);
+        code.Store("params", kTopParams);
+        write(kTestRaceFile, [&] {
+            code.Text("RACE: " + want.label + ", preset ");
+            code.Eval({"rygt_sky_id"}, sky_id);
+            u32 parts = 5;
+            if (no_sky) {
+                for (const char* field : {"TimeOfDayName", "StartTime", "StartWeather"}) {
+                    code.Text(" ");
+                    code.Eval({"rygt_sky"}, sky);
+                    code.Get(field);
+                }
+                parts += 6;
+            }
+            code.Text(fmt::format(", difficulty {}, car ", want.difficulty));
+            code.Eval({"rygt_car"}, car);
+            code.Method("getCarLabel");
+            code.Text("\n");
+            join(parts);
+        });
+        to_end.push_back(code.Jump(13));
+        const auto fail = [&](size_t jump, const std::string& why) {
+            code.Land(jump, code.Here());
+            note("NO RACE: " + why + "; the world map starts\n");
+            to_end.push_back(code.Jump(13));
+        };
+        if (no_sky) {
+            fail(*no_sky, want.label + " has no condition " + std::to_string(want.condition));
+        }
+        fail(no_gp, "the game made no parameters for " + want.label);
+        fail(no_car, "the game did not take the garage's car");
+    }
+    for (const size_t jump : to_end) {
+        code.Land(jump, code.Here());
+    }
+    code.EndTry(kLive);
+    const size_t after = code.Jump(13);
+    // catch (e), as the compiler writes it (SequenceController's sequence_loop)
+    code.Land(attempt, code.Here());
+    code.Int(0);
+    code.Var(36, {"rygt_error"}, error);
+    code.Op(44);
+    code.Var(36, {"rygt_catch"}, caught);
+    code.Op(57);
+    write(kTestRaceFile, [&] {
+        code.Text("the script threw (no race, unless one loads now): ");
+        code.Eval({"rygt_error"}, error);
+        code.Text("\n");
+        join(3);
+    });
+    code.Land(after, code.Here());
+    if (next - site.locals > kTestRaceLocals || statics.size() > kTestRaceStatics) {
+        std::fprintf(stderr, "[patch] TEST-GT7-947: %u locals and %zu names: raise kTestRaceLocals/kTestRaceStatics\n",
+                     next - site.locals, statics.size());
+    }
+}
+
+const ArcadeSite kTestRaceBootSites[] = {
+    {"gt7/menu/app/boot/events/TopRootWindowEvent.swift", "onBootSequenceDone", 155, 13, 4, 130, MakeTestRaceBoot, 0,
+     142, 0, 0, 0},
+};
+const ArcadeSite kTestRaceStartSites[] = {
+    {"gt7/main_loop.adi", "main_loop", 65, 7, 9, 28, MakeTestRaceStart, 0, 0, 16, kTestRaceLocals, kTestRaceStatics},
+};
+
+std::vector<std::filesystem::path> PrepareFolders(); // the game's /APP_DATA, below
+
+// Brings what the script wrote into the log. Started when main_loop is changed, before it runs.
+void WatchTestRace() {
+    std::vector<std::filesystem::path> files;
+    for (const auto& folder : PrepareFolders()) {
+        files.push_back(folder / std::filesystem::path{kTestRaceFile}.filename());
+        std::error_code ec;
+        std::filesystem::remove(files.back(), ec); // the last start's
+    }
+    std::thread([files] {
+        for (int i = 0; i < 3000; ++i) { // five minutes
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            for (const auto& path : files) {
+                std::FILE* f = _wfopen(path.c_str(), L"rb");
+                if (!f) {
+                    continue;
+                }
+                char line[1024];
+                const size_t size = std::fread(line, 1, sizeof(line) - 1, f);
+                std::fclose(f);
+                line[size] = 0;
+                if (size != 0 && line[size - 1] == '\n') { // written whole
+                    std::fprintf(stderr, "[patch] TEST-GT7-947 %s", line);
+                    return;
+                }
+            }
+        }
+        std::fprintf(stderr, "[patch] TEST-GT7-947: the script wrote nothing in five minutes\n");
+    }).detach();
+}
+#endif // RYGT_VR_DEV
+
 // FEAT-GT7-341: any button skips the cameras that show the grid before a race (the Power Pack's).
 // GridIntroductionRootEvent.onKeyPress ends them on F1 in the game's debug build only:
 //   <here> if (GetVersionBuild() == "debug" && keyEvent.keysym == 65470) { <skip> }
@@ -3852,6 +4335,11 @@ bool g_prepare_tour = false; // FEAT-SGT-127: on once its load hooks are in (Ins
 std::vector<ScriptCopy> g_script_copies;
 
 bool AnyScriptPatch() {
+#ifdef RYGT_VR_DEV
+    if (g_test_race.on) { // TEST-GT7-947
+        return true;
+    }
+#endif
     return g_arcade_memory || g_grid_skip || g_prepare_tour;
 }
 
@@ -3940,6 +4428,27 @@ u64 ReadScriptCopy(ScriptCopy& copy, u8* to, u64 size) {
                                      "preparation tour\n");
             }
         }
+#ifdef RYGT_VR_DEV
+        if (g_test_race.on) { // TEST-GT7-947
+            const auto change = [&](std::span<const ArcadeSite> sites, const char* what) {
+                ArcadeScriptPatch patch{data, sites};
+                std::vector<u8> changed;
+                const bool done = patch.Run(changed);
+                if (done) {
+                    std::fprintf(stderr, "[patch] TEST-GT7-947 %s (%zu bytes added)\n", what,
+                                 changed.size() - data.size());
+                    data.swap(changed);
+                } else if (patch.Seen()) {
+                    std::fprintf(stderr, "[patch] TEST-GT7-947: not applied, the script differs: %s\n", what);
+                }
+                return done;
+            };
+            if (change(kTestRaceStartSites, "the race's project goes before the world map")) {
+                WatchTestRace();
+            }
+            change(kTestRaceBootSites, "the boot ends without films and title");
+        }
+#endif
         copy.data.swap(data);
     }
     const u64 count = std::min<u64>(size, copy.data.size() - copy.served);
@@ -3992,6 +4501,9 @@ void InstallGt7ScriptDump(u8* base) {
         return;
     }
     g_arcade_memory = !(memory && memory[0] == '0');
+#ifdef RYGT_VR_DEV
+    g_test_race = ParseTestRace(std::getenv("RYGT_TEST_RACE")); // TEST-GT7-947
+#endif
     const char* grid_skip = std::getenv("SHADGT_GT7_SKIP_GRID_SHOWCASE"); // FEAT-GT7-341
     g_grid_skip = !(grid_skip && grid_skip[0] == '0');
     // FEAT-SGT-127: wanted with the preparation's capture; InstallPrepareTour keeps it only if its
@@ -7731,6 +8243,7 @@ void PS4_SYSV_ABI TelemetryUpdateHookGt7(void* service, void* context) {
     g_telemetry_update_gt7(service, context);
     const auto* packet = static_cast<const u8*>(service) + 0x1dc;
     RytyRig::Publish(packet);
+    Vulkan::RytyVr::Stats::Place(packet); // FEAT-GT7-1198
     // FIX-GT7-197: DLSS frame generation runs only while this packet says the car is on track;
     // without it, GT7 kept frame generation suspended in races (RyGT #122).
     Vulkan::RytyDlssG::PublishTelemetry(packet);
@@ -8553,6 +9066,39 @@ void InstallGt7NoSpectators(u8* base) {
         }
     }
     std::fprintf(stderr, "[patch] GT7 no spectators: unsupported executable, not applied\n");
+}
+
+// FIX-GT7-373: a design made from a car's factory livery becomes the player's own offline too. A new design starts as a
+// copy of the one on the car, its author with it: for a factory livery "official, not editable". GT7 then puts the player
+// in as the author (eboot 1.73 0x3981280 for cars, 0x3989390 for helmets and suits), with "editable, not official"; but it
+// takes the player's online ID for that and leaves everything as it is when there is none. Offline there never is one, so
+// the design stayed official: always named "Original Livery", a new copy at each save, and paint, decals and race options
+// deleting each other (RyGT #255, #347, #508). It no longer leaves: the ID stays empty, as in the designs that did work
+// offline, and the game fills in the local player when it saves.
+// SHADGT_GT7_OWN_DESIGNS=0: as before.
+void InstallGt7OwnDesigns(u8* base) {
+    if (!Common::IsGt7()) return;
+    if (const char* env = std::getenv("SHADGT_GT7_OWN_DESIGNS"); env && env[0] == '0') {
+        return;
+    }
+    // cmp qword ptr [rbp-0x40], 0 (the ID's length); je past the change. The same bytes in both versions.
+    const std::vector<u8> original{0x48, 0x83, 0x7d, 0xc0, 0x00, 0x0f, 0x84, 0x5c, 0x01, 0x00, 0x00};
+    const std::vector<u8> stay{0x48, 0x83, 0x7d, 0xc0, 0x00, 0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00}; // je -> nop
+    struct Version {
+        u32 car, driver;
+    };
+    for (const Version& at : {Version{0x37ee621, 0x37f66ee} /* 1.71 */, Version{0x3981301, 0x39893ce} /* 1.73 */}) {
+        const auto holds = [&](u32 rva) {
+            return ReadableRange(base + rva, original.size()) &&
+                   std::memcmp(base + rva, original.data(), original.size()) == 0;
+        };
+        if (holds(at.car) && holds(at.driver)) {
+            Apply(base, Patch{at.car, original, stay, "FIX-GT7-373 a car's design is the player's own"});
+            Apply(base, Patch{at.driver, original, stay, "FIX-GT7-373 a helmet's or suit's design is the player's own"});
+            return;
+        }
+    }
+    std::fprintf(stderr, "[patch] FIX-GT7-373 own designs: unsupported executable, not applied\n");
 }
 
 // FEAT-GT7-349: GT7's units of measurement, chosen by the player. The game keeps seven numbers (speed,
@@ -11288,6 +11834,7 @@ void RytyApplyGamePatches() {
     InstallDebugSettingsTab(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7SkipIntro(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7NoSpectators(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+    InstallGt7OwnDesigns(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7Units(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallExperimentalSceneViewport(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMenuSnapshotSessionGuard(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
@@ -11325,6 +11872,9 @@ void RytyApplyGamePatches() {
     InstallSceneCommandLog(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // DIAG-SGT-320
     InstallGt7RaceSignal(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-002
     InstallGt7RivalCars(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));  // DIAG-GT7-808
+#ifdef RYGT_VR_DEV
+    InstallGt7TestSky(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // TEST-GT7-979
+#endif
     InstallGt7ShapePump(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));  // PERF-GT7-260
     Gt7RaceRateHooks::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-GT7-317
     Vulkan::Gt7LateFrames::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // PERF-SGT-501, after it

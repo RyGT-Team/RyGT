@@ -54,6 +54,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_focus.h"
+#include "video_core/renderer_vulkan/early_depth.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 #ifdef _WIN32
@@ -585,6 +586,10 @@ GraphicsPipeline::GraphicsPipeline(
         joins_eyes = fits;
     }
     if (const auto* const fs = infos[u32(Shader::SwStage::Fragment)]) sharp_step = RytyVr::StepReads(static_cast<u32>(fs->pgm_hash));
+    if (const auto* const fs = infos[u32(Shader::SwStage::Fragment)]) sharp_table = RytyVr::HeapViews() && (glass.binding != ~0u || RytyVr::FocusPushes(fs->pgm_hash)); // FIX-GT7-995
+    if (const auto* const fs = infos[u32(Shader::SwStage::Fragment)]; fs && u32(fs->pgm_hash) == 0xcfa125dd && RytyVr::HeapViews()) {
+        smoothing = RytyVr::TaaIsOurs(modules[u32(Shader::SwStage::Fragment)]) ? 2 : 1; // FIX-GT7-998
+    }
     BuildDescSetLayout(preloading);
     const auto debug_str = GetDebugString();
     const bool window_places = std::ranges::any_of(runtime_infos, [](const auto& one) { // GFX-GT7-371
@@ -919,6 +924,20 @@ GraphicsPipeline::GraphicsPipeline(
             .module = CompileSPV(sdata.fragment, instance.GetDevice()),
             .pName = "main",
         });
+    }
+
+    // PERF-GT7-981 (SHADGT_EARLY_DEPTH): the depth test before the pixel shader, where that changes nothing in the picture. Alpha to
+    // coverage takes samples away after the shader, so such a pipeline keeps the plain module; so does one without depth or colours.
+    bool early_depth = false;
+    if (const auto* const early_fs = infos[u32(Shader::SwStage::Fragment)]; early_fs && EarlyDepth::Want().on) {
+        const bool fits = (key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid || key.stencil_format != AmdGpu::DepthBuffer::StencilFormat::Invalid) &&
+                          key.num_color_attachments != 0 && !key.alpha_to_coverage;
+        for (auto& one : shader_stages) {
+            if (one.stage != vk::ShaderStageFlagBits::eFragment) continue;
+            const vk::ShaderModule plain = one.module;
+            one.module = EarlyDepth::Choose(instance.GetDevice(), plain, early_fs->pgm_hash, fits);
+            early_depth = one.module != plain;
+        }
     }
 
     const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci = {
@@ -1337,7 +1356,13 @@ GraphicsPipeline::GraphicsPipeline(
         .coverageReductionMode = vk::CoverageReductionModeNV::eTruncate,
     };
     vk::PipelineMultisampleStateCreateInfo output_multisampling = sdata.multisampling;
-    if (instance.IsCoverageTruncateOn() && !sdata.multisampling.sampleShadingEnable) {
+#ifdef RYGT_VR_DEV
+    static const bool no_truncate = std::getenv("RYGT_TEST_NO_TRUNCATE") != nullptr; // the full screen pass of the garage, ps df9189f9
+    const bool truncates = !(no_truncate && infos[u32(Shader::SwStage::Fragment)] && static_cast<u32>(infos[u32(Shader::SwStage::Fragment)]->pgm_hash) == 0xdf9189f9u);
+#else
+    constexpr bool truncates = true;
+#endif
+    if (truncates && instance.IsCoverageTruncateOn() && !sdata.multisampling.sampleShadingEnable) {
         std::array<u32, AmdGpu::NUM_COLOR_BUFFERS> colors{};
         for (u32 i = 0; i < key.num_color_attachments; ++i) {
             colors[i] = color_formats[i] != vk::Format::eUndefined ? static_cast<u32>(color_samples[i])
@@ -1388,6 +1413,20 @@ GraphicsPipeline::GraphicsPipeline(
         fragment_multisampling.pNext = &fragment_sample_locations;
     }
 
+    static_cast<void>(early_depth); // read by test builds only
+#if defined(RYGT_VR_DEV) && defined(RYGT_OPENXR)
+    if (const auto* const look_fs = infos[u32(Shader::SwStage::Fragment)]) { // DIAG-GT7-980
+        const auto written = [](const auto& resource) { return bool(resource.is_written); };
+        const u32 look_bits = (look_fs->has_discard || EarlyDepth::Discards(modules[u32(Shader::SwStage::Fragment)]) ? 1u : 0u) | (look_fs->stores.GetAny(Shader::IR::Attribute::Depth) ? 2u : 0u) |
+                              (std::ranges::any_of(look_fs->buffers, written) || std::ranges::any_of(look_fs->images, written) ? 4u : 0u) |
+                              (key.alpha_to_coverage ? 8u : 0u) | (look_fs->attribute_flags_known ? 0u : 16u) | (early_depth ? 32u : 0u);
+        // DIAG-GT7-982, above the low byte: raster, first colour and depth samples, sample shading, tessellation, fewer colour samples cut by TRUNCATE, colours
+        const u32 more = u32(sdata.multisampling.rasterizationSamples) | (key.num_color_attachments ? u32(color_samples[0]) << 4 : 0u) | u32(key.depth_samples) << 8 |
+                         (sdata.multisampling.sampleShadingEnable ? 1u << 12 : 0u) | (tessellated ? 1u << 13 : 0u) | (output_multisampling.pNext ? 1u << 14 : 0u) |
+                         u32(key.num_color_attachments) << 16;
+        RytyVr::LookShader(look_bits | more << 8, key.stage_hashes[u32(Shader::SwStage::Fragment)]);
+    }
+#endif
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
         .pNext = &pipeline_rendering_ci,
         .flags = rate_flags | (tessellated && plain_tessellated
@@ -2512,11 +2551,16 @@ void GraphicsPipeline::GetVertexInputs(
 
 int GraphicsPipeline::ReadRawVertexSharps(
     std::array<AmdGpu::Buffer, MaxVertexBufferCount>& raw) const {
+    return ReadRawVertexSharps(raw, GetStage(Shader::SwStage::Vertex));
+}
+
+int GraphicsPipeline::ReadRawVertexSharps(std::array<AmdGpu::Buffer, MaxVertexBufferCount>& raw,
+                                          const Shader::Info& vertex) const {
     if (fetch_shader.Empty() || fetch_shader.attributes.empty()) {
         return 0;
     }
     if (!(group_vertex_sharps || single_vertex_sharp) ||
-        !ReadVertexSharpTable(fetch_shader, GetStage(Shader::SwStage::Vertex), raw)) {
+        !ReadVertexSharpTable(fetch_shader, vertex, raw)) {
         return -1;
     }
     return static_cast<int>(fetch_shader.attributes.size());
@@ -2547,6 +2591,10 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
         set_layouts = {};
         set_layouts[0] = heap->Layout();
         num_sets = 1;
+        if (glass.binding != ~0u) { // FIX-GT7-995: a word of the pixel shader's table
+            glass.set = Shader::Backend::StageSet(u32(Shader::SwStage::Fragment));
+            glass.layout = heap->Layout();
+        }
         return;
     }    // SHD-002: one set per stage, its bindings numbered from 0.
     std::array<boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32>,

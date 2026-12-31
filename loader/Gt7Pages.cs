@@ -23,6 +23,43 @@ namespace RyGT
         /// GT7's Display, Graphics, Controls, Online and Account pages, as ryGT7's launcher had them (the
         /// Game, Shaders, About and Advanced pages are both games'; RyGTLoader.cs). Returns what to run
         /// after Rowify (the Graphics rows it replaced are shown or hidden again).
+        /// FEAT-GT7-1291: 1 leaves the player's own driver or steering wheel out (FEAT-GT7-1290, GT7 1.73), with a headset and without one.
+        internal const string HideDriver = "SHADGT_GT7_HIDE_DRIVER", HideWheel = "SHADGT_GT7_HIDE_WHEEL";
+
+        void BuildCockpit(TableLayoutPanel graphicsPage)
+        {
+            var cockpit = Section(graphicsPage, "Cockpit");
+            var driver = new ToggleRow { Name = HideDriver, Text = "Hide driver", NoLine = true, AccessibleName = "Hide driver" };
+            cockpit.Controls.Add(driver);
+            var wheel = new ToggleRow { Name = HideWheel, Text = "Hide steering wheel", NoLine = true, AccessibleName = "Hide steering wheel" };
+            cockpit.Controls.Add(wheel);
+            cockpit.Controls.Add(Hint("Leaves out the driver's body and hands, or the steering wheel, in your own car, on the monitor and in VR. The other cars keep theirs. Also gone when you see your car from outside. Needs GT7 1.73. Takes effect when the game starts."));
+            bool reading = false;
+            Action read = delegate
+            {
+                reading = true;
+                try
+                {
+                    var env = SettingsOf(GameKind.GT7).Env;
+                    driver.Checked = VrDetail.Read(env, HideDriver, 0) == 1;
+                    wheel.Checked = VrDetail.Read(env, HideWheel, 0) == 1;
+                }
+                finally { reading = false; }
+            };
+            Action<string, bool> write = delegate (string name, bool on)
+            {
+                if (reading) return;
+                var s = SettingsOf(GameKind.GT7);
+                VrDetail.Write(s.Env, name, on ? 1 : 0);
+                try { s.Save(); }
+                catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
+            };
+            read();
+            graphicsPage.VisibleChanged += delegate { if (graphicsPage.Visible) read(); }; // the Advanced page may have changed them
+            driver.CheckedChanged += delegate { write(HideDriver, driver.Checked); };
+            wheel.CheckedChanged += delegate { write(HideWheel, wheel.Checked); };
+        }
+
         Action BuildGt7Pages(TableLayoutPanel graphicsPage, TableLayoutPanel pro, TableLayoutPanel upscaling, TableLayoutPanel frameGen)
         {
             // ---- Graphics
@@ -419,6 +456,7 @@ namespace RyGT
             fpsNote.Visible = RaceFrameRates[fpsLock.SelectedIndex] > 60;
             // Texture sharpness, shadows, reflections and spectators: the Picture card both games share.
             AddPictureSettings(graphicsPage, GameKind.GT7);
+            BuildCockpit(graphicsPage); // FEAT-GT7-1291
             // Shader cache size (GPU.driver_cache_gb, GPU.driver_cache_unlimited; the game gets it as
             // RYGT_DRIVER_CACHE_MAX_MB): the renderer's saved GPU shader cache, like NVIDIA's own
             // setting. 0 turns it off; a bigger cache keeps more cars and tracks compiled, and is saved
@@ -456,6 +494,7 @@ namespace RyGT
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
             };
 
+            BuildHiddenObjects(graphicsPage); // FEAT-GT7-1222
             BuildVrDetail(graphicsPage); // FEAT-GT7-899
 
             // ---- Controls: the page both games share (BuildControlsPage, FEAT-RT-062).
@@ -630,14 +669,19 @@ namespace RyGT
             int stored;
             language.SelectedIndex = int.TryParse(ReadStringSetting("General", "system_language", "1"), out stored) &&
                                      stored >= 0 && stored < SystemLanguages.Length ? stored : 1;
+            // FEAT-GT7-917: tell players with an existing conversion when to run Set up.
+            var thaiHint = Hint("Thai menus in GT7 US 1.73: run Set up once with Thai selected, then press Play. Requires Thai text in the game data.");
+            thaiHint.Visible = language.SelectedIndex.ToString() == Gt7Thai.Language;
             language.SelectedIndexChanged += delegate
             {
+                thaiHint.Visible = language.SelectedIndex.ToString() == Gt7Thai.Language;
                 try { WriteSetting("General", "system_language", language.SelectedIndex.ToString()); }
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
             };
             row.Controls.Add(label);
             row.Controls.Add(language);
             panel.Controls.Add(row);
+            panel.Controls.Add(thaiHint);
         }
 
         // FEAT-GT7-349: GT7's units of measurement, which the game only takes from its language. One setting,
@@ -1069,8 +1113,10 @@ namespace RyGT
             }
             if (addDlss != null) addDlss.Enabled = !busy && !running;
             if (downloadDlss != null) downloadDlss.Enabled = !busy && !running;
-            if (!busy) status.Text = ready ? "Ready. Press Play." : "Not set up yet: open the settings (the gear), pick your game's folders and press Set up.";
+            gt7Runs = running; // PERF-GT7-1178
+            // Once: every change of the text paints the home view.
             if (running) status.Text = "GT7 is running. Close the game before running Set up.";
+            else if (!busy) status.Text = ready ? "Ready. Press Play." : "Not set up yet: open the settings (the gear), pick your game's folders and press Set up.";
         }
 
 
@@ -1104,6 +1150,7 @@ namespace RyGT
             var layout = new GameLayout(baseDir, updateDir, root);
             settings.Save();
             Log("Gran Turismo 7 (" + layout.Edition + "), update " + (layout.Update ?? "unknown") + " (APP_VER " + layout.Version + ")");
+            LogMissingArchives(GameKind.GT7, layout.Get); // FEAT-RT-185
             // FEAT-GT7-275, FIX-GT7-276: select the eboot profile by update. Online play is a launch setting.
             bool update173 = Gt7Update173.Candidate(layout.Update);
             if (!update173) SaveImport173.Guard(root, false);
@@ -1214,6 +1261,9 @@ namespace RyGT
                 if (sourceHash != Gt7Update173.FileHash(layout.Get("eboot.bin")) ||
                     profile173.Identity() != OfflinePatch.Load173(Path.Combine(root, "patches")).Identity())
                     throw new InvalidDataException("GT7 1.73 input or profile changed during Set up. Try again.");
+                // FEAT-GT7-917: never edit the original dump or the installed executable in place.
+                if (Gt7Thai.Requested(layout.Edition, update173, GameSetting(root, "General", "system_language") as string))
+                    Gt7Thai.Prepare(convertedExe, line => Log(line));
                 stamp173 = Gt7Update173.State(sourceHash, profile173, convertedExe);
                 PrepareSave173(root, false);
                 SaveImport173.Guard(root, true, WarnUnknown173);
@@ -1262,12 +1312,7 @@ namespace RyGT
         }
 
 
-        bool Installed173()
-        {
-            if (!File.Exists(OfflineStampPath)) return false;
-            string stamp = File.ReadAllText(OfflineStampPath).Trim();
-            return stamp == Gt7Update173.Stamp || stamp.StartsWith(Gt7Update173.Stamp + "-names171", StringComparison.Ordinal);
-        }
+        bool Installed173() { return Gt7Update173.Installed(root); }
 
         string OfflinePatchPath { get { return Path.Combine(root, "patches", GameLayout.TitleId + ".xml"); } }
 
@@ -1585,6 +1630,7 @@ namespace RyGT
                                 "Check that the game and update folders in the settings still exist, then press Set up again.");
                 return;
             }
+            if (!ConfirmArchives()) return; // FEAT-RT-185
             if (!ConfirmPageFile()) return; // FEAT-RT-080
             // The one-time steps below can take minutes (copying shaders, preparing them), so they run
             // beside the window, which keeps showing their progress.
@@ -1731,6 +1777,11 @@ namespace RyGT
                     TrophyStore.ApplyEnvironment(root, start);
                     var customEnv = new Settings(GameInfo.GT7.IniPath(root)).Env;
                     ConfigureDisplayLaunch(start, root, GameInfo.GT7, customEnv);
+                    // FEAT-GT7-917: record a conflicting Advanced setting without logging personal data.
+                    if (language == Gt7Thai.Language)
+                        AppendSetupLog(root, GameInfo.GT7.TitleId, start.EnvironmentVariables["RYGT_SYSTEM_LANGUAGE"] == language
+                            ? "GT7 Thai: launch language 27 (Thai)."
+                            : "GT7 Thai: Advanced overrides the selected language. Check RYGT_SYSTEM_LANGUAGE.");
                     // FIX-RT-063: each one by name and value, so a bug report's setup.log shows them.
                     string customLine = CustomEnvironment.Describe(customEnv);
                     if (customLine != null) AppendSetupLog(root, GameInfo.GT7.TitleId, customLine);

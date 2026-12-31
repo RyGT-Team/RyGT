@@ -13,6 +13,9 @@
 #include "core/libraries/libs.h"
 #include "ime_dialog.h"
 #include "ime_dialog_ui.h"
+#ifdef RYTY_GPU
+#include "ryty_gpu/ryty_vr.h"
+#endif
 
 static constexpr std::array<float, 2> MAX_X_POSITIONS = {3840.0f, 1920.0f};
 static constexpr std::array<float, 2> MAX_Y_POSITIONS = {2160.0f, 1080.0f};
@@ -961,6 +964,11 @@ OrbisImeDialogStatus PS4_SYSV_ABI sceImeDialogGetStatus() {
         g_ime_dlg_status = OrbisImeDialogStatus::Finished;
     }
 
+#ifdef RYTY_GPU
+    if (g_ime_dlg_status == OrbisImeDialogStatus::Running && Vulkan::RytyVr::MonitorHidden()) {
+        g_ime_dlg_ui.FinishUnseen(); // FEAT-GT7-1191: the game would wait for ever
+    }
+#endif
     if (g_ime_dlg_status == OrbisImeDialogStatus::Running) {
         g_ime_dlg_state.CallTextFilter();
     } else if (g_ime_dlg_status == OrbisImeDialogStatus::Finished) {

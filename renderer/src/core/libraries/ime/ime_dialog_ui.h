@@ -174,6 +174,8 @@ public:
     ImeDialogUi& operator=(ImeDialogUi&& other);
 
     void Draw() override;
+    /// FEAT-GT7-1191: nobody sees it: done at once with the text it came with, without one cancelled.
+    void FinishUnseen();
 
 private:
     void FinishDialog(OrbisImeDialogEndStatus endstatus, bool restore_original, const char* reason);

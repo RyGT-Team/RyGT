@@ -16,6 +16,10 @@
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "PadSoundCard.hpp"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 static constexpr int PORT_TYPE_MAIN = 0;
 static constexpr int PORT_TYPE_BGM = 1;
 static constexpr int PORT_TYPE_VOICE = 2;
@@ -31,6 +35,7 @@ static constexpr std::uint32_t FORMAT_MASK = 0xFFu;
 static constexpr std::uint64_t TARGET_LATENCY_US = 40000;
 static constexpr std::uint64_t DRAIN_TIMEOUT_US = 200000;
 static constexpr std::uint64_t DRAIN_SLEEP_US = 1000;
+static constexpr std::uint64_t DRY_REPORT_US = 10000000; // FIX-RT-184: a line every 10 s at the most
 
 // FEAT-RT-174: the controller speaker port.
 static constexpr std::uint64_t PAD_PROBE_INTERVAL_US = 2000000;
@@ -98,6 +103,9 @@ struct Port {
     std::uint64_t lastOutputTime = 0;
     SDL_AudioDeviceID device = 0;
     SDL_AudioSpec spec = {};
+    bool started = false;       // FIX-RT-184: has put out a block
+    std::uint32_t dry = 0;      // how often its reserve ran out
+    std::uint64_t dryTold = 0;  // when that was last logged
     float tracePeak = 0.0f;   // APS5_TRACE_AUDIOOUT: loudest sample since the last report
     std::uint32_t traceBlocks = 0;
     PadSoundCard pad;                       // PORT_TYPE_PADSPK: the controller's sound card, when there is one
@@ -302,6 +310,44 @@ static void traceLevel(Port& port, const void* data) {
     }
 }
 
+// FIX-RT-184: the thread that puts out the game's sound goes before the others. The game asks the console for that; here the
+// priority it gives a thread is only remembered, so on a small, busy CPU (4 cores, a race with 12 cars or more) the thread
+// waited its turn behind GT7's jobs and the renderer, and the sound broke up (RyGT #387, #456). GT7's needs about a fifth of
+// one CPU thread and sleeps in between. RYGT_SOUND_FIRST=0: as before.
+static void raiseSoundThread() {
+#ifdef _WIN32
+    static const bool on = [] {
+        const char* env = std::getenv("RYGT_SOUND_FIRST");
+        return !(env && env[0] == '0');
+    }();
+    thread_local bool raised = false;
+    if (raised) return;
+    raised = true;
+    if (!on) return;
+    const bool done = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0;
+    std::fprintf(stderr, "[audioout] FIX-RT-184: sound thread %lu goes first%s\n", GetCurrentThreadId(), done ? "" : " (refused)");
+#endif
+}
+
+// FIX-RT-184: a port whose reserve ran dry gets it back at once, as silence, as the controller's speaker does. Filled up only by
+// a game that is ahead, it stayed near empty on a busy CPU: every small delay was a gap until the player paused.
+static void refillReserve(Port& port, std::uint32_t reserve, std::uint32_t block) {
+    if (!port.started) {
+        port.started = true;
+        return;
+    }
+    if (SDL_GetQueuedAudioSize(port.device) != 0) return;
+    port.dry++;
+    const std::uint64_t now = sceKernelGetProcessTime();
+    if (port.dryTold == 0 || now - port.dryTold >= DRY_REPORT_US) {
+        std::fprintf(stderr, "[audioout] FIX-RT-184: the sound ran dry %u times so far (port type %d)\n", port.dry, port.type);
+        port.dryTold = now;
+    }
+    if (reserve <= block) return;
+    const std::vector<std::uint8_t> silence(reserve - block, port.spec.silence);
+    SDL_QueueAudio(port.device, silence.data(), static_cast<Uint32>(silence.size()));
+}
+
 static void queueAudio(Port& port, const void* data) {
     if (data != nullptr && updatePadCard(port)) {
         queuePadSpeaker(port, data);
@@ -377,6 +423,7 @@ static void queueAudio(Port& port, const void* data) {
         nanosleep(&req, nullptr);
     }
 
+    refillReserve(port, minQueued, queueSize); // FIX-RT-184
     if (SDL_QueueAudio(port.device, queueData, queueSize) < 0) {
         throw std::runtime_error(std::string("SDL_QueueAudio: ") + SDL_GetError());
     }
@@ -476,6 +523,7 @@ int APS5_VABI sceAudioOutClose(int handle) {
 }
 
 int APS5_VABI sceAudioOutOutput(int handle, const void* ptr) {
+    raiseSoundThread();
     std::lock_guard<std::mutex> lock(g_mutex);
     Port* port = getPort(handle);
     if (port == nullptr) {
@@ -500,6 +548,7 @@ int APS5_VABI sceAudioOutOutput(int handle, const void* ptr) {
 }
 
 int APS5_VABI sceAudioOutOutputs(AudioOutOutputParam* param, std::uint32_t num) {
+    raiseSoundThread();
     if (param == nullptr || num == 0) {
         return -2144993276;
     }

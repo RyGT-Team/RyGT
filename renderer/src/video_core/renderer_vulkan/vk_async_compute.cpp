@@ -20,6 +20,9 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
+#ifdef RYGT_VR_DEV
+#include "video_core/renderer_vulkan/card_by_turns.h"
+#endif
 
 namespace Vulkan {
 
@@ -69,6 +72,15 @@ u64 AsyncCompute::Submit(CommandRing& ring, const vk::CommandBuffer* slot,
         told[at % told.size()] = {value, wait, graphics.CurrentTick(), GpuMarkers::Newest(), GpuMarkers::NowMs()};
         told_count.store(at + 1, std::memory_order_release);
     }
+#ifdef RYGT_VR_DEV
+    // DIAG-GT7-990: the compute queue's lists, just ahead of the submission on the thread that makes it (not where they go to the graphics queue).
+    static thread_local RytyVr::Ab::CardMark t_card_mark;
+    static CardByTurns* const card = RytyVr::Ab::g_card && !SameQueue()
+                                         ? new CardByTurns(instance.GetDevice(), instance.GetAsyncComputeFamily(),
+                                                           double(instance.GetPhysicalDevice().getProperties().limits.timestampPeriod), true)
+                                         : nullptr;
+    if (card) ring.RecordControl([ab = RytyVr::Ab::MarkForCard()](Scheduler&) { t_card_mark = ab; });
+#endif
     ring.RecordControl([this, slot, graphics_handle, wait, side, side_wait, value](Scheduler& scheduler) {
         RYVR_TIME('y', value);
         // PERF-GT7-852 (SHADGT_VR_DROP_WAITS=0: off): work already done is not waited for. Such a list took 0.7 to 1.3 ms at rainy
@@ -100,11 +112,27 @@ u64 AsyncCompute::Submit(CommandRing& ring, const vk::CommandBuffer* slot,
                                      : vk::PipelineStageFlags2{vk::PipelineStageFlagBits2::eAllCommands},
         };
         const vk::CommandBufferSubmitInfo commands{.commandBuffer = *slot};
+#ifdef RYGT_VR_DEV
+        std::array<vk::CommandBufferSubmitInfo, 3> stamped;
+        u32 command_count = 1;
+        const vk::CommandBufferSubmitInfo* all_commands = &commands;
+        if (card) {
+            timeline.Refresh();
+            const auto [first, last] = card->Next(value, std::exchange(t_card_mark, {}), [this](u64 tick) { return timeline.IsFree(tick); });
+            if (first) {
+                stamped = {vk::CommandBufferSubmitInfo{.commandBuffer = first}, commands, vk::CommandBufferSubmitInfo{.commandBuffer = last}};
+                command_count = 3, all_commands = stamped.data();
+            }
+        }
+#else
+        constexpr u32 command_count = 1;
+        const vk::CommandBufferSubmitInfo* const all_commands = &commands;
+#endif
         const vk::SubmitInfo2 submit{
             .waitSemaphoreInfoCount = waits,
             .pWaitSemaphoreInfos = before.data(),
-            .commandBufferInfoCount = 1,
-            .pCommandBufferInfos = &commands,
+            .commandBufferInfoCount = command_count,
+            .pCommandBufferInfos = all_commands,
             .signalSemaphoreInfoCount = 1,
             .pSignalSemaphoreInfos = &after,
         };

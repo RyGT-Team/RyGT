@@ -29,7 +29,8 @@ namespace fs = std::filesystem;
     return keep;
 }
 
-/// Shader stores alone: a headset's runs and a monitor's have one each (FEAT-SGT-082 is off in VR), and a
+/// Shader stores alone: a headset's runs and a monitor's have one each (SHADGT_JOINED_MAD is off in VR; from
+/// before PERF-GT7-1260 there may be one with descriptor sets too), and a
 /// headset's holds 187,000 pipelines: two more runs with another switch must not delete it. They are far smaller
 /// than a driver cache.
 [[nodiscard]] inline std::size_t KeepStores() {

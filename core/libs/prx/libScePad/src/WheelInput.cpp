@@ -604,6 +604,7 @@ bool WheelInput::Update() {
         lastCommand = lastDriveCommand;
     }
     Device* wheel = primary();
+    WheelForces applied{};
     if (wheel && wheel->haptic) {
         const bool nativeT300 = Pad::Wheel().IsT300();
         const bool hasT300Force = wanted.constant != 0 || wanted.spring != 0 || wanted.damper != 0;
@@ -616,11 +617,18 @@ bool WheelInput::Update() {
                 *id = -1;
             }
             wheel->played = {};
+            wheel->applied = {};
             wheel->slowConstant = 0;
             wheel->steeringSpeed = 0;
             wheel->centering = 0;
             wheel->lastSteeringAt = {};
         }
+        if (wheel->played.active) applied = wheel->applied;
+    }
+    {
+        // FEAT-RT-183: the wheel overlay reads this copy under forcesMutex, never the device list.
+        std::lock_guard lock(forcesMutex);
+        playedForces = applied;
     }
     if (wheel && wheel->vendor == VendorThrustmaster && wheel->lowerName.find("t300") != std::string::npos && now >= nextCheck) {
         nextCheck = now + std::chrono::seconds(1);
@@ -696,6 +704,18 @@ void WheelInput::SetForces(const WheelForces& wanted, bool drivingCommand) {
     std::lock_guard lock(forcesMutex);
     forces = wanted;
     if (drivingCommand) lastDriveCommand = std::chrono::steady_clock::now();
+}
+
+WheelForces WheelInput::RequestedForces() const {
+    std::lock_guard lock(forcesMutex);
+    return forces;
+}
+
+bool WheelInput::PlayedForces(WheelForces& out) const {
+    std::lock_guard lock(forcesMutex);
+    if (!playedForces.active) return false;
+    out = playedForces;
+    return true;
 }
 
 namespace {
@@ -793,6 +813,8 @@ void WheelInput::playForces(Device& device, const WheelForces& wanted, int steer
         damping = static_cast<int>(std::clamp(direction * device.steeringSpeed * perSpeed, -16384.0f, 16384.0f));
     }
     const int constant = std::clamp(wanted.constant + detail + damping, -32767, 32767);
+    const int level = std::clamp(scale(settings.ffbInvert ? -constant : constant), -32767, 32767);
+    device.applied.constant = level;
     if ((device.hapticFeatures & SDL_HAPTIC_CONSTANT) != 0 && (device.constantEffect < 0 || moved(constant, device.played.constant))) {
         SDL_HapticEffect effect;
         std::memset(&effect, 0, sizeof(effect));
@@ -800,8 +822,7 @@ void WheelInput::playForces(Device& device, const WheelForces& wanted, int steer
         effect.constant.direction.type = SDL_HAPTIC_CARTESIAN;
         effect.constant.direction.dir[0] = 1;
         effect.constant.length = SDL_HAPTIC_INFINITY;
-        const int level = scale(settings.ffbInvert ? -constant : constant);
-        effect.constant.level = static_cast<Sint16>(std::clamp(level, -32767, 32767));
+        effect.constant.level = static_cast<Sint16>(level);
         const int id = playEffect(device.haptic, device.constantEffect, effect, running);
         if (id < 0 && device.constantEffect < 0) PAD_WHEEL_LOG("Pad: wheel refused a constant force: %s", SDL_GetError());
         device.constantEffect = id;
@@ -836,5 +857,9 @@ void WheelInput::playForces(Device& device, const WheelForces& wanted, int steer
     condition(SDL_HAPTIC_SPRING, SDL_HAPTIC_SPRING, device.gameSpringEffect, wanted.spring, wanted.springCenter, device.played.spring, &device.played.springCenter, wanted.springLimit);
     condition(SDL_HAPTIC_DAMPER, SDL_HAPTIC_DAMPER, device.damperEffect, wanted.damper, 0, device.played.damper, nullptr, 0xFFFF);
     condition(SDL_HAPTIC_FRICTION, SDL_HAPTIC_FRICTION, device.frictionEffect, wanted.friction, 0, device.played.friction, nullptr, 0xFFFF);
+    device.applied.spring = std::clamp(scale(wanted.spring), 0, 32767);
+    device.applied.damper = std::clamp(scale(wanted.damper), 0, 32767);
+    device.applied.friction = std::clamp(scale(wanted.friction), 0, 32767);
+    device.applied.active = true;
     device.played.active = true;
 }

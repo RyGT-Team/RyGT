@@ -2,7 +2,7 @@
 // pipelines, asked once at the start.
 //
 // The driver takes a file of PipelineCacheFiles only while its own cache on the disk
-// (%LOCALAPPDATA%\NVIDIA\GLCache) holds the base the file was made beside (FIX-GT7-863). When
+// (%LOCALAPPDATA%\NVIDIA\GLCache) holds the base the file was made beside (FIX-GT7-928). When
 // something empties that cache every file is refused, and nothing noticed: the precompile's record
 // went on saying that all is built, and each pipeline was compiled in the race (about 250 ms).
 //
@@ -18,7 +18,7 @@
 //
 // Kept apart from the pipeline cache so it can be tested on its own. <pipelines folder>/base.txt:
 // magic \n current <generation> \n newest <generation> \n taken <generation> <contents> <recipe> ...
-// \n xxh3 of everything before it
+// \n xxh3 of everything before it (base-bindless.txt: the same for bindless in the headset, StartFrom)
 #pragma once
 
 #include <cstddef>
@@ -174,6 +174,13 @@ Verdict Judge(Contents& contents, const std::vector<std::string>& recipes, const
         return Verdict::Good;
     }
     return now.refused >= Enough ? Verdict::Gone : Verdict::Unknown;
+}
+
+/// Bindless in the headset has a file of its own (base-bindless.txt): its pipelines are others, and names of its recipes in
+/// base.txt would push out those the check goes by with descriptor sets. Before its first one, its files are where the
+/// other way's were written: that generation, with nothing known to be taken.
+inline Contents StartFrom(const Contents& other) {
+    return {.current = other.current, .newest = other.newest, .taken = {}};
 }
 
 /// After Verdict::Gone: the files made from now on carry a number no earlier ones have.

@@ -73,8 +73,10 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
     if (is_patched) {
         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
+        g_diag_program = info.pgm_hash; // PERF-GT7-981
         module = CompileSPV(*patch, instance.GetDevice(), instance.IsShaderObjectEnabled());
     } else {
+        g_diag_program = info.pgm_hash;
         module = CompileSPV(spv, instance.GetDevice(), instance.IsShaderObjectEnabled());
     }
 #ifndef NDEBUG
@@ -100,17 +102,8 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     return module;
 }
 
-PipelineCache::StoredListing PipelineCache::ReadStoredListing(u64 pgm_hash) {
-    return ReadStoredListing(pgm_hash, Storage::DataBase::Instance());
-}
-
-PipelineCache::StoredListing PipelineCache::ReadStoredListing(u64 pgm_hash,
-                                                              Storage::DataBase& store) {
-    // Each permutation is stored as <perm hash>.meta (key and shader info) and
-    // <program hash>_<index>.spv; indices are dense from 0 (PERF-013 numbers runtime ones after
-    // the stored ones), so the listing stops after a run of missing indices. Only file reads, so
-    // the PERF-038 reader thread can do it too.
-    StoredListing listing{.pgm_hash = pgm_hash};
+// Programs whose stored translations are not read (ReadStoredListing); FIX-SGT-572 keeps their modules.
+bool TranslatedEverySession(u64 pgm_hash) {
     // DIAG-191 (diagnosis, SHADGT_RETRANSLATE=<hex hash>,...): these programs are translated
     // again (and dumped with GPU.dump_shaders) instead of loaded from the store.
     static const std::vector<u64> retranslate = [] {
@@ -126,7 +119,22 @@ PipelineCache::StoredListing PipelineCache::ReadStoredListing(u64 pgm_hash,
         return hashes;
     }();
     // FIX-GT7-460: the store's copy may be from before the limit; it is small and translated once a session.
-    if (std::ranges::find(retranslate, pgm_hash) != retranslate.end() || ((pgm_hash == 0x542d1c1c || pgm_hash == 0x850c97f9) && Common::IsGt7())) {
+    return std::ranges::find(retranslate, pgm_hash) != retranslate.end() ||
+           ((pgm_hash == 0x542d1c1c || pgm_hash == 0x850c97f9) && Common::IsGt7());
+}
+
+PipelineCache::StoredListing PipelineCache::ReadStoredListing(u64 pgm_hash) {
+    return ReadStoredListing(pgm_hash, Storage::DataBase::Instance());
+}
+
+PipelineCache::StoredListing PipelineCache::ReadStoredListing(u64 pgm_hash,
+                                                              Storage::DataBase& store) {
+    // Each permutation is stored as <perm hash>.meta (key and shader info) and
+    // <program hash>_<index>.spv; indices are dense from 0 (PERF-013 numbers runtime ones after
+    // the stored ones), so the listing stops after a run of missing indices. Only file reads, so
+    // the PERF-038 reader thread can do it too.
+    StoredListing listing{.pgm_hash = pgm_hash};
+    if (TranslatedEverySession(pgm_hash)) {
         return listing;
     }
     u32 missing = 0;

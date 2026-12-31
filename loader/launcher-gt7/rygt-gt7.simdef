@@ -8,7 +8,7 @@
   },
   "TelemetryDefinition": {
     "LayoutMajorVersion": 1,
-    "LayoutMinorVersion": 0,
+    "LayoutMinorVersion": 3,
     "ProtocolVersion": 1,
     "Fields": [
       {
@@ -68,6 +68,10 @@
         "TypeName": "StandardField"
       },
       {
+        "FieldType": "EngineIgnitionOn",
+        "TypeName": "StandardField"
+      },
+      {
         "FieldType": "EngineStarted",
         "TypeName": "StandardField"
       },
@@ -105,6 +109,14 @@
       },
       {
         "FieldType": "Handbrake",
+        "TypeName": "StandardField"
+      },
+      {
+        "FieldType": "BrakeBias",
+        "TypeName": "StandardField"
+      },
+      {
+        "FieldType": "EngineMap",
         "TypeName": "StandardField"
       },
       {
@@ -212,7 +224,15 @@
         "TypeName": "StandardField"
       },
       {
+        "FieldType": "AbsSettingLevel",
+        "TypeName": "StandardField"
+      },
+      {
         "FieldType": "TcActive",
+        "TypeName": "StandardField"
+      },
+      {
+        "FieldType": "TcSettingLevel",
         "TypeName": "StandardField"
       },
       {
@@ -230,11 +250,62 @@
       {
         "FieldType": "WheelLockRearRight",
         "TypeName": "StandardField"
+      },
+      {
+        "FieldType": "WiperLevel",
+        "TypeName": "StandardField"
+      },
+      {
+        "FieldType": "HeadlightsActive",
+        "TypeName": "StandardField"
+      },
+      {
+        "FieldType": "HighBeamActive",
+        "TypeName": "StandardField"
+      },
+      {
+        "FieldType": "LowBeamActive",
+        "TypeName": "StandardField"
+      },
+      {
+        "FieldType": "TimeOfDay",
+        "TypeName": "StandardField"
+      },
+      {
+        "FieldType": "TrackProgression",
+        "TypeName": "StandardField"
+      },
+      {
+        "FieldType": "VehiclePositionNorth",
+        "TypeName": "StandardField"
+      },
+      {
+        "FieldType": "VehiclePositionEast",
+        "TypeName": "StandardField"
+      },
+      {
+        "FieldType": "VehiclePositionUp",
+        "TypeName": "StandardField"
+      },
+      {
+        "FieldType": "TrackLength",
+        "TypeName": "StandardField"
+      },
+      {
+        "FieldType": "EnvironmentId",
+        "TypeName": "StandardField"
+      },
+      {
+        "Name": "CarsInRace",
+        "DisplayName": "Cars in the race",
+        "Comment": "",
+        "BinaryType": 5,
+        "TypeName": "CustomTelemetryField"
       }
     ]
   },
   "GameSignature": 2695780948,
-  "TelemetrySignature": 3450655225,
+  "TelemetrySignature": 3209714238,
   "Name": "Gran Turismo 7 (RyGT)",
   "UniqueId": "b6d0a3b4-5a0e-4c0c-9d5b-7a1f5e7c1071",
   "DefaultUDPPort": 33760,

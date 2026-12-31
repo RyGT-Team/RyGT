@@ -70,6 +70,9 @@ inline bool HiddenNow(u64 hash) {
     return u32(hash) >= u32(r >> 32) && u32(hash) <= u32(r);
 }
 
+/// DIAG-GT7-914, word "skippair": SHADGT_VR_DEV_SKIP_PS's programs are left out for 0.4 s and drawn for 0.4 s in turn.
+inline std::atomic<bool> g_skip_paused{false};
+
 /// Counts the program; whether its draw or dispatch is to be left out.
 inline bool LeaveProgramOut(char kind, u64 hash, u64 frame, bool scene = false) {
     static const std::vector<u64> pixel = ProgramList("SHADGT_VR_DEV_SKIP_PS");
@@ -78,7 +81,7 @@ inline bool LeaveProgramOut(char kind, u64 hash, u64 frame, bool scene = false) 
     if (kind == 'p' && (HiddenNow(hash) || (hash != 0 && u32(hash) == Ab::Hidden()))) return true;
     if (const s32 bit = g_code_bit.load(std::memory_order_relaxed); scene && bit >= 0 && ProgramCode(hash) >> bit & 1) return true;
     const std::vector<u64>& list = kind == 'c' ? compute : pixel;
-    const bool out = !list.empty() && std::ranges::find(list, hash) != list.end();
+    const bool out = !list.empty() && !g_skip_paused.load(std::memory_order_relaxed) && std::ranges::find(list, hash) != list.end();
     if (!tell && !out) return false;
     static std::mutex mutex;
     static std::map<std::pair<char, u64>, u64> used;

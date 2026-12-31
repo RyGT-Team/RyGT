@@ -20,7 +20,15 @@ $manifest.DefaultUDPPort = $file.DefaultUDPPort
 $fieldType = $plugins.GetType("$space.Fields.StandardFields.StandardField", $true)
 $kind = $plugins.GetType("$space.Fields.StandardFields.StandardFieldType", $true)
 $manifest.TelemetryDefinition.Fields.Clear()
+$ownType = $plugins.GetType("$space.Fields.CustomFields.CustomTelemetryField", $true)
 foreach ($entry in $file.TelemetryDefinition.Fields) {
+    if ($entry.TypeName -eq 'CustomTelemetryField') { # a field of ours
+        $field = [Activator]::CreateInstance($ownType)
+        $field.Name = $entry.Name
+        $field.BinaryType = [Enum]::ToObject($ownType.GetProperty('BinaryType').PropertyType, $entry.BinaryType)
+        $manifest.TelemetryDefinition.Fields.Add($field)
+        continue
+    }
     $field = [Activator]::CreateInstance($fieldType)
     $fieldType.GetProperty('FieldType').SetValue($field, [Enum]::Parse($kind, $entry.FieldType))
     $manifest.TelemetryDefinition.Fields.Add($field)
@@ -40,3 +48,4 @@ $result = $parse.Invoke($parser, @(, [IO.File]::ReadAllBytes($Datagram)))
 if ("$($result.ParseStatus)" -ne 'Valid') { exit 1 }
 $result.Header | Format-List | Out-String -Width 200
 foreach ($pair in $result.Telemetry.Telemetry.GetEnumerator()) { '{0} = {1}' -f $pair.Key, $pair.Value.Value }
+foreach ($pair in $result.Telemetry.CustomFields.GetEnumerator()) { 'Custom_{0} = {1}' -f $pair.Key, $pair.Value.Value }

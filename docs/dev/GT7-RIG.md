@@ -40,6 +40,17 @@ the game reads for the packet's flag 0x800 at 0x1d11883: there it asks for both 
 on and 2 from the first touch of the brake, without any slip, so it only says whether ABS can work. "At work" is a wheel
 8 % slower than the road under braking: from there on the test car braked no harder (16 m/s², 23 December 2026).
 
+What the driver has set (FEAT-GT7-967) is not in the packet either. `AskCar` asks the same class for it, at slots
+counted from the traction control's state (0x270 on 1.71, 0x280 on 1.73): wipers +0x108, fuel map +0x1f0, brake balance
++0x528, TC level +0x540, ABS level +0x548 (0 off, 1 weak, 2 default). 
+SimHub's lap delta and estimated lap look up when the best lap was at the same place on the map, so they need the car's
+coordinates (`VehiclePosition...`); missing ones are 0, 0, 0 and the delta is then the lap's time so far. It keeps the
+laps by the track: its id is made from the lap's length, which a course and its reverse have in common. Its fuel per lap
+counts by `TrackProgression`, -1 while unknown. `AskEntry` asks the player's place in the race for it, the metres along
+the course (slot 0xc0), where the packet's writer asks it for a flag (0x1d11756 on 1.71, 0x1b2c545 on 1.73); `SeeCourse`
+sees the course when a race is set up (0x1f707fd, 0x1d71808): length +0x14, start +0x18, finish +0x1c, open or not +0x10.
+Driven on 1.71 and 1.73, on a closed course only.
+
 ## Tests
 
 **A rig moves on real data: no unattended race may reach it.** `RYGT_RIG_PORTS=10000` moves the game's four ports by

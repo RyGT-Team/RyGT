@@ -41,7 +41,7 @@ void NativeRenderer::Splice(std::source_location where) {
     Native::OrderedTiming::NoteSplice(where.line());
     s.upload_incarnation=s.upload_incarnation && s.upload_incarnation!=UINT64_MAX ? s.upload_incarnation+1 : 0;
     const u64 boundary_signal=ActiveSubmitSignal()?ActiveSubmitSignal():r.scheduler.CurrentTick();
-    EndRendering();
+    EndRendering(0, where); // DIAG-GT7-1176: whoever ends the list ends the pass
     GridScratch(nullptr, 0, 0); // PERF-SGT-284: the occlusion block back before the list ends
     if (!writebacks.empty()) {
         GlobalBarrier(); // NAT-112: written back in this submission

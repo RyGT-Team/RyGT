@@ -87,13 +87,14 @@ else()
 endif()
 
 if (ARCHITECTURE STREQUAL "x86_64")
+    # (PREFETCHW is in neither level, though every 64-bit Windows since 8.1 asks for it: PERF-GT7-920)
     # FEAT-SGT-536: AVX but not AVX2, BMI and FMA, which Sandy Bridge, Ivy Bridge and Bulldozer lack.
     # GT7 races ran as fast as with x86-64-v3 (RTX 4070 Laptop). RYGT_AVX2=ON builds for x86-64-v3.
     option(RYGT_AVX2 "Build for processors with AVX2 only (x86-64-v3)" OFF)
     if (RYGT_AVX2)
-        add_compile_options(-march=x86-64-v3)
+        add_compile_options(-march=x86-64-v3 -mprfchw)
     else()
-        add_compile_options(-march=x86-64-v2 -mavx)
+        add_compile_options(-march=x86-64-v2 -mavx -mprfchw)
     endif()
 endif()
 
@@ -1268,6 +1269,7 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vk_rasterizer.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_ahead.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_seen.cpp
+               src/video_core/renderer_vulkan/pass_fold.h
                src/video_core/renderer_vulkan/seen_plan.h
                src/video_core/renderer_vulkan/stage_contents.h
                src/video_core/renderer_vulkan/vk_rasterizer_pipelines.cpp

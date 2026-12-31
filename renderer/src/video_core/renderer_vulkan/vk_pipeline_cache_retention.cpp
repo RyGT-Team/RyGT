@@ -9,15 +9,20 @@ namespace {
 // FIX-SGT-404: FIX-SGT-395 and FIX-SGT-396 free memory by building or reading shaders again later,
 // which costs a PC with RAM to spare: on with the launcher's 16 GB setting (GPU.system_ram_gb 16),
 // off otherwise. SHADGT_PLAY_BUILD_MEMORY=1 or 0 decides instead.
-bool PlayBuildMemory() {
-    static const bool on = [] {
+// FIX-SGT-572: neither set: unused shader modules go while memory is short (ReleasesIdleModules).
+std::optional<bool> PlayBuildMemorySetting() {
+    static const std::optional<bool> setting = []() -> std::optional<bool> {
         if (const char* env = std::getenv("SHADGT_PLAY_BUILD_MEMORY"); env && *env) {
             return env[0] == '1';
         }
         const auto ram = Common::RytyGameConfigValue("system_ram_gb");
-        return ram && std::strtoul(ram->c_str(), nullptr, 10) == 16;
+        if (ram && std::strtoul(ram->c_str(), nullptr, 10) == 16) return true;
+        return std::nullopt;
     }();
-    return on;
+    return setting;
+}
+bool PlayBuildMemory() {
+    return PlayBuildMemorySetting().value_or(false);
 }
 } // namespace
 
@@ -227,10 +232,19 @@ void PipelineCache::TrimUnusedPipelines() {
     // store-read modules and programs nothing uses any more go back to the stored state. At most
     // every 5 s, after pipelines or builds went. FEAT-SGT-392: during the preparation tour too, whatever
     // FIX-SGT-404 says: its showroom pass held 26,000 programs after 140 loads (about 12 MB a load).
+    // FIX-SGT-572: with any setting while RAM or commit runs low. The driver keeps a copy of every
+    // module's SPIR-V: 45,586 of them, 3.7 GB, after five hours of GT7 on a Radeon 610M.
     static steady_clock::time_point stored_released_at{};
-    if (stored_modules_dirty && (PlayBuildMemory() || tour_step != 0) && retired.empty() &&
+    if (stored_modules_dirty &&
+        (tour_step != 0 || ReleasesIdleModules(PlayBuildMemorySetting(), system_pressure,
+                                               spares_race && RytyGtsInRace())) &&
+        retired.empty() &&
         PipelineRetirementWorker().PendingCount() == 0 &&
-        scheduler.PendingOperationCount() == 0 && now - stored_released_at >= seconds{5}) {
+        scheduler.PendingOperationCount() == 0 && now - stored_released_at >= seconds{5} &&
+        // FIX-SGT-572: a compute pipeline a worker is building reads a module that nothing below knows of.
+        std::ranges::none_of(pending_computes, [](const auto& entry) {
+            return entry.second.done.valid() && entry.second.done.wait_for(seconds{0}) != std::future_status::ready;
+        })) {
         stored_modules_dirty = false;
         stored_released_at = now;
         ReleaseIdleStoredModules();
@@ -456,12 +470,31 @@ void PipelineCache::ReleaseIdleStoredModules() {
     }
     in_use.insert(seen_pins.begin(), seen_pins.end()); // FEAT-SGT-080
     std::vector<vk::ShaderModule> doomed;
+    // FIX-SGT-572: a module translated in this session goes too, once its SPIR-V and metadata are in
+    // the store (they are written on another thread). At most so many a pass: each one asks the store.
+    constexpr size_t MaxStoreChecks = 2048;
+    size_t store_checks = 0;
+    // A patched module is not what the store has, and an archive is still being written.
+    const bool keep_new = EmulatorSettings.IsPatchShaders() || EmulatorSettings.IsPipelineCacheArchived();
+    const auto in_store = [&](u64 pgm_hash, size_t perm_idx) {
+        if (keep_new || TranslatedEverySession(pgm_hash)) return false;
+        if (store_checks == MaxStoreChecks) {
+            stored_modules_dirty = true; // the rest in the next pass
+            return false;
+        }
+        ++store_checks;
+        const auto& store = Storage::DataBase::Instance();
+        return store.Exists(Storage::BlobType::ShaderBinary, fmt::format("{:#018x}_{}", pgm_hash, perm_idx)) &&
+               store.Exists(Storage::BlobType::ShaderMeta, fmt::format("{:#018x}", HashCombine(pgm_hash, perm_idx)));
+    };
     for (auto& [pgm_hash, program] : program_cache) {
         if (!program) continue;
         bool changed = false;
-        for (auto& permutation : program->modules) {
-            if (!permutation.module || !permutation.reloadable || permutation.stored || !permutation.info ||
-                in_use.contains(permutation.info.get())) {
+        for (size_t perm_idx = 0; perm_idx < program->modules.size(); ++perm_idx) {
+            auto& permutation = program->modules[perm_idx];
+            if (!permutation.module || permutation.stored || !permutation.info ||
+                in_use.contains(permutation.info.get()) ||
+                (!permutation.reloadable && !in_store(pgm_hash, perm_idx))) {
                 continue;
             }
             doomed.push_back(permutation.module);

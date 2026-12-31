@@ -186,6 +186,18 @@ void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>*
             kept.registers = 0;
         }
     }
+    // PERF-GT7-919 (SHADGT_GPU_WROTE_LOCK=1: as before): the lock below is held by the game's threads while their write faults change a
+    // page's protection. The culling's jobs, which write tables and no pictures, waited for it: 3.3 % of the recorder's time at Daytona.
+    if (!pattern) {
+        static const bool always = [] { const char* const env = std::getenv("SHADGT_GPU_WROTE_LOCK"); return env && env[0] == '1'; }();
+        const bool free = !always && registry->GpuWroteNoPicture(address, size);
+#ifdef RYGT_VR_DEV
+        static u64 without = 0, with = 0;
+        ++(free ? without : with);
+        if ((without + with) % 1000000 == 0) std::fprintf(stderr, "[wrote] %llu without the lock, %llu with it\n", (unsigned long long)without, (unsigned long long)with);
+#endif
+        if (free) return;
+    }
     // A private region can contain GPU-only bytes that a CPU partial write must merge.
     // Remember only a complete directly imported range with no overlapping region.
     bool guest_authoritative = false;
@@ -199,8 +211,32 @@ void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>*
         std::shared_lock lock{buffer_map_mutex};
         guest_authoritative = !RegionOver(address, size) && direct->EnsureImported(address, size);
     }
+    // PERF-GT7-948 (SHADGT_GPU_WROTE_NOTES=0: off): a write that is no fill sets no watch, it only notes something at the pictures there. It
+    // waited for write faults of the game's threads, which hold the watches' lock while a page's protection changes (some 2 us): 1.3 to
+    // 1.9 % of the recorder's time in rain at SUGO. The notes have a lock of their own now.
+    static const bool notes_alone = [] {
+        const char* const env = std::getenv("SHADGT_GPU_WROTE_NOTES");
+        return !(env && env[0] == '0');
+    }();
     {
-        std::scoped_lock watch_lock{fill_watch_mutex};
+        std::unique_lock watch_lock{fill_watch_mutex, std::defer_lock};
+        // PERF-GT7-1244 (SHADGT_FILL_LOCK_SPIN_US, 50; 0: off): a game thread holds it for some microseconds. Asleep in it the
+        // recorder came back much later than that: 0.8 to 1.5 % of its time in rain at Suzuka.
+        static const s64 spin_ns = [] {
+            const char* const env = std::getenv("SHADGT_FILL_LOCK_SPIN_US");
+            return (env && *env ? s64(std::min(std::strtoul(env, nullptr, 10), 500ul)) : s64{50}) * 1000;
+        }();
+        if (pattern || !notes_alone || !RytyVr::Ab::Side('K')) {
+            bool taken = watch_lock.try_lock();
+            if (!taken && spin_ns != 0 && RytyVr::Ab::Side(',')) {
+                const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds{spin_ns};
+                do {
+                    for (u32 i = 0; i < 16; ++i) _mm_pause();
+                    taken = watch_lock.try_lock();
+                } while (!taken && std::chrono::steady_clock::now() < until);
+            }
+            if (!taken) watch_lock.lock();
+        }
         if (guest_authoritative) {
             // Retire any watches displaced by this bounded journal on the next cleanup.
             const auto old_ranges = registry->RecentFillRanges();
@@ -212,6 +248,7 @@ void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>*
             fill_watched_ranges.emplace_back(VideoCore::PageManager::GetPageAddr(address),
                 VideoCore::PageManager::GetNextPageAddr(address + size - 1));
         }
+        std::scoped_lock notes_lock{picture_notes_mutex};
         registry->GpuWrote(address, size, pattern, exact, clock, frame, guest_authoritative);
     }
     // A fill of a stencil plane: depth images whose stencil is there clear it at next use.
@@ -842,7 +879,8 @@ void NativeRenderer::ClearCullCounters(const Shader::Info& stage, u64 program, S
     const Region* const region = RegionOver(base, size);
     const bool inside = region && base >= region->begin && base + size <= region->end && (base & 3) == 0 && (size & 3) == 0;
 #ifdef RYGT_VR_DEV
-    { // DIAG-GT7-785: is it the CPU that clears them?
+    static const bool look = std::getenv("RYGT_LOG_COUNTERS") != nullptr; // PERF-GT7-916: it copies up to 1 MB a round: not in a speed test
+    if (look) { // DIAG-GT7-785: is it the CPU that clears them?
         static u64 rounds = 0, outside = 0, not_zero = 0, large = 0, next = 0;
         static std::vector<u32> words;
         words.resize(std::min<u64>(size, 1_MB) / 4);
@@ -1105,6 +1143,8 @@ void NativeRenderer::DispatchDirect() {
         return !(env && env[0] == '0');
     }();
     TileScope round_scope{hold_round}; // off again at the end
+    TileScope lend_scope{lent_counters.may_lend};
+    lent_counters.may_lend = cs_program.dim_x >= LentCounters::MinGroups;
     // PERF-GT7-861: 0x7dd8d7b6, which makes the lists, too. In some sessions (one start of a hundred at SUGO) its table shares pages
     // with what the CPU writes: 8,000 jobs a second had a plan of 150 parts each, none could be repeated, half the pictures.
     static const bool lists_too = [] {
@@ -1144,9 +1184,18 @@ void NativeRenderer::DispatchDirect() {
             const char* env = std::getenv("SHADGT_VR_SKY_HALF");
             return env && env[0] == '1';
         }();
+#ifdef RYGT_VR_DEV
+        // DIAG-GT7-990: by turns with letter Y, on the old side every round is made. The side is taken up where a round begins (its small
+        // cube), so no big cube gets faces of two rounds. The rounds are counted on both sides.
+        static bool half_now = true;
+        if (cs_program.dim_z == 6) half_now = RytyVr::Ab::Side('Y');
+#else
+        constexpr bool half_now = true;
+#endif
         if (sky_half && RytyVr::SceneRuns() && !b.stored.empty() && b.stored[0] &&
             SkyRoundRests(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z, b.stored[0]->info.guest_address,
-                          b.stored[0]->write_version.load(std::memory_order_relaxed) == 0, frame)) {
+                          b.stored[0]->write_version.load(std::memory_order_relaxed) == 0, frame) &&
+            half_now) {
             NATIVE_DIAGNOSTIC(++stats.skipped);
             return;
         }

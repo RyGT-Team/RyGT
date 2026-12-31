@@ -741,6 +741,7 @@ private:
     u64 side_wait{};  ///< what the submission being recorded waits for
     std::atomic<u64> side_signal_ns{};
     std::unique_ptr<CardTime> card_time;
+    std::unique_ptr<CardTime> shown_time; ///< FEAT-GT7-1198: the command thread's
     std::atomic<u64> card_mark{CardTime::NotCounted}; ///< frame << 8 | arm
     static constexpr u64 TickWithSide = ~u64{0}; ///< the tick as it counts, with the lists that hang on it
     struct PendingOp {

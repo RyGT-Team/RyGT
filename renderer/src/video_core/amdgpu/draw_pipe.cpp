@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -14,6 +15,7 @@
 #include <string>
 #include <fmt/format.h>
 #include "common/light_wait.h"
+#include "common/prefetch.h"
 #include "common/slow_stage.h"
 #include "common/read_once.h"
 #include "common/logging/log.h"
@@ -26,9 +28,11 @@
 #endif
 #include "common/thread.h"
 #include "common/native_thread_priority.h"
+#include "video_core/renderer_vulkan/pass_ends.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/buffer_cache/direct_memory.h"
 #include "video_core/amdgpu/draw_pipe.h"
+#include "ryty_gpu/ryty_vr_stats.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #include "ryty_gpu/ryty_vr_ab.h"
 #include "ryty_gpu/ryty_vr.h"
@@ -103,9 +107,9 @@ std::array<u64, PartCount> Take() {
 #endif
 
 DrawPipe::DrawPipe(std::function<void()> thread_init_, size_t max_pending_,
-                   std::function<void()> idle_hook_)
+                   std::function<void()> idle_hook_, IdleWait idle_wait_)
     : max_pending{max_pending_}, thread_init{std::move(thread_init_)},
-      idle_hook{std::move(idle_hook_)} {
+      idle_hook{std::move(idle_hook_)}, idle_wait{std::move(idle_wait_)} {
     recorder = std::jthread{[this](std::stop_token stop) { Run(stop); }};
     // Push and Drain may need the recorder's id (OnRecorderThread) as soon as this returns.
     while (recorder_id.load(std::memory_order_acquire) == std::thread::id{}) {
@@ -569,6 +573,59 @@ void DrawPipe::RunFast() {
     }
 }
 
+/// PERF-GT7-1177: with `lk` held, as it is again afterwards. Out of line and noexcept: Run keeps its usage profile.
+[[gnu::noinline]] void DrawPipe::WaitBeforeIdle(std::unique_lock<std::mutex>& lk) noexcept {
+    if (idle_wait.us == 0 || !queue.empty()) {
+        return;
+    }
+    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds{idle_wait.us};
+    [[maybe_unused]] bool waited = false;
+    while (queue.empty() && !exclusive) { // (whoever drained the pipe sends what it waits for itself)
+        recorder_callback_running = true;
+        lk.unlock();
+        const u64 what = idle_wait.may();
+        lk.lock();
+        recorder_callback_running = false;
+        done_cv.notify_all();
+        if (what == 0 || exclusive || !queue.empty()) {
+            break;
+        }
+        waited = true;
+        lk.unlock();
+        bool in_time = true;
+        while (!has_work.load(std::memory_order_acquire) && !has_urgent.load(std::memory_order_acquire)) {
+            for (u32 i = 0; i < 8; ++i) _mm_pause();
+            in_time = std::chrono::steady_clock::now() < until;
+            if (!in_time || !idle_wait.goes_on(what)) {
+                in_time = false;
+                break;
+            }
+        }
+        lk.lock();
+        if (!in_time || !queue.empty() || exclusive) {
+            break;
+        }
+        // Urgent work, or the fast lane's: it sends nothing of the graphics' by itself.
+        has_work.store(false, std::memory_order_relaxed);
+        lk.unlock();
+        {
+            RecorderParts::Running running;
+            RunUrgent();
+            RunFast();
+#ifdef RYTY_GPU
+            Vulkan::CommandRing::PublishThread();
+#endif
+        }
+        lk.lock();
+        if (std::chrono::steady_clock::now() >= until) {
+            break;
+        }
+    }
+#ifdef RYGT_VR_DEV
+    if (waited) Vulkan::PassEnds::Waited(!queue.empty());
+#endif
+}
+
 void DrawPipe::RunUrgent() {
     if (!has_urgent.load(std::memory_order_acquire)) {
         return;
@@ -637,6 +694,40 @@ struct JobCost {
 };
 static std::unordered_map<u64, JobCost> job_kinds; // the recorder's thread only
 
+// DIAG-GT7-1216 (RYGT_TEST_WHERE=1): every half second what is drawn, by picture size and programs, with the car's place:
+// size, vertex and pixel program, draws, thousands of indices, different meshes, microseconds of the recorder.
+static bool WhereOn() {
+    static const bool on = std::getenv("RYGT_TEST_WHERE") != nullptr;
+    return on;
+}
+static void NoteWhere(u64 ticks) {
+    struct Cost {
+        u64 draws = 0, indices = 0, ticks = 0;
+        std::unordered_set<u64> meshes;
+    };
+    static std::map<std::array<u64, 3>, Cost> costs;
+    static auto since = std::chrono::steady_clock::now();
+    static u32 turn = 0;
+    const u64 size = g_job_kind == 0 ? 0 : u64{g_job_kind == 3} << 32 | g_job_width << 16 | g_job_height;
+    Cost& cost = costs[{size, g_job_draw.vertex, g_job_draw.pixel}];
+    ++cost.draws, cost.indices += g_job_draw.indices, cost.ticks += ticks;
+    if (g_job_draw.mesh) cost.meshes.insert(g_job_draw.mesh);
+    if (++turn & 255) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - since < std::chrono::milliseconds{500}) return;
+    since = now;
+    namespace Stats = Vulkan::RytyVr::Stats;
+    std::string text = fmt::format("[where] {:.0f},{:.0f}", Stats::g_x.load(std::memory_order_relaxed), Stats::g_z.load(std::memory_order_relaxed));
+    for (const auto& [key, c] : costs) {
+        if (c.draws < 40 && c.ticks < 400000) continue;
+        text += fmt::format(" {}{}x{}/{:x}/{:x}/{}/{}/{}/{:.0f}", key[0] >> 32 ? "c" : "", key[0] >> 16 & 0xffff, key[0] & 0xffff, key[1], key[2], c.draws, c.indices / 1000,
+                            c.meshes.size(), c.ticks / 4300.0);
+    }
+    text += '\n';
+    std::fwrite(text.data(), 1, text.size(), stderr);
+    costs.clear();
+}
+
 // DIAG-GT7-878 (RYGT_TEST_ANEW=1): the draws the repeat test never sees, by programs and target size, with what each
 // costs the recorder (its whole job) and how many are the draw before with other user data.
 static void NoteAnew(u64 ticks) {
@@ -700,7 +791,13 @@ void DrawPipe::Run(std::stop_token stop) {
     std::array<u64, 2> core_jobs{};
     auto core_since = std::chrono::steady_clock::now();
 
-    std::deque<Work> batch;
+    std::vector<Work> batch; // PERF-GT7-923
+    {
+        constexpr size_t enough = 4096;
+        batch.reserve(enough);
+        std::scoped_lock lk{mutex};
+        queue.reserve(enough);
+    }
     std::vector<Work> done_works; // PERF-GT7-722
     done_works.reserve(ReturnedTogether);
     [[maybe_unused]] u32 priority_turns = 0;
@@ -725,6 +822,7 @@ void DrawPipe::Run(std::stop_token stop) {
         {
             std::unique_lock lk{mutex};
             if (hand_over_later && queue.empty()) Vulkan::CommandRing::PublishThread(); // nothing came after all
+            WaitBeforeIdle(lk); // PERF-GT7-1177
             if (idle_hook && queue.empty()) {
                 // The hook can submit to the same scheduler as a caller that drained the pipe.
                 // If the caller got the caches first, it may release them without pushing a job.
@@ -738,6 +836,9 @@ void DrawPipe::Run(std::stop_token stop) {
                     lk.unlock();
                     {
                         RecorderParts::Running running; // DIAG-GT7-005
+#ifdef RYGT_VR_DEV
+                        Vulkan::PassEnds::Idle(); // DIAG-GT7-1176
+#endif
                         idle_hook(); // D5, PERF-GT7-008
                         Vulkan::CommandRing::PublishThread();
                     }
@@ -796,6 +897,9 @@ void DrawPipe::Run(std::stop_token stop) {
                 return; // Stopped with nothing left to do.
             }
             if (ran_dry) RYVR_TIME('Q', finished_jobs.load(std::memory_order_relaxed));
+#ifdef RYGT_VR_DEV
+            Vulkan::PassEnds::Work(); // DIAG-GT7-1176
+#endif
             // Take what is queued now; new work keeps queueing behind it meanwhile.
             batch.swap(queue);
             has_work.store(false, std::memory_order_release); // PERF-GTS-382 (under the lock)
@@ -804,7 +908,7 @@ void DrawPipe::Run(std::stop_token stop) {
             }
         }
         Common::UpdateCoreOwner(1, true); // PERF-GT7-048
-#ifdef RYGT_VR_DEV
+#if defined(RYGT_VR_DEV) || defined(RYTY_GPU)
         const auto batch_from = std::chrono::steady_clock::now(); // DIAG-GT7-390: working time a job, waits left out
 #endif
 #ifndef NDEBUG
@@ -813,10 +917,26 @@ void DrawPipe::Run(std::stop_token stop) {
         u64 ran = 0;
         Common::Nvtx::Scope nvtx{"recording"}; // DIAG-056
         RecorderParts::Running running;        // DIAG-GT7-005
-        while (!batch.empty()) {
+#ifdef RYGT_VR_DEV
+        { // DIAG-GT7-1246: how many jobs the recorder finds when it looks (early requests for memory need two behind the one it does)
+            static std::array<u64, 6> batches{}, jobs{};
+            static auto told = batch_from;
+            const size_t n = batch.size(), at = n <= 1 ? 0 : n <= 2 ? 1 : n <= 4 ? 2 : n <= 16 ? 3 : n <= 64 ? 4 : 5;
+            ++batches[at], jobs[at] += n;
+            if (batch_from - told > std::chrono::seconds{5}) {
+                u64 all = 1;
+                for (const u64 j : jobs) all += j;
+                std::fprintf(stderr, "[batch] jobs in batches of 1: %.1f %%, 2: %.1f, 3-4: %.1f, 5-16: %.1f, 17-64: %.1f, more: %.1f; batches %llu for %llu jobs\n",
+                             100.0 * jobs[0] / all, 100.0 * jobs[1] / all, 100.0 * jobs[2] / all, 100.0 * jobs[3] / all, 100.0 * jobs[4] / all, 100.0 * jobs[5] / all,
+                             (unsigned long long)(batches[0] + batches[1] + batches[2] + batches[3] + batches[4] + batches[5]), (unsigned long long)all);
+                batches = {}, jobs = {}, told = batch_from;
+            }
+        }
+#endif
+        for (size_t at = 0; at < batch.size();) {
             RunFast(); // PERF-GT7-398: all of it that was pushed before this job
-            Work work = std::move(batch.front());
-            batch.pop_front();
+            Work work = std::move(batch[at++]);
+            const size_t left = batch.size() - at;
             // PERF-GT7-124 (SHADGT_JOB_PREFETCH=0 off): the next job's captures were written by the
             // command thread on another core: the register delta, the extents and the selected
             // pipeline with each stage's user data, about 1 KB. Asked for now, they arrive
@@ -830,23 +950,21 @@ void DrawPipe::Run(std::stop_token stop) {
             // PERF-GT7-126: the job after it gets its captures asked for too, so that by the
             // time it is next, its hints (the selection and the register delta, behind
             // pointers since PERF-GT7-125) can be read and asked for in turn.
-            if (prefetch_next && batch.size() > 2) {
+            if (prefetch_next && left > 2) {
                 // PERF-GT7-424: one job earlier than that; a repeat takes a microsecond.
-                batch[2].Prefetch(512);
-                batch[1].PrefetchHints();
-            } else if (prefetch_next && !batch.empty()) {
-                if (batch.size() > 1) {
-                    batch[1].Prefetch(512);
-                } else {
-                    batch.front().Prefetch(512);
-                }
-                batch.front().PrefetchHints();
+                batch[at + 2].Prefetch(512);
+                batch[at + 1].PrefetchHints();
+                batch[at].Peek(); // PERF-GT7-925: its hints have had a job's time to arrive
+            } else if (prefetch_next && left != 0) {
+                batch[left > 1 ? at + 1 : at].Prefetch(512);
+                batch[at].PrefetchHints();
             }
             ++t_recorder_jobs; // FEAT-SGT-094
             static Common::SlowStage slow{Common::SlowSetting("SHADGT_SLOW_RECORDER")}; // DIAG-GT7-322
             slow.Begin();
 #ifdef RYGT_VR_DEV
             g_job_kind = 0;
+            g_job_draw = {};
             g_anew.what = 0;
             const u64 tsc = __rdtsc();
 #endif
@@ -855,6 +973,7 @@ void DrawPipe::Run(std::stop_token stop) {
             const u64 ticks = __rdtsc() - tsc;
             job_kinds[g_job_kind == 0 ? 0 : u64{g_job_kind} << 32 | g_job_width << 16 | g_job_height].Add(ticks);
             if (g_anew.what != 0) NoteAnew(ticks);
+            if (WhereOn()) NoteWhere(ticks);
 #endif
             slow.End();
             ++ran;
@@ -900,6 +1019,9 @@ void DrawPipe::Run(std::stop_token stop) {
             core_since = now;
         }
 #endif
+#ifdef RYTY_GPU
+        Vulkan::RytyVr::Stats::g_recorder_ns.fetch_add(u64(std::chrono::nanoseconds(std::chrono::steady_clock::now() - batch_from).count()), std::memory_order_relaxed);
+#endif
 #ifdef RYGT_VR_DEV
         {
             static std::array<std::pair<u64, u64>, 10> seconds{}; // jobs, ns
@@ -908,6 +1030,9 @@ void DrawPipe::Run(std::stop_token stop) {
             const auto now = std::chrono::steady_clock::now();
             Vulkan::RytyVr::Ab::Step(u64(std::chrono::nanoseconds(now.time_since_epoch()).count()), ran,
                                      u64(std::chrono::nanoseconds(now - batch_from).count()), Vulkan::RytyVr::InStereo());
+#ifdef RYGT_FETCH_AB
+            Common::fetch_near.store(Vulkan::RytyVr::Ab::Side('z') ? ~std::uintptr_t{0} : 0, std::memory_order_relaxed); // PERF-GT7-920
+#endif
             seconds[second].first += ran;
             seconds[second].second += u64(std::chrono::nanoseconds(now - batch_from).count());
             if (now - since >= std::chrono::seconds{1}) {
@@ -917,7 +1042,11 @@ void DrawPipe::Run(std::stop_token stop) {
                     for (const auto& [jobs, ns] : seconds) {
                         text += " " + std::to_string(jobs ? ns / jobs : 0) + "/" + std::to_string(jobs / 1000) + "k/" + std::to_string(ns / 10000000);
                     }
-                    std::fprintf(stderr, "[vr] recorder, ns a job/jobs/%% busy, in each second:%s\n", text.c_str());
+                    static std::array<u64, 2> draws_before{}; // PERF-GT7-994
+                    const std::array<u64, 2> draws{g_draws_repeated.load(std::memory_order_relaxed), g_draws_full.load(std::memory_order_relaxed)};
+                    std::fprintf(stderr, "[vr] recorder, ns a job/jobs/%% busy, in each second:%s\n[vr] draws in that time: %llu repeated, %llu in full\n", text.c_str(),
+                                 static_cast<unsigned long long>(draws[0] - draws_before[0]), static_cast<unsigned long long>(draws[1] - draws_before[1]));
+                    draws_before = draws;
                     u64 all = 1;
                     for (const auto& [key, kind] : job_kinds) all += kind.ticks;
                     std::vector<std::pair<u64, JobCost>> sorted(job_kinds.begin(), job_kinds.end());
@@ -939,6 +1068,33 @@ void DrawPipe::Run(std::stop_token stop) {
                 }
             }
         }
+#elif defined(RYTY_GPU)
+        if (Vulkan::RytyVr::InStereo()) { // DIAG-GT7-987: the same line in a release, every 10 s, so any drive's log shows the recorder's load
+            static std::array<std::pair<u64, u64>, 10> seconds{}; // jobs, ns
+            static size_t second = 0;
+            static auto since = batch_from;
+            const auto now = std::chrono::steady_clock::now();
+            seconds[second].first += ran;
+            seconds[second].second += u64(std::chrono::nanoseconds(now - batch_from).count());
+            if (now - since >= std::chrono::seconds{1}) {
+                since = now;
+                if (++second == seconds.size()) {
+                    char text[320];
+                    int at = 0;
+                    for (const auto& [jobs, ns] : seconds) {
+                        at += std::snprintf(text + at, sizeof(text) - at, " %llu/%lluk/%llu", static_cast<unsigned long long>(jobs ? std::min<u64>(ns / jobs, 9999999) : 0),
+                                            static_cast<unsigned long long>(jobs / 1000), static_cast<unsigned long long>(ns / 10000000));
+                    }
+                    static std::array<u64, 2> draws_before{}; // PERF-GT7-994
+                    const std::array<u64, 2> draws{g_draws_repeated.load(std::memory_order_relaxed), g_draws_full.load(std::memory_order_relaxed)};
+                    std::fprintf(stderr, "[vr] recorder, ns a job/jobs/%% busy, in each second:%s\n[vr] draws in that time: %llu repeated, %llu in full\n", text,
+                                 static_cast<unsigned long long>(draws[0] - draws_before[0]), static_cast<unsigned long long>(draws[1] - draws_before[1]));
+                    draws_before = draws;
+                    seconds = {};
+                    second = 0;
+                }
+            }
+        }
 #endif
 #ifdef RYTY_GPU
         // PERF-GT7-714: the draw just recorded may be the left eye's, the right one's on its way here: a moment for it.
@@ -953,6 +1109,7 @@ void DrawPipe::Run(std::stop_token stop) {
         }
         if (!(Vulkan::CommandRing::ThreadExpectsMore() && has_work.load(std::memory_order_acquire))) Vulkan::CommandRing::PublishThread();
 #endif
+        batch.clear(); // every job was moved out; its memory stays for the next swap
         std::scoped_lock lk{mutex};
         finished += ran;
 #ifndef NDEBUG

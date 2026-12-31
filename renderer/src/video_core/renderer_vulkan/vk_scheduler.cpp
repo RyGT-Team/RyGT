@@ -23,6 +23,7 @@
 #include "common/thread.h"
 #include "imgui/renderer/texture_manager.h"
 #include "ryty_gpu/ryty_vr_ab.h"
+#include "ryty_gpu/ryty_vr_stats.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -32,6 +33,10 @@
 #include "ryty_gpu/ryty_diag.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "parallel_submit_context.h"
+#ifdef RYGT_VR_DEV
+#include "video_core/renderer_vulkan/card_by_turns.h"
+#include "video_core/renderer_vulkan/pass_ends.h"
+#endif
 
 namespace Vulkan {
 namespace { thread_local u64 active_submit_signal=0; }
@@ -131,10 +136,22 @@ Scheduler::~Scheduler() {
 #endif
 }
 
+#ifdef RYGT_VR_DEV
+static CardByTurns* g_card_by_turns = nullptr; ///< DIAG-GT7-990: of the scheduler with the command thread, the renderer's
+static thread_local RytyVr::Ab::CardMark t_card_mark; ///< what the next submission of the command thread belongs to
+#endif
+
 void Scheduler::EnableCommandThread() {
     if (ring) {
         return;
     }
+#ifdef RYGT_VR_DEV
+    if (RytyVr::Ab::g_card && !g_card_by_turns) {
+        g_card_by_turns = new CardByTurns(instance.GetDevice(), instance.GetGraphicsQueueFamilyIndex(),
+                                          double(instance.GetPhysicalDevice().getProperties().limits.timestampPeriod), false);
+        std::fprintf(stderr, "[ab] DIAG-GT7-990: the card's time a picture is taken for each side\n");
+    }
+#endif
     ring = std::make_unique<CommandRing>();
     // Off until it has been reviewed and measured: SHADGT_VR_LANE_RING=1.
     if (const char* const env = std::getenv("SHADGT_VR_LANE_RING"); env && env[0] == '1') {
@@ -502,7 +519,14 @@ u64 Scheduler::Flush(SubmitInfo& info, std::source_location loc) {
     NoteFlush(loc);
 #endif
     // When flushing, we only send data to the driver; no waiting is necessary.
+#ifdef RYGT_VR_DEV
+    if (on_submit) PassEnds::Sending(loc); // DIAG-GT7-1176: the rasterizer's own scheduler
+    const u64 sent = SubmitExecution(info);
+    PassEnds::Sent();
+    return sent;
+#else
     return SubmitExecution(info);
+#endif
 }
 
 void Scheduler::Flush(std::source_location loc) {
@@ -514,7 +538,7 @@ void Scheduler::Finish(std::source_location loc) {
     // When finishing, we need to wait for the submission to have executed on the device.
     const u64 presubmit_tick = CurrentTick();
     SubmitInfo info{};
-    SubmitExecution(info);
+    Flush(info, loc);
     Wait(presubmit_tick, loc);
 }
 
@@ -678,6 +702,11 @@ u64 Scheduler::SubmitExecution(SubmitInfo& info) {
     if (ring) {
         // PERF-SGT-496: the card's time for it, where that is measured
         const u64 mark = card_mark.load(std::memory_order_relaxed);
+#ifdef RYGT_VR_DEV
+        if (g_card_by_turns) { // DIAG-GT7-990: just ahead of the submission, on the thread that makes it
+            ring->RecordControl([ab = RytyVr::Ab::MarkForCard()](Scheduler&) { t_card_mark = ab; });
+        }
+#endif
         ring->RecordControl([info, signal_value, timer = card_time.get(), mark](Scheduler& scheduler) mutable {
             scheduler.SubmitSessions(info, signal_value, timer, {.frame = mark >> 8, .arm = u32(mark & 0xFF)});
         });
@@ -725,7 +754,25 @@ void Scheduler::SubmitSessions(SubmitInfo& info, u64 signal_value, CardTime* tim
     sessions.clear();
     if (timer) {
         timer->Wrap(cmd_buffers, signal_value, mark, [this](u64 tick) { return work_semaphore.IsOwnDone(tick); });
+    } else if (ring && RytyVr::Stats::g_wanted.load(std::memory_order_relaxed)) { // FEAT-GT7-1198
+        if (!shown_time) {
+            shown_time = std::make_unique<CardTime>(instance.GetDevice(), instance.GetGraphicsQueueFamilyIndex(),
+                                                    double(instance.GetPhysicalDevice().getProperties().limits.timestampPeriod));
+        }
+        shown_time->Wrap(cmd_buffers, signal_value, {.frame = 0, .arm = 0}, [this](u64 tick) { return work_semaphore.IsOwnDone(tick); });
+        RytyVr::Stats::g_card_ns.fetch_add(shown_time->TakeNs(0), std::memory_order_relaxed);
     }
+
+#ifdef RYGT_VR_DEV
+    if (g_card_by_turns && ring) {
+        const auto [before, after] = g_card_by_turns->Next(signal_value, std::exchange(t_card_mark, {}),
+                                                           [this](u64 tick) { return work_semaphore.IsOwnDone(tick); });
+        if (before) {
+            cmd_buffers.insert(cmd_buffers.begin(), before);
+            cmd_buffers.push_back(after);
+        }
+    }
+#endif
 
     if (hold_depth.load(std::memory_order_acquire) == 0) {
         HandOver(list);

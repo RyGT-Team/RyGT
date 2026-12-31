@@ -27,6 +27,16 @@ namespace RyGT
             return name != null && OnlineIdPattern.IsMatch(name);
         }
 
+        // FEAT-GT7-917: a local GT7 name can use Thai. The PS4 user name buffer
+        // holds 16 UTF-8 bytes. Never relax the online ID or GT Sport rules.
+        internal static bool ValidLocalName(string name, GameKind game)
+        {
+            if (ValidName(name)) return true;
+            if (game != GameKind.GT7 || String.IsNullOrEmpty(name) || name.Length > 16 ||
+                System.Text.Encoding.UTF8.GetByteCount(name) > 16) return false;
+            return Regex.IsMatch(name, @"\A(?=.*[\u0E01-\u0E2E])[A-Za-z0-9_\u0E01-\u0E30\u0E40-\u0E46\u0E50-\u0E59-][A-Za-z0-9_\u0E01-\u0E3A\u0E40-\u0E4E\u0E50-\u0E59-]*\z");
+        }
+
         public const string DefaultCountry = "us";
 
         // GT7 fills its player profile (eboot 0x3946280) with the name and the country of the PSN
@@ -152,11 +162,12 @@ namespace RyGT
             Action showNameHint = delegate
             {
                 string text = name.Text.Trim();
-                bool ok = !edited || text.Length == 0 || PlayerProfile.ValidName(text);
+                bool ok = !edited || text.Length == 0 || PlayerProfile.ValidLocalName(text, target);
                 nameHint.ForeColor = ok ? Dark.DimText : Dark.AccentText;
-                nameHint.Text = !ok ? "Not saved: a name is 3 to 16 letters, digits, - or _."
+                nameHint.Text = !ok && target == GameKind.GT7 ? "Not saved. Use 3-16 ASCII letters, digits, - or _, or a Thai name up to 16 UTF-8 bytes. The last valid name is kept."
+                    : !ok ? "Not saved: a name is 3 to 16 letters, digits, - or _."
                     : "The name " + info.Short + " gets as your PS4 user name. Leave it empty to set it back to default. " +
-                      (target == GameKind.GTSport ? "GT Sport keeps the name a save was made with. " : "") +
+                      (target == GameKind.GTSport ? "GT Sport keeps the name a save was made with. " : "Thai names use up to 16 UTF-8 bytes. ") +
                       "Online, your account's online ID is used instead.";
             };
             showNameHint();
@@ -165,7 +176,7 @@ namespace RyGT
                 edited = true;
                 showNameHint();
                 string text = name.Text.Trim();
-                if (text.Length != 0 && !PlayerProfile.ValidName(text)) return;
+                if (text.Length != 0 && !PlayerProfile.ValidLocalName(text, target)) return;
                 try { WriteSetting("General", "player_names", PlayerProfile.WithFirstName(ReadStringSetting("General", "player_names", ""), text)); }
                 catch (Exception e) { nameHint.ForeColor = Dark.AccentText; nameHint.Text = "Could not save the name: " + e.Message; }
             };

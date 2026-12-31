@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <mutex>
+
 struct SDL_Window;
 struct SDL_Renderer;
 struct SDL_Gamepad;
@@ -16,6 +18,9 @@ bool Init(SDL_Window* window);
 void Shutdown();
 void NewFrame(bool is_reusing);
 bool ProcessEvent(const SDL_Event* event);
+/// FIX-GT7-953: held while something is added to ImGui's list of input events and while ImGui::NewFrame takes them out of it: the
+/// window's thread does the one, the present thread both. Never held around a call of SDL on the present thread, which may wait for the window's.
+std::recursive_mutex& InputEventsMutex();
 /// FIX-GT7-007: after the game's controllers were reassigned (the window does it after this
 /// backend saw the event), the overlay follows the new first player's gamepad.
 void FollowReassignedGamepad();

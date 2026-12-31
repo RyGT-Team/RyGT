@@ -9,6 +9,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <xxhash.h>
@@ -17,7 +18,10 @@
 #include "common/logging/log.h"
 #include "common/ryty_config.h"
 #include "core/emulator_settings.h"
+#include "video_core/renderer_vulkan/early_depth.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "common/bindless_switch.h"
+#include "video_core/renderer_vulkan/heap_fit.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_vr_focus.h"
 #include "ryty_gpu/ryty_vr_probe.h"
@@ -311,6 +315,7 @@ bool LoopLimits(std::span<const u32> code, std::vector<u32>& out) {
 } // namespace
 
 vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool keep_code) {
+    const u64 early_program = g_diag_program; // PERF-GT7-981: the game's program, 0: a shader of ours
     // FIX-GT7-143: GT7's HDR interface shaders with the wanted white.
     std::vector<u32> patched;
     if (const u32 wanted = InterfaceWhiteWanted(); wanted != 0) {
@@ -333,10 +338,22 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool k
         if (const u32 n = ++told; n <= 8 || n % 500 == 0) LOG_WARNING(Render_Vulkan, "FIX-GT7-774: {} shaders with a limit for a loop", n);
     }
 #ifdef RYTY_GPU
+    // FIX-GT7-951: a game's shader that fits the bindless heap still has to after each of these changes; else it stays as it was.
+    const bool on_heap = Common::BindlessOn() && FitsHeap(code);
+    const auto fits = [&](std::span<const u32> changed, const char* what) {
+        if (!on_heap || FitsHeap(changed)) return true;
+        static std::atomic<u32> told{};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 32) LOG_ERROR(Render_Vulkan, "FIX-GT7-951: a shader's change ({}) does not fit the bindless heap: left out", what);
+        return false;
+    };
     std::vector<u32> placed; // GFX-GT7-371
-    if (RytyVr::TaaPatch(code, placed) || RytyVr::SprayPatch(code, placed) || RytyVr::RainPatch(code, placed) || RytyVr::FocusPatch(code, placed)) code = placed;
+    bool own_taa = RytyVr::TaaPatch(code, placed);
+    if (own_taa || RytyVr::SprayPatch(code, placed) || RytyVr::RainPatch(code, placed) || RytyVr::FocusPatch(code, placed)) {
+        if (fits(placed, "places")) code = placed;
+        else own_taa = false;
+    }
     std::vector<u32> letters; // FEAT-GT7-730
-    if (RytyVr::InterfacePatch(code, letters)) {
+    if (RytyVr::InterfacePatch(code, letters) && fits(letters, "letters")) {
         code = letters;
         static std::atomic<u32> told{};
         if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -344,14 +361,35 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool k
         }
     }
     std::vector<u32> glass; // GFX-GT7-452
-    const u32 glass_binding = RytyVr::GlassPatch(code, glass);
+#ifdef RYGT_VR_DEV
+    const std::span<const u32> before_glass = code;
+#endif
+    u32 glass_binding = RytyVr::GlassPatch(code, glass);
+    if (glass_binding != ~0u && !fits(glass, "glass")) glass_binding = ~0u;
+#ifdef RYGT_VR_DEV
+    // DIAG-GT7-939 (SHADGT_DIAG_SPIRV=<folder>): every pixel shader as <hash>-<g: reads the picture before through GlassPatch, n: not>.spv.
+    if (static const char* const folder = std::getenv("SHADGT_DIAG_SPIRV"); folder && *folder && before_glass.size() > 5) {
+        for (size_t at = 5; at < before_glass.size() && (before_glass[at] >> 16) != 0; at += before_glass[at] >> 16) {
+            if ((before_glass[at] & 0xffff) != 15) continue; // OpEntryPoint
+            if (before_glass[at + 1] != 4) break;            // Fragment
+            const u64 hash = XXH3_64bits(before_glass.data(), before_glass.size_bytes());
+            const auto name = fmt::format("{}/{:08x}-{:016x}-{}.spv", folder, std::exchange(g_diag_program, 0), hash, glass_binding != ~0u ? 'g' : 'n');
+            if (std::FILE* const file = std::fopen(name.c_str(), "wb")) {
+                std::fwrite(before_glass.data(), 4, before_glass.size(), file);
+                std::fclose(file);
+            }
+            break;
+        }
+    }
+#endif
     if (glass_binding != ~0u) code = glass;
     std::vector<u32> eyes; // PERF-GT7-714
-    const u32 eye_words = RytyVr::EyesPatch(code, eyes);
+    u32 eye_words = RytyVr::EyesPatch(code, eyes);
+    if (eye_words != 0 && !fits(eyes, "eyes")) eye_words = 0;
     if (eye_words != 0) code = eyes;
 #ifdef RYGT_VR_DEV
     std::vector<u32> probed; // DIAG-GT7-782
-    if (RytyVr::Probe::Patch(code, probed)) code = probed;
+    if (RytyVr::Probe::Patch(code, probed) && fits(probed, "probe")) code = probed;
 #endif
 #endif
     const vk::ShaderModuleCreateInfo shader_info = {
@@ -363,8 +401,11 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool k
     ASSERT_MSG(module_result == vk::Result::eSuccess, "Failed to compile SPIR-V shader: {}",
                vk::to_string(module_result));
     RememberModuleHash(module, code); // FIX-SGT-192
+    if (early_program != 0) EarlyDepth::Note(code, ModuleHash(module), early_program); // PERF-GT7-981
+    g_diag_program = 0; // the next module may be one of ours
 #ifdef RYTY_GPU
     RytyVr::GlassNoteModule(module, glass_binding);
+    RytyVr::TaaNoteModule(module, own_taa); // FIX-GT7-998
     RytyVr::EyesNoteModule(module, eye_words);
 #endif
     if (keep_code) {

@@ -303,7 +303,8 @@ void NativeRenderer::NoteSkippedReads(const DrawBindings& b, const Shader::Info*
     // FIX-SGT-048 (skipped_picture_read.h): a picture this draw or dispatch samples, whose draws
     // in this frame were all skipped for want of their pipeline, holds an older frame whole. From
     // then on a skipped draw into it moves its pipeline's build to the front of the queue (Draw).
-    if (!PipelineCache::SkippedReadFirst()) {
+    // PERF-GT7-922: in a frame without such a draw no picture can be one of these. The look at each took a cold line of its own.
+    if (last_skip_frame.load(std::memory_order_relaxed) != frame || !PipelineCache::SkippedReadFirst()) {
         return;
     }
     for (const auto* sampled : b.sampled) {

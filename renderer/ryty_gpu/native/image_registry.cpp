@@ -1,4 +1,6 @@
+#include "common/bindless_switch.h"
 #include "common/read_once.h"
+#include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/native/ordered_timing.h"
 #include <cstdio>
 namespace Vulkan {
@@ -289,6 +291,56 @@ bool FreeSupersededOn() {
 }
 } // namespace
 
+#ifdef RYGT_VR_DEV
+namespace {
+/// DIAG-GT7-931: pictures made again soon after they were dropped (SHADGT_DIAG_REMADE=1): which, how often, why they went.
+struct Remade {
+    struct Gone { u64 frame, idle; char why; };
+    struct Sum { u32 times{}, again{}, superseded{}, idle{}; u64 idle_frames{}, away_frames{}; double ms{}; u64 bytes{}; u32 addresses{}; VAddr last{}; };
+    std::mutex mutex;
+    std::unordered_map<std::string, Gone> gone;
+    std::unordered_map<std::string, Sum> sums;
+    std::chrono::steady_clock::time_point told = std::chrono::steady_clock::now();
+    static bool On() { static const bool on = std::getenv("SHADGT_DIAG_REMADE") != nullptr; return on; }
+    static std::string Kind(const ImageEntry& e) {
+        return fmt::format("{} {}x{}x{} levels {} {}{}", e.from_cpu ? "texture" : "target", e.info.size.width, e.info.size.height,
+                           e.info.resources.layers, e.info.resources.levels, vk::to_string(e.info.pixel_format), e.info.props.is_depth ? " depth" : "");
+    }
+    static std::string Key(const ImageEntry& e) { return fmt::format("{:x} {}", e.info.guest_address, Kind(e)); }
+    void Dropped(const ImageEntry& e, u64 frame, char why) {
+        std::scoped_lock lock{mutex};
+        gone[Key(e)] = {frame, frame - std::min(frame, e.last_use.load(std::memory_order_relaxed)), why};
+    }
+    void Made(const ImageEntry& e, u64 frame, double ms) {
+        std::scoped_lock lock{mutex};
+        Sum& sum = sums[Kind(e)];
+        ++sum.times, sum.ms += ms, sum.bytes = e.info.guest_size;
+        if (sum.last != e.info.guest_address) ++sum.addresses, sum.last = e.info.guest_address;
+        if (const auto it = gone.find(Key(e)); it != gone.end()) {
+            ++sum.again, ++(it->second.why == 's' ? sum.superseded : sum.idle);
+            sum.idle_frames += it->second.idle, sum.away_frames += frame - std::min(frame, it->second.frame);
+            gone.erase(it);
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - told < std::chrono::seconds{10}) return;
+        std::vector<std::pair<std::string, Sum>> list(sums.begin(), sums.end());
+        std::ranges::sort(list, std::greater{}, [](const auto& item) { return item.second.ms; });
+        double all = 0; u32 times = 0, again = 0;
+        for (const auto& [kind, one] : list) all += one.ms, times += one.times, again += one.again;
+        std::fprintf(stderr, "[remade] %.0f s: %u pictures made in %.1f ms, %u of them dropped before\n", std::chrono::duration<double>(now - told).count(), times, all, again);
+        for (size_t i = 0; i < std::min<size_t>(list.size(), 14); ++i) {
+            const auto& [kind, one] = list[i];
+            std::fprintf(stderr, "[remade]   %.2f ms, %u times, %u again (%u superseded, %u idle; unused %.0f frames, away %.0f): %s, %llu KB, %u places, last %llx\n", one.ms, one.times,
+                         one.again, one.superseded, one.idle, one.again ? double(one.idle_frames) / one.again : 0, one.again ? double(one.away_frames) / one.again : 0, kind.c_str(),
+                         static_cast<unsigned long long>(one.bytes >> 10), one.addresses, static_cast<unsigned long long>(one.last));
+        }
+        sums.clear(), told = now;
+    }
+};
+Remade g_remade;
+} // namespace
+#endif
+
 ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_target, u64 frame,
                                 bool create, bool exact_format) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::RegistryFind}; // DIAG-SGT-023
@@ -300,6 +352,32 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
     {
         std::shared_lock lock{shard.mutex};
         const auto [first, last] = shard.images.equal_range(info.guest_address);
+        // FIX-GT7-996: GT7 draws the car mirrors with several samples into a picture with a layer an eye, but names one layer in the left
+        // eye's resolve and in some of its draws. Whether they met in one picture hung on which was asked for first: a resolve that came
+        // while the mirrors' draws were still left out (their shaders being built) made a picture of one layer, which an exact match then
+        // preferred for good, and it was resolved without what is drawn into the one with two. That one is taken whenever it exists.
+        // With descriptor sets as before.
+        if (render_target && info.resources.layers == 1 && info.resources.levels == 1 && info.num_samples > 1 &&
+            Common::BindlessOn() && Vulkan::RytyVr::IsMirrorPicture(info.size.width, info.size.height, 2) &&
+            Vulkan::RytyVr::InStereo()) {
+            for (auto it = first; it != last; ++it) {
+                const auto& c = it->second->info;
+                if (it->second->from_cpu || !it->second->image || it->second->reused.load(std::memory_order_relaxed) ||
+                    c.resources.layers != 2 || c.resources.levels != 1 || c.num_samples != info.num_samples ||
+                    c.size != info.size || c.pitch != info.pitch || c.tile_mode != info.tile_mode ||
+                    c.array_mode != info.array_mode || c.bank_swizzle != info.bank_swizzle || c.alt_tile != info.alt_tile ||
+                    c.num_bits != info.num_bits || c.pixel_format != info.pixel_format || c.type != info.type ||
+                    c.props.is_depth != info.props.is_depth || c.props.has_stencil != info.props.has_stencil ||
+                    !c.PackedOrdersCompatible(info) || !CompatibleLayerStrides(c, info)) {
+                    continue;
+                }
+#ifndef NDEBUG
+                ++stats.hits;
+#endif
+                it->second->last_use.store(frame, std::memory_order_relaxed);
+                return it->second.get();
+            }
+        }
         ImageEntry* exact = nullptr;
         for (auto it = first; it != last; ++it) {
             if (require_format && it->second->info.pixel_format != info.pixel_format) {
@@ -561,6 +639,9 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
     entry->from_cpu = !render_target;
     entry->large_layers = info.resources.layers >= 16 && info.guest_size > (4ull << 20); // FEAT-SGT-087
     entry->made_frame = frame; // FIX-157
+#ifdef RYGT_VR_DEV
+    const auto make_from = std::chrono::steady_clock::now(); // DIAG-GT7-931
+#endif
     if (image_factory) {
         MadeImage made = image_factory(info, render_target);
         entry->image = std::move(made.image);
@@ -588,6 +669,9 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
         }
         return nullptr;
     }
+#ifdef RYGT_VR_DEV
+    if (Remade::On()) g_remade.Made(*entry, frame, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - make_from).count());
+#endif
     entry->last_use.store(frame, std::memory_order_relaxed);
     // FEAT-SGT-087: records of the picture that had this number before are all older than this.
     entry->id.value = PictureIds::Take();
@@ -1528,15 +1612,20 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
             }
         }
     }
+#ifdef RYGT_VR_DEV
+    if (Remade::On()) for (const auto& entry : taken) g_remade.Dropped(*entry, before + 120, 'i'); // DIAG-GT7-931
+#endif
     return RetireTaken(taken, on_evict);
 }
 
 bool ImageRegistry::MapTwin(const VideoCore::ImageInfo& info) {
-    static const bool on = [] {
+    // PERF-GT7-932: from 1024 on. SUGO's is 3584 wide and was made anew seven times in ten seconds.
+    static const u32 least = [] { // 0: none; a width: from that one on (4096: as before)
         const char* env = std::getenv("SHADGT_KEPT_MAP_TWINS");
-        return Common::IsGt7() && !(env && env[0] == '0');
+        const u32 asked = env && *env ? u32(std::strtoul(env, nullptr, 10)) : 1;
+        return !Common::IsGt7() ? 0u : asked == 1 ? 1024u : asked;
     }();
-    return on && info.num_bits == 16 && info.num_samples == 1 && info.size.width >= 4096 && info.size.width == info.size.height &&
+    return least != 0 && info.num_bits == 16 && info.num_samples == 1 && info.size.width >= least && info.size.width == info.size.height &&
            info.resources.levels == 1 && info.resources.layers == 1;
 }
 
@@ -1577,6 +1666,9 @@ u32 ImageRegistry::EvictSuperseded(u64 frame, const std::function<void(ImageEntr
         std::scoped_lock lock{superseded_mutex};
         superseded.insert(superseded.end(), still.begin(), still.end());
     }
+#ifdef RYGT_VR_DEV
+    if (Remade::On()) for (const auto& entry : taken) g_remade.Dropped(*entry, frame, 's'); // DIAG-GT7-931
+#endif
     return taken.empty() ? 0 : RetireTaken(taken, on_evict);
 }
 
@@ -1975,6 +2067,15 @@ bool ImageRegistry::LayersRewritten(ImageEntry& entry, u64 frame) {
     });
     if (!posted) shared.busy.store(false, std::memory_order_release);
     return false;
+}
+
+bool ImageRegistry::GpuWroteNoPicture(VAddr address, u64 size) {
+    bool any = false;
+    ForEachOverlapping(address, address + std::max<u64>(size, 1), [&](ImageEntry&) { any = true; });
+    if (any) return false;
+    std::scoped_lock lock{recent_fills_mutex};
+    recent_fills.Forget(address, size);
+    return true;
 }
 
 void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* pattern,

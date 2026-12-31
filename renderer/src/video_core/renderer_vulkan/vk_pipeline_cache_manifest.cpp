@@ -1,6 +1,7 @@
 // REFACTOR-SGT-308: PipelineCache's warm compute, the shader manifest, pretranslation and compile packs, moved from vk_pipeline_cache.cpp.
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 #include "common/bindless_switch.h"
+#include "common/vr_switch.h"
 
 namespace Vulkan {
 
@@ -63,8 +64,9 @@ void PipelineCache::WarmComputePipelines(std::stop_token stop) {
 }
 
 // FIX-GT7-897: see vk_driver_base_guard.h. The recipes say how to make the pipelines before the game
-// asks for any; with bindless on (GT7 on a monitor) they are not asked here (FIX-SGT-506 builds them
-// ahead, no more), and the generation base.txt names is used.
+// asks for any; with bindless on a monitor they are not asked here (FIX-SGT-506 builds them ahead, no
+// more), and the generation base.txt names is used. Bindless in the headset asks, and
+// keeps what it finds in base-bindless.txt: base.txt is then only read, and only before the first such file.
 void PipelineCache::CheckDriverBase() {
     if (!Common::IsGt7() || instance.GetVendorID() != 0x10de || instance.IsPipelineBinarySupported() ||
         !PipelineCacheFiles::On(instance)) {
@@ -78,13 +80,18 @@ void PipelineCache::CheckDriverBase() {
     if (folder.empty()) return;
     const auto start = std::chrono::steady_clock::now();
     auto* const pack = PipelineCacheFiles::detail::Pack(instance);
-    const auto path = folder / "base.txt";
+    const bool own = Common::BindlessOn() && Common::VrAsked();
+    const auto path = folder / (own ? "base-bindless.txt" : "base.txt");
     DriverBase::Contents contents;
     {
-        std::ifstream in{path, std::ios::binary};
-        const std::string text{std::istreambuf_iterator<char>{in}, {}};
-        if (auto read = DriverBase::Decode(text)) {
+        const auto read_from = [](const std::filesystem::path& file) {
+            std::ifstream in{file, std::ios::binary};
+            return DriverBase::Decode(std::string{std::istreambuf_iterator<char>{in}, {}});
+        };
+        if (auto read = read_from(path)) {
             contents = std::move(*read);
+        } else if (auto other = own ? read_from(folder / "base.txt") : std::nullopt) {
+            contents = DriverBase::StartFrom(*other);
         } else {
             // None yet, or damaged: the files' names still tell.
             contents.current = contents.newest = PipelineCacheFiles::detail::NewestGeneration(pack);

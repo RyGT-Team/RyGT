@@ -30,6 +30,8 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
+#include <utility>
 #include <unordered_map>
 #include <unordered_set>
 #include <span>
@@ -38,11 +40,18 @@
 #include <vector>
 
 #include "ryty_vr_ab.h"
+#include "common/bindless_switch.h"
+#include "common/vr_switch.h"
 #include "ryty_vr_rain_patch.h"
 #include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_eyes_patch.h"
+#include "ryty_gpu/ryty_vr_fill.h"
 #include "ryty_gpu/ryty_vr_focus.h"
 #include "ryty_gpu/native/card_trail.h"
+#include "video_core/renderer_vulkan/vk_bindless_heap.h"
 #include "video_core/host_shaders/vr_spray_frag.h"
+#include "video_core/host_shaders/vr_spray_heap_frag.h"
+#include "video_core/host_shaders/vr_taa_heap_frag.h"
 #include "video_core/host_shaders/vr_taa_frag.h"
 
 namespace Vulkan::RytyVr {
@@ -197,11 +206,18 @@ struct StepDraw {
         std::vector<u8> bytes;
     } told;
     std::shared_ptr<Kept> sharp; ///< null: not ready, drawn as any other
+    std::shared_ptr<const HeapTable> heap; ///< FIX-GT7-995: with bindless this in place of descriptors; `wide` then only says what it names
+    u64 sharp_place = 0;                   ///< the sharp view's own table
+    VkPipelineLayout push_layout{};
+    VkShaderStageFlags push_stages = 0;
     VkDeviceSize triangle = 0;   ///< where its own three vertices are, if it has some
 };
 
 struct Pass {
     VkRenderingInfo info{};
+    const VkRenderingInfo* sharp = nullptr; ///< PERF-GT7-930: the second run's, while it goes on
+    VkRenderingFragmentShadingRateAttachmentInfoKHR next{}; ///< of the first run: what its pNext points to, if that
+    bool other_next = false; ///< ... or something else
     VkRenderingFragmentShadingRateAttachmentInfoKHR rates{};
     std::vector<VkRenderingAttachmentInfo> colors;
     VkRenderingAttachmentInfo depth{}, stencil{};
@@ -211,6 +227,17 @@ struct Pass {
     u32 draws = 0;
     bool active = false;
 };
+#ifdef RYGT_VR_DEV
+struct LookNow { // DIAG-GT7-980; 255: not set in this list
+    VkPipeline pipeline{};
+    u8 test = 255, write = 255, compare = 255, bounds = 255, feedback = 255, coverage = 255;
+    bool on = false;  ///< in a pass that is looked at
+    u32 pass = 0;
+    u32 queries = 0;  ///< the game's own that are open
+    VkBuffer indices{}; ///< DIAG-GT7-991
+    VkDeviceSize indices_at = 0;
+};
+#endif
 struct List {
     bool tracked = false;
     u64 sequence = 0;
@@ -224,12 +251,24 @@ struct List {
     std::vector<Set> state; ///< what is set now, a few dozen
     Pass pass;
     u32 measured = ~0u, measured_draws = 0; ///< "passstats"
+#ifdef RYGT_VR_DEV
+    LookNow look;
+#endif
     std::vector<VkViewport> viewports; ///< the wide view's, last set
     std::vector<VkRect2D> scissors;
     Step step{};
     bool window_places = false; ///< GFX-GT7-371: the bound program's vertices need the viewport's push constants
     VkPipelineLayout push_layout{}; ///< of the last push of them
     VkShaderStageFlags push_stages = 0;
+    struct StencilFace {
+        VkStencilOp fail{}, pass{}, depth_fail{};
+        VkCompareOp compare = VK_COMPARE_OP_ALWAYS;
+        u32 compare_mask = 0xff, write_mask = 0xff, reference = 0;
+    };
+    std::array<StencilFace, 2> stencil; ///< PERF-GT7-930: front and back, as last set
+    bool stencil_tested = false, stencil_known = false;
+    bool drops = false; ///< PERF-GT7-930: the bound program is that of the drops on the glass
+    bool mirror_glass = false; ///< PERF-GT7-945: the bound program is that of the mirrors
     bool not_wide = false; ///< PERF-GT7-319: the bound program is left out of the wide view
     bool condition = false; ///< GFX-GT7-446: a kept condition is open
     VkImageView mirror{}; ///< "mirrorshot"
@@ -267,9 +306,12 @@ List& ListOf(VkCommandBuffer cmd) {
 }
 
 Command StepCommand(Room& room, std::shared_ptr<StepDraw> draw, Command command);
+void NoteFinal(VkImageView into); // PERF-GT7-930
 Command OwnPlaces(Room& room, const std::array<u8, 16>& own, VkPipelineLayout layout, VkShaderStageFlags stages, Command command);
 std::shared_ptr<const Kept> KeptOf(const Pushed& pushed);
-Command GlassCommand(List& list, VkImageView seen, VkImageLayout layout, Command command);
+Command GlassCommand(List& list, VkImageView seen, VkImageLayout layout, Command command, const HeapTable* table = nullptr);
+std::shared_ptr<const Kept> KeptOf(const HeapTable& table);
+void NoTable(const char* why);
 
 template <typename F>
 void State(VkCommandBuffer cmd, u32 kind, u64 part, F&& function) {
@@ -308,14 +350,30 @@ bool PlacesMoved() {
 thread_local std::pair<VkImageView, VkImageLayout> t_next_glass; ///< of the next draw this thread replays
 thread_local StepDraw::Told t_next_step; ///< PERF-GT7-871: the same for its constants
 thread_local bool t_step_told = false;
+thread_local std::shared_ptr<const HeapTable> t_next_table; ///< FIX-GT7-995
 template <typename F>
 void Draw(VkCommandBuffer cmd, u32 base, u32 instances, u32 first_instance, F&& function) {
     const auto [seen, seen_layout] = std::exchange(t_next_glass, {});
     const bool told = std::exchange(t_step_told, false);
+    std::shared_ptr<const HeapTable> table;
+    if (t_next_table) table = std::exchange(t_next_table, nullptr);
     List& list = ListOf(cmd);
     if (!list.pass.active) return;
+    // The table told has to be the one this draw reads.
+    if (table && (!list.push_layout || table->push_at + sizeof(table->place) > list.constants.size() ||
+                  std::memcmp(list.constants.data() + table->push_at, &table->place, sizeof(table->place)) != 0)) {
+        NoTable("the table told is not the one pushed");
+        table = nullptr;
+    }
     Command command = list.room.Keep(std::forward<F>(function));
     if (list.glass && seen) command = GlassCommand(list, seen, seen_layout, command);
+    if (list.glass && table) {
+        for (const auto& picture : table->pictures) {
+            if (picture.word != list.glass->binding || !picture.view) continue;
+            command = GlassCommand(list, picture.view, VK_IMAGE_LAYOUT_GENERAL, command, table.get());
+            break;
+        }
+    }
     ++list.pass.draws;
     if ((list.window_places || list.step != Step::None) && list.push_layout) {
         // These read their own pixels, or their vertices need the viewport there: as the wide view pushed them.
@@ -323,11 +381,21 @@ void Draw(VkCommandBuffer cmd, u32 base, u32 instances, u32 first_instance, F&& 
         std::memcpy(own.data(), list.constants.data(), own.size());
         command = OwnPlaces(list.room, own, list.push_layout, list.push_stages, command);
     }
-    if (list.step != Step::None && !list.pushed.writes.empty() && g_steps_on.load(std::memory_order_relaxed)) {
+    if (list.step == Step::Final && !list.pass.colors.empty() && Fill::On()) {
+        NoteFinal(list.pass.colors[0].imageView);
+    }
+    if (list.step != Step::None && (table || !list.pushed.writes.empty()) && g_steps_on.load(std::memory_order_relaxed)) {
         auto draw = std::make_shared<StepDraw>();
         draw->step = list.step;
-        draw->wide = KeptOf(list.pushed);
-        draw->constants_at = list.constants[16];
+        if (table) {
+            draw->wide = KeptOf(*table);
+            draw->push_layout = list.push_layout;
+            draw->push_stages = list.push_stages;
+            draw->heap = std::move(table); // (its first row says where the constants begin)
+        } else {
+            draw->wide = KeptOf(list.pushed);
+            draw->constants_at = list.constants[16];
+        }
         draw->viewports = list.viewports;
         draw->scissors = list.scissors;
         draw->vertices = list.vertices;
@@ -357,6 +425,8 @@ struct Twin {
 struct Source {
     VkImageCreateInfo info{};
     Twin twin;
+    std::array<VkImageView, 2> stencil{}; ///< the same, of its stencil
+    std::array<VkImageView, 2> read{}; ///< PERF-GT7-930: the wide picture and its twin, both layers, to be read
 };
 struct View {
     VkImageViewCreateInfo info{};
@@ -371,6 +441,8 @@ std::shared_mutex g_steps_mutex;
 std::unordered_map<VkPipeline, Step> g_step_of;
 std::unordered_map<VkPipeline, bool> g_not_wide; // PERF-GT7-319, under g_steps_mutex too
 std::unordered_set<VkPipeline> g_window_places; ///< GFX-GT7-371
+std::unordered_set<VkPipeline> g_drops; ///< PERF-GT7-930
+std::unordered_set<VkPipeline> g_mirror_glass; ///< PERF-GT7-945: all cars' mirrors use one program
 std::unordered_map<VkPipeline, std::shared_ptr<const GlassSet>> g_glass_of; ///< GFX-GT7-452
 /// SHADGT_VR_WIDE_WITHOUT: fragment programs the wide view is drawn without.
 const std::vector<u64>& NotWide() {
@@ -570,6 +642,165 @@ VkImageView TwinOf(VkCommandBuffer cmd, VkImageView view, VkImage* image = nullp
     return found->second.twin;
 }
 
+// --- What a made-up picture needs (PERF-GT7-930, ryty_vr_fill.h) -------------------------------------------
+// The final colour and the display's panels are drawn in one pass. Before the first panel the pass is ended, both views are copied, and it goes on.
+constexpr u32 kDropBit = 0x04; ///< of the stencil. GT7 writes 0x90 after the drops, 0x20 and 0x40 before them, sets 0x08 everywhere in Tokyo's tunnel, and counts to 4 at a few places
+struct Unlaid {
+    VkImage image{};
+    VmaAllocation memory{};
+    VkImageView view{};
+    bool fresh = true;
+};
+struct FillState { // the thread that replays the commands
+    std::array<Unlaid, 2> scene; ///< the wide view and the sharp one, without the panels
+    u64 scene_flip = 0;          ///< when they were copied
+    u64 final_flip = 0;          ///< when the final colour was drawn, and into what
+    VkImage final_into{};
+    u64 inputs_flip = 0;
+    VkImage depth{}, motion{};
+    u64 panel_flip = 0; ///< when a panel was drawn over it
+    u64 drops_flip = 0; ///< when drops on the glass were marked
+    bool failed = false;
+};
+FillState g_fill;
+void CopyUnlaid(VkCommandBuffer cmd, bool sharp, VkImage from) { // between passes
+    Unlaid& to = g_fill.scene[sharp];
+    const u32 side = sharp ? g_sharp : g_side;
+    if (!to.image) {
+        const VkImageCreateInfo info{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                     .imageType = VK_IMAGE_TYPE_2D,
+                                     .format = VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                                     .extent = {side, side, 1},
+                                     .mipLevels = 1,
+                                     .arrayLayers = 2,
+                                     .samples = VK_SAMPLE_COUNT_1_BIT,
+                                     .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                     .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+        const VmaAllocationCreateInfo own{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        if (vmaCreateImage(g_allocator, &info, &own, &to.image, &to.memory, nullptr) != VK_SUCCESS) {
+            to.image = {};
+            g_fill.failed = true;
+            return;
+        }
+        const VkImageViewCreateInfo seen{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                         .image = to.image,
+                                         .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                         .format = info.format,
+                                         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2}};
+        if (Real.vkCreateImageView(g_device, &seen, nullptr, &to.view) != VK_SUCCESS) {
+            g_fill.failed = true;
+            return;
+        }
+        const auto first = General(to.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+        Barrier(cmd, &first);
+    } else {
+        Barrier(cmd, nullptr);
+    }
+    const VkImageCopy region{.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2}, .extent = {side, side, 1}};
+    Real.vkCmdCopyImage(cmd, from, VK_IMAGE_LAYOUT_GENERAL, to.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    Barrier(cmd, nullptr);
+}
+void BeginAgain(VkCommandBuffer cmd, const VkRenderingInfo& pass) { // as it was, on what it has drawn so far
+    VkRenderingInfo info = pass;
+    std::array<VkRenderingAttachmentInfo, 8> colors;
+    VkRenderingAttachmentInfo depth, stencil;
+    for (u32 i = 0; i < info.colorAttachmentCount; ++i) {
+        colors[i] = info.pColorAttachments[i];
+        colors[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    }
+    info.pColorAttachments = colors.data();
+    if (info.pDepthAttachment) depth = *info.pDepthAttachment, depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, info.pDepthAttachment = &depth;
+    if (info.pStencilAttachment) stencil = *info.pStencilAttachment, stencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, info.pStencilAttachment = &stencil;
+    Real.vkCmdBeginRendering(cmd, &info);
+}
+/// A drop on the own car's glass has the depth and the motion of what is behind it, and would go along with that. Where drops are drawn
+/// the stencil gets a bit the game leaves alone (kDropBit); what the game tests there stays as it is. True: MarkedDrops puts the stencil's
+/// state back after the draw, in both runs.
+bool MarkDrops(VkCommandBuffer cmd) {
+    List& list = ListOf(cmd);
+    if (!list.drops || !list.tracked || !list.pass.active || !Fill::On()) return false;
+    Pass& pass = list.pass;
+    const bool can = pass.info.pStencilAttachment && pass.stencil.imageView && pass.stencil.storeOp == VK_ATTACHMENT_STORE_OP_STORE && list.stencil_known;
+    if (!can) return false;
+    const auto mark = [faces = list.stencil, tested = list.stencil_tested](VkCommandBuffer to) {
+        Real.vkCmdSetStencilTestEnable(to, VK_TRUE);
+        for (u32 i = 0; i < 2; ++i) {
+            const VkStencilFaceFlags face = i == 0 ? VK_STENCIL_FACE_FRONT_BIT : VK_STENCIL_FACE_BACK_BIT;
+            Real.vkCmdSetStencilOp(to, face, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, tested ? faces[i].compare : VK_COMPARE_OP_ALWAYS);
+            Real.vkCmdSetStencilWriteMask(to, face, kDropBit);
+            Real.vkCmdSetStencilCompareMask(to, face, faces[i].compare_mask & ~kDropBit);
+            Real.vkCmdSetStencilReference(to, face, faces[i].reference | kDropBit);
+        }
+    };
+    mark(cmd);
+    pass.commands.push_back(list.room.Keep(mark));
+    g_fill.drops_flip = g_flips;
+    return true;
+}
+/// Before a draw of the wide view's pass: is it the first panel?
+void BeforePanels(VkCommandBuffer cmd) {
+    if (g_fill.final_flip != g_flips.load(std::memory_order_relaxed) || g_fill.scene_flip == g_fill.final_flip || g_fill.failed) return;
+    List& list = ListOf(cmd);
+    Pass& pass = list.pass;
+    if (!list.tracked || !pass.active || list.step == Step::Final || pass.colors.size() != 1 || pass.info.layerCount != 2) return;
+    {
+        std::scoped_lock lock{g_images_mutex};
+        const auto view = g_views.find(pass.colors[0].imageView);
+        if (view == g_views.end() || view->second.info.image != g_fill.final_into) return;
+    }
+    g_fill.panel_flip = g_fill.final_flip;
+    if (list.condition || pass.other_next) return;
+    const auto keeps = [](const VkRenderingAttachmentInfo& at) { return !at.imageView || at.storeOp == VK_ATTACHMENT_STORE_OP_STORE; };
+    if (!keeps(pass.colors[0]) || (pass.info.pDepthAttachment && !keeps(pass.depth)) || (pass.info.pStencilAttachment && !keeps(pass.stencil))) {
+        static bool told = false;
+        if (!std::exchange(told, true)) std::fprintf(stderr, "[vr] PERF-GT7-930: the panels' pass does not keep what it draws\n");
+        return;
+    }
+    g_fill.scene_flip = g_fill.final_flip;
+    VkRenderingInfo info = pass.info;
+    info.pNext = pass.next.sType ? &pass.next : nullptr;
+    info.pColorAttachments = pass.colors.data();
+    info.pDepthAttachment = pass.info.pDepthAttachment ? &pass.depth : nullptr;
+    info.pStencilAttachment = pass.info.pStencilAttachment ? &pass.stencil : nullptr;
+    Real.vkCmdEndRendering(cmd);
+    Fill::TimeFrom(g_device, cmd, 0);
+    CopyUnlaid(cmd, false, g_fill.final_into);
+    Fill::TimeTo(cmd, 0);
+    BeginAgain(cmd, info);
+    pass.commands.push_back(list.room.Keep([at = &list, wide = g_fill.final_into](VkCommandBuffer to) {
+        VkImage twin{};
+        {
+            std::scoped_lock lock{g_images_mutex};
+            if (const auto source = g_images.find(wide); source != g_images.end()) twin = source->second.twin.image;
+        }
+        if (!twin || !at->pass.sharp) return;
+        Real.vkCmdEndRendering(to);
+        Fill::TimeFrom(g_device, to, 1);
+        CopyUnlaid(to, true, twin);
+        Fill::TimeTo(to, 1);
+        BeginAgain(to, *at->pass.sharp);
+    }));
+}
+/// A view of both layers of a picture the game draws ([0]) or of its twin, to be read.
+VkImageView ReadView(Source& source, VkImage image, bool twin, bool stencil = false) { // g_images_mutex held
+    VkImageView& view = (stencil ? source.stencil : source.read)[twin];
+    if (!view && image) {
+        const VkImageAspectFlags all = AspectOf(source.info.format), aspect = stencil ? all & VK_IMAGE_ASPECT_STENCIL_BIT : all;
+        if (aspect == 0) return {};
+        const VkImageViewCreateInfo info{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                         .image = image,
+                                         .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                         .format = source.info.format,
+                                         .subresourceRange = {aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT} : aspect, 0, 1, 0, 2}};
+        if (Real.vkCreateImageView(g_device, &info, nullptr, &view) != VK_SUCCESS) view = {};
+    }
+    return view;
+}
+void NoteFinal(VkImageView into) {
+    std::scoped_lock lock{g_images_mutex};
+    if (const auto view = g_views.find(into); view != g_views.end()) g_fill.final_into = view->second.info.image, g_fill.final_flip = g_flips;
+}
+
 #ifdef RYGT_VR_DEV
 // --- Pictures for checking ---------------------------------------------------------------------------
 struct Shot {
@@ -604,6 +835,89 @@ void Take(VkCommandBuffer cmd, VkImage image, VkFormat format, const std::string
     Real.vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL, shot.buffer, 1, &region);
     g_shots.push_back(std::move(shot));
 }
+/// DIAG-GT7-929, word "fgshot": what a picture between two others can be made of. For 24 pictures in a row the left eye's depth and
+/// motion as the TAA reads them, the picture before the display's panels and the finished one, of both views, with the constants, the
+/// head's places and the race's steps. The room is made before the first, so that the pictures themselves come at their usual pace.
+namespace FgShot {
+constexpr u32 kPictures = 14, kKinds = 9; // "made": this picture, made up from the one before (PERF-GT7-930); "shown": as the headset gets it
+// "blend": the one before this, made from this and the one before that (PERF-GT7-1170, with SHADGT_VR_FILL=2 only)
+constexpr std::array<const char*, kKinds> kNames{"depth", "motion", "scene", "whole", "made", "shown", "stencil", "half", "blend"};
+struct Room {
+    VkBuffer buffer{};
+    VmaAllocation memory{};
+    void* data{};
+    bool filled = false;
+    VkFormat format{};
+};
+std::vector<Room> g_rooms; // under g_shots_mutex, as all here
+u64 g_from = 0;            // the flip of the first; 0: none asked for
+std::string g_notes;
+u64 Bytes(bool sharp) { const u64 side = sharp ? g_sharp : g_side; return side * side * 4; }
+void Ask() {
+    if (g_from != 0) return;
+    g_rooms.assign(size_t{kPictures} * kKinds * 2, {});
+    for (size_t i = 0; i < g_rooms.size(); ++i) {
+        const VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = Bytes(i % 2 != 0), .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        const VmaAllocationCreateInfo host{.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST};
+        VmaAllocationInfo mapped{};
+        if (vmaCreateBuffer(g_allocator, &info, &host, &g_rooms[i].buffer, &g_rooms[i].memory, &mapped) != VK_SUCCESS) g_rooms[i].buffer = {};
+        g_rooms[i].data = mapped.pMappedData;
+    }
+    g_notes.clear();
+    g_from = g_flips + 90;
+    Fill::g_checked = true;
+}
+s64 Number() { // of this flip's picture; -1: none
+    const s64 at = g_from == 0 ? -1 : static_cast<s64>(g_flips.load()) - static_cast<s64>(g_from);
+    return at < s64{kPictures} ? at : -1;
+}
+void Keep(VkCommandBuffer cmd, u32 kind, bool sharp, VkImage image, VkFormat format, VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL) {
+    const s64 at = Number();
+    if (at < 0 || !image) return;
+    Room& room = g_rooms[(static_cast<size_t>(at) * kKinds + kind) * 2 + sharp];
+    if (!room.buffer || room.filled) return;
+    room.filled = true, room.format = format;
+    const VkImageAspectFlags aspect = AspectOf(format), one = aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : aspect;
+    if (layout != VK_IMAGE_LAYOUT_GENERAL) {
+        const auto to = General(image, aspect, layout);
+        Barrier(cmd, &to);
+    } else {
+        Barrier(cmd, nullptr);
+    }
+    const u32 side = sharp ? g_sharp : g_side;
+    const VkBufferImageCopy region{.imageSubresource = {one, 0, 0, 1}, .imageExtent = {side, side, 1}};
+    Real.vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL, room.buffer, 1, &region);
+    if (layout != VK_IMAGE_LAYOUT_GENERAL) {
+        auto back = General(image, aspect, VK_IMAGE_LAYOUT_GENERAL);
+        back.newLayout = layout;
+        Barrier(cmd, &back);
+    } else {
+        Barrier(cmd, nullptr);
+    }
+}
+void Note(const std::string& line) {
+    if (const s64 at = Number(); at >= 0) g_notes += std::to_string(at) + " " + line + "\n";
+}
+void Write() {
+    if (g_from == 0 || g_flips < g_from + kPictures + 24) return;
+    const std::string start = std::string{std::getenv("SHADGT_VR_TEST")} + ".fg-";
+    for (size_t i = 0; i < g_rooms.size(); ++i) {
+        Room& room = g_rooms[i];
+        if (!room.buffer) continue;
+        if (room.filled) {
+            vmaInvalidateAllocation(g_allocator, room.memory, 0, VK_WHOLE_SIZE);
+            const std::string name = start + std::to_string(i / 2 / kKinds) + "-" + kNames[i / 2 % kKinds] + (i % 2 ? "-sharp" : "-wide") + ".bin";
+            if (std::FILE* file = std::fopen(name.c_str(), "wb")) std::fwrite(room.data, Bytes(i % 2 != 0), 1, file), std::fclose(file);
+        }
+        vmaDestroyBuffer(g_allocator, room.buffer, room.memory);
+    }
+    if (std::FILE* file = std::fopen((start + "notes.txt").c_str(), "wb")) std::fwrite(g_notes.data(), g_notes.size(), 1, file), std::fclose(file);
+    std::fprintf(stderr, "[vr] fgshot: written\n");
+    g_rooms.clear();
+    g_from = 0;
+    Fill::g_checked = false;
+}
+} // namespace FgShot
 /// Word "mirrorshot": the car mirrors' picture (1024x256, a layer an eye) after each of its passes of one stretch.
 std::atomic<int> g_mirror_shots{};
 void TakeMirror(VkCommandBuffer cmd, VkImageView view) {
@@ -637,6 +951,140 @@ void TakeMirror(VkCommandBuffer cmd, VkImageView view) {
 }
 #endif
 
+#ifdef RYGT_VR_DEV
+namespace Look { // DIAG-GT7-980, word "passstats"
+constexpr u32 kMost = 6144; // draws; the sharp view's queries lie behind the wide one's
+struct One {
+    LookNow now;
+    char kind = 'i';
+    u32 count = 0, instances = 0;
+    bool counted = false, tested = false;
+    List::StencilFace face;
+};
+std::atomic<bool> g_look{}, g_flat{}; ///< flat (word "lookflat"): the menus' and the garage's passes too
+std::mutex g_mutex;
+std::vector<One> g_draws;
+u32 g_passes = 0;
+VkQueryPool g_shaded{}, g_seen{};
+std::unordered_map<VkPipeline, std::pair<u32, u64>> g_shaders;
+thread_local std::pair<u32, u64> t_shader{};
+
+void VKAPI_CALL BeginQuery(VkCommandBuffer cmd, VkQueryPool pool, u32 query, VkQueryControlFlags flags) {
+    Real.vkCmdBeginQuery(cmd, pool, query, flags);
+    ++ListOf(cmd).look.queries;
+}
+void VKAPI_CALL EndQuery(VkCommandBuffer cmd, VkQueryPool pool, u32 query) {
+    Real.vkCmdEndQuery(cmd, pool, query);
+    if (u32& open = ListOf(cmd).look.queries; open != 0) --open;
+}
+void PassBegins(VkCommandBuffer cmd, const VkRenderingInfo& info) {
+    LookNow& now = ListOf(cmd).look;
+    now.on = g_look.load(std::memory_order_relaxed) && (info.layerCount == 2 || info.layerCount == 6 || (info.layerCount == 1 && g_flat.load(std::memory_order_relaxed))) && info.renderArea.extent.width >= 512 &&
+             info.colorAttachmentCount != 0 && info.pDepthAttachment && info.pDepthAttachment->imageView;
+    if (!now.on) return;
+    std::scoped_lock lock{g_trace_mutex, g_mutex};
+    now.pass = g_passes++;
+    const auto& d = *info.pDepthAttachment;
+    std::fprintf(stderr, "[look] pass %u %ux%ux%u c%u depth %s load %d clear %g layout %d\n", now.pass, info.renderArea.extent.width, info.renderArea.extent.height,
+                 info.layerCount, info.colorAttachmentCount, Describe(d.imageView).c_str(), int(d.loadOp), double(d.clearValue.depthStencil.depth), int(d.imageLayout));
+}
+void Open(VkCommandBuffer cmd, u32 at, bool counted) {
+    Real.vkCmdBeginQuery(cmd, g_shaded, at, 0);
+    if (counted) Real.vkCmdBeginQuery(cmd, g_seen, at, VK_QUERY_CONTROL_PRECISE_BIT);
+}
+void Close(VkCommandBuffer cmd, u32 at, bool counted) {
+    if (counted) Real.vkCmdEndQuery(cmd, g_seen, at);
+    Real.vkCmdEndQuery(cmd, g_shaded, at);
+}
+/// The wide draw's number, ~0: not looked at.
+u32 Number(VkCommandBuffer cmd, char kind, u32 count, u32 instances, bool& counted) {
+    const List& list = ListOf(cmd);
+    if (!list.look.on || !g_look.load(std::memory_order_relaxed)) return ~0u;
+    counted = list.look.queries == 0; // two of one kind cannot be open together
+    std::scoped_lock lock{g_mutex};
+    if (g_draws.size() >= kMost) return ~0u;
+    g_draws.push_back({list.look, kind, count, instances, counted, list.stencil_tested, list.stencil[0]});
+    return static_cast<u32>(g_draws.size() - 1);
+}
+long long Told(VkQueryPool pool, u32 at, u32 which = 1) { ///< which, of the statistics: 0 triangles left after clipping (none: out of view), 1 pixels shaded
+    std::array<u64, 2> value{};
+    const u32 many = pool == g_shaded ? 2 : 1;
+    return Real.vkGetQueryPoolResults(g_device, pool, at, 1, many * sizeof(u64), value.data(), many * sizeof(u64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS ? static_cast<long long>(value[many == 2 ? which : 0]) : -1;
+}
+void Tell() {
+    std::scoped_lock lock{g_trace_mutex, g_mutex};
+    for (const auto& [image, k] : g_known) { // the living depth pictures; numbers in the order they were made
+        if (k.format >= VK_FORMAT_D16_UNORM && k.format <= VK_FORMAT_D32_SFLOAT_S8_UINT) std::fprintf(stderr, "[look] depth #%u %ux%ux%u f%d\n", k.number, k.width, k.height, k.layers, int(k.format));
+    }
+    for (u32 i = 0; i < g_draws.size(); ++i) {
+        const One& o = g_draws[i];
+        const auto name = g_names.find(o.now.pipeline);
+        const auto shader = g_shaders.find(o.now.pipeline);
+        const auto [bits, variant] = shader == g_shaders.end() ? std::pair<u32, u64>{99, 0} : std::pair<u32, u64>{shader->second.first & 0xff, shader->second.second};
+        std::fprintf(stderr, "[look] draw %u p %u k %c n %u inst %u bits %u var %llx zt %u zw %u zc %u zb %u fb %u a2c %u st %u,%d,%d,%d,%d,%x,%x,%x wtri %lld stri %lld wfs %lld wseen %lld sfs %lld sseen %lld %s\n",
+                     i, o.now.pass, o.kind, o.count, o.instances, bits, static_cast<unsigned long long>(variant), u32(o.now.test), u32(o.now.write), u32(o.now.compare),
+                     u32(o.now.bounds), u32(o.now.feedback), u32(o.now.coverage), u32(o.tested), int(o.face.fail), int(o.face.pass), int(o.face.depth_fail), int(o.face.compare),
+                     o.face.compare_mask, o.face.write_mask, o.face.reference, Told(g_shaded, i, 0), Told(g_shaded, kMost + i, 0), Told(g_shaded, i), o.counted ? Told(g_seen, i) : -1LL, Told(g_shaded, kMost + i), Told(g_seen, kMost + i),
+                     name == g_names.end() ? "?" : name->second.c_str());
+    }
+    std::fprintf(stderr, "[look] end %zu draws %u passes\n", g_draws.size(), g_passes);
+    g_draws.clear(), g_passes = 0;
+}
+bool MakePools() {
+    if (g_seen) return true;
+    VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    info.queryCount = kMost * 2;
+    info.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+    info.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT | VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT; // told in this order
+    if (!g_shaded && Real.vkCreateQueryPool(g_device, &info, nullptr, &g_shaded) != VK_SUCCESS) return false;
+    info.queryType = VK_QUERY_TYPE_OCCLUSION, info.pipelineStatistics = 0;
+    return Real.vkCreateQueryPool(g_device, &info, nullptr, &g_seen) == VK_SUCCESS;
+}
+/// At each flip: 8 flips after the word's own frame (its statistics query must be closed) one frame, told 60 flips on.
+void Frame(bool wanted) {
+    static bool before = false;
+    static u32 at = 0;
+    const bool rises = wanted && !std::exchange(before, wanted);
+    if (at == 0) {
+        if (rises && Real.vkResetQueryPool && MakePools()) at = 1;
+        if (!wanted) before = false;
+        return;
+    }
+    if (!wanted) before = false;
+    ++at;
+    if (at == 8) {
+        Real.vkResetQueryPool(g_device, g_shaded, 0, kMost * 2), Real.vkResetQueryPool(g_device, g_seen, 0, kMost * 2);
+        g_look = true;
+    } else if (g_look) {
+        {
+            std::scoped_lock lock{g_mutex};
+            if (g_draws.empty() && at < 20) return; // a flip without a new eye picture
+        }
+        g_look = false, at = 20;
+    } else if (at == 80) {
+        Tell(), at = 0;
+    }
+}
+/// Word "freshdepth": the sharp view's depth pictures are made anew (the old ones stay: a test).
+void FreshDepth(bool wanted) {
+    static bool before = false;
+    if (std::exchange(before, wanted) || !wanted) return;
+    u32 many = 0;
+    std::scoped_lock lock{g_images_mutex};
+    for (auto& [image, source] : g_images) {
+        if (!(source.info.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) || !source.twin.image) continue;
+        for (auto& [handle, view] : g_views) {
+            if (view.info.image != image || !view.twin) continue;
+            g_wide_of.erase(view.twin);
+            view.twin = {};
+        }
+        source.twin = {}, source.stencil = {}, source.read = {};
+        ++many;
+    }
+    std::fprintf(stderr, "[look] %u sharp depth pictures made anew\n", many);
+}
+} // namespace Look
+#endif
 // --- The functions taken over --------------------------------------------------------------------------
 template <auto Member>
 struct Hook;
@@ -646,8 +1094,24 @@ struct Hook<Member> {
     static inline bool by_first = false;
     static void VKAPI_CALL Call(VkCommandBuffer cmd, Args... args) {
         (Real.*Member)(cmd, args...);
-        if (!Tracked(cmd)) return;
         const std::tuple<Args...> kept{args...};
+#ifdef RYGT_VR_DEV
+        if constexpr (std::is_same_v<Hook<Member>, Hook<&Table::vkCmdBindIndexBuffer>>) {
+            LookNow& now = ListOf(cmd).look;
+            now.indices = std::get<0>(kept), now.indices_at = std::get<1>(kept);
+        }
+        if constexpr (std::is_same_v<std::tuple_element_t<0, std::tuple<Args...>>, VkBool32> || std::is_same_v<std::tuple_element_t<0, std::tuple<Args...>>, VkCompareOp>) {
+            [[maybe_unused]] LookNow& now = ListOf(cmd).look;
+            [[maybe_unused]] const u8 value = static_cast<u8>(std::get<0>(kept));
+            if constexpr (std::is_same_v<Hook<Member>, Hook<&Table::vkCmdSetDepthTestEnable>>) now.test = value;
+            else if constexpr (std::is_same_v<Hook<Member>, Hook<&Table::vkCmdSetDepthWriteEnable>>) now.write = value;
+            else if constexpr (std::is_same_v<Hook<Member>, Hook<&Table::vkCmdSetDepthCompareOp>>) now.compare = value;
+            else if constexpr (std::is_same_v<Hook<Member>, Hook<&Table::vkCmdSetDepthBoundsTestEnable>>) now.bounds = value;
+            else if constexpr (std::is_same_v<Hook<Member>, Hook<&Table::vkCmdSetAttachmentFeedbackLoopEnableEXT>>) now.feedback = value;
+            else if constexpr (std::is_same_v<Hook<Member>, Hook<&Table::vkCmdSetAlphaToCoverageEnableEXT>>) now.coverage = value;
+        }
+#endif
+        if (!Tracked(cmd)) return;
         u64 part = 0;
         if constexpr (std::is_integral_v<std::tuple_element_t<0, std::tuple<Args...>>>) {
             if (by_first) part = static_cast<u64>(std::get<0>(kept));
@@ -666,6 +1130,54 @@ void Simple(bool by_first = false) {
     Hook<Member>::by_first = by_first;
     d.*Member = &Hook<Member>::Call;
 }
+
+// PERF-GT7-930: the stencil's state as the game has it, known for MarkDrops. Their kinds of State, below g_kinds.
+constexpr u32 kStencilTest = 90, kStencilOps = 91, kStencilWrites = 92, kStencilCompares = 93, kStencilReference = 94;
+template <typename F>
+void OfFaces(VkCommandBuffer cmd, VkStencilFaceFlags faces, F&& set) {
+    for (u32 i = 0; i < 2; ++i) {
+        if (faces & (i == 0 ? VK_STENCIL_FACE_FRONT_BIT : VK_STENCIL_FACE_BACK_BIT)) set(ListOf(cmd).stencil[i]);
+    }
+}
+void VKAPI_CALL StencilTest(VkCommandBuffer cmd, VkBool32 on) {
+    Real.vkCmdSetStencilTestEnable(cmd, on);
+    if (!Tracked(cmd)) return;
+    ListOf(cmd).stencil_tested = on != VK_FALSE, ListOf(cmd).stencil_known = true;
+    State(cmd, kStencilTest, 0, [on](VkCommandBuffer to) { Real.vkCmdSetStencilTestEnable(to, on); });
+}
+void VKAPI_CALL StencilOps(VkCommandBuffer cmd, VkStencilFaceFlags faces, VkStencilOp fail, VkStencilOp pass, VkStencilOp depth_fail, VkCompareOp compare) {
+    Real.vkCmdSetStencilOp(cmd, faces, fail, pass, depth_fail, compare);
+    if (!Tracked(cmd)) return;
+    OfFaces(cmd, faces, [&](List::StencilFace& f) { f.fail = fail, f.pass = pass, f.depth_fail = depth_fail, f.compare = compare; });
+    State(cmd, kStencilOps, faces, [=](VkCommandBuffer to) { Real.vkCmdSetStencilOp(to, faces, fail, pass, depth_fail, compare); });
+}
+template <auto Member, u32 Kind, auto Value>
+void VKAPI_CALL StencilNumber(VkCommandBuffer cmd, VkStencilFaceFlags faces, u32 value) {
+    (Real.*Member)(cmd, faces, value);
+    if (!Tracked(cmd)) return;
+    OfFaces(cmd, faces, [&](List::StencilFace& f) { f.*Value = value; });
+    State(cmd, Kind, faces, [=](VkCommandBuffer to) { (Real.*Member)(to, faces, value); });
+}
+struct MarkedDrops {
+    VkCommandBuffer cmd;
+    bool marked;
+    ~MarkedDrops() {
+        if (!marked) return;
+        List& list = ListOf(cmd);
+        const auto back = [faces = list.stencil, tested = list.stencil_tested](VkCommandBuffer to) {
+            Real.vkCmdSetStencilTestEnable(to, tested);
+            for (u32 i = 0; i < 2; ++i) {
+                const VkStencilFaceFlags face = i == 0 ? VK_STENCIL_FACE_FRONT_BIT : VK_STENCIL_FACE_BACK_BIT;
+                Real.vkCmdSetStencilOp(to, face, faces[i].fail, faces[i].pass, faces[i].depth_fail, faces[i].compare);
+                Real.vkCmdSetStencilWriteMask(to, face, faces[i].write_mask);
+                Real.vkCmdSetStencilCompareMask(to, face, faces[i].compare_mask);
+                Real.vkCmdSetStencilReference(to, face, faces[i].reference);
+            }
+        };
+        back(cmd);
+        list.pass.commands.push_back(list.room.Keep(back));
+    }
+};
 
 float Moved(float at, float middle, float zoom) {
     return ((at / static_cast<float>(g_side) - middle) * zoom + 0.5f) * static_cast<float>(g_sharp);
@@ -739,10 +1251,14 @@ VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBuffe
     for (auto& bound : list.bound) bound.set = {};
     list.glass = {};
     list.step = Step::None;
+    list.stencil_tested = list.stencil_known = list.drops = false, list.stencil = {};
     list.pushed = {};
     list.condition = false;
     list.room.Clear();
     list.vertices = {};
+#ifdef RYGT_VR_DEV
+    list.look = {};
+#endif
     return Real.vkBeginCommandBuffer(cmd, info);
 }
 void VKAPI_CALL SetViewports(VkCommandBuffer cmd, u32 count, const VkViewport* v) {
@@ -757,8 +1273,26 @@ void VKAPI_CALL SetViewports(VkCommandBuffer cmd, u32 count, const VkViewport* v
         Real.vkCmdSetViewportWithCount(to, many, moved.data());
     });
 }
+#ifdef RYGT_VR_DEV
+thread_local VkRect2D t_scissor{}; ///< DIAG-GT7-985
+/// DIAG-GT7-991: the new side of a letter of its own. (Ab::Side also says yes while another letter is up.)
+bool NewSideOf(char letter) {
+    return Ab::g_on && Ab::g_what.load(std::memory_order_relaxed) == letter && Ab::g_begun.load(std::memory_order_relaxed) && Ab::g_side.load(std::memory_order_relaxed);
+}
+/// DIAG-GT7-991, letter I: on its new side the sharp view's draws keep one pixel each, so hiding them all (`sharp`) minus this is about their
+/// geometry. The full-screen steps lose their pixels too, as they do when hidden; stars and mirrors, which are never hidden, keep theirs.
+void OnePixel(VkRect2D* scissors, u32 count) {
+    if (!NewSideOf('I')) return;
+    static std::atomic<bool> told{};
+    if (!told.exchange(true)) std::fprintf(stderr, "[window] DIAG-GT7-991: letter I is up, the sharp view's draws keep one pixel\n");
+    for (u32 i = 0; i < count; ++i) scissors[i].extent = {std::min(scissors[i].extent.width, 1u), std::min(scissors[i].extent.height, 1u)};
+}
+#endif
 void VKAPI_CALL SetScissors(VkCommandBuffer cmd, u32 count, const VkRect2D* r) {
     Real.vkCmdSetScissorWithCount(cmd, count, r);
+#ifdef RYGT_VR_DEV
+    if (count != 0) t_scissor = r[0];
+#endif
     if (!Tracked(cmd)) return;
     ListOf(cmd).scissors.assign(r, r + count);
     const auto wide = Hold(cmd, r, count);
@@ -766,6 +1300,9 @@ void VKAPI_CALL SetScissors(VkCommandBuffer cmd, u32 count, const VkRect2D* r) {
         std::array<VkRect2D, 16> moved;
         const u32 many = std::min<u32>(wide.size(), 16);
         for (u32 i = 0; i < many; ++i) moved[i] = Moved(wide.data()[i]);
+#ifdef RYGT_VR_DEV
+        OnePixel(moved.data(), many);
+#endif
         Real.vkCmdSetScissorWithCount(to, many, moved.data());
     });
 }
@@ -783,6 +1320,9 @@ BoundNow& BoundIn(VkCommandBuffer cmd) {
 void VKAPI_CALL BindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) {
     if (CardTrail::On()) BoundIn(cmd).pipelines[point == VK_PIPELINE_BIND_POINT_COMPUTE] = pipeline;
     Real.vkCmdBindPipeline(cmd, point, pipeline);
+#ifdef RYGT_VR_DEV
+    if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) ListOf(cmd).look.pipeline = pipeline; // flat lists too
+#endif
     if (Tracked(cmd)) {
 #ifdef RYGT_VR_DEV
         if (g_trace_reads) {
@@ -797,6 +1337,8 @@ void VKAPI_CALL BindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkP
             const auto step = g_step_of.find(pipeline);
             ListOf(cmd).step = step == g_step_of.end() ? Step::None : step->second;
             ListOf(cmd).window_places = g_window_places.contains(pipeline);
+            ListOf(cmd).drops = !g_drops.empty() && g_drops.contains(pipeline);
+            ListOf(cmd).mirror_glass = !g_mirror_glass.empty() && g_mirror_glass.contains(pipeline);
             const auto glass = g_glass_of.find(pipeline);
             if (glass != g_glass_of.end()) ListOf(cmd).glass = glass->second;
             else if (ListOf(cmd).glass) ListOf(cmd).glass = {};
@@ -818,6 +1360,7 @@ void VKAPI_CALL BindSets(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipel
     }
 #endif
     if (point != VK_PIPELINE_BIND_POINT_GRAPHICS || !Tracked(cmd)) return;
+    if (first == 0 && count != 0 && Common::BindlessOn()) ListOf(cmd).pushed = {}; // FIX-GT7-951: no longer what set 0 holds
     for (u32 i = 0; i < count && first + i < 8; ++i) {
         auto& bound = ListOf(cmd).bound[first + i];
         bound.set = sets[i];
@@ -883,7 +1426,8 @@ std::mutex g_constants_mutex;
 Constants g_constants;
 
 /// {index, value} of the constants to change, from those seen. "before": where the history's picture looked.
-std::vector<std::pair<u32, float>> Changes(Step step, const std::vector<float>& c, const Aim& before) {
+/// `own_smoothing`: the smoothing is vr_taa.frag, as far as that is not told by its constants (bindless).
+std::vector<std::pair<u32, float>> Changes(Step step, const std::vector<float>& c, const Aim& before, bool own_smoothing) {
     const float side = static_cast<float>(g_sharp), grown = side / static_cast<float>(g_side);
     const Aim& a = g_aim;
     switch (step) {
@@ -913,7 +1457,7 @@ std::vector<std::pair<u32, float>> Changes(Step step, const std::vector<float>& 
                 {24, c[24] + (a.x - before.x) * a.zoom_x * side},
                 {25, c[25] + (a.y - before.y) * a.zoom_y * side}};
         // GFX-GT7-706: the wide view's constants have its own share.
-        if (float share, falloff; c.size() > 22 && c[5] > 1.0f && TaaShare(share, falloff)) out.push_back({22, share});
+        if (float share, falloff; own_smoothing && c.size() > 22 && c[5] > 1.0f && TaaShare(share, falloff)) out.push_back({22, share});
         const float finer = JitterGrown(), way = grown / finer;
         const bool resized = a.zoom_x != before.zoom_x || a.zoom_y != before.zoom_y;
         if (a.jitter_x != 0.0f || a.jitter_y != 0.0f) { // as OwnJitter
@@ -1031,6 +1575,166 @@ std::shared_ptr<Kept> WithTwins(VkCommandBuffer cmd, const Kept& wide) {
     return sharp;
 }
 
+// --- Tables of the sharp view's own (FIX-GT7-995) ------------------------------------------------------------------
+// With bindless the step's shader finds pictures and constants by the numbers in its table: a copy of the wide view's, with the twins'
+// slots and our constants in it, does what the pushed descriptors do else. All slots here are the headset's own (BindlessHeap::OwnSlot).
+constexpr u32 kTableWindows = 64;      ///< 4 MB; a picture's tables take some 40 KB
+constexpr u64 kTableRest = 16;         ///< pictures until a window is written again, as the glass's pools
+struct HeapTables {
+    VkBuffer buffer{};
+    VmaAllocation memory{};
+    u8* data{};
+    std::array<u32, kTableWindows> slots{};
+    std::array<u64, kTableWindows> used{}; ///< g_presents when last written; 0: never
+    u32 window = 0;
+    u64 at = 0;
+    bool failed = false;
+    u32 constants_slot = 0;
+    u64 constants_address = 0;
+    std::unordered_map<VkImageView, std::array<u32, 2>> pictures; ///< our views' slots: to look at, to write
+};
+std::mutex g_tables_mutex; ///< (last: nothing but the heap's own is taken under it)
+HeapTables g_tables;
+void NoTable(const char* why) {
+    static std::mutex mutex;
+    static std::unordered_map<std::string_view, u32> told; // by reason, so that a common one does not hide another
+    std::scoped_lock lock{mutex};
+    if (told[why]++ < 4) std::fprintf(stderr, "[vr] FIX-GT7-995: a sharp draw takes the wide view's table: %s\n", why);
+}
+/// Our view's own slot, made at its first use; 0: none.
+u32 SlotOf(VkImageView view, u32 storage) {
+    BindlessHeap* const heap = BindlessHeap::Get(vk::Device{g_device});
+    if (!heap || storage > 1) return 0;
+    std::scoped_lock lock{g_tables_mutex};
+    u32& slot = g_tables.pictures[view][storage];
+    if (slot == 0) slot = heap->OwnSlot(storage ? BindlessHeap::Storage : BindlessHeap::Sampled, u64(view));
+    return slot;
+}
+/// Before the view goes, the GPU being done with it.
+void ForgetSlots(VkImageView view) {
+    std::scoped_lock lock{g_tables_mutex};
+    const auto found = g_tables.pictures.find(view);
+    if (found == g_tables.pictures.end()) return;
+    if (BindlessHeap* const heap = BindlessHeap::Get(vk::Device{g_device})) {
+        heap->FreeOwn(BindlessHeap::Sampled, found->second[0]);
+        heap->FreeOwn(BindlessHeap::Storage, found->second[1]);
+    }
+    g_tables.pictures.erase(found);
+}
+/// Puts a table where the shaders can read it; what to push, 0 if it cannot be.
+u64 OwnTable(std::span<const u32> words) {
+    BindlessHeap* const heap = BindlessHeap::Get(vk::Device{g_device});
+    std::scoped_lock lock{g_tables_mutex};
+    HeapTables& t = g_tables;
+    const u64 bytes = words.size_bytes();
+    if (!heap || t.failed || bytes > BindlessHeap::WindowBytes) return 0;
+    if (!t.buffer) {
+        const VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                      .size = kTableWindows * BindlessHeap::WindowBytes,
+                                      .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
+        const VmaAllocationCreateInfo host{
+            .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+            .usage = VMA_MEMORY_USAGE_AUTO};
+        VmaAllocationInfo made{};
+        if (vmaCreateBuffer(g_allocator, &info, &host, &t.buffer, &t.memory, &made) != VK_SUCCESS) {
+            t.buffer = {};
+            t.failed = true;
+            return 0;
+        }
+        t.data = static_cast<u8*>(made.pMappedData);
+        std::memset(t.data, 0, info.size);
+    }
+    const u64 now = g_presents.load();
+    if (t.at + bytes > BindlessHeap::WindowBytes) {
+        const u32 next = (t.window + 1) % kTableWindows;
+        if (t.used[next] != 0 && now - t.used[next] < kTableRest) return 0; // the GPU may still read it
+        t.window = next;
+        t.at = 0;
+    }
+    if (t.slots[t.window] == 0) {
+        t.slots[t.window] = heap->KeptWindow(vk::Buffer{t.buffer}, t.window * BindlessHeap::WindowBytes, BindlessHeap::WindowBytes);
+        if (t.slots[t.window] == 0) return 0;
+    }
+    t.used[t.window] = now;
+    const u64 at = t.at, begin = t.window * BindlessHeap::WindowBytes + at;
+    std::memcpy(t.data + begin, words.data(), bytes);
+    vmaFlushAllocation(g_allocator, t.memory, begin, bytes);
+    t.at = (at + bytes + 15) & ~u64{15}; // the shaders count from it in 16 bytes
+    return u64{t.slots[t.window]} | at << 32;
+}
+/// What a table names, as if it had been pushed: the constants as binding 0, then the pictures in their order.
+std::shared_ptr<const Kept> KeptOf(const HeapTable& table) {
+    auto kept = std::make_shared<Kept>();
+    const VkDescriptorBufferInfo constants{table.buffer, table.offset, table.size};
+    if (table.buffer) {
+        kept->writes.push_back({.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                .descriptorCount = 1,
+                                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                .pBufferInfo = &constants});
+    }
+    std::vector<VkDescriptorImageInfo> images;
+    images.reserve(table.pictures.size());
+    for (const auto& picture : table.pictures) {
+        images.push_back({.imageView = picture.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL});
+        kept->writes.push_back({.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                .dstBinding = static_cast<u32>(images.size()),
+                                .descriptorCount = 1,
+                                .descriptorType = picture.storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                .pImageInfo = &images.back()});
+    }
+    PointToOwn(*kept);
+    return kept;
+}
+/// The table that makes the wide view's draw read what `sharp` names. False: it is drawn as the wide view's.
+/// (g_constants_mutex is held where the constants are ours.)
+bool MakeTable(StepDraw& draw) {
+    std::vector<u32> words = draw.heap->words;
+    for (const auto& write : draw.sharp->writes) {
+        if (write.dstBinding == 0) {
+            const VkDescriptorBufferInfo& from = *write.pBufferInfo;
+            if (from.buffer != g_constants.buffer || !from.buffer) continue; // the wide view's
+            if (words.size() < 12) return false;
+            std::scoped_lock lock{g_tables_mutex};
+            if (words[11] == 3) { // a slot of the heap, where it begins, its size
+                if (g_tables.constants_slot == 0) {
+                    if (BindlessHeap* const heap = BindlessHeap::Get(vk::Device{g_device})) g_tables.constants_slot = heap->OwnSlot(BindlessHeap::Buffer, u64(from.buffer));
+                }
+                if (g_tables.constants_slot == 0) return false;
+                words[8] = g_tables.constants_slot;
+                words[9] = static_cast<u32>(from.offset);
+            } else { // an address
+                if (g_tables.constants_address == 0) g_tables.constants_address = vk::Device{g_device}.getBufferAddress({.buffer = vk::Buffer{from.buffer}});
+                if (g_tables.constants_address == 0) return false;
+                const u64 address = g_tables.constants_address + from.offset;
+                words[8] = static_cast<u32>(address);
+                words[9] = static_cast<u32>(address >> 32);
+                words[11] = 2;
+            }
+            words[10] = static_cast<u32>(from.range);
+            continue;
+        }
+        const auto& picture = draw.heap->pictures[write.dstBinding - 1];
+        const VkImageView view = write.pImageInfo->imageView;
+        if (view == picture.view) continue;
+        const u32 slot = SlotOf(view, picture.storage);
+        if (slot == 0 || picture.word >= words.size()) return false;
+        words[picture.word] = slot;
+    }
+    draw.sharp_place = OwnTable(words);
+    return draw.sharp_place != 0;
+}
+/// With bindless: gives the draw its table.
+void Tabled(StepDraw& draw) {
+    if (!draw.heap || !draw.sharp) return;
+    if (!MakeTable(draw)) {
+        NoTable("no room in the heap");
+        draw.sharp = nullptr;
+        return;
+    }
+    static std::atomic<u32> steps{};
+    if (const u32 bit = 1u << static_cast<u32>(draw.step); !(steps.fetch_or(bit) & bit)) std::fprintf(stderr, "[vr] FIX-GT7-995: step %u of the sharp view reads its own table\n", static_cast<u32>(draw.step));
+}
+
 /// PERF-GT7-871: why a step's constants are not made here but copied and changed by the card; null: they are.
 /// What the draw before it left in the slots is needed too: the vertices, which Triangle reads, change with the race at most.
 const char* WhyCopied(const Constants& k, const StepDraw& draw, const VkDescriptorBufferInfo& from, u64 size) {
@@ -1052,13 +1756,30 @@ const char* WhyCopied(const Constants& k, const StepDraw& draw, const VkDescript
 void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
     if (draw.step == Step::Depth) {
         draw.sharp = WithTwins(cmd, *draw.wide);
+        Tabled(draw);
         return;
+    }
+    if (draw.step == Step::Smooth && Fill::Wanted()) { // PERF-GT7-930: the depth and the motion it reads
+        std::scoped_lock images{g_images_mutex};
+        VkImage depth{}, motion{};
+        for (const auto& write : draw.wide->writes) {
+            if (!ImageType(write.descriptorType)) continue;
+            const auto view = g_views.find(write.pImageInfo->imageView);
+            const auto source = view == g_views.end() ? g_images.end() : g_images.find(view->second.info.image);
+            if (source == g_images.end()) continue;
+            if (AspectOf(source->second.info.format) & VK_IMAGE_ASPECT_DEPTH_BIT) depth = source->first;
+            else if (source->second.info.format == VK_FORMAT_R16G16_SFLOAT) motion = source->first;
+        }
+        g_fill.depth = depth, g_fill.motion = motion, g_fill.inputs_flip = g_flips;
     }
     const VkDescriptorBufferInfo* from = nullptr;
     for (const auto& write : draw.wide->writes) {
         if (write.dstBinding == 0 && write.pBufferInfo) from = write.pBufferInfo;
     }
-    if (!from) return;
+    if (!from) {
+        if (draw.heap) NoTable("its constants were not found");
+        return;
+    }
     std::scoped_lock lock{g_constants_mutex};
     Constants& k = g_constants;
     if (!k.buffer) {
@@ -1066,7 +1787,8 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
                                       .size = u64{kSlots} * kSlotBytes,
                                       .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
+                                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                               (Common::BindlessOn() ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u)}; // FIX-GT7-995
         const VmaAllocationCreateInfo host{
             .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
             .usage = VMA_MEMORY_USAGE_AUTO};
@@ -1234,7 +1956,8 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
             if (source != g_images.end() && source->second.twin.flip != 0) before = source->second.twin.aim;
         }
     }
-    for (const auto& [index, value] : Changes(draw.step, seen, before)) {
+    const bool own_smoothing = !draw.heap || draw.heap->own_smoothing; // FIX-GT7-998
+    for (const auto& [index, value] : Changes(draw.step, seen, before, own_smoothing)) {
         if (made) std::memcpy(k.data + to_draw + draw.constants_at + u64{index} * 4, &value, 4);
         else Real.vkCmdUpdateBuffer(cmd, k.buffer, to_draw + draw.constants_at + u64{index} * 4, 4, &value);
     }
@@ -1254,6 +1977,25 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
     }
     if (!made) Barrier(cmd, nullptr);
 #ifdef RYGT_VR_DEV
+    if (std::scoped_lock shots{g_shots_mutex}; FgShot::Number() >= 0) {
+        std::string text = "constants" + std::to_string(static_cast<u32>(draw.step));
+        for (const float value : seen) text += " " + std::to_string(value);
+        FgShot::Note(text);
+        std::scoped_lock images{g_images_mutex};
+        for (const auto& write : draw.wide->writes) {
+            if (draw.step != Step::Smooth || !ImageType(write.descriptorType)) continue;
+            const auto view = g_views.find(write.pImageInfo->imageView);
+            const auto source = view == g_views.end() ? g_images.end() : g_images.find(view->second.info.image);
+            if (source == g_images.end()) continue;
+            FgShot::Note("read " + std::to_string(write.dstBinding) + " format " + std::to_string(source->second.info.format) + " layer " + std::to_string(view->second.info.subresourceRange.baseArrayLayer) +
+                         "+" + std::to_string(view->second.info.subresourceRange.layerCount) + " layout " + std::to_string(write.pImageInfo->imageLayout) + " usage " + std::to_string(source->second.info.usage));
+            const VkFormat format = source->second.info.format;
+            const bool depth = AspectOf(format) & VK_IMAGE_ASPECT_DEPTH_BIT;
+            if (!depth && format != VK_FORMAT_R16G16_SFLOAT) continue;
+            FgShot::Keep(cmd, depth ? 0 : 1, false, view->second.info.image, format, write.pImageInfo->imageLayout);
+            FgShot::Keep(cmd, depth ? 0 : 1, true, source->second.twin.image, format);
+        }
+    }
     if (std::scoped_lock shots{g_shots_mutex}; g_shot_left > 0 && draw.step == Step::Smooth) { // word "twinshot"
         std::scoped_lock images{g_images_mutex};
         static u32 number = 0;
@@ -1286,11 +2028,12 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
             text += one;
         }
         std::string values;
-        for (const auto& [index, value] : Changes(draw.step, seen, before)) values += " " + std::to_string(index) + ":" + std::to_string(value);
+        for (const auto& [index, value] : Changes(draw.step, seen, before, own_smoothing)) values += " " + std::to_string(index) + ":" + std::to_string(value);
         std::fprintf(stderr, "[vr] sharp TAA, now at %.4f %.4f, triangle %d:%s\n   constants%s\n", g_aim.x, g_aim.y, draw.triangle != 0, text.c_str(), values.c_str());
     }
 #endif
     draw.sharp = std::move(sharp);
+    Tabled(draw);
 }
 
 // --- Glass (GFX-GT7-452) ----------------------------------------------------------------------------------
@@ -1402,12 +2145,12 @@ VkDescriptorSet GlassSetFor(const GlassSet& glass, VkDescriptorSet wide, VkImage
     g.sets[wide] = set;
     return set;
 }
-Command GlassCommand(List& list, VkImageView seen, VkImageLayout layout, Command command) {
+Command GlassCommand(List& list, VkImageView seen, VkImageLayout layout, Command command, const HeapTable* table) {
 #ifdef RYGT_VR_DEV
     if (g_word && g_word("oldglass")) return command;
 #endif
     const GlassSet& glass = *list.glass;
-    if (glass.set >= list.bound.size() || !list.bound[glass.set].set) return command;
+    if (!table && (glass.set >= list.bound.size() || !list.bound[glass.set].set)) return command;
     VkImageViewCreateInfo view;
     VkImageCreateInfo from;
     {
@@ -1421,6 +2164,30 @@ Command GlassCommand(List& list, VkImageView seen, VkImageLayout layout, Command
             return command;
         }
         from = source->second.info;
+    }
+    if (table) { // FIX-GT7-995
+        VkImageView own{};
+        {
+            std::scoped_lock lock{g_glass_mutex};
+            own = GlassView(view, from);
+        }
+        const u32 slot = own ? SlotOf(own, 0) : 0;
+        if (slot == 0 || glass.binding >= table->words.size()) return command;
+        std::vector<u32> words = table->words;
+        words[glass.binding] = slot;
+        const u64 place = OwnTable(words);
+        if (place == 0) {
+            NoTable("glass");
+            return command;
+        }
+        const std::pair picture{view.image, layout};
+        if (std::ranges::find(list.pass.glass, picture) == list.pass.glass.end()) list.pass.glass.push_back(picture);
+        if (static std::atomic<u32> told{}; told++ < 4) std::fprintf(stderr, "[vr] FIX-GT7-995: glass of the sharp view reads its own table, eye %u\n", view.subresourceRange.baseArrayLayer);
+        return list.room.Keep([command, place, wide = table->place, at = table->push_at, pipeline_layout = list.push_layout, stages = list.push_stages](VkCommandBuffer to) {
+            Real.vkCmdPushConstants(to, pipeline_layout, stages, at, sizeof(place), &place);
+            command(to);
+            Real.vkCmdPushConstants(to, pipeline_layout, stages, at, sizeof(wide), &wide);
+        });
     }
     VkDescriptorSet sharp{};
     {
@@ -1518,6 +2285,9 @@ void Viewports(VkCommandBuffer cmd, std::vector<VkViewport> viewports, std::vect
             r = {{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}};
         }
     }
+#ifdef RYGT_VR_DEV
+    OnePixel(scissors.data(), static_cast<u32>(scissors.size()));
+#endif
     if (!viewports.empty()) Real.vkCmdSetViewportWithCount(cmd, static_cast<u32>(viewports.size()), viewports.data());
     if (!scissors.empty()) Real.vkCmdSetScissorWithCount(cmd, static_cast<u32>(scissors.size()), scissors.data());
 }
@@ -1543,6 +2313,11 @@ Command StepCommand(Room& room, std::shared_ptr<StepDraw> draw, Command command)
             return;
         }
         const auto push = [&](const Kept& kept) {
+            if (draw->heap) { // FIX-GT7-995
+                const u64 place = &kept == draw->sharp.get() ? draw->sharp_place : draw->heap->place;
+                Real.vkCmdPushConstants(to, draw->push_layout, draw->push_stages, draw->heap->push_at, sizeof(place), &place);
+                return;
+            }
             Real.vkCmdPushDescriptorSetKHR(to, VK_PIPELINE_BIND_POINT_GRAPHICS, kept.layout, 0,
                                            static_cast<u32>(kept.writes.size()), kept.writes.data());
         };
@@ -1872,7 +2647,476 @@ std::string ShaderOfLast(VkCommandBuffer cmd) {
 #endif
 #ifdef RYGT_VR_DEV
 thread_local bool t_pass_hidden = false; ///< DIAG-GT7-847
+std::atomic<bool> g_skip_any{}; ///< DIAG-GT7-981
+/// DIAG-GT7-982: the pixel shaders of the flat 1920x2160 passes (menus, garage), each told once as seen outside or inside the garage
+/// (word "ingarage"). In it word "skipnew" leaves out those not seen outside, "skipfs" those in the file RYGT_TEST_SKIPFS names.
+namespace GarageShaders {
+std::atomic<bool> g_inside{}, g_new{}, g_listed{};
+thread_local bool t_here = false; ///< in such a pass
+/// DIAG-GT7-985: the open pass, for RYGT_TEST_ALONE (ps df9189f9: 1 = in a pass of its own, 2 = that without the depth picture).
+struct PassCopy {
+    VkRenderingInfo info{};
+    std::array<VkRenderingAttachmentInfo, 8> colours{};
+    VkRenderingAttachmentInfo depth{}, stencil{};
+    u32 draws = 0;
+};
+thread_local PassCopy t_pass;
+void Keep(const VkRenderingInfo& info) {
+    PassCopy& p = t_pass;
+    p.info = info, p.draws = 0;
+    for (u32 i = 0; i < std::min<u32>(info.colorAttachmentCount, 8); ++i) p.colours[i] = info.pColorAttachments[i];
+    p.depth = info.pDepthAttachment ? *info.pDepthAttachment : VkRenderingAttachmentInfo{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    p.stencil = info.pStencilAttachment ? *info.pStencilAttachment : VkRenderingAttachmentInfo{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+}
+void Again(VkCommandBuffer cmd, bool depth) { // the pass goes on
+    PassCopy p = t_pass;
+    for (auto& one : p.colours) one.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    p.depth.loadOp = p.stencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    p.info.pColorAttachments = p.colours.data();
+    p.info.pDepthAttachment = depth && t_pass.info.pDepthAttachment ? &p.depth : nullptr;
+    p.info.pStencilAttachment = depth && t_pass.info.pStencilAttachment ? &p.stencil : nullptr;
+    Real.vkCmdBeginRendering(cmd, &p.info);
+}
+int Alone(VkCommandBuffer cmd) {
+    static const int mode = [] { const char* env = std::getenv("RYGT_TEST_ALONE"); return env ? std::atoi(env) : 0; }();
+    ++t_pass.draws;
+    std::scoped_lock lock{g_trace_mutex};
+    const auto name = g_names.find(ListOf(cmd).look.pipeline);
+    if (name == g_names.end() || name->second.find("fs_0x00000000df9189f9") == std::string::npos) return 0;
+    static std::atomic<u32> told_in{}, told_out{};
+    if ((g_inside.load() ? told_in : told_out).fetch_add(1) < 12) {
+        const PassCopy& p = t_pass;
+        std::string all;
+        for (u32 i = 0; i < p.info.colorAttachmentCount; ++i) all += " c " + Describe(p.colours[i].imageView) + " load " + std::to_string(p.colours[i].loadOp) + " store " + std::to_string(p.colours[i].storeOp);
+        std::fprintf(stderr, "[gpass] %s draw %u of its pass:%s d %s load %d store %d layout %d stencil %d flags %x next %d/%d clear %g scissor %d,%d %ux%u pipeline %llx\n", g_inside.load() ? "in" : "out", t_pass.draws, all.c_str(),
+                     Describe(p.depth.imageView).c_str(), int(p.depth.loadOp), int(p.depth.storeOp), int(p.depth.imageLayout), int(p.info.pStencilAttachment != nullptr), p.info.flags,
+                     int(p.info.pNext != nullptr), int(p.depth.pNext != nullptr), double(p.depth.clearValue.depthStencil.depth),
+                     t_scissor.offset.x, t_scissor.offset.y, t_scissor.extent.width, t_scissor.extent.height, reinterpret_cast<unsigned long long>(ListOf(cmd).look.pipeline));
+    }
+    return mode;
+}
+bool Skips(VkCommandBuffer cmd) {
+    const VkPipeline pipeline = ListOf(cmd).look.pipeline;
+    static std::mutex mutex;
+    static std::unordered_set<std::string> outside, inside;
+    static const std::unordered_set<std::string> listed = [] {
+        std::unordered_set<std::string> out;
+        const char* const path = std::getenv("RYGT_TEST_SKIPFS");
+        std::FILE* const file = path ? std::fopen(path, "rb") : nullptr;
+        for (char word[64]; file && std::fscanf(file, "%63s", word) == 1;) out.insert(word);
+        if (file) std::fclose(file);
+        return out;
+    }();
+    std::string fs = "none";
+    {
+        std::scoped_lock lock{g_trace_mutex};
+        const auto name = g_names.find(pipeline);
+        if (name == g_names.end()) return false; // ours
+        if (const size_t at = name->second.find("fs_0x"); at != std::string::npos) fs = name->second.substr(at + 5, 16);
+    }
+    std::scoped_lock lock{mutex};
+    const bool in = g_inside.load(std::memory_order_relaxed);
+    if ((in ? inside : outside).insert(fs).second) {
+        const LookNow& now = ListOf(cmd).look;
+        u32 bits = 0;
+        {
+            std::scoped_lock look{Look::g_mutex};
+            if (const auto shader = Look::g_shaders.find(pipeline); shader != Look::g_shaders.end()) bits = shader->second.first;
+        }
+        std::fprintf(stderr, "[gfs] %s %s bits %x zt %u zw %u zc %u zb %u fb %u a2c %u q %u st %u\n", in ? "in" : "out", fs.c_str(), bits, u32(now.test), u32(now.write), u32(now.compare),
+                     u32(now.bounds), u32(now.feedback), u32(now.coverage), now.queries, u32(ListOf(cmd).stencil_tested));
+    }
+    static const bool keeps = std::getenv("RYGT_TEST_KEEPFS") != nullptr; // skipnew, but not the listed
+    return in && ((g_new.load(std::memory_order_relaxed) && !outside.contains(fs) && !(keeps && listed.contains(fs))) || (g_listed.load(std::memory_order_relaxed) && listed.contains(fs)));
+}
+} // namespace GarageShaders
 #endif
+/// PERF-GT7-945: does the sharp view show a mirror? Each draw of mirror glass there gets a query of the pixels that pass; the answers
+/// are read some pictures later, without waiting. On the thread that replays, but Seen.
+namespace MirrorLook {
+constexpr u32 kSlots = 64;
+VkQueryPool g_pool{};
+bool g_failed = false;
+u32 g_next = 0, g_oldest = 0; // slots in turn; between them: asked, not read
+std::atomic<u64> g_answered{0}, g_seen{0}; // the picture of the last answer, and of the last that saw some
+std::atomic<bool> g_told_off{false};       // no pool, or the card falls behind: nobody can tell
+
+bool Wanted() {
+    static const bool wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_MIRROR_REST");
+        return env && std::strtoul(env, nullptr, 10) > 1;
+    }();
+    return wanted;
+}
+void Read() {
+    while (g_oldest != g_next) {
+        u64 got[2]{};
+        const VkResult result = Real.vkGetQueryPoolResults(g_device, g_pool, g_oldest % kSlots, 1, sizeof(got), got, sizeof(got),
+                                                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        if (result < 0 || got[1] == 0) return;
+        const u64 now = g_flips.load(std::memory_order_relaxed), before = g_answered.load(std::memory_order_relaxed);
+        // The first answer after a gap counts as seen: the rest begins only after half a second of "no".
+        if (got[0] != 0 || before == 0 || now - before > 90) g_seen.store(now, std::memory_order_relaxed);
+        g_answered.store(now, std::memory_order_release); // (after what was seen)
+        ++g_oldest;
+    }
+}
+/// The slot, ~0u: none.
+u32 Begin(VkCommandBuffer cmd) {
+    if (g_failed) return ~0u;
+    if (!g_pool) {
+        VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        info.queryType = VK_QUERY_TYPE_OCCLUSION;
+        info.queryCount = kSlots;
+        if (!Real.vkResetQueryPool || Real.vkCreateQueryPool(g_device, &info, nullptr, &g_pool) != VK_SUCCESS) {
+            g_failed = true, g_told_off.store(true);
+            return ~0u;
+        }
+    }
+    Read();
+    if (g_next - g_oldest >= kSlots) { // no answer for a long time
+        g_seen.store(g_flips.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return ~0u;
+    }
+    const u32 slot = g_next++ % kSlots;
+    Real.vkResetQueryPool(g_device, g_pool, slot, 1);
+    Real.vkCmdBeginQuery(cmd, g_pool, slot, 0);
+    return slot;
+}
+void End(VkCommandBuffer cmd, u32 slot) {
+    if (slot != ~0u) Real.vkCmdEndQuery(cmd, g_pool, slot);
+}
+} // namespace MirrorLook
+
+#ifdef RYGT_VR_DEV
+/// DIAG-GT7-991, letter U: what the sharp view would gain without the draws that lie wholly beside it. For measuring only: holes are allowed.
+/// Letter V: the same with only those that a box from their vertices could judge: indexed, arguments not in memory, no tessellation, kBig
+/// indices or more. (Whether bones move them is not known here: the log names the vertex programs.)
+/// While a letter is up, some pictures are looks, the same ones in each stretch whatever its side: after each of its draws the sharp view draws it twice more,
+/// writing nothing, without depth, stencil and culling, once where it lies and once with the wide view's whole picture in the target. Queries
+/// tell whether it has pixels there. So a draw hidden behind others still counts as one the window shows. The new side leaves out those that
+/// had some in the wide view and none in the window at the last look.
+/// A draw is known again by its pipeline, kind, count and index buffer (failing that without the buffer) and by its number among those that
+/// share these. If there are not as many of them as at the look, all of them must have been beside the window. Each look also checks what the
+/// one before said; the log has how often that was wrong.
+namespace Window {
+constexpr u32 kMost = 8192;  ///< draws of a look
+constexpr u32 kFirst = 5, kEvery = 9; ///< pictures of a stretch: with half a second the looks are its 5th (not counted for the card), 14th, 23rd and 32nd
+constexpr u32 kBig = 3000;   ///< indices
+enum Sort : u8 { Big, Small, Tessellated, FromMemory, Sorts };
+enum : u8 { Shown, Beside, Nowhere };
+struct Kin { ///< draws that cannot be told apart but by their number
+    u64 look = 0;  ///< that `seen` is of
+    std::vector<u8> seen;
+    bool all_beside = false;
+    u64 flip = 0;
+    u32 now = 0, before = 0; ///< how many in this picture so far, in the one before
+};
+struct Asked {
+    u64 key = 0, loose = 0;
+    u32 number = 0, loose_number = 0, indices = 0;
+    bool out = false, known = false;
+    Sort sort = Small;
+    VkPipeline pipeline{};
+};
+struct Told {
+    bool asks = false, out = false, looks = false;
+    Asked asked;
+};
+struct Sum {
+    u64 draws = 0, indirect = 0, indices = 0;
+    void Add(bool from_memory, u32 count) { ++draws, indirect += from_memory, indices += count; }
+};
+struct Checked {
+    u64 draws = 0, primitives = 0;
+    void Add(u64 many) { ++draws, primitives += many; }
+};
+std::mutex g_mutex;
+std::unordered_map<u64, Kin> g_kin;
+std::vector<Asked> g_asked;
+VkQueryPool g_pixels{}, g_work{}; ///< two of each a draw: the window, the whole wide view
+bool g_failed = false, g_looking = false, g_waits = false, g_stale = false;
+char g_letter = 0;
+u64 g_flip = 0, g_look = 0;
+u64 g_from = 0; ///< the stretch's first picture
+u32 g_stretch = 0;
+bool g_look_side = false;
+struct Counts { ///< of ten seconds, for each letter
+    u64 pictures = 0, by_key = 0, by_loose = 0, unknown = 0, never = 0, over = 0, late = 0;
+    std::array<u64, 2> looks{}; ///< old side, new side
+    Sum all, left;
+    std::array<std::array<Checked, 3>, Sorts> found;
+    Checked wrong, missed;
+};
+std::array<Counts, 2> g_counts;
+Counts& Now() {
+    return g_counts[g_letter == 'V'];
+}
+struct Program {
+    std::array<Checked, 3> found;
+    std::array<u32, Sorts> sorts{};
+};
+std::unordered_map<VkPipeline, std::string> g_program_of;
+std::unordered_map<std::string, Program> g_programs; ///< by vertex program, since the race began
+u64 g_program_looks = 0;
+
+/// The letter that is up: U, V or 0.
+char Letter() {
+    const char what = Ab::g_what.load(std::memory_order_relaxed);
+    return Ab::g_on && (what == 'U' || what == 'V') && Ab::g_begun.load(std::memory_order_relaxed) ? what : 0;
+}
+/// The vertex program is the last in a pipeline's name.
+const std::string& ProgramOf(VkPipeline pipeline) {
+    const auto [at, fresh] = g_program_of.try_emplace(pipeline);
+    if (fresh) {
+        std::scoped_lock lock{g_trace_mutex};
+        const auto name = g_names.find(pipeline);
+        at->second = name == g_names.end() ? "?" : name->second.substr(name->second.rfind(',') + 1);
+    }
+    return at->second;
+}
+
+u64 Mix(u64 a, u64 b) {
+    a ^= b + 0x9e3779b97f4a7c15ull + (a << 6) + (a >> 2);
+    a = (a ^ a >> 30) * 0xbf58476d1ce4e5b9ull;
+    return a ^ a >> 27;
+}
+bool MakePools() {
+    if (g_work) return true;
+    VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    info.queryCount = kMost * 2;
+    info.queryType = VK_QUERY_TYPE_OCCLUSION;
+    if (!Real.vkResetQueryPool || (!g_pixels && Real.vkCreateQueryPool(g_device, &info, nullptr, &g_pixels) != VK_SUCCESS)) return false;
+    info.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+    info.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT | VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+    return Real.vkCreateQueryPool(g_device, &info, nullptr, &g_work) == VK_SUCCESS;
+}
+void Learn(u64 key, u32 number, u8 seen) {
+    Kin& kin = g_kin[key];
+    if (kin.look != g_look) kin.look = g_look, kin.seen.clear(), kin.all_beside = true;
+    if (kin.seen.size() < number) kin.all_beside = false; // one was not looked at
+    if (kin.seen.size() <= number) kin.seen.resize(number + 1, Shown);
+    kin.seen[number] = seen;
+    kin.all_beside &= seen == Beside;
+}
+/// The look's answers, once all of them are there. Without waiting.
+void Read() {
+    const u32 count = static_cast<u32>(g_asked.size()) * 2;
+    static std::vector<std::array<u64, 2>> pixels;
+    static std::vector<std::array<u64, 3>> work;
+    if (count != 0) {
+        constexpr VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
+        pixels.resize(count), work.resize(count);
+        std::array<u64, 3> last{};
+        if (Real.vkGetQueryPoolResults(g_device, g_work, count - 1, 1, sizeof(last), &last, sizeof(last), flags) != VK_SUCCESS || last[2] == 0) return;
+        if (Real.vkGetQueryPoolResults(g_device, g_pixels, 0, count, count * sizeof(pixels[0]), pixels.data(), sizeof(pixels[0]), flags) != VK_SUCCESS ||
+            Real.vkGetQueryPoolResults(g_device, g_work, 0, count, count * sizeof(work[0]), work.data(), sizeof(work[0]), flags) != VK_SUCCESS ||
+            std::ranges::any_of(pixels, [](const auto& one) { return one[1] == 0; }) || std::ranges::any_of(work, [](const auto& one) { return one[2] == 0; })) {
+            return;
+        }
+    }
+    g_waits = false;
+    if (std::exchange(g_stale, false)) return; // the letter was down in between
+    ++g_look, ++g_program_looks;
+    Counts& counts = Now();
+    ++counts.looks[g_look_side];
+    for (size_t i = 0; i < g_asked.size(); ++i) {
+        const Asked& asked = g_asked[i];
+        const auto touched = [&](size_t at) { return pixels[at][0] != 0 || work[at][1] != 0; }; // shaded, or passed: some discard, some have no pixel shader
+        const u8 seen = touched(i * 2) ? Shown : touched(i * 2 + 1) ? Beside : Nowhere;
+        const u64 primitives = work[i * 2 + 1][0];
+        counts.found[asked.sort][seen].Add(primitives);
+        Program& program = g_programs[ProgramOf(asked.pipeline)];
+        program.found[seen].Add(primitives), ++program.sorts[asked.sort];
+        if (asked.out && seen == Shown) counts.wrong.Add(primitives);
+        if (!asked.out && seen == Beside && g_look > 1 && (g_letter == 'U' || asked.sort == Big)) counts.missed.Add(primitives);
+        Learn(asked.key, asked.number, seen), Learn(asked.loose, asked.loose_number, seen);
+    }
+}
+void TellPrograms() {
+    std::vector<std::pair<std::string, Program>> all(g_programs.begin(), g_programs.end());
+    std::ranges::sort(all, std::ranges::greater{}, [](const auto& one) { return one.second.found[Beside].primitives; });
+    const double l = std::max(1.0, double(g_program_looks)) * 1e3;
+    for (size_t i = 0; i < std::min<size_t>(all.size(), 24); ++i) {
+        const auto& [name, p] = all[i];
+        std::fprintf(stderr, "[window] program %s, primitives a look: in the window %.1fk, only beside it %.1fk, nowhere %.1fk; its draws: big %u, small %u, tessellated %u, from memory %u\n", name.c_str(),
+                     p.found[Shown].primitives / l, p.found[Beside].primitives / l, p.found[Nowhere].primitives / l, p.sorts[Big], p.sorts[Small], p.sorts[Tessellated], p.sorts[FromMemory]);
+    }
+}
+void Tell() {
+    static auto last = std::chrono::steady_clock::now();
+    static u32 many = 0;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(10)) return;
+    last = now;
+    for (const char letter : {'U', 'V'}) {
+        Counts& c = g_counts[letter == 'V'];
+        const u64 looks = c.looks[0] + c.looks[1];
+        if (c.pictures == 0 && looks == 0) continue;
+        const double p = std::max(1.0, double(c.pictures)), l = std::max(1.0, double(looks)), known = std::max(1.0, double(c.by_key + c.by_loose + c.unknown)) / 100;
+        const auto a = [&](const Checked& one, char* text, size_t size) { std::snprintf(text, size, "%.0f draws %.1fk primitives", one.draws / l, one.primitives / l / 1e3); return text; };
+        std::array<Checked, 3> found{};
+        double all = 0;
+        for (const auto& sort : c.found) {
+            for (size_t i = 0; i < 3; ++i) found[i].draws += sort[i].draws, found[i].primitives += sort[i].primitives, all += double(sort[i].primitives);
+        }
+        all = std::max(1.0, all) / 100;
+        char t[5][64];
+        std::fprintf(stderr,
+                     "[window] %c DIAG-GT7-991 (10 s): %llu pictures of the new side, each: %.0f draws (%.0f indirect) and %.1fk indices asked about, LEFT OUT %.0f draws (%.0f indirect) and %.1fk "
+                     "indices; %.0f never asked about\n",
+                     letter, static_cast<unsigned long long>(c.pictures), c.all.draws / p, c.all.indirect / p, c.all.indices / p / 1e3, c.left.draws / p, c.left.indirect / p, c.left.indices / p / 1e3, c.never / p);
+        std::fprintf(stderr,
+                     "[window] %c looks: old side %llu, new side %llu (should be as many; %llu came too late), each: in the window %s, only beside it %s, nowhere %s; left out but in the window %s, beside it "
+                     "but kept %s; known by the index buffer %.1f %%, without it %.1f %%, not at all %.1f %%; %llu draws over the limit\n",
+                     letter, static_cast<unsigned long long>(c.looks[0]), static_cast<unsigned long long>(c.looks[1]), static_cast<unsigned long long>(c.late), a(found[Shown], t[0], 64),
+                     a(found[Beside], t[1], 64), a(found[Nowhere], t[2], 64), a(c.wrong, t[3], 64), a(c.missed, t[4], 64), c.by_key / known, c.by_loose / known, c.unknown / known,
+                     static_cast<unsigned long long>(c.over));
+        constexpr std::array<const char*, Sorts> names{"big", "small", "tessellated", "from memory"};
+        for (size_t i = 0; i < Sorts; ++i) {
+            const auto& f = c.found[i];
+            std::fprintf(stderr, "[window] %c %s: %.0f draws a look, %% of all primitives: in the window %.1f, only beside it %.1f, nowhere %.1f\n", letter, names[i],
+                         double(f[Shown].draws + f[Beside].draws + f[Nowhere].draws) / l, f[Shown].primitives / all, f[Beside].primitives / all, f[Nowhere].primitives / all);
+        }
+        c = {};
+    }
+    if (++many % 3 == 0) TellPrograms();
+}
+void NextPicture(u64 flip, char letter) {
+    const bool side = NewSideOf(letter);
+    // A stretch begins: without the card's time only a change of sides shows it.
+    const u32 stretch = Ab::g_card ? Ab::g_card_stretch.load(std::memory_order_relaxed) : u32(side) + 1;
+    const bool rises = flip - g_flip > 3 || letter != g_letter;
+    if (rises) { // the letter came up
+        g_kin.clear(), g_look = 0;
+        g_stale = g_waits || g_looking;
+        g_letter = letter;
+    }
+    // (g_card_stretch is 0 in a stretch's first quarter)
+    if (rises || (Ab::g_card ? stretch == 0 && g_stretch != 0 : stretch != g_stretch)) g_from = flip;
+    g_stretch = stretch;
+    g_flip = flip;
+    if (std::exchange(g_looking, false)) g_waits = true;
+    if (g_waits) Read();
+    // The same pictures of each stretch, and none near its end: so both sides have as many looks, also among the pictures that count.
+    static const u64 most = std::max<u64>(static_cast<u64>(Ab::Stretch() * 72), kFirst + 4);
+    const u64 at = flip - g_from + 1;
+    if (at >= kFirst && at + 4 <= most && (at - kFirst) % kEvery == 0) {
+        if (g_waits) {
+            ++Now().late;
+        } else if (!MakePools()) {
+            g_failed = true;
+            std::fprintf(stderr, "[window] no queries: letters U and V do nothing\n");
+            return;
+        } else {
+            Real.vkResetQueryPool(g_device, g_pixels, 0, kMost * 2), Real.vkResetQueryPool(g_device, g_work, 0, kMost * 2);
+            g_asked.clear();
+            g_looking = true, g_look_side = side;
+        }
+    }
+    Now().pictures += side;
+    Tell();
+}
+/// The next number among its kin, and what the last look says of it. False: it does not know it.
+bool Ask(u64 key, u32& number, bool& beside) {
+    Kin& kin = g_kin[key];
+    if (kin.flip != g_flip) kin.before = kin.flip + 1 == g_flip ? kin.now : 0, kin.now = 0, kin.flip = g_flip;
+    number = kin.now++;
+    if (g_look == 0 || kin.look != g_look) return false;
+    beside = kin.before == kin.seen.size() && number < kin.seen.size() ? kin.seen[number] == Beside : kin.all_beside;
+    return true;
+}
+/// A draw of the wide view's pass, before it is kept for the sharp one. kind: 0 plain, 1 indexed, more: its arguments are in memory.
+Told Of(VkCommandBuffer cmd, u32 kind, u32 count, u32 instances, u32 first, u32 base) {
+    const char letter = Letter();
+    if (letter == 0) return {};
+    const List& list = ListOf(cmd);
+    if (!list.pass.active || g_failed || g_measure.load(std::memory_order_relaxed)) return {};
+    u32 bits = 4; // writes memory: not drawn again. Ours, not the game's: neither.
+    {
+        std::scoped_lock look{Look::g_mutex};
+        if (const auto shader = Look::g_shaders.find(list.look.pipeline); shader != Look::g_shaders.end()) bits = shader->second.first;
+    }
+    std::scoped_lock lock{g_mutex};
+    if (const u64 flip = g_flips.load(std::memory_order_relaxed); flip != g_flip || letter != g_letter) NextPicture(flip, letter);
+    const bool new_side = NewSideOf(letter);
+    Counts& counts = Now();
+    const auto& look = list.look;
+    if (g_failed || (bits & 4) || list.step != Step::None || look.test == 255 || list.viewports.empty() || list.scissors.empty()) {
+        counts.never += new_side;
+        return {};
+    }
+    Told told{.asks = true};
+    Asked& asked = told.asked;
+    asked.indices = kind < 2 ? count * instances : 0;
+    asked.pipeline = look.pipeline;
+    asked.sort = bits >> 21 & 1 ? Tessellated : kind >= 2 ? FromMemory : kind == 1 && count >= kBig ? Big : Small; // (bit 21: LookShader's)
+    asked.loose = Mix(Mix(u64(look.pipeline), kind), u64{count} << 32 | (kind == 0 ? base : first));
+    asked.key = kind == 0 ? asked.loose : Mix(Mix(asked.loose, u64(look.indices)), look.indices_at + 1);
+    bool beside = false, loosely = false;
+    const bool by_key = Ask(asked.key, asked.number, beside);
+    asked.loose_number = asked.number;
+    const bool by_loose = kind != 0 && Ask(asked.loose, asked.loose_number, loosely);
+    if (!by_key && by_loose) beside = loosely;
+    asked.known = by_key || by_loose;
+    asked.out = asked.known && beside && (letter == 'U' || asked.sort == Big);
+    told.out = asked.out && new_side;
+    told.looks = g_looking;
+    if (g_look != 0) ++(by_key ? counts.by_key : by_loose ? counts.by_loose : counts.unknown);
+    if (new_side) {
+        counts.all.Add(kind >= 2, asked.indices);
+        if (told.out) counts.left.Add(kind >= 2, asked.indices);
+    }
+    return told;
+}
+/// In the sharp view's pass, where the draw's state is set.
+template <typename F>
+void LookAt(VkCommandBuffer to, const Asked& asked, const std::vector<VkViewport>& viewports, const std::vector<VkRect2D>& scissors, u32 colours, bool bounds, F&& draw) {
+    u32 at;
+    {
+        std::scoped_lock lock{g_mutex};
+        if (g_asked.size() >= kMost) {
+            ++Now().over;
+            return;
+        }
+        at = static_cast<u32>(g_asked.size()) * 2;
+        g_asked.push_back(asked);
+    }
+    constexpr std::array<VkColorComponentFlags, 8> none{};
+    if (colours != 0) Real.vkCmdSetColorWriteMaskEXT(to, 0, std::min(colours, 8u), none.data());
+    Real.vkCmdSetDepthTestEnable(to, VK_FALSE);
+    if (bounds) Real.vkCmdSetDepthBoundsTestEnable(to, VK_FALSE);
+    Real.vkCmdSetStencilTestEnable(to, VK_FALSE);
+    Real.vkCmdSetCullMode(to, VK_CULL_MODE_NONE);
+    for (u32 whole = 0; whole < 2; ++whole) {
+        if (whole) Viewports(to, viewports, scissors, false);
+        Real.vkCmdBeginQuery(to, g_pixels, at + whole, 0);
+        Real.vkCmdBeginQuery(to, g_work, at + whole, 0);
+        draw();
+        Real.vkCmdEndQuery(to, g_work, at + whole);
+        Real.vkCmdEndQuery(to, g_pixels, at + whole);
+    }
+}
+/// After it: what LookAt changed, as the game has it.
+void PutBack(List& list) {
+    std::vector<const List::Set*> sets;
+    for (const auto& set : list.state) {
+        if (set.kind == 1 || set.kind == 2 || set.kind == 13 || set.kind == kStencilTest || set.kind == Hook<&Table::vkCmdSetDepthTestEnable>::kind ||
+            set.kind == Hook<&Table::vkCmdSetDepthBoundsTestEnable>::kind || set.kind == Hook<&Table::vkCmdSetCullMode>::kind) {
+            sets.push_back(&set);
+        }
+    }
+    std::ranges::sort(sets, {}, &List::Set::sequence);
+    for (const auto* set : sets) list.pass.commands.push_back(set->command);
+}
+/// Whether PutBack can.
+bool Complete(const List& list) {
+    const auto has = [&](u32 kind) { return std::ranges::any_of(list.state, [&](const auto& set) { return set.kind == kind; }); };
+    return has(1) && has(2) && has(kStencilTest) && has(Hook<&Table::vkCmdSetCullMode>::kind) && (list.pass.info.colorAttachmentCount == 0 || (has(13) && Real.vkCmdSetColorWriteMaskEXT));
+}
+} // namespace Window
+#endif
+
 template <auto Member>
 struct DrawHook;
 template <typename... Args, void(VKAPI_PTR* Table::*Member)(VkCommandBuffer, Args...)>
@@ -1901,8 +3145,44 @@ struct DrawHook<Member> {
         }
 #ifdef RYGT_VR_DEV
         if (t_pass_hidden) wide = false; // DIAG-GT7-847
+        if (GarageShaders::t_here && GarageShaders::Skips(cmd)) wide = false;
+        if (const int alone = GarageShaders::t_here && wide ? GarageShaders::Alone(cmd) : 0; alone != 0) {
+            static std::atomic<u32> many{};
+            wide = false;
+            if (alone == 3) { // one pixel of it
+                const VkRect2D pixel{t_scissor.offset, {1, 1}};
+                Real.vkCmdSetScissorWithCount(cmd, 1, &pixel);
+                (Real.*Member)(cmd, args...);
+                Real.vkCmdSetScissorWithCount(cmd, 1, &t_scissor);
+            } else if (alone == 4) { // in the garage once only
+                if (!GarageShaders::g_inside.load() || many.fetch_add(1) == 0) (Real.*Member)(cmd, args...);
+            } else {
+                Real.vkCmdEndRendering(cmd);
+                GarageShaders::Again(cmd, alone != 2);
+                (Real.*Member)(cmd, args...);
+                Real.vkCmdEndRendering(cmd);
+                GarageShaders::Again(cmd, true);
+            }
+        }
+#endif
+        const bool fills = Fill::On(), marks = fills && MarkDrops(cmd);
+        if (fills) BeforePanels(cmd);
+#ifdef RYGT_VR_DEV
+        bool look_counted = false;
+        u32 look = ~0u;
+        if (wide) {
+            const std::tuple<Args...> numbers{args...};
+            constexpr bool plain = std::is_same_v<std::tuple_element_t<0, std::tuple<Args...>>, u32>;
+            if constexpr (plain) look = Look::Number(cmd, sizeof...(Args) == 5 ? 'x' : 'd', std::get<0>(numbers), std::get<1>(numbers), look_counted);
+            else look = Look::Number(cmd, 'i', 0, 0, look_counted);
+        }
+        if (look != ~0u) Look::Open(cmd, look, look_counted);
 #endif
         if (wide) (Real.*Member)(cmd, args...);
+#ifdef RYGT_VR_DEV
+        if (look != ~0u) Look::Close(cmd, look, look_counted);
+#endif
+        const MarkedDrops after{cmd, marks};
         CardTrail::End(cmd, trail);
 #ifdef RYGT_VR_DEV
         if (g_count.load(std::memory_order_relaxed)) CountWork(true);
@@ -1919,6 +3199,29 @@ struct DrawHook<Member> {
         } else if constexpr (std::is_same_v<decltype(Member), decltype(&Table::vkCmdDrawIndexed)>) {
             instances = std::get<1>(all), base = static_cast<u32>(std::get<3>(all)), first_instance = std::get<4>(all);
         }
+#ifdef RYGT_VR_DEV
+        // DIAG-GT7-991: these two are drawn as ever on letter I's new side
+        struct AllPixels {
+            List& list;
+            bool on;
+            ~AllPixels() {
+                if (on) Scissors();
+            }
+            void Scissors() {
+                for (const auto& set : list.state) {
+                    if (set.kind == 2) list.pass.commands.push_back(set.command);
+                }
+            }
+        };
+        const AllPixels whole{ListOf(cmd), (stars.known || ListOf(cmd).mirror_glass) && ListOf(cmd).pass.active && NewSideOf('I')};
+        if (whole.on) {
+            whole.list.pass.commands.push_back(whole.list.room.Keep([kept = whole.list.scissors](VkCommandBuffer to) {
+                std::vector<VkRect2D> moved = kept;
+                for (auto& one : moved) one = Moved(one);
+                if (!moved.empty()) Real.vkCmdSetScissorWithCount(to, static_cast<u32>(moved.size()), moved.data());
+            }));
+        }
+#endif
         if (stars.known) {
             Draw(cmd, base, instances, first_instance, [=, seen_by = ListOf(cmd).viewports](VkCommandBuffer to) {
                 g_star_draws.fetch_add(1, std::memory_order_relaxed);
@@ -1930,11 +3233,47 @@ struct DrawHook<Member> {
             });
             return;
         }
+        if (ListOf(cmd).mirror_glass) { // PERF-GT7-945
+            Draw(cmd, base, instances, first_instance, [=](VkCommandBuffer to) {
+                const u32 slot = MirrorLook::Begin(to);
+                (Real.*Member)(to, args...);
+                MirrorLook::End(to, slot);
+            });
+            return;
+        }
+#ifdef RYGT_VR_DEV
+        if (look == ~0u && Ab::g_on) { // DIAG-GT7-991, letters U and V
+            constexpr bool plain = std::is_same_v<std::tuple_element_t<0, std::tuple<Args...>>, u32>;
+            Window::Told told;
+            if constexpr (plain) told = Window::Of(cmd, sizeof...(Args) == 5 ? 1 : 0, std::get<0>(all), std::get<1>(all), std::get<2>(all), base);
+            else told = Window::Of(cmd, 2, 0, 0, 0, 0);
+            if (told.asks) {
+                List& list = ListOf(cmd);
+                if (told.looks && Window::Complete(list)) {
+                    Draw(cmd, base, instances, first_instance,
+                         [=, viewports = list.viewports, scissors = list.scissors, colours = list.pass.info.colorAttachmentCount, bounds = list.look.bounds != 255](VkCommandBuffer to) {
+                             if (!told.out) (Real.*Member)(to, args...);
+                             Window::LookAt(to, told.asked, viewports, scissors, colours, bounds, [&] { (Real.*Member)(to, args...); });
+                         });
+                    Window::PutBack(list);
+                } else {
+                    Draw(cmd, base, instances, first_instance, [=, out = told.out](VkCommandBuffer to) {
+                        if (!out) (Real.*Member)(to, args...);
+                    });
+                }
+                return;
+            }
+        }
+#endif
         Draw(cmd, base, instances, first_instance, [=](VkCommandBuffer to) {
 #ifdef RYGT_VR_DEV
             if (Ab::HiddenNow() == Ab::SharpBit) return; // DIAG-GT7-847
+            if (look != ~0u) Look::Open(to, Look::kMost + look, true);
 #endif
             (Real.*Member)(to, args...);
+#ifdef RYGT_VR_DEV
+            if (look != ~0u) Look::Close(to, Look::kMost + look, true);
+#endif
         });
     }
 };
@@ -1947,6 +3286,13 @@ void Drawing() {
 void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info) {
 #ifdef RYGT_VR_DEV
     t_pass_hidden = Ab::PassHidden(info->renderArea.extent.width, info->renderArea.extent.height);
+    GarageShaders::t_here = !g_on.load(std::memory_order_relaxed) && info->renderArea.extent.width == 1920 && info->renderArea.extent.height == 2160;
+    if (GarageShaders::t_here) GarageShaders::Keep(*info);
+    if (g_skip_any.load(std::memory_order_relaxed)) { // DIAG-GT7-981, words "skipflat" (every pass with depth) and "skip<w>x<h>"
+        const u32 w = info->renderArea.extent.width, h = info->renderArea.extent.height;
+        t_pass_hidden |= (g_word("skipflat") && info->pDepthAttachment && info->pDepthAttachment->imageView) ||
+                         g_word(("skip" + std::to_string(w) + "x" + std::to_string(h)).c_str());
+    }
     if (g_measure.load(std::memory_order_relaxed)) {
         List& list = ListOf(cmd);
         list.measured_draws = 0;
@@ -1984,6 +3330,7 @@ void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info)
                   "x" + std::to_string(info->layerCount) + " c" + std::to_string(info->colorAttachmentCount) +
                   (info->pDepthAttachment && info->pDepthAttachment->imageView ? " depth" : ""));
     }
+    Look::PassBegins(cmd, *info);
 #endif
     if (!Tracked(cmd)) return;
 #ifdef RYGT_VR_DEV
@@ -2007,6 +3354,12 @@ void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info)
     pass.info = *info;
     pass.rates = IsSoftRates(info->pNext) ? *static_cast<const VkRenderingFragmentShadingRateAttachmentInfoKHR*>(info->pNext)
                                           : VkRenderingFragmentShadingRateAttachmentInfoKHR{}; // PERF-GT7-845
+    pass.next = {}, pass.other_next = false; // PERF-GT7-930
+    if (const auto* const next = static_cast<const VkBaseInStructure*>(info->pNext); next && next->sType == VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR && !next->pNext) {
+        pass.next = *reinterpret_cast<const VkRenderingFragmentShadingRateAttachmentInfoKHR*>(next);
+    } else {
+        pass.other_next = next != nullptr;
+    }
     pass.colors = Copy(info->pColorAttachments, info->colorAttachmentCount);
     pass.depth = info->pDepthAttachment ? *info->pDepthAttachment : VkRenderingAttachmentInfo{};
     pass.stencil = info->pStencilAttachment ? *info->pStencilAttachment : VkRenderingAttachmentInfo{};
@@ -2045,6 +3398,7 @@ void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
     const u32 trail_wide = CardTrail::On() ? std::exchange(BoundIn(cmd).pass, 0) : 0; // DIAG-GT7-737
     CardTrail::End(cmd, trail_wide);
 #ifdef RYGT_VR_DEV
+    ListOf(cmd).look.on = false;
     if (const VkImageView view = std::exchange(ListOf(cmd).mirror, VkImageView{}); view && g_mirror_shots.load(std::memory_order_relaxed) > 0) {
         TakeMirror(cmd, view);
     }
@@ -2058,7 +3412,8 @@ void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
     List& list = ListOf(cmd);
     Pass& pass = list.pass;
     if (!std::exchange(pass.active, false) || (pass.draws == 0 && pass.info.colorAttachmentCount == 0 &&
-                                               pass.depth.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)) {
+                                               pass.depth.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+                                               pass.stencil.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)) {
         return;
     }
     const VkImageView first = pass.colors.empty() ? VkImageView{} : pass.colors[0].imageView;
@@ -2092,6 +3447,7 @@ void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
 #ifdef RYGT_VR_DEV
     const u32 measured = number_wide == ~0u ? ~0u : MeasureBegin(cmd, "sharp-of " + std::to_string(number_wide));
 #endif
+    pass.sharp = &info; // PERF-GT7-930
     Real.vkCmdBeginRendering(cmd, &info);
     if (CardTrail::On()) { // DIAG-GT7-737
         const u32 trail = CardTrail::Begin(cmd, 'S', {}, trail_wide, static_cast<u32>(pass.commands.size()), pass.draws);
@@ -2108,6 +3464,7 @@ void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
         for (const Command& command : pass.commands) command(cmd);
         Real.vkCmdEndRendering(cmd);
     }
+    pass.sharp = nullptr;
 #ifdef RYGT_VR_DEV
     MeasureEnd(cmd, measured, pass.draws);
 #endif
@@ -2134,6 +3491,9 @@ void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
 #ifdef RYGT_VR_DEV
     const u32 number = ++g_pass_number;
     std::scoped_lock lock{g_shots_mutex};
+    if (FgShot::Number() >= 0 && twin && std::ranges::any_of(pass.steps, [](const auto& step) { return step->step == Step::Final; })) {
+        FgShot::Note("final pass of " + std::to_string(pass.draws) + " draws");
+    }
     const auto format_of = [&] {
         std::scoped_lock images{g_images_mutex};
         return g_views.at(first).info.format;
@@ -2314,6 +3674,12 @@ void FocusNoteImage(VkImage image, const VkImageCreateInfo& info) {
 
 void FocusDropImage(VkImage image) {
     if (g_side == 0) return;
+#ifdef RYGT_VR_DEV
+    {
+        std::scoped_lock trace{g_trace_mutex};
+        g_known.erase(image);
+    }
+#endif
     std::scoped_lock lock{g_images_mutex};
     const auto source = g_images.find(image);
     if (source == g_images.end()) return;
@@ -2323,11 +3689,17 @@ void FocusDropImage(VkImage image) {
         if (view.info.image != image) return false;
         if (view.twin) {
             g_wide_of.erase(view.twin);
+            ForgetSlots(view.twin); // FIX-GT7-995
             Real.vkDestroyImageView(g_device, view.twin, nullptr);
         }
         return true;
     });
     if (twin.whole) Real.vkDestroyImageView(g_device, twin.whole, nullptr);
+    for (const auto* const views : {&source->second.read, &source->second.stencil}) {
+        for (const VkImageView read : *views) {
+            if (read) Real.vkDestroyImageView(g_device, read, nullptr);
+        }
+    }
     if (twin.image) {
         g_twin_bytes -= twin.bytes;
         vmaDestroyImage(g_allocator, twin.image, twin.memory);
@@ -2347,8 +3719,30 @@ u32 GlassBindingOf(VkShaderModule module) {
     const auto found = g_glass_modules.find(module);
     return found == g_glass_modules.end() ? ~0u : found->second;
 }
+static std::unordered_set<VkShaderModule> g_taa_modules; // under g_steps_mutex
+void TaaNoteModule(VkShaderModule module, bool ours) {
+    if (!Common::BindlessOn()) return;
+    std::unique_lock lock{g_steps_mutex};
+    if (ours) g_taa_modules.insert(module);
+    else if (!g_taa_modules.empty()) g_taa_modules.erase(module);
+}
+bool TaaIsOurs(VkShaderModule module) {
+    std::shared_lock lock{g_steps_mutex};
+    return g_taa_modules.contains(module);
+}
 void GlassNext(VkImageView seen, VkImageLayout layout) {
     t_next_glass = {seen, layout};
+}
+bool HeapViews() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_VR_BINDLESS_VIEW");
+        // On a monitor bindless is GT7's default: with SHADGT_VR_FOCUS=1 left on its shaders and its record of what is built stay as they are.
+        return Common::VrAsked() && FocusWanted() && Common::BindlessOn() && !(env && env[0] == '0');
+    }();
+    return on;
+}
+void TableNext(std::shared_ptr<const HeapTable> table) {
+    t_next_table = std::move(table);
 }
 bool StepReads(u32 program) {
     static const bool on = [] {
@@ -2363,6 +3757,11 @@ void StepNext(VkBuffer buffer, VkDeviceSize offset, std::span<const u8> bytes) {
     t_step_told = true;
 }
 
+#ifdef RYGT_VR_DEV
+void LookShader(u32 bits, u64 variant) {
+    Look::t_shader = {bits, variant};
+}
+#endif
 void FocusNotePipeline(VkPipeline pipeline, const std::string& name, bool window_places, const GlassSet* glass) {
     if (g_side == 0) return;
     CardTrail::Name(pipeline, name);
@@ -2371,12 +3770,20 @@ void FocusNotePipeline(VkPipeline pipeline, const std::string& name, bool window
         std::scoped_lock lock{g_trace_mutex};
         g_names[pipeline] = name;
     }
+    {
+        std::scoped_lock lock{Look::g_mutex};
+        Look::g_shaders[pipeline] = std::exchange(Look::t_shader, {});
+    }
 #endif
     std::unique_lock lock{g_steps_mutex};
     g_step_of.erase(pipeline);
     g_not_wide.erase(pipeline);
     g_window_places.erase(pipeline);
     if (window_places) g_window_places.insert(pipeline);
+    g_drops.erase(pipeline);
+    g_mirror_glass.erase(pipeline);
+    if (MirrorLook::Wanted() && name.find("fs_0x00000000840de550") != std::string::npos) g_mirror_glass.insert(pipeline);
+    if (Fill::Wanted() && name.find("fs_0x00000000f13d135c") != std::string::npos) g_drops.insert(pipeline);
     if (glass) g_glass_of[pipeline] = std::make_shared<const GlassSet>(*glass);
     else g_glass_of.erase(pipeline);
     for (const u64 shader : NotWide()) {
@@ -2391,9 +3798,96 @@ void FocusNotePipeline(VkPipeline pipeline, const std::string& name, bool window
     }
 }
 
+// FIX-GT7-997: with bindless a shader names a picture by a word of its table. The word whose slot the pointer to a picture or sampler of
+// the heap is made with (EmitContext::ImagePointer, BindlessTableWord); ~0: it is none. `made`: where each value is made, `numbers`: the
+// whole numbers among the constants.
+static u32 HeapWord(std::span<const u32> code, const std::vector<u32>& made, const std::unordered_map<u32, u32>& numbers, u32 pointer) {
+    const auto is = [&](u32 value, u32 op, u32 words) {
+        return value < made.size() && made[value] != 0 && code[made[value]] == (words << 16 | op);
+    };
+    if (!is(pointer, 65, 5)) return ~0u; // the array, the slot
+    const u32 slot = code[made[pointer] + 4];
+    if (!is(slot, 61, 4)) return ~0u;
+    const u32 chain = code[made[slot] + 3];
+    if (!is(chain, 65, 8)) return ~0u; // the windows, the window, 0, 16 bytes, a word of them
+    const u32 part = code[made[chain] + 7];
+    if (!is(part, 199, 5)) return ~0u;
+    const auto number = numbers.find(code[made[part] + 3]);
+    return number == numbers.end() ? ~0u : number->second;
+}
+/// Puts one of our shaders made for the heap in place of the game's: `mine` holds kHeapBinding + n where it wants the word of what is
+/// binding n with descriptor sets (vr_heap.glsl). False if the game's does not read its table as expected.
+/// `by_address`: the constants are read by the address in their row (VR_HEAP=2), not as a buffer of the heap.
+static bool OnHeap(std::span<const u32> code, std::span<const u32> mine, bool by_address, std::initializer_list<u32> bindings, std::vector<u32>& out) {
+    constexpr u32 kHeapBinding = 0x5eed0000u;
+    std::vector<u32> made(code[3]);
+    std::unordered_map<u32, u32> numbers, binding_of;
+    std::unordered_set<u32> pictures, samplers;
+    bool constants = false;
+    const auto maker = [&](u32 value, u32 op) -> const u32* {
+        return value < made.size() && made[value] != 0 && (code[made[value]] & 0xffff) == op ? &code[made[value]] : nullptr;
+    };
+    // A value that is a word of the table: which; else ~0.
+    const auto table_word = [&](u32 value) {
+        const u32* const load = maker(value, 61);
+        const u32* const chain = load ? maker(load[3], 65) : nullptr;
+        const u32* const part = chain && chain[0] >> 16 == 8 ? maker(chain[7], 199) : nullptr;
+        const auto number = part ? numbers.find(part[3]) : numbers.end();
+        return number == numbers.end() ? ~0u : number->second;
+    };
+    for (size_t at = 5; at < code.size();) {
+        const u32 words = code[at] >> 16, op = code[at] & 0xffff;
+        if (words == 0 || words > code.size() - at) return false;
+        const u32* const w = &code[at];
+        if (op == 71 && words == 4 && w[2] == 33) binding_of[w[1]] = w[3];
+        if (op == 43 && words == 4) numbers[w[2]] = w[3];
+        if ((op == 61 || op == 65 || op == 113 || op == 197 || op == 199) && w[2] < made.size()) made[w[2]] = static_cast<u32>(at);
+        if (op == 120 && words == 4 && by_address) { // OpConvertUToPtr of the row's two halves put together
+            const u32* const both = maker(w[3], 197);
+            const u32* const low = both ? maker(both[3], 113) : nullptr;
+            constants |= low && table_word(low[3]) == 8;
+        }
+        if (op == 65 && words > 4) {
+            const auto binding = binding_of.find(w[3]);
+            if (binding != binding_of.end() && binding->second == 3) { // a row: its slot is its first word
+                constants |= !by_address && table_word(w[4]) == 8;
+            } else if (binding != binding_of.end() && (binding->second == 0 || binding->second == 2)) {
+                const u32 word = HeapWord(code, made, numbers, w[2]);
+                if (word != ~0u) (binding->second == 0 ? pictures : samplers).insert(word);
+            }
+        }
+        at += words;
+    }
+    const auto refuse = [](const char* why) {
+        static std::atomic<u32> told{};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 8) std::fprintf(stderr, "[vr] FIX-GT7-997: the game's own smoothing or spray stays: %s\n", why);
+        return false;
+    };
+    if (!constants) return refuse("its constants are read another way");
+    if (pictures.empty()) return refuse("no pictures");
+    const u32 first = *std::ranges::min_element(pictures);
+    if (first < 8 || first % 4 != 0) return refuse("the pictures begin elsewhere");
+    const u32 buffers = (first - 8) / 4;
+    for (const u32 binding : bindings) {
+        if (binding < buffers) return refuse("other bindings");
+        const u32 word = first + binding - buffers;
+        if (!pictures.contains(word) && !samplers.contains(word)) return refuse("not all of its pictures");
+    }
+    out.assign(mine.begin(), mine.end());
+    for (size_t at = 5; at < out.size();) {
+        const u32 words = out[at] >> 16, op = out[at] & 0xffff;
+        if (words == 0 || words > out.size() - at || op == 54) break;
+        if (op == 43 && words == 4 && (out[at + 3] & 0xffff0000u) == kHeapBinding) out[at + 3] = first + (out[at + 3] & 0xffffu) - buffers;
+        at += words;
+    }
+    std::fprintf(stderr, "[vr] FIX-GT7-997: one of our shaders reads the heap (%u buffers, pictures from word %u)\n", buffers, first);
+    return true;
+}
+
 // GFX-GT7-430: known by four of its numbers, which no other of GT7's shaders holds together.
 bool TaaPatch(std::span<const u32> code, std::vector<u32>& out) {
-    static const bool wanted = FocusWanted() && TaaShareWanted() > 0.0f;
+    // FIX-GT7-951: vr_taa.frag binds a set of its own numbers, and with bindless there is only the heap: there its other version (997).
+    static const bool wanted = FocusWanted() && TaaShareWanted() > 0.0f && (!Common::BindlessOn() || HeapViews());
     if (!wanted || code.size() <= 5 || code[0] != 0x07230203) return false;
     constexpr std::array<u32, 4> kNumbers{std::bit_cast<u32>(-1000.0f), std::bit_cast<u32>(0.05f),
                                           std::bit_cast<u32>(0.01f), std::bit_cast<u32>(-65000.0f)};
@@ -2407,6 +3901,7 @@ bool TaaPatch(std::span<const u32> code, std::vector<u32>& out) {
         at += words;
     }
     if (seen != 15) return false;
+    if (Common::BindlessOn()) return OnHeap(code, ::VR_TAA_HEAP_FRAG, false, {2, 3, 4, 5, 6, 7, 8}, out);
     out.assign(std::begin(::VR_TAA_FRAG), std::end(::VR_TAA_FRAG));
     return true;
 }
@@ -2419,14 +3914,20 @@ bool TaaPatch(std::span<const u32> code, std::vector<u32>& out) {
 // PERF-GT7-855: nearly all of them are 0.1 to 0.4 % opaque, some 28 one over the other at every pixel in heavy rain (100 to 400 million pixels in the sharp
 // view). SHADGT_VR_RAIN_FAINT=<opacity>: of the fainter ones some are drawn, as strong as that, so that the light stays the same: by their number in
 // the draw, so the same ones in both eyes and in both views. 0.001: all of them.
+// PERF-GT7-1262: with bindless too.
 // With it, SHADGT_VR_RAIN_FINE=1 to 5: streaks at the game's least width are that much narrower in the sharp view, with the same light in all.
 bool RainPatch(std::span<const u32> code, std::vector<u32>& out) {
     static const bool wanted = [] {
         const char* const env = std::getenv("SHADGT_VR_RAIN_CULL");
         return FocusWanted() && !(env && env[0] == '0');
     }();
-    if (!wanted || g_side == 0 || code.size() != kRainWords || code[0] != 0x07230203 || code[3] != kRainBound) return false;
-    for (const auto& change : kRainChanges) {
+    if (!wanted || g_side == 0 || code.size() <= 5 || code[0] != 0x07230203) return false;
+    const bool heap = Common::BindlessOn(); // PERF-GT7-1262
+    if (code.size() != (heap ? kRainHeapWords : kRainWords) || code[3] != (heap ? kRainHeapBound : kRainBound)) return false;
+    const std::span<const RainInsert> inserts = heap ? kRainHeapInserts : kRainInserts;
+    const std::span<const RainChange> changes = heap ? kRainHeapChanges : kRainChanges;
+    const std::span<const u32> added = heap ? kRainHeapAdded : kRainAdded;
+    for (const auto& change : changes) {
         if (code[change.at] != change.was) return false;
     }
     static const float fine = [] {
@@ -2438,16 +3939,16 @@ bool RainPatch(std::span<const u32> code, std::vector<u32>& out) {
         return env && *env ? std::clamp(std::strtof(env, nullptr), 0.0f, 1.0f) : 0.001f;
     }();
     std::vector<u32> changed(code.begin(), code.end());
-    for (const auto& change : kRainChanges) changed[change.at] = change.now;
-    changed[3] = kRainNewBound;
+    for (const auto& change : changes) changed[change.at] = change.now;
+    changed[3] = heap ? kRainHeapNewBound : kRainNewBound;
     const float side = static_cast<float>(g_side), sharp = static_cast<float>(g_sharp);
     out.clear();
-    out.reserve(code.size() + kRainAdded.size());
+    out.reserve(code.size() + added.size());
     size_t from = 0;
-    for (const auto& insert : kRainInserts) {
+    for (const auto& insert : inserts) {
         out.insert(out.end(), changed.begin() + from, changed.begin() + insert.before);
         for (u32 i = 0; i < insert.count; ++i) {
-            const u32 word = kRainAdded[insert.first + i];
+            const u32 word = added[insert.first + i];
             out.push_back(word == kRainSide ? std::bit_cast<u32>(2.0f / side) : word == kRainSharp ? std::bit_cast<u32>(2.0f * sharp / side) : word == kRainFine ? std::bit_cast<u32>(1.0f / fine) : word == kRainFaint ? std::bit_cast<u32>(faint) : word);
         }
         from = insert.before;
@@ -2460,7 +3961,7 @@ bool RainPatch(std::span<const u32> code, std::vector<u32>& out) {
 bool SprayWanted() {
     static const bool wanted = [] {
         const char* const env = std::getenv("SHADGT_VR_SPRAY");
-        return FocusWanted() && !(env && env[0] == '0');
+        return FocusWanted() && !(env && env[0] == '0') && (!Common::BindlessOn() || HeapViews()); // FIX-GT7-951: as TaaPatch
     }();
     return wanted;
 }
@@ -2480,6 +3981,7 @@ bool SprayPatch(std::span<const u32> code, std::vector<u32>& out) {
         at += words;
     }
     if (seen != 7) return false;
+    if (Common::BindlessOn()) return OnHeap(code, ::VR_SPRAY_HEAP_FRAG, true, {3, 4, 5}, out);
     out.assign(std::begin(::VR_SPRAY_FRAG), std::end(::VR_SPRAY_FRAG));
     return true;
 }
@@ -2672,168 +4174,24 @@ bool FocusPatch(std::span<const u32> code, std::vector<u32>& out) {
     return true;
 }
 
-// PERF-GT7-714: GT7 draws nearly every mesh twice in a row, for the left and the right eye, and only a few numbers of the
-// flat words are others: which eye, and where its camera is. The recorder puts the second draw into the first as more
-// instances; here each shader reads its words by the eye. A pixel shader takes the eye from the layer it draws into, a
-// vertex shader from the instance's number, if the draw says it is one for both (its first instance has bit 30 set).
+bool BindlessPairs() {
+    // Only where the recorder lays the words down twice: a shader changed without that reads behind them, and nothing checks it. So not
+    // on a monitor (planned binds, PERF-GT7-303), nor where FocusStart never came as there is no headset: then no module is noted.
+    if (g_side == 0) return false; // (set once, with the device, before any shader)
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_VR_BINDLESS_PAIRS");
+        const char* const pairs = std::getenv("SHADGT_VR_PAIRS");
+        return Common::VrAsked() && FocusWanted() && Common::BindlessOn() && !(env && env[0] == '0') && !(pairs && pairs[0] == 'o');
+    }();
+    return on;
+}
+// PERF-GT7-714, PERF-GT7-1155 (bindless): see ryty_vr_eyes_patch.h
 u32 EyesPatch(std::span<const u32> code, std::vector<u32>& out) {
     static const bool wanted = [] {
         const char* const env = std::getenv("SHADGT_VR_PAIRS"); // off: the shaders stay as they are; 0: only the draws
         return FocusWanted() && !(env && env[0] == 'o');
     }();
-    constexpr u32 kHeader = 5;
-    if (!wanted || code.size() <= kHeader || code[0] != 0x07230203) return 0;
-    u32 model = ~0u, entry = 0, u32_type = 0, input_pointer = 0, layer_in = 0, layer_out = 0, instance = 0;
-    size_t entry_at = 0, first_type = 0, functions = 0, prologue = 0, first_memory = 0;
-    bool layer_capable = false;
-    std::unordered_set<u32> flats, layers;
-    std::unordered_map<u32, u32> numbers, pointee; // constant: value; pointer type: to
-    std::unordered_set<u32> plain; // 32 bit types
-    struct Read { size_t at; u32 index; };
-    std::vector<Read> reads;
-    std::vector<size_t> instances;
-    u32 function = 0, most = 0;
-    bool opened = false;
-    for (size_t at = kHeader; at < code.size();) {
-        const u32 words = code[at] >> 16, op = code[at] & 0xffff;
-        if (words == 0 || words > code.size() - at) return 0;
-        const u32* const w = &code[at];
-        if (first_type == 0 && op >= 19 && op <= 39) first_type = at;
-        switch (op) {
-        case 14: first_memory = at; break;
-        case 17: layer_capable |= w[1] == 2 || w[1] == 69; break;
-        case 15:
-            if (model != ~0u) return 0;
-            model = w[1], entry = w[2], entry_at = at;
-            if (model != 0 && model != 4) return 0;
-            break;
-        case 5: // OpName
-            if (words == 5 && std::memcmp(w + 2, "srt_flatbuf", 12) == 0) flats.insert(w[1]);
-            break;
-        case 71:
-            if (words == 4 && w[2] == 11) {
-                if (w[3] == 9) layers.insert(w[1]);
-                if (w[3] == 43) instance = w[1];
-                if (w[3] == 4425) return 0; // the first instance's number as it is
-            }
-            break;
-        case 21: if (w[2] == 32) { plain.insert(w[1]); if (w[3] == 0) u32_type = w[1]; } break;
-        case 22: if (w[2] == 32) plain.insert(w[1]); break;
-        case 32:
-            pointee[w[1]] = w[3];
-            if (w[2] == 1 && w[3] == u32_type && u32_type != 0) input_pointer = w[1];
-            break;
-        case 43: if (words == 4 && w[1] == u32_type) numbers[w[2]] = w[3]; break;
-        case 59:
-            if (layers.contains(w[2])) (w[3] == 1 ? layer_in : layer_out) = w[2];
-            break;
-        case 54:
-            if (functions == 0) functions = at;
-            function = w[2];
-            opened = false;
-            break;
-        case 248:
-            if (function == entry && !opened) opened = true, prologue = at + words;
-            break;
-        case 57:
-        case 68:
-        case 83:
-            for (u32 i = 3; i < words; ++i) if (flats.contains(w[i])) return 0;
-            break;
-        case 61:
-            if (flats.contains(w[3])) return 0;
-            if (instance != 0 && w[3] == instance) {
-                if (function != entry || w[1] != u32_type) return 0;
-                instances.push_back(at);
-            }
-            break;
-        case 65:
-        case 66:
-            if (flats.contains(w[3])) {
-                const auto number = words == 6 ? numbers.find(w[5]) : numbers.end();
-                if (number == numbers.end() || number->second >= 4096 || function != entry || !plain.contains(pointee[w[1]])) return 0;
-                most = std::max(most, number->second);
-                reads.push_back({at, number->second});
-            }
-            break;
-        default: break;
-        }
-        at += words;
-        if (opened && prologue == at && at < code.size() && (code[at] & 0xffff) == 59) prologue += code[at] >> 16;
-    }
-    if (model == ~0u || reads.empty() || u32_type == 0 || first_type == 0 || functions == 0 || prologue == 0 || first_memory == 0) return 0;
-    if (model == 0 && (layer_out == 0 || instance == 0)) return 0;
-    const u32 pitch = (most + 16) / 16 * 16;
-    u32 next = code[3];
-    out.clear();
-    out.reserve(code.size() + reads.size() * 4 + 64);
-    const auto put = [&](u32 op, std::initializer_list<u32> rest) {
-        out.push_back(static_cast<u32>(rest.size() + 1) << 16 | op);
-        out.insert(out.end(), rest);
-    };
-    size_t from = 0;
-    const auto upto = [&](size_t at) {
-        out.insert(out.end(), code.begin() + from, code.begin() + at);
-        from = at;
-    };
-    const bool new_layer = model == 4 && layer_in == 0;
-    if (new_layer) layer_in = next++;
-    upto(kHeader);
-    if (model == 4 && !layer_capable) put(17, {69});
-    if (new_layer) { // one more in the entry point's list
-        upto(entry_at);
-        const u32 words = code[entry_at] >> 16;
-        out.push_back((words + 1) << 16 | 15);
-        out.insert(out.end(), code.begin() + entry_at + 1, code.begin() + entry_at + words);
-        out.push_back(layer_in);
-        from = entry_at + words;
-        upto(first_type);
-        put(71, {layer_in, 11, 9});
-        put(71, {layer_in, 14});
-    }
-    upto(functions);
-    if (new_layer) {
-        if (input_pointer == 0) put(32, {input_pointer = next++, 1, u32_type});
-        put(59, {input_pointer, layer_in, 1});
-    }
-    const u32 pitch_number = next++, thirty = next++, low_bits = next++;
-    put(43, {u32_type, pitch_number, pitch});
-    put(43, {u32_type, thirty, 30});
-    put(43, {u32_type, low_bits, kBothEyes - 1});
-    upto(prologue);
-    u32 eye = next++, number = 0;
-    if (model == 4) {
-        put(61, {u32_type, eye, layer_in});
-    } else {
-        const u32 raw = next++, both = next++, low = next++;
-        number = next++;
-        put(61, {u32_type, raw, instance});
-        put(194, {u32_type, both, raw, thirty});  // OpShiftRightLogical
-        put(199, {u32_type, low, raw, low_bits}); // OpBitwiseAnd
-        put(194, {u32_type, number, low, both});
-        put(199, {u32_type, eye, low, both});
-    }
-    const u32 off = next++;
-    put(132, {u32_type, off, eye, pitch_number}); // OpIMul
-    size_t one = 0, two = 0;
-    while (one < reads.size() || two < instances.size()) {
-        if (two >= instances.size() || (one < reads.size() && reads[one].at < instances[two])) {
-            const size_t at = reads[one++].at;
-            upto(at);
-            const u32 word = next++;
-            put(128, {u32_type, word, code[at + 5], off}); // OpIAdd
-            upto(at + 6);
-            out.back() = word;
-        } else {
-            const size_t at = instances[two++];
-            upto(at);
-            put(83, {u32_type, code[at + 2], number}); // OpCopyObject
-            from = at + (code[at] >> 16);
-        }
-    }
-    upto(code.size());
-    out[3] = next;
-    return pitch;
+    return wanted && (!Common::BindlessOn() || BindlessPairs()) ? EyesPatchCode(code, out, Common::BindlessOn(), kBothEyes) : 0;
 }
 static std::unordered_map<VkShaderModule, u32> g_eyes_modules; // under g_steps_mutex
 void EyesNoteModule(VkShaderModule module, u32 words) {
@@ -2856,6 +4214,8 @@ u32 GlassPatch(std::span<const u32> code, std::vector<u32>& out) {
     }();
     constexpr u32 kHeader = 5;
     if (!wanted || g_side == 0 || code.size() <= kHeader || code[0] != 0x07230203) return ~0u;
+    const bool on_heap = HeapViews(); // FIX-GT7-995: the binding is the picture's word in the table then
+    std::unordered_map<u32, u32> numbers;
     // The place is a * w, b * w with one w = 1 / c.
     std::vector<u32> made(code[3]); // value: where
     u32 f32_type = 0, u32_type = 0, bool_type = 0, pair_type = 0, pair_whole = 0, pointer = 0, block = 0, whole_zero = 0;
@@ -2907,6 +4267,7 @@ u32 GlassPatch(std::span<const u32> code, std::vector<u32>& out) {
             }
             break;
         case 43:
+            if (on_heap && words == 4 && w[1] == u32_type) numbers[w[2]] = w[3];
             if (words == 4 && w[1] == f32_type && w[3] == std::bit_cast<u32>(1.0f)) ones.insert(w[2]);
             if (words == 4 && w[1] == u32_type && w[3] < 4) index[w[3]] = w[2];
             break;
@@ -2917,6 +4278,9 @@ u32 GlassPatch(std::span<const u32> code, std::vector<u32>& out) {
             }
             break;
         case 54: if (functions == 0) functions = at; break;
+        case 65:
+            if (!on_heap) break;
+            [[fallthrough]];
         case 61: case 80: case 86: case 124: case 133: case 136: case 197: case 199:
             if (w[2] < made.size()) made[w[2]] = static_cast<u32>(at);
             break;
@@ -2929,8 +4293,9 @@ u32 GlassPatch(std::span<const u32> code, std::vector<u32>& out) {
                 return one != 0 && (one == b[0] || one == b[1]) && is(one, 136) && ones.contains(word(one, 3));
             });
             const auto bound = binding_of.find(word(picture, 3));
-            if (!one_way || bound == binding_of.end() || (binding != ~0u && binding != bound->second)) break;
-            binding = bound->second;
+            const u32 there = bound != binding_of.end() ? bound->second : on_heap ? HeapWord(code, made, numbers, word(picture, 3)) : ~0u;
+            if (!one_way || there == ~0u || (binding != ~0u && binding != there)) break;
+            binding = there;
             looks.emplace_back(at, picture);
             break;
         }
@@ -3017,6 +4382,9 @@ bool InterfacePatch(std::span<const u32> code, std::vector<u32>& out) {
     std::vector<u32> made(code[3]); // value of the main function: where, if it can be made earlier too
     std::unordered_set<u32> fixed, plain, deep; // values from before the functions; types of plain pictures, of layered or multisampled ones
     std::unordered_map<u32, u32> points_to, area; // pointer type: to; pointer or its type: storage class
+    const bool on_heap = HeapViews(); // FIX-GT7-997: its pictures are counted by the table's words then
+    std::unordered_map<u32, u32> numbers;
+    std::unordered_set<u32> plain_words, deep_words;
     u32 entry = 0, function = 0, glsl = 0, f32_type = 0, u32_type = 0, pair_type = 0, pair_whole = 0, four_type = 0;
     u32 pictures = 0, depths = 0, looks = 0, others = 0;
     size_t functions = 0, early = 0, look = 0;
@@ -3049,7 +4417,10 @@ bool InterfacePatch(std::span<const u32> code, std::vector<u32>& out) {
             area[w[1]] = w[2];
             points_to[w[1]] = w[3];
             break;
-        case 43: fixed.insert(w[2]); break;
+        case 43:
+            fixed.insert(w[2]);
+            if (on_heap && words == 4) numbers[w[2]] = w[3];
+            break;
         case 54:
             if (functions == 0) functions = at;
             function = w[2];
@@ -3069,6 +4440,10 @@ bool InterfacePatch(std::span<const u32> code, std::vector<u32>& out) {
         case 66: area[w[2]] = area[w[1]]; [[fallthrough]];
         case 12: case 61: case 80: case 81: case 86: case 103: case 112: case 124: case 127: case 129: case 131: case 133: case 136:
             if (function == entry && w[2] < made.size()) made[w[2]] = static_cast<u32>(at);
+            if (on_heap && op == 61 && (plain.contains(w[1]) || deep.contains(w[1]))) (plain.contains(w[1]) ? plain_words : deep_words).insert(HeapWord(code, made, numbers, w[3]));
+            break;
+        case 199: // OpBitwiseAnd
+            if (on_heap && function == entry && w[2] < made.size()) made[w[2]] = static_cast<u32>(at);
             break;
         case 87: // OpImageSampleImplicitLod
             if (function == entry && w[1] == four_type && is(w[4], 80) && is(w[3], 86) && is(code[made[w[3]] + 3], 61) &&
@@ -3083,6 +4458,10 @@ bool InterfacePatch(std::span<const u32> code, std::vector<u32>& out) {
         default: break;
         }
         at += words;
+    }
+    if (on_heap) {
+        if (plain_words.contains(~0u) || deep_words.contains(~0u)) return false;
+        pictures = static_cast<u32>(plain_words.size()), depths = static_cast<u32>(deep_words.size());
     }
     // One picture to look at, and the scene's depth (an eye's layer of it, or multisampled) at the pixel's place.
     // Or the glass of the car's mirrors: 4 x 3 of its picture's pixels to one of the view's, so a lamp showed in one eye and not in the other.
@@ -3194,7 +4573,7 @@ bool FocusWanted() {
         if (std::getenv("SHADGT_VR_FOCUS_TEST")) return true;
 #endif
         const char* const env = std::getenv("SHADGT_VR_FOCUS");
-        return env && env[0] == '1';
+        return Common::VrAsked() && env && env[0] == '1'; // FIX-GT7-1300: on the monitor the setting may be left on
     }();
     return wanted;
 }
@@ -3209,6 +4588,13 @@ bool FocusReady() {
 
 u32 FocusSide() {
     return g_sharp;
+}
+
+bool MirrorsLookedAt() {
+    if (!g_on || !MirrorLook::Wanted() || MirrorLook::g_told_off.load(std::memory_order_relaxed)) return true;
+    const s64 answered = s64(MirrorLook::g_answered.load(std::memory_order_acquire)), seen = s64(MirrorLook::g_seen.load(std::memory_order_relaxed));
+    const s64 now = s64(g_flips.load(std::memory_order_relaxed)); // (an answer may be newer than this)
+    return answered == 0 || now - answered > 90 || now - seen < 45;
 }
 
 void StarsNext(const StarBox& seen) {
@@ -3229,6 +4615,57 @@ void FocusAim(float x, float y, float zoom_x, float zoom_y, float jitter_x, floa
     g_aim.x = std::clamp(x, half_x, 1.0f - half_x);
     g_aim.y = std::clamp(y, half_y, 1.0f - half_y);
 }
+
+bool FocusFillInputs(VkCommandBuffer cmd, VkImage wide, Fill::Inputs& in) {
+    const u64 flip = g_flips;
+    if (!g_on || !g_steps_on || g_fill.failed || g_fill.final_flip != flip || g_fill.inputs_flip != flip || g_fill.final_into != wide) return false;
+    const bool panels = g_fill.scene_flip == flip;
+    if (!panels && g_fill.panel_flip == flip) return false; // (without any the whole picture is the scene)
+    {
+        std::scoped_lock lock{g_constants_mutex};
+        if (const auto& fog = g_constants.seen[size_t(Step::Fog)]; fog.size() > 29 && fog[28] > 0.0001f && fog[28] < 1.0f && fog[29] > 100.0f) in.nearest = fog[28], in.farthest = fog[29];
+    }
+    std::scoped_lock lock{g_images_mutex};
+    const auto depth = g_images.find(g_fill.depth), motion = g_images.find(g_fill.motion), whole = g_images.find(wide);
+    if (depth == g_images.end() || motion == g_images.end() || whole == g_images.end()) return false;
+    for (u32 sharp = 0; sharp < 2; ++sharp) {
+        const auto read = [&](auto& source, bool stencil = false) {
+            const Twin& twin = source->second.twin;
+            return sharp && (!twin.image || twin.fresh) ? VkImageView{} : ReadView(source->second, sharp ? twin.image : source->first, sharp, stencil);
+        };
+        in.views[sharp] = {read(depth), read(motion), read(whole), panels ? g_fill.scene[sharp].view : read(whole), read(depth, true), sharp ? g_sharp : g_side, {}};
+        // PERF-GT7-1171: a pixel of either view (OwnJitter), as the picture was drawn, not the next one's.
+        const Aim& drawn = whole->second.twin.aim;
+        const float pixels = sharp ? static_cast<float>(g_sharp) / JitterGrown() : static_cast<float>(g_side);
+        in.views[sharp].jitter = {drawn.jitter_x * pixels, drawn.jitter_y * pixels};
+        if (!in.views[sharp].depth || !in.views[sharp].motion || !in.views[sharp].whole || !in.views[sharp].scene) return false;
+    }
+    in.drops = g_fill.drops_flip == flip;
+#ifdef RYGT_VR_DEV
+    if (std::scoped_lock shots{g_shots_mutex}; FgShot::Number() >= 0) {
+        FgShot::Note(in.drops ? "drops marked" : "no drops");
+        FgShot::Keep(cmd, 6, false, depth->first, VK_FORMAT_S8_UINT), FgShot::Keep(cmd, 6, true, depth->second.twin.image, VK_FORMAT_S8_UINT);
+        if (panels) FgShot::Keep(cmd, 2, false, g_fill.scene[0].image, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+        if (panels) FgShot::Keep(cmd, 2, true, g_fill.scene[1].image, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+    }
+#endif
+    return true;
+}
+
+#ifdef RYGT_VR_DEV
+bool FocusShotDue() {
+    std::scoped_lock lock{g_shots_mutex};
+    return FgShot::Number() >= 0;
+}
+void FocusShotKeep(VkCommandBuffer cmd, u32 kind, bool sharp, VkImage image) {
+    std::scoped_lock lock{g_shots_mutex};
+    FgShot::Keep(cmd, kind, sharp, image, VK_FORMAT_R8G8B8A8_UNORM);
+}
+void FocusShotNote(const std::string& line) {
+    std::scoped_lock lock{g_shots_mutex};
+    FgShot::Note(line);
+}
+#endif
 
 bool FocusPicture(VkCommandBuffer cmd, VkImage wide, FocusShown& shown) {
     if (!g_on || !g_steps_on) return false;
@@ -3254,6 +4691,15 @@ bool FocusPicture(VkCommandBuffer cmd, VkImage wide, FocusShown& shown) {
         if (Real.vkCreateImageView(g_device, &info, nullptr, &twin.whole) != VK_SUCCESS) return false;
     }
     Barrier(cmd, nullptr);
+#ifdef RYGT_VR_DEV
+    if (std::scoped_lock shots{g_shots_mutex}; FgShot::Number() >= 0) {
+        FgShot::Keep(cmd, 3, false, wide, source->second.info.format);
+        FgShot::Keep(cmd, 3, true, twin.image, source->second.info.format);
+        char text[200];
+        std::snprintf(text, sizeof(text), "aim %.7f %.7f %.7f %.7f jitter %.8f %.8f", twin.aim.x, twin.aim.y, twin.aim.zoom_x, twin.aim.zoom_y, twin.aim.jitter_x, twin.aim.jitter_y);
+        FgShot::Note(text);
+    }
+#endif
     shown = {twin.image, twin.whole, g_sharp, twin.aim.x, twin.aim.y, twin.aim.zoom_x, twin.aim.zoom_y,
              twin.aim.dense};
     return true;
@@ -3278,6 +4724,11 @@ void FocusFlip(bool eyes) {
     if (const bool asked = g_word("trail"); asked != told_trail && (told_trail = asked)) CardTrail::Report("asked");
     CountFrame(g_word("passcount"));
     MeasureFrame(g_word("passstats"), g_word("passavg"));
+    Look::g_flat = g_word("lookflat");
+    g_skip_any = g_word("skipflat") || g_word("skip1") || g_word("skip2") || g_word("skip5");
+    GarageShaders::g_inside = g_word("ingarage"), GarageShaders::g_new = g_word("skipnew"), GarageShaders::g_listed = g_word("skipfs");
+    Look::Frame(g_word("passstats") && !g_word("passavg"));
+    Look::FreshDepth(g_word("freshdepth"));
     { // DIAG-GT7-805: pictures that came late, by the clock [made] uses
         const u64 now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         static u64 before = now;
@@ -3291,6 +4742,9 @@ void FocusFlip(bool eyes) {
 #ifdef RYGT_VR_DEV
     std::scoped_lock lock{g_shots_mutex};
     static bool shot = false;
+    static bool fg_shot = false;
+    if (const bool fg = g_word("fgshot"); std::exchange(fg_shot, fg) != fg && fg) FgShot::Ask();
+    FgShot::Write();
     const bool wanted = g_word("twinshot") || g_word("taashot") || g_word("mirrorshot");
     if (wanted && !shot && g_word("mirrorshot")) {
         g_mirror_shots = 200;
@@ -3322,7 +4776,7 @@ void FocusFlip(bool eyes) {
 #endif
 }
 
-void FocusStart(VmaAllocator allocator, VkDevice device, u32 side, bool (*word)(const char*)) {
+void FocusStart(VmaAllocator allocator, VkDevice device, u32 side, u32 wanted, bool (*word)(const char*)) {
     if (side == 0 || !FocusWanted()) return;
     auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
     Real = d;
@@ -3330,11 +4784,11 @@ void FocusStart(VmaAllocator allocator, VkDevice device, u32 side, bool (*word)(
     g_allocator = allocator;
     g_device = device;
     g_sharp = side;
-    if (const char* const sharp = std::getenv("SHADGT_VR_SHARP_PIXELS"); sharp && std::atoi(sharp) > 0) {
-        g_sharp = static_cast<u32>(std::clamp(std::atoi(sharp), 960, 4096)) & ~15u;
+    if (wanted != 0) {
+        g_sharp = wanted;
         g_apart = true;
     }
-    g_aim.zoom_x = g_aim.zoom_y = std::max(6496.0f / static_cast<float>(g_sharp), 1.0f); // until FocusAim
+    g_aim.zoom_x = g_aim.zoom_y = 3.0f; // until FocusAim
 #ifdef RYGT_VR_DEV
     if (const char* const sharp = std::getenv("SHADGT_VR_FOCUS_PIXELS")) g_sharp = static_cast<u32>(std::atoi(sharp));
     if (const char* const zoom = std::getenv("SHADGT_VR_FOCUS_ZOOM")) {
@@ -3364,11 +4818,11 @@ void FocusStart(VmaAllocator allocator, VkDevice device, u32 side, bool (*word)(
     if (d.vkCmdSetSampleMaskEXT) d.vkCmdSetSampleMaskEXT = SampleMask;
     if (d.vkCmdSetSampleLocationsEXT) d.vkCmdSetSampleLocationsEXT = SampleLocations;
     Simple<&Table::vkCmdBindIndexBuffer>();
-    Simple<&Table::vkCmdSetStencilWriteMask>(true);
-    Simple<&Table::vkCmdSetStencilReference>(true);
-    Simple<&Table::vkCmdSetStencilCompareMask>(true);
-    Simple<&Table::vkCmdSetStencilOp>(true);
-    Simple<&Table::vkCmdSetStencilTestEnable>();
+    d.vkCmdSetStencilWriteMask = StencilNumber<&Table::vkCmdSetStencilWriteMask, kStencilWrites, &List::StencilFace::write_mask>;
+    d.vkCmdSetStencilReference = StencilNumber<&Table::vkCmdSetStencilReference, kStencilReference, &List::StencilFace::reference>;
+    d.vkCmdSetStencilCompareMask = StencilNumber<&Table::vkCmdSetStencilCompareMask, kStencilCompares, &List::StencilFace::compare_mask>;
+    if (d.vkCmdSetStencilOp) d.vkCmdSetStencilOp = StencilOps;
+    if (d.vkCmdSetStencilTestEnable) d.vkCmdSetStencilTestEnable = StencilTest;
     Simple<&Table::vkCmdSetRasterizerDiscardEnable>();
     Simple<&Table::vkCmdSetPrimitiveRestartEnable>();
     Simple<&Table::vkCmdSetLineWidth>();
@@ -3421,6 +4875,8 @@ void FocusStart(VmaAllocator allocator, VkDevice device, u32 side, bool (*word)(
     d.vkCreateImageView = CreateView;
 #ifdef RYGT_VR_DEV
     d.vkCmdCopyImage = CopyImage;
+    d.vkCmdBeginQuery = Look::BeginQuery;
+    d.vkCmdEndQuery = Look::EndQuery;
     d.vkCmdBlitImage = BlitImage;
     d.vkCmdCopyImageToBuffer = ImageToBuffer;
     d.vkCmdCopyBufferToImage = BufferToImage;

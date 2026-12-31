@@ -40,8 +40,10 @@ public:
             std::chrono::microseconds{read("SHADGT_MIRROR_PROMOTE_US", 4000)}};
     }
 
-    void BeginFrame(std::uint64_t frame) {
+    /// `scale`: so many pictures' share for this one (PERF-GT7-917: a slow one).
+    void BeginFrame(std::uint64_t frame, std::uint32_t scale = 1) {
         if (initialized && frame == current_frame) return;
+        times = scale;
         initialized = true;
         current_frame = frame;
         starts = 0;
@@ -49,13 +51,13 @@ public:
         work = {};
     }
     bool Available() const {
-        return starts < max_starts && bytes < max_bytes && work < max_work;
+        return starts < max_starts * times && bytes < max_bytes * times && work < max_work * times;
     }
     bool TryStart(std::uint64_t size) {
         if (!Available()) return false;
         // Permit one oversized promotion to make progress without breaking an
         // existing contiguous mirror into partial, unpublishable copies.
-        if (starts != 0 && size > max_bytes - bytes) return false;
+        if (starts != 0 && size > max_bytes * times - bytes) return false;
         ++starts;
         bytes += size;
         return true;
@@ -67,7 +69,7 @@ private:
     std::chrono::steady_clock::duration max_work{MaxWork};
     bool initialized{};
     std::uint64_t current_frame{}, bytes{};
-    std::uint32_t starts{};
+    std::uint32_t starts{}, times{1};
     std::chrono::steady_clock::duration work{};
 };
 }

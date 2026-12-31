@@ -206,6 +206,8 @@ int rygt_ndebug_probe(void) { return 0; }
     }
     $binary = Get-ChildItem "$source/Build/ci" -Recurse -Filter libSceVideoOut.prx
     if (@($binary).Count -ne 1) { throw 'Expected exactly one renderer output' }
+    # FIX-GT7-1300: packages must have GT7's VR; only OpenXR's loader brings this name into the renderer.
+    if (![Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($binary.FullName)).Contains('XR_RUNTIME_JSON')) { throw 'The renderer was built without OpenXR (VR)' }
     Copy-Item $binary.FullName $out
     $symbols = @(Get-ChildItem "$source/Build/ci" -Recurse -Filter 'libSceVideoOut.pdb')
     if ($Flavor -eq 'Diagnostics' -and $symbols.Count -ne 1) { throw 'Exactly one matching renderer PDB required' }

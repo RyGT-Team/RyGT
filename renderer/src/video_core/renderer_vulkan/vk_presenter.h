@@ -49,6 +49,7 @@ struct Frame {
     u64 ready_tick;
     Scheduler* ready_scheduler{}; // PERF-084: submits the work signaling ready_tick
     bool is_hdr{false};
+    bool hidden{false}; ///< FEAT-GT7-1191: the headset has the picture, this one is empty
     u8 id{};
 
 #ifdef RYTY_GPU
@@ -210,6 +211,7 @@ private:
     /// PERF-100: the last frame shown again, taken out of the free queue meanwhile, so the GPU
     /// thread cannot take it for a new frame (and reset its fence) while it is redrawn.
     Frame* reusing_frame{};
+    std::atomic<bool> video_wants_pictures{}; ///< FEAT-GT7-1191: a replay is made into a video
     std::mutex free_mutex;
     std::condition_variable free_cv;
     std::condition_variable_any frame_cv;

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include "common/prefetch.h"
 #include "ryty_gpu/ryty_vr_ab.h"
 #include <source_location>
 #include <stop_token>
@@ -330,8 +331,8 @@ private:
 #if defined(_M_X64) || defined(__x86_64__)
         {
             // PERF-GT7-423: the command thread read these lines a round ago; the ones due soon, to be written.
-            _m_prefetchw(storage + ((offset + 640) & (Capacity - 1)));
-            _m_prefetchw(storage + ((offset + 704) & (Capacity - 1)));
+            Common::FetchWrite(storage + ((offset + 640) & (Capacity - 1)));
+            Common::FetchWrite(storage + ((offset + 704) & (Capacity - 1)));
         }
 #endif
         return storage + offset;

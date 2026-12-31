@@ -77,6 +77,10 @@ void Decoding() {
     Put(p, 0x10, std::array<float, 3>{30, 0, 5});
     Decode(p.data(), car);
     Check(Near(car.right, 5) && Near(car.forward, 30), "south is on its right");
+    Put(p, 0x128, -1.5f);
+    Put(p, 0x124, s32{41});
+    Decode(p.data(), car);
+    Check(car.steering == 1.5f && car.model == 41, "the game's steering counts to the left, ours to the right");
     // Nose up by 0.1 rad about the right axis; right side down about the back axis.
     Put(p, 0x1c, std::array<float, 4>{std::sin(0.05f), 0, 0, std::cos(0.05f)});
     Decode(p.data(), car);
@@ -115,6 +119,56 @@ void Decoding() {
     Check(!Decode(p.data(), car), "a wrong start is no packet");
 }
 
+void Laps() {
+    const Course ring{5000, 0, 0, false};
+    LapPart lap;
+    Check(LapPart{}.Next(100, {}) == -1, "no course, no place");
+    Check(Near(lap.Next(4990, ring), 0.998f) && Near(lap.Next(4999, ring), 0.9998f), "the grid is before the line");
+    Check(Near(lap.Next(2500, ring), 0.9998f), "a picture between two laps is left out");
+    Check(Near(lap.Next(2, ring), 0.0004f) && Near(lap.Next(52, ring), 0.0104f), "over the line");
+    Check(Near(lap.Next(3000, ring), 0.0104f) && Near(lap.Next(3001, ring), 0.6002f), "put back on the track elsewhere");
+    Check(lap.Next(std::numeric_limits<float>::quiet_NaN(), ring) == -1 && lap.Next(20000, ring) == -1, "wild places");
+    const Course late{5000, 4800, 1000, false};
+    Check(Near(LapPart{}.Next(1000, late), 0) && Near(LapPart{}.Next(999, late), 0.9998f) &&
+              Near(LapPart{}.Next(3500, late), 0.5f),
+          "a line elsewhere on the course");
+    const Course road{8000, 500, 7500, true};
+    Check(LapPart{}.Next(100, road) == 0 && Near(LapPart{}.Next(4000, road), 0.5f) && LapPart{}.Next(7900, road) == 1,
+          "from a start to a finish");
+}
+
+void Levels() {
+    Check(FuelMap(1.0f) == 1 && FuelMap(0.8f) == 2 && FuelMap(0.6f) == 3 && FuelMap(0.4f) == 4 && FuelMap(0.2f) == 5 &&
+              FuelMap(0.0f) == 6,
+          "the six fuel maps");
+    Check(FuelMap(std::numeric_limits<float>::quiet_NaN()) == -1 && FuelMap(2) == -1, "no such fuel map");
+    Packet p = Straight();
+    Car car;
+    Check(Decode(p.data(), car) && car.tc_level == -1 && car.abs_level == -1 && car.fuel_map == -1 &&
+              car.brake_balance == 0,
+          "levels nobody asked for are unknown");
+    Aids aids{1, 3, 2, 4, -5, 1, 0.25f, 900};
+    Put(p, 0x04, 10.0f);
+    Put(p, 0x08, 20.0f);
+    Put(p, 0x0c, 30.0f);
+    Put(p, 0x8e, u16{0x281});
+    Put(p, 0x80, 43'200'000);
+    Put(p, 0x84, std::int16_t{16});
+    Put(p, 0x86, std::int16_t{18});
+    Decode(p.data(), car, aids);
+    Check(car.wipers == 1 && car.lights && car.low_beam && !car.high_beam, "wipers and lights");
+    Check(car.place == 16 && car.cars == 18 && car.day_time == 43200, "16th of 18, at noon");
+    Check(car.tc_level == 3 && car.abs_level == 2 && car.fuel_map == 4 && car.brake_balance == -5, "the levels");
+    const Car still = Still(car);
+    Check(still.speed == 0 && still.tc_level == 3 && still.brake_balance == -5 && still.lights && still.wipers == 1 &&
+              still.place == 16 && still.cars == 18 && still.lap_part == 0.25f && still.course == 900 && still.position[2] == 30,
+          "a pause keeps the levels");
+    aids.tc_level = 77;
+    aids.brake_balance = 100;
+    Decode(p.data(), car, aids);
+    Check(car.tc_level == -1 && car.brake_balance == 5, "wild levels are held");
+}
+
 void Moving() {
     Motion motion;
     Packet p = Straight();
@@ -141,11 +195,27 @@ void Moving() {
     Check(motion.sessions == 2, "back on track is a new session");
 }
 
+std::size_t Place(std::string_view name) {
+    std::size_t at = SimHub::HeaderSize;
+    for (const SimHub::Field& field : SimHub::Fields) {
+        if (name == field.name) return at;
+        switch (field.type) {
+        case SimHub::Type::S8: case SimHub::Type::U8: at += 1; break;
+        case SimHub::Type::S16: case SimHub::Type::U16: at += 2; break;
+        case SimHub::Type::F64: case SimHub::Type::Text8: at += 8; break;
+        case SimHub::Type::Text128: at += 128; break;
+        default: at += 4;
+        }
+    }
+    Check(false, "a field's name");
+    return 0;
+}
+
 void SimHubSide() {
     Check(Crc32("123456789") == 0xcbf43926, "CRC-32");
     // tools/rig/simhub_check.ps1 has SimHub's own code read the definition and a datagram.
     Check(SimHub::GameSignature() == 2695780948u, "the game's signature");
-    Check(SimHub::TelemetrySignature() == 3450655225u, "the fields' signature, as in the launcher's definition file");
+    Check(SimHub::TelemetrySignature() == 3209714238u, "the fields' signature, as in the launcher's definition file");
     std::size_t size = SimHub::HeaderSize;
     std::size_t speed = 0, gear = 0, lock = 0;
     for (const auto& f : SimHub::Fields) {
@@ -153,9 +223,10 @@ void SimHubSide() {
         if (std::string_view(f.name) == "Gear") gear = size;
         if (std::string_view(f.name) == "WheelLockFrontLeft") lock = size;
         switch (f.type) {
-        case SimHub::Type::U8: size += 1; break;
-        case SimHub::Type::U16: size += 2; break;
+        case SimHub::Type::S8: case SimHub::Type::U8: size += 1; break;
+        case SimHub::Type::S16: case SimHub::Type::U16: size += 2; break;
         case SimHub::Type::F64: case SimHub::Type::Text8: size += 8; break;
+        case SimHub::Type::Text128: size += 128; break;
         default: size += 4;
         }
     }
@@ -173,6 +244,33 @@ void SimHubSide() {
     Check(Near(Read<float>(d.data(), speed), 108) && d[gear] == '4' && d[gear + 1] == 0 &&
               Read<float>(d.data(), lock) == car.lock[0],
           "each value is at its field's place");
+    Aids aids{1, 3, 2, 4, -5, 1, 0.25f, 900};
+    Put(p, 0x04, 10.0f);
+    Put(p, 0x08, 20.0f);
+    Put(p, 0x0c, 30.0f);
+    Put(p, 0x8e, u16{0x181});
+    Put(p, 0x80, 43'200'000);
+    Put(p, 0x86, std::int16_t{18});
+    Decode(p.data(), car, aids);
+    d = SimHub::Datagram(car, session);
+    Check(d[Place("EngineIgnitionOn")] == 1 && Read<u16>(d.data(), Place("TcSettingLevel")) == 3 &&
+              Read<u16>(d.data(), Place("AbsSettingLevel")) == 2 && Read<s32>(d.data(), Place("EngineMap")) == 4 &&
+              Near(Read<float>(d.data(), Place("BrakeBias")), 0.75f),
+          "what the driver has set, -5 brakes most at the front");
+    Check(Read<std::int16_t>(d.data(), Place("WiperLevel")) == 1 && d[Place("HeadlightsActive")] == 1 &&
+              d[Place("HighBeamActive")] == 1 && d[Place("LowBeamActive")] == 0 &&
+              Read<double>(d.data(), Place("TimeOfDay")) == 43200 && Read<s32>(d.data(), Place("CarsInRace")) == 18 &&
+              Read<float>(d.data(), Place("TrackProgression")) == 0.25f,
+          "wipers, lights, the track's time and the number of cars");
+    Check(Read<double>(d.data(), Place("VehiclePositionNorth")) == -30 &&
+              Read<double>(d.data(), Place("VehiclePositionEast")) == 10 &&
+              Read<double>(d.data(), Place("VehiclePositionUp")) == 20 &&
+              Read<double>(d.data(), Place("TrackLength")) == 900 &&
+              std::string_view(reinterpret_cast<const char*>(d.data() + Place("EnvironmentId"))) == "GT7 900.0 m",
+          "where on which track");
+    aids.brake_balance = 5;
+    Decode(p.data(), car, aids);
+    Check(Near(SimHub::FrontShare(car), 0.5f), "5: the same front and rear");
     Put(p, 0x8e, u16{3});
     Decode(p.data(), car);
     d = SimHub::Datagram(car, session);
@@ -281,6 +379,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     Decoding();
+    Laps();
+    Levels();
     Moving();
     SimHubSide();
     TunerSide();

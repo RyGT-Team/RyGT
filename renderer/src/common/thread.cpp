@@ -348,9 +348,45 @@ void PreferEfficiencyCores() {
                              static_cast<ULONG>(classes.slow_ids.size()));
 }
 
+namespace {
+// PERF-GT7-1184: see CompileHome.
+std::mutex home_mutex;
+CompileHome compile_home;           // under home_mutex
+std::atomic<u32> home_changes{0};
+thread_local u32 home_seen = 0;
+thread_local bool at_home = false;  // the calling compile thread's selection is the home's
+
+CompileHome GetCompileHome() {
+    std::scoped_lock lock{home_mutex};
+    return compile_home;
+}
+// The process's default is the one that came with the home.
+bool HomePolicyHolds() {
+    const auto expected = GetCompileHome().process_default;
+    DWORD_PTR process_mask = 0, system_mask = 0;
+    std::vector<ULONG> current;
+    return !expected.empty() && GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) && process_mask == system_mask &&
+           ReadProcessCpuSelection(current) && std::ranges::is_permutation(current, expected);
+}
+bool CompilePolicyAllowed() {
+    return ProcessPolicyStillAllowed() || HomePolicyHolds();
+}
+} // namespace
+
 void PreferCompileCores() {
     const auto& classes = GetCoreClasses();
-    if (classes.external_restrictions || !ProcessPolicyStillAllowed()) return;
+    if (const auto home = GetCompileHome().builders; !home.empty()) {
+        if ((compile_selection_applied || !HasThreadSelection(GetCurrentThread())) && CpuSetsStillAvailable(home) &&
+            CallSetThreadSelectedCpuSets(GetCurrentThread(), home.data(), static_cast<ULONG>(home.size()))) {
+            compile_selection_applied = at_home = true;
+            compile_selection = home;
+        }
+        return;
+    }
+    // Back from the home: the compile cores again, also while the process's default is still the race's.
+    const bool from_home = at_home;
+    if (from_home) ReleaseCompileCores();
+    if (classes.external_restrictions || (!from_home && !ProcessPolicyStillAllowed())) return;
     if (!compile_selection_applied && HasThreadSelection(GetCurrentThread())) return;
     if (classes.hybrid) {
         const char* env = std::getenv("SHADGT_BUILD_ON_SLOW_CORES");
@@ -376,6 +412,15 @@ void ReleaseCompileCores() {
         CallSetThreadSelectedCpuSets(GetCurrentThread(), nullptr, 0);
     compile_selection_applied = false;
     compile_selection.clear();
+    at_home = false;
+}
+
+void FollowCompileHome(bool usual) {
+    const u32 now = home_changes.load(std::memory_order_acquire);
+    if (now == home_seen) return;
+    home_seen = now;
+    if (usual || !GetCompileHome().builders.empty()) PreferCompileCores();
+    else if (at_home) ReleaseCompileCores();
 }
 
 // FIX-GT7-107: "every core" for compile work. With a core owner (PERF-GT7-048) the process
@@ -577,12 +622,23 @@ DriverCompileThreads& DriverThreads() {
     return threads;
 }
 
+// Where the driver's compiler threads belong when compiles aren't wide; empty: the process's default.
+std::vector<ULONG> DriverCompileCores() {
+    auto home = GetCompileHome(); // PERF-GT7-1184
+    return home.process_default.empty() ? GetCoreClasses().compile_ids : std::move(home.driver);
+}
+// PERF-GT7-1184: in a home that leaves the driver's threads alone they keep their own priority.
+bool DriverMayBeLow() {
+    const auto home = GetCompileHome();
+    return home.process_default.empty() || home.driver_low;
+}
+
 void ApplyCompileCores(HANDLE thread, bool wide) {
-    const auto& ids = GetCoreClasses().compile_ids;
+    const auto ids = DriverCompileCores();
     if (wide) {
         SetWideCores(thread); // FIX-GT7-107
     } else if (CpuSetsStillAvailable(ids)) {
-        CallSetThreadSelectedCpuSets(thread, ids.data(), static_cast<ULONG>(ids.size()));
+        CallSetThreadSelectedCpuSets(thread, ids.empty() ? nullptr : ids.data(), static_cast<ULONG>(ids.size()));
     }
 }
 
@@ -621,7 +677,7 @@ void ApplyCompileState(DriverCompileThreads& d) {
                       d.backlog > 0 || CompileAlwaysLow());
     d.wide_now.store(wide, std::memory_order_relaxed);
     d.low_now.store(low, std::memory_order_relaxed);
-    if (!ProcessPolicyStillAllowed()) return;
+    if (!CompilePolicyAllowed()) return;
     const bool cores = wide != d.applied_wide;
     const bool priority = low != d.applied_low;
     const bool previous_wide = d.applied_wide;
@@ -636,7 +692,7 @@ void ApplyCompileState(DriverCompileThreads& d) {
         }
         if (cores) {
             std::vector<ULONG> current;
-            const auto& expected = GetCoreClasses().compile_ids;
+            const auto expected = DriverCompileCores();
             if (ReadThreadCpuSelection(thread.handle, current) &&
                 (previous_wide ? IsWideSelection(current)
                                : std::ranges::is_permutation(current, expected)))
@@ -644,7 +700,7 @@ void ApplyCompileState(DriverCompileThreads& d) {
         }
         if (priority) {
             const int expected = thread.priority_owned ? thread.applied_priority : thread.priority;
-            if (GetThreadPriority(thread.handle) == expected) ApplyCompilePriority(thread, low);
+            if (GetThreadPriority(thread.handle) == expected) ApplyCompilePriority(thread, low && DriverMayBeLow());
         }
     }
 }
@@ -707,10 +763,13 @@ bool ForEachProcessThread(unsigned long access,
 
 void ConfineDriverCompileThreads() {
     const auto& classes = GetCoreClasses();
-    if (!ProcessPolicyStillAllowed()) {
+    if (!CompilePolicyAllowed()) {
         ReleaseDriverCompileThreads();
         return;
     }
+    // PERF-GT7-1184: not during a race in the headset. The search stops unknown threads for a moment, and the headset's own would be
+    // among them. Those found before stay with the home.
+    if (!GetCompileHome().process_default.empty()) return;
     if (classes.external_restrictions || classes.hybrid || classes.compile_ids.empty() || !CompileCoresOn()) {
         return;
     }
@@ -809,7 +868,7 @@ void ConfineDriverCompileThreads() {
             }
         }
         if (ip >= compiler_begin && ip < compiler_end) {
-            if (!ProcessPolicyStillAllowed() || HasThreadSelection(thread.handle)) continue;
+            if (!CompilePolicyAllowed() || HasThreadSelection(thread.handle)) continue;
             thread.confined = true;
             // PERF-GT7-032: its own priority, given back after a catch-up.
             if (const int own = GetThreadPriority(thread.handle);
@@ -817,7 +876,7 @@ void ConfineDriverCompileThreads() {
                 thread.priority = own;
             }
             ApplyCompileCores(thread.handle, d.applied_wide);
-            if (d.applied_low || (d.waits == 0 && CompileAlwaysLow())) { // PERF-GT7-055
+            if ((d.applied_low || (d.waits == 0 && CompileAlwaysLow())) && DriverMayBeLow()) { // PERF-GT7-055
                 ApplyCompilePriority(thread, true);
             }
             ++found;
@@ -858,7 +917,7 @@ void ReleaseDriverCompileThreads() {
         if (thread.confined) {
             std::vector<ULONG> current;
             if (ReadThreadCpuSelection(thread.handle, current) &&
-                (std::ranges::is_permutation(current, GetCoreClasses().compile_ids) ||
+                (std::ranges::is_permutation(current, DriverCompileCores()) ||
                  (d.applied_wide && IsWideSelection(current))))
                 CallSetThreadSelectedCpuSets(thread.handle, nullptr, 0);
             if (thread.priority_owned && GetThreadPriority(thread.handle) == thread.applied_priority)
@@ -868,6 +927,35 @@ void ReleaseDriverCompileThreads() {
     }
     d.threads.clear();
     d.left.clear();
+}
+
+u32 SetCompileHome(CompileHome home) {
+    const auto& classes = GetCoreClasses();
+    // Nothing is placed on such CPUs or with SHADGT_COMPILE_CORES=0, so nothing moves either.
+    if (classes.external_restrictions || classes.hybrid || classes.compile_ids.empty() || !CompileCoresOn()) return 0;
+    auto& d = DriverThreads();
+    std::scoped_lock lk{d.mutex};
+    const auto before = DriverCompileCores();
+    const bool was_low = d.applied_low && DriverMayBeLow();
+    {
+        std::scoped_lock lock{home_mutex};
+        compile_home = std::move(home);
+    }
+    home_changes.fetch_add(1, std::memory_order_release);
+    const bool low = d.applied_low && DriverMayBeLow();
+    u32 known = 0;
+    for (auto& [tid, thread] : d.threads) {
+        if (!thread.confined) continue;
+        ++known;
+        std::vector<ULONG> current;
+        if (!d.applied_wide && ReadThreadCpuSelection(thread.handle, current) && std::ranges::is_permutation(current, before)) {
+            ApplyCompileCores(thread.handle, false);
+        }
+        const int expected = thread.priority_owned ? thread.applied_priority : thread.priority;
+        if (low != was_low && GetThreadPriority(thread.handle) == expected) ApplyCompilePriority(thread, low);
+    }
+    ApplyCompileState(d); // a change that came while neither the process's own default nor a home held
+    return known;
 }
 
 void SetCompileCoresWide(bool wide) {
@@ -1193,6 +1281,8 @@ bool AccurateSleep(const std::chrono::nanoseconds duration, std::chrono::nanosec
 
 void PreferCompileCores() {}
 void ReleaseCompileCores() {}
+u32 SetCompileHome(CompileHome) { return 0; }
+void FollowCompileHome(bool) {}
 void UpdateCoreOwner(u32, bool) {}
 bool HybridCpu() { return false; }
 void ConfineDriverCompileThreads() {}

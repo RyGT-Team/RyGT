@@ -418,7 +418,17 @@ void FollowReassignedGamepad() {
     FollowGamepad();
 }
 
+std::recursive_mutex& InputEventsMutex() {
+    static std::recursive_mutex mutex;
+    return mutex;
+}
+
 bool ProcessEvent(const SDL_Event* event) {
+    // Not for a gamepad's events: they add nothing to ImGui's list, and opening or closing one waits for SDL's joystick lock (100 to 250 ms),
+    // for which the present thread would then wait too.
+    const bool pads = (event->type >= SDL_EVENT_JOYSTICK_AXIS_MOTION && event->type < SDL_EVENT_FINGER_DOWN) || event->type == SDL_EVENT_CHANGE_CONTROLLER;
+    std::unique_lock events{InputEventsMutex(), std::defer_lock};
+    if (!pads) events.lock();
     SdlData* bd = GetBackendData();
     IM_ASSERT(bd != nullptr &&
               "Context or backend not initialized! Did you call ImGui_ImplSDL3_Init()?");
@@ -729,7 +739,10 @@ static void UpdateMouseData() {
             SDL_GetWindowPosition(focused_window, &window_x, &window_y);
             mouse_x_global -= (float)window_x;
             mouse_y_global -= (float)window_y;
-            io.AddMousePosEvent(mouse_x_global, mouse_y_global);
+            {
+                const std::scoped_lock events{InputEventsMutex()};
+                io.AddMousePosEvent(mouse_x_global, mouse_y_global);
+            }
             // SDL_EVENT_MOUSE_MOTION isn't triggered before the first frame is rendered
             // force update the prev_cursor coords
             if (mouse_x_global != bd->prev_mouse_pos.x || mouse_y_global != bd->prev_mouse_pos.y &&
@@ -826,6 +839,7 @@ static void UpdateGamepads() {
     ImGuiIO& io = ImGui::GetIO();
     SdlData* bd = GetBackendData();
 
+    const std::scoped_lock events{InputEventsMutex()};
     // FIX-GT7-004: no SDL call here (the present thread): the followed gamepad and its state come
     // from the event thread (ProcessEvent).
 
@@ -917,6 +931,7 @@ void NewFrame(bool is_reusing_frame) {
         bd->mouse_buttons_down == 0) {
         bd->mouse_window_id = 0;
         bd->mouse_pending_leave_frame = 0;
+        const std::scoped_lock events{InputEventsMutex()};
         io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
     }
 

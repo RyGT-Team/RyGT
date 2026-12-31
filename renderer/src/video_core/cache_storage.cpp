@@ -352,8 +352,7 @@ void DataBase::Open() {
                     parts += ", joined pixel math";
                 }
                 if (Shader::JoinedMad()) { // PERF-SGT-479
-                    // FIX-GT7-912
-                    parts += Common::IsGt7() ? ", joined mad v2" : ", joined mad";
+                    parts += ", joined mad v3"; // FIX-SGT-574
                 }
                 // PERF-SGT-547: NVIDIA only; AMD's stores keep their name.
                 if (Shader::InterpByAttribute() &&

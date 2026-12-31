@@ -686,14 +686,7 @@ std::optional<u32> Rasterizer::PendingFenceDword(VAddr address) {
     // satisfies needs no CPU-side wait for GPU completion. This is the order the emulator
     // already relies on when fences are not deferred.
     std::scoped_lock lk{deferred_fences_mutex};
-    for (const auto& [fence_address, bytes] : pending_fence_bytes) {
-        if (address >= fence_address && address + sizeof(u32) <= fence_address + bytes.size()) {
-            u32 value;
-            std::memcpy(&value, bytes.data() + (address - fence_address), sizeof(u32));
-            return value;
-        }
-    }
-    return std::nullopt;
+    return deferred_labels.Dword(address);
 }
 
 void Rasterizer::TookPendingFence(VAddr address, u32 guest_queue) {

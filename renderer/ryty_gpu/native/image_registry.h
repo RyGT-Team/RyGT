@@ -345,6 +345,9 @@ public:
     }
     /// NAT-105: every image overlapping [begin, end).
     void ForEachOverlapping(VAddr begin, VAddr end, const std::function<void(ImageEntry&)>& fn);
+    /// PERF-GT7-919: GpuWrote for a write that isn't a fill, when no picture lies there: only the fills noted there go. False
+    /// when there is one: nothing is done. Needs no lock of the caller's: a picture made meanwhile was as free to come after GpuWrote.
+    bool GpuWroteNoPicture(VAddr address, u64 size);
     /// Full-range indexed images, once each. Callback must not reenter the registry.
     /// Retirement must be serialized with this traversal.
     void ForEachImage(const std::function<void(ImageEntry&)>& fn);

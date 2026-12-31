@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: PipelineCache's precompiled pipelines, prewarm and skip reasons, moved from vk_pipeline_cache.cpp.
+#include "common/bindless_switch.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 #include "video_core/renderer_vulkan/precompile_record.h"
 #include "common/game_title.h"
@@ -123,6 +124,9 @@ static u64 SwitchesHash() {
     // wasn't needed is better than a record that skips pipelines built differently now, which
     // then stall their first draws. A new switch of that kind must be added here
     // (renderer/AGENTS.md).
+    // PERF-GT7-981: EARLY_DEPTH and EARLY_DEPTH_DISCARD are left out on purpose. They change the pixel shaders' part of many pipelines, but
+    // counted here they would send every stored pipeline (GT7: 228,000) through the splash again. The most used ones are built at each
+    // start in any case, a race's by its preload, the rest at their first draw.
     static constexpr std::string_view counted[]{
         // Translation: profile, runtime info and SPIR-V emit.
         "AMD_BARYCENTRIC_ALL", "AMD_EXPLICIT_VERTEX", "AMD_NAN_RULES",
@@ -190,7 +194,9 @@ std::string PipelineCache::PrecompiledFingerprint() {
     }
     const auto props = instance.GetPhysicalDevice().getProperties();
     // GFX-GT7-371: count this up when RytyVr::FocusPatch, GlassPatch, EyesPatch, InterfacePatch, RainPatch or TaaPatch (vr_taa.frag) changes what it writes.
-    if (RytyVr::FocusWanted()) version += "|vr-places-29";
+    if (RytyVr::FocusWanted()) version += RytyVr::HeapViews() ? "|vr-places-34" : Common::BindlessOn() ? "|vr-places-33" : "|vr-places-32"; // FIX-GT7-951
+    if (RytyVr::BindlessPairs()) version += "|pairs-1"; // PERF-GT7-1155: (count this up when EyesPatchCode changes what it writes with bindless)
+    if (Common::VrAsked() && !instance.IsShadingRateAttachmentOn()) version += "|no-rates"; // FIX-GT7-1284: until then every pipeline had the flag
 #ifdef RYGT_VR_DEV
     if (const u64 probe = RytyVr::Probe::Init(instance)) version += fmt::format("|probe2-{:x}", probe); // DIAG-GT7-782
 #endif
@@ -704,10 +710,10 @@ void PipelineCache::IdlePrewarm(bool splash) {
         }
     }
     if (build_workers) {
-        build_workers->SetBoost(splash);
+        build_workers->SetBoost(splash_boost = splash);
     } else if (splash) {
         build_workers = std::make_unique<PipelineBuildWorkers>();
-        build_workers->SetBoost(true);
+        build_workers->SetBoost(splash_boost = true);
     }
     std::scoped_lock lk{lookup_mutex};
     InstallPrewarmed(splash);
@@ -913,7 +919,7 @@ bool PipelineCache::InstallPrewarmRecord(PrewarmRecord& record) {
             ApplyStoredListing(StoredListing{*listing}, *it.value());
         }
     }
-    if (graphics_pipelines.contains(record.key) || pending_builds.contains(record.key)) {
+    if (graphics_pipelines.contains(record.key) || pending_builds.contains(record.key) || TestBuildsAgain(record.key)) {
         return false;
     }
     const bool tess_emulated = record.key.prim_type == AmdGpu::PrimitiveType::RectList ||
@@ -958,6 +964,7 @@ bool PipelineCache::InstallPrewarmRecord(PrewarmRecord& record) {
             // PERF-GT7-902: a race's are made by its readers already.
             permutation.module = record.race ? TakePrefetchedModule(record.pgm[stage], record.perm[stage]) : vk::ShaderModule{};
             if (!permutation.module) {
+                g_diag_program = record.pgm[stage];
                 permutation.module = CompileSPV(*record.spv[stage], instance.GetDevice(), instance.IsShaderObjectEnabled());
                 race_preload.modules_late += record.race;
             }
@@ -1074,6 +1081,7 @@ void PipelineCache::NoteReleased(const GraphicsPipelineKey& key) {
 }
 
 bool PipelineCache::CacheHas(const GraphicsPipelineKey& key) const {
+    if (TestBuildsAgain(key)) return false; // DIAG-GT7-1185
     return released_graphics.contains(key) ||
            (stored_known_ready.load(std::memory_order_acquire) &&
             stored_known.contains(std::hash<GraphicsPipelineKey>{}(key)));

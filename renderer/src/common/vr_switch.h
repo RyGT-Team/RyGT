@@ -9,9 +9,9 @@
 
 namespace Common {
 
-/// FEAT-GT7-300: SHADGT_VR=1 was asked for. The renderer's paths for draws that come again (bindless and
-/// recognised draws, PERF-GT7-318; state versions, kept passes, buffer plans, lean tracking, the command
-/// thread's lead) are off by default then: a race in a headset has its own ways for the same work (an eye's
+/// FEAT-GT7-300: SHADGT_VR=1 was asked for. The renderer's paths for draws that come again (recognised
+/// draws, PERF-GT7-318; state versions, kept passes, buffer plans, lean tracking, the command
+/// thread's lead) are off by default then, and so is bindless in any other game than GT7 (PERF-GT7-1260): a race in a headset has its own ways for the same work (an eye's
 /// repeated and joined draws, remembered choices, pictures changed under a draw as it is bound), which were
 /// written for and measured with descriptor sets. Each switch given by hand still counts.
 inline bool VrAsked() {

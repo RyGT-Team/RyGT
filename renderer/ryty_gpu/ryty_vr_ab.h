@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
 #include <string_view>
 
 /// DIAG-GT7-419: two ways of doing something compared within one run. Launches of the same build differ by
@@ -112,6 +114,101 @@ inline bool PassHidden(std::uint32_t width, std::uint32_t height) noexcept {
     return HiddenNow() == (PassBit | std::uint64_t{width} << 16 | height);
 }
 
+/// DIAG-GT7-990 (SHADGT_VR_AB_CARD=1): the card's own time a picture for each side, for races near the headset's 90 pictures a second, where a
+/// saving on the card no longer shows in them. How it is taken and what it cannot see: card_by_turns.h.
+inline const bool g_card = g_on && [] {
+    const char* const env = std::getenv("SHADGT_VR_AB_CARD");
+    return env && env[0] == '1';
+}();
+/// What a submission belongs to: its picture and the stretch that picture was recorded in (0: not counted).
+struct CardMark {
+    std::uint64_t picture = ~0ull;
+    std::uint32_t stretch = 0;
+};
+inline std::atomic<std::uint32_t> g_card_stretch{0}; ///< Step: the stretch that is up, 0 in its first quarter (2 s at most)
+/// Whoever records a submission. A picture belongs as a whole to the stretch in which its first submission was recorded.
+inline CardMark MarkForCard() noexcept {
+    static std::mutex lock;
+    static CardMark now;
+    std::scoped_lock held{lock};
+    if (const std::uint64_t picture = g_pictures.load(std::memory_order_relaxed); picture != now.picture) {
+        now = {picture, g_card_stretch.load(std::memory_order_relaxed)};
+    }
+    return now;
+}
+struct CardSum {
+    std::uint32_t stretch = 0, pictures = 0;
+    double ms = 0;
+};
+struct CardBook {
+    std::mutex lock;
+    std::array<std::array<CardSum, 64>, 2> sums; ///< the graphics queue's, the compute queue's
+    std::array<CardMark, 2> open;                ///< the picture whose submissions come in now
+    std::array<double, 2> open_ms{};
+};
+inline CardBook g_card_book;
+inline std::atomic<std::uint64_t> g_card_read{0}; ///< all pictures before this one are in
+/// The threads that submit, as the card gets done with their work, in its order.
+inline void AddCard(bool compute, CardMark mark, double ms) noexcept {
+    CardBook& book = g_card_book;
+    std::scoped_lock held{book.lock};
+    CardMark& open = book.open[compute];
+    if (mark.picture != open.picture) {
+        // The last picture of a stretch saw the change of sides: it is left out.
+        if (open.stretch != 0 && open.stretch == mark.stretch) {
+            CardSum& sum = book.sums[compute][open.stretch % 64];
+            if (sum.stretch != open.stretch) sum = {.stretch = open.stretch};
+            sum.ms += book.open_ms[compute], ++sum.pictures;
+        }
+        open = mark, book.open_ms[compute] = 0;
+        if (!compute) g_card_read.store(mark.picture, std::memory_order_relaxed);
+    }
+    book.open_ms[compute] += ms;
+}
+/// ms a picture in a stretch, 0 if there were not enough of them.
+inline double CardOf(bool compute, std::uint32_t stretch) noexcept {
+    std::scoped_lock held{g_card_book.lock};
+    const CardSum& sum = g_card_book.sums[compute][stretch % 64];
+    return sum.stretch == stretch && sum.pictures >= 3 ? sum.ms / sum.pictures : 0.0;
+}
+/// A letter's four stretches are over. Their last pictures are still with the card, so the line waits for them.
+struct CardGroup {
+    bool waits = false;
+    char what = 0;
+    std::uint64_t until = 0; ///< the picture at the group's end
+    std::array<std::uint32_t, 4> stretch{};
+    std::array<bool, 4> side{};
+    std::string text; ///< what the recorder and the pictures gave; empty in the first two groups
+
+    void Tell() {
+        struct Sums {
+            double n = 0, a = 0, b = 0, d1 = 0, d2 = 0;
+        };
+        static std::array<std::array<Sums, 128>, 2> all;
+        if (!waits) return;
+        waits = false;
+        for (const bool compute : {false, true}) {
+            Sums& s = all[compute][what & 127];
+            double ms[2]{};
+            bool whole = true;
+            for (std::size_t i = 0; i < stretch.size(); ++i) {
+                const double one = CardOf(compute, stretch[i]);
+                whole &= one > 0, ms[side[i]] += one / 2;
+            }
+            if (whole) {
+                const double d = ms[1] / ms[0] - 1;
+                s.n += 1, s.a += ms[0], s.b += ms[1], s.d1 += d, s.d2 += d * d;
+            }
+            if (s.n < 3 || text.empty()) continue;
+            char more[160];
+            std::snprintf(more, sizeof(more), "; %s %.2f -> %.2f ms a picture, %+.2f %% (+-%.2f)", compute ? "compute queue" : "card", s.a / s.n,
+                          s.b / s.n, 100 * s.d1 / s.n, 100 * std::sqrt((s.d2 / s.n - s.d1 / s.n * s.d1 / s.n) / (s.n - 1)));
+            text += more;
+        }
+        if (!text.empty()) std::fprintf(stderr, "%s\n", text.c_str());
+    }
+};
+
 /// The recorder's thread, after each batch: the jobs it ran and the time they took.
 inline void Step(std::uint64_t now_ns, std::uint64_t jobs, std::uint64_t ns, bool race) {
     static std::uint64_t from = 0, all_jobs = 0, all_ns = 0, pictures = 0;
@@ -125,10 +222,17 @@ inline void Step(std::uint64_t now_ns, std::uint64_t jobs, std::uint64_t ns, boo
     if (!g_on) {
         return;
     }
+    static CardGroup card; // the group that waits for the card
+    static std::array<std::uint32_t, 4> stretches{};
+    static std::array<bool, 4> sides{};
+    static std::uint32_t stretch = 0;
+    if (card.waits && g_card_read.load(std::memory_order_relaxed) >= card.until + 3) card.Tell(); // (the compute queue's are read a little later)
     auto& [n, sum_a, sum_b, d1, d2, r1, r2, ra] = all_sums[g_all[letter] & 127];
     all_jobs += jobs, all_ns += ns;
     static std::uint64_t race_from = 0;
     if (!race) {
+        card.Tell();
+        g_card_stretch.store(0, std::memory_order_relaxed);
         from = race_from = 0;
         at = 0, cost[0] = cost[1] = rate[0] = rate[1] = 0;
         g_begun.store(false, std::memory_order_relaxed);
@@ -143,6 +247,8 @@ inline void Step(std::uint64_t now_ns, std::uint64_t jobs, std::uint64_t ns, boo
     if (now_ns - race_from < wait) return;
     g_begun.store(true, std::memory_order_relaxed);
     if (from != 0 && now_ns - from < std::uint64_t(Stretch() * 1e9)) {
+        // DIAG-GT7-990: the pictures right after a change are left out of the card's time, as in SideNow
+        if (g_card && now_ns - from >= std::uint64_t(std::fmin(2.0, Stretch() / 4) * 1e9)) g_card_stretch.store(stretch, std::memory_order_relaxed);
         return;
     }
     const std::uint64_t made = g_pictures.load(std::memory_order_relaxed);
@@ -150,6 +256,7 @@ inline void Step(std::uint64_t now_ns, std::uint64_t jobs, std::uint64_t ns, boo
         const bool side = g_side.load(std::memory_order_relaxed);
         cost[side] += double(all_ns) / double(all_jobs);
         rate[side] += double(made - pictures) * 1e9 / double(now_ns - from);
+        stretches[at] = stretch, sides[at] = side;
         if (++at == 4) {
             const double a = cost[0] / 2, b = cost[1] / 2, d = b / a - 1, r = rate[1] / rate[0] - 1;
             if (rate[0] > 0) {
@@ -159,15 +266,30 @@ inline void Step(std::uint64_t now_ns, std::uint64_t jobs, std::uint64_t ns, boo
             letter = (letter + 1) % g_all.size();
             g_what.store(g_all[letter], std::memory_order_relaxed);
             at = 0, cost[0] = cost[1] = rate[0] = rate[1] = 0;
+            if (g_card) {
+                card.Tell(); // (one still waiting: the card is three pictures behind at most, so never)
+                card = {.waits = true, .what = what, .until = made, .stretch = stretches, .side = sides, .text = {}};
+            }
             if (n >= 3) {
                 const auto err = [&](double s, double q) { return 100 * std::sqrt((q / n - s / n * s / n) / (n - 1)); };
-                std::fprintf(stderr,
-                             "[ab] %c %d groups: a job %.0f -> %.0f ns, %+.2f %% (+-%.2f); pictures from %.1f/s, %+.2f %% (+-%.2f)\n",
-                             what, int(n), sum_a / n, sum_b / n, 100 * d1 / n, err(d1, d2), ra / n, 100 * r1 / n, err(r1, r2));
+                char text[256];
+                std::snprintf(text, sizeof(text),
+                              "[ab] %c %d groups: a job %.0f -> %.0f ns, %+.2f %% (+-%.2f); pictures from %.1f/s, %+.2f %% (+-%.2f)",
+                              what, int(n), sum_a / n, sum_b / n, 100 * d1 / n, err(d1, d2), ra / n, 100 * r1 / n, err(r1, r2));
+                if (g_card) {
+                    card.text = text;
+                } else {
+                    std::fprintf(stderr, "%s\n", text);
+                }
             }
         }
     }
-    g_side.store(at == 1 || at == 2, std::memory_order_relaxed);
+    // DIAG-GT7-968: with long stretches the turns fall on the same places of the track in every race, and a letter that switches nothing came out
+    // 1.7 to 3.3 % slower (rainy Suzuka, stretches of 5 s). RYGT_VR_AB_FLIP=1 swaps the sides: the mean of a race with it and one without is right.
+    static const bool flip = std::getenv("RYGT_VR_AB_FLIP") != nullptr;
+    g_card_stretch.store(0, std::memory_order_relaxed);
+    ++stretch;
+    g_side.store((at == 1 || at == 2) != flip, std::memory_order_relaxed);
     from = now_ns, all_jobs = all_ns = 0, pictures = made;
 }
 #else

@@ -46,6 +46,13 @@ constexpr bool SystemCommitNearlyGone(std::uint64_t available, std::uint64_t lim
     return limit != 0 && available < SystemCommitReserve(limit) / 2;
 }
 
+// FIX-SGT-572: whether shader modules nothing uses go back to the store (FIX-SGT-396). `setting` is
+// the player's choice; without one they go only while RAM or commit runs low, and not in a race that
+// still spares its pipelines (FIX-SGT-524).
+constexpr bool ReleasesIdleModules(std::optional<bool> setting, bool system_pressure, bool race_spared) {
+    return setting ? *setting : system_pressure && !race_spared;
+}
+
 // FIX-SGT-524: the time a race is paused does not count as time a pipeline went unused. What was drawn when the pause began is
 // drawn again when it ends; retired meanwhile, it was built anew while its draws were skipped.
 class PausedRace {

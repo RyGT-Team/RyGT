@@ -3,12 +3,14 @@
 
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <type_traits>
 #include <utility>
 
+#include "common/prefetch.h"
 #include "common/recycling_pool.h"
 
 #if defined(_M_X64) || defined(__x86_64__)
@@ -30,6 +32,9 @@ class UniqueFunction {
         /// (FEAT-SGT-091, PERF-SGT-491, PERF-GT7-424: six, for a draw's stages, their user data and its vertex V#s)
         const void* hint_at[MaxHints]{};
         std::uint32_t hint_bytes[MaxHints]{};
+        const void* lines_at = nullptr; ///< PERF-GT7-921: a block of which only the lines with a bit in `lines` are read
+        std::uint64_t lines = 0;
+        void (*peek)(const void*) = nullptr; ///< PERF-GT7-925: with lines_at, on the thread that runs the callable, one callable before it
         bool runs_again = false; ///< PERF-GT7-722
         virtual ResultType operator()(Args&&...) = 0;
 
@@ -102,7 +107,7 @@ public:
 #if defined(_M_X64) || defined(__x86_64__)
         const char* const at = reinterpret_cast<const char*>(callable.get());
         for (std::size_t offset = 0; at && offset < bytes; offset += 64) {
-            _mm_prefetch(at + offset, _MM_HINT_T0);
+            Common::FetchRead(at + offset);
         }
 #else
         static_cast<void>(bytes);
@@ -116,6 +121,19 @@ public:
             callable->hint_at[slot] = at;
             callable->hint_bytes[slot] = static_cast<std::uint32_t>(bytes);
         }
+    }
+
+    /// PERF-GT7-921: one more block, 64-byte aligned, by its lines (bit n: the n-th).
+    void SetPrefetchLines(const void* at, std::uint64_t lines, void (*peek)(const void*) = nullptr) noexcept {
+        if (callable) {
+            callable->lines_at = at;
+            callable->lines = lines;
+            callable->peek = peek;
+        }
+    }
+    /// PERF-GT7-925: has the block's owner ask for what lies behind the block's own pointers. The block should have arrived.
+    void Peek() const noexcept {
+        if (callable && callable->peek) callable->peek(callable->lines_at);
     }
 
     /// PERF-GT7-722: the callable is to run once more, on the thread that made it, to give back what it holds.
@@ -141,8 +159,11 @@ public:
             const std::uintptr_t at = reinterpret_cast<std::uintptr_t>(callable->hint_at[slot]);
             const std::uintptr_t end = at + (at != 0 ? callable->hint_bytes[slot] : 0);
             for (std::uintptr_t line = at & ~std::uintptr_t{63}; line < end; line += 64) {
-                _mm_prefetch(reinterpret_cast<const char*>(line), _MM_HINT_T0);
+                Common::FetchRead(reinterpret_cast<const char*>(line));
             }
+        }
+        for (std::uint64_t left = callable->lines; left != 0; left &= left - 1) { // PERF-GT7-921
+            Common::FetchRead(static_cast<const char*>(callable->lines_at) + 64 * std::countr_zero(left));
         }
 #endif
     }

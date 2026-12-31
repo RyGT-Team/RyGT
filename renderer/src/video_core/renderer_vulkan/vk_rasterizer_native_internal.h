@@ -55,7 +55,7 @@
 #include "ryty_gpu/ryty_vr_ab.h"
 #include "ryty_gpu/native/upload_cause.h"
 #include "ryty_gpu/native/local_tiled_source.h"
-#include "video_core/renderer_vulkan/async_mirror_buffer.h"
+#include "video_core/renderer_vulkan/async_mirror_pool.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/descriptor_write_groups.h"
 #include "video_core/renderer_vulkan/upload_bytes_equal.h"
@@ -1648,50 +1648,19 @@ inline std::string DiagTopSites(const std::map<DiagSite, u64>& sites, size_t cou
 VAddr InplaceFrom();
 void NoteGpuWrite(u64 frame, VAddr address, u64 size); // PERF-SGT-247
 
-// FIX-GTS-528: in a fresh GT Sport game (no save data yet), a small picture in the memory the CPU
-// reads (0xf0'0000'0000 and up, the game's own heap) goes back in this submission, before the
-// fence the CPU waits for, and not at the frame's end. On a fresh game GT Sport makes its first car
-// thumbnails after the intro: it draws a 32x32 float picture into a heap buffer, waits for the GPU,
-// reads it and frees the buffer within the frame; written back at the frame's end, the picture
-// landed in the freed block, over the heap's free-list links, and the next allocation crashed
-// (GTSport.exe+0x1c3a01d, RyGT #53 and #87; 4 of 5 fresh starts). A game with save data
-// (user\savedata\CUSA03220\_sd\sce_sdmemory\<user>\memory.dat) and GT7 keep PERF-GT7-044 as it
-// is. SHADGT_GTS_CPU_WRITEBACK_NOW=0: as before; 1: in every GT Sport session.
-inline bool GtsFreshGame() {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const fs::path memory = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "savedata" /
-                            std::string(Common::GtSportSerial) / "_sd" / "sce_sdmemory";
-    for (fs::directory_iterator it{memory, ec}, end; !ec && it != end; it.increment(ec)) {
-        if (fs::exists(it->path() / "memory.dat", ec)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// FIX-GTS-529: decided when the native renderer starts, before the game runs. FIX-GTS-528 decided
-// at the first small picture, but GT Sport sets up its save memory (and so creates memory.dat) at
-// boot, before its first auto exposure picture, so a fresh game always looked like one with save
-// data and the fix never came on (2 of 4 fresh starts still crashed).
+// FIX-GTS-538: in GT Sport a small picture in the memory the CPU reads (0xf0'0000'0000 and up, the
+// game's own heap) goes back in this submission, before the fence the CPU waits for, and not at the
+// frame's end. On a fresh game GT Sport makes its first car thumbnails after the intro: it draws a
+// 32x32 float picture into a heap buffer, waits for the GPU, reads it and frees the buffer within
+// the frame; written back at the frame's end, the picture landed in the freed block, over the heap's
+// free-list links, and the next allocation crashed (GTSport.exe+0x1c3a01d, RyGT #53 and #87; 4 of 5
+// fresh starts). FIX-GTS-528 and 529 did this only with no save data yet; GT7 crashed the same way
+// with a save (FIX-GT7-372). SHADGT_GTS_CPU_WRITEBACK_NOW=0: never.
 inline std::atomic<bool> gts_cpu_writeback_now{false};
 
 inline void DecideGtsCpuWritebackNow() {
-    if (Common::IsGt7()) {
-        return;
-    }
-    bool on = false;
     const char* env = std::getenv("SHADGT_GTS_CPU_WRITEBACK_NOW");
-    if (env && (env[0] == '0' || env[0] == '1')) {
-        on = env[0] == '1';
-    } else {
-        on = GtsFreshGame();
-    }
-    gts_cpu_writeback_now.store(on, std::memory_order_relaxed);
-    if (on) {
-        LOG_INFO(Render_Vulkan, "FIX-GTS-528: no GT Sport save data yet, small pictures in "
-                                "CPU-read memory go back before the fence this session");
-    }
+    gts_cpu_writeback_now.store(!Common::IsGt7() && !(env && env[0] == '0'), std::memory_order_relaxed);
 }
 
 bool NativeRegionWritebackEnabled();
@@ -2169,6 +2138,12 @@ struct GpuWriteRange {
     std::atomic<u64> stamp{0}, begin{0}, end{0};
 };
 inline std::array<GpuWriteRange, 32> gpu_write_range_slots{};
+/// PERF-GT7-918: every slot with a stamp of the last eight frames lies before this one; asked some 10,000 times a frame.
+inline std::atomic<u32> gpu_write_range_used{0};
+/// The slots worth a look.
+inline std::span<const GpuWriteRange> GpuWriteRanges() {
+    return {gpu_write_range_slots.data(), std::min<size_t>(gpu_write_range_used.load(), gpu_write_range_slots.size())};
+}
 inline size_t GpuWriteSlot(u64 page) {
     return size_t((page * 0x9E3779B97F4A7C15ull) >> 48);
 }
@@ -2272,6 +2247,9 @@ inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
         }
         gpu_writes_pruned = frame;
         std::erase_if(gpu_write_ranges, [&](const auto& w) { return std::get<0>(w) + 4 < frame; });
+        u32 used = gpu_write_range_used.load(std::memory_order_relaxed); // (notes come under this lock only)
+        while (used && gpu_write_range_slots[used - 1].stamp.load(std::memory_order_relaxed) + 8 < frame + 1) --used;
+        gpu_write_range_used.store(used);
     }
     const u64 stamp = frame + 1;
     if (ranged) {
@@ -2281,6 +2259,9 @@ inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
             const u64 was = slot.stamp.load(std::memory_order_relaxed);
             if (was != 0 && slot.begin.load(std::memory_order_relaxed) == address &&
                 slot.end.load(std::memory_order_relaxed) == address + size) {
+                if (const u32 upto = u32(&slot - gpu_write_range_slots.data()) + 1; gpu_write_range_used.load(std::memory_order_relaxed) < upto) {
+                    gpu_write_range_used.store(upto); // (first, as below)
+                }
                 if (was < stamp) slot.stamp.store(stamp);
                 return;
             }
@@ -2290,6 +2271,9 @@ inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
             place->stamp.store(0);
             place->begin.store(address);
             place->end.store(address + size);
+            if (const u32 upto = u32(place - gpu_write_range_slots.data()) + 1; gpu_write_range_used.load(std::memory_order_relaxed) < upto) {
+                gpu_write_range_used.store(upto);
+            }
             place->stamp.store(stamp);
         } else if (gpu_write_range_stamp.load(std::memory_order_relaxed) < stamp) {
             gpu_write_range_stamp.store(stamp);
@@ -2343,7 +2327,7 @@ inline bool GpuWroteLatelyByMap(u64 frame, VAddr address, u64 size) { // PERF-SG
             }
 #endif
         }
-        for (const auto& slot : gpu_write_range_slots) {
+        for (const auto& slot : GpuWriteRanges()) {
             if (slot.stamp.load() + 4 > frame && slot.begin.load() < address + size && address < slot.end.load()) return true;
         }
         if (gpu_write_range_stamp.load() + 4 <= frame) {
@@ -2381,7 +2365,7 @@ inline bool GpuWroteLatelyByMap(u64 frame, VAddr address, u64 size) { // PERF-SG
 inline bool GpuWroteLately(u64 frame, VAddr address, u64 size) { // PERF-SGT-472
     const auto by_table = [&] {
         if (gpu_write_table.WroteLately(address, size, frame, 4)) return true;
-        for (const auto& slot : gpu_write_range_slots) { // PERF-GT7-387: a range has a slot, or raised the stamp below
+        for (const auto& slot : GpuWriteRanges()) { // PERF-GT7-387: a range has a slot, or raised the stamp below
             if (slot.stamp.load() + 4 > frame && slot.begin.load() < address + size && address < slot.end.load()) return true;
         }
         if (gpu_write_range_stamp.load() + 4 <= frame) return false; // a stamp is its frame + 1

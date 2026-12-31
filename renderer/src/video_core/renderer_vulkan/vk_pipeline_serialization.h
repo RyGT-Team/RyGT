@@ -21,6 +21,9 @@ void RegisterPipelineData(const ComputePipelineKey& key,
                           ComputePipeline::SerializationSupport& sdata);
 void RegisterPipelineData(const GraphicsPipelineKey& key, u64 hash,
                           GraphicsPipeline::SerializationSupport& sdata);
+/// DIAG-GT7-1185 (RYGT_TEST_BUILD_AGAIN=<percent>, test builds): whether this stored pipeline counts as one not seen before. It is not
+/// loaded ahead and its key not written again, and in a race it is compiled without its file: the same ones at every start.
+bool TestBuildsAgain(const GraphicsPipelineKey& key);
 /// FIX-SGT-097: `now` as in Storage::DataBase::Save; both return what it returned.
 bool RegisterShaderMeta(const Shader::Info& info,
                         const std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,

@@ -874,7 +874,8 @@ void NativeRenderer::EvictImages() {
     const u32 evicted = registry->Evict(
         frame - (pressure ? PressureIdleFrames : KeepFrames), on_evict,
         [&](Native::ImageEntry& entry) {
-            if (pressure && !entry.from_cpu && // FIX-SGT-140: drawn pictures keep KeepFrames
+            // FIX-SGT-140: drawn pictures keep KeepFrames; PERF-GT7-867, 869: so do those the card wrote levels into.
+            if (pressure && (!entry.from_cpu || entry.drawn_in_place || entry.in_place) &&
                 entry.last_use.load(std::memory_order_relaxed) >= frame - KeepFrames) {
                 return true;
             }

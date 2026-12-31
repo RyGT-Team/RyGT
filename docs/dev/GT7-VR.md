@@ -68,8 +68,9 @@ The second eye's interface surface is gone too: the interface's drawing context 
 
 ## The headset (FEAT-GT7-300)
 
-`renderer/ryty_gpu/ryty_vr.cpp`, off unless `SHADGT_VR=1`, built only with
-`-DRYGT_OPENXR_SDK=<OpenXR-SDK source>` (release 1.1.65 used). How it works:
+`renderer/ryty_gpu/ryty_vr.cpp`, off unless `SHADGT_VR=1`, built with the OpenXR SDK in
+`renderer/externals/openxr-sdk` (release 1.1.65; `-DRYGT_OPENXR_SDK=<folder>` takes another one,
+an empty value builds without VR). How it works:
 
 - **Pose**: the getter `0x3456bf0` is hooked and answers OpenXR's head and eye poses; the hook also
   writes the field of view tangents (`0x640c1b0`, `0x640c1c0`) and their half height (`0x640c1d0`),
@@ -118,7 +119,8 @@ pictures. `SHADGT_GPU_MARKERS=1` named its extra draw as the unfinished work. It
   written at each flip from `XR_EXT_eye_gaze_interaction`: full detail within 12 degrees of the gaze, 2x2 to
   25, 4x4 beyond; 20 and 35 around the middle when the eyes are not tracked. Only for passes that draw both
   eyes at full size with depth: without depth they put the picture together, and coarse there made every
-  edge blocky for no gain. `SHADGT_VR_FOVEATION=0` turns it off. Test words: `look` (gaze 30 degrees right),
+  edge blocky for no gain. Off unless `SHADGT_VR_RATES=2` or `4` (GFX-GT7-747), and since FIX-GT7-1284 the pipelines do not ask for it
+  either then: with the flag and without rates the race was black on a Radeon RX 7900 XTX. `SHADGT_VR_FOVEATION=0`: never. Test words: `look` (gaze 30 degrees right),
   `norates`, `allrates`.
 
 Northern Isle, RTX 5090, standing car, pictures a second from the game:
@@ -182,6 +184,8 @@ now set it: `xor eax, eax` at `0x36dbed0` and `0x3709e6e` became `mov al, 1`. `0
 that is for is not known, and it was left alone.
 
 ## The sharp view (`SHADGT_VR_FOCUS=1`)
+
+The launcher's Graphics > VR headset > Foveated rendering.
 
 `ryty_vr_focus.cpp`. A part of each eye's picture, 2048 pixels for 42 degrees, the density the headset asks
 for, is drawn a second time. The headset gets both as one layer of four views (`XR_VARJO_quad_views`), and the
@@ -789,6 +793,11 @@ GT7 1.73 (FIX-GT7-823, 2026-12-23): there the left eye's mirrors are drawn into 
 at the same address; 1.71 draws both into the two-layer one. The rule above asked for a source of two layers, so the left mirrors showed only sky smears.
 It now also takes any resolve into a mirror-sized picture. DIAG-GT7-822 (development builds) lists each kind of resolve and what the glass reads.
 
+**Double headlights in the left mirrors (FIX-GT7-1193, 2026-12-27).** The glare of lamps (vs 0x128e5aa8, ps 0x12b8ffe0, 12 to 24 instances) is drawn for each eye
+into the two-sample picture (slices 1..1 for the right eye, 0..1 for the left) and again into the resolved one, where the game sets slices 0..1 before
+both draws, colour and depth. The shader names no layer, so both went into the left eye's. That is in the game's own commands (`SET_CONTEXT_REG` before each draw).
+The command thread now remembers the matrices of the draw with slice 1 and gives the later draw with the same ones that slice. `SHADGT_VR_MIRROR_LAMPS=0`: as before.
+
 ### The recorder's last publication (FIX-GT7-748, 2026-12-22)
 
 Found by a review of everything since build 612, never seen happen: with PERF-GT7-714 the recorder waits up to 5 us for the right eye's draw, and did so after its batch counted as
@@ -1240,7 +1249,7 @@ What serves a monitor as well asks `RytyVr::SceneRuns()` instead of `InStereo()`
 
 - On as in the headset, with the same switches: 401, 408, 411 (waits), 734 (`SHADGT_TARGET_ORDER`), 332 (`SHADGT_VR_STAR_SKIP`), 388 (only without DLSS, FSR 3 and frame generation in the presenter).
 - With `SHADGT_VR_PARTICLE_QUEUE=1`, the default on NVIDIA (PERF-GT7-329): 318, 398, 399, 723, 756, and occlusion counts without a wait (351). `2`: the frames take turns of 16 with and without the compute queue, the times of both are logged every 10 s.
-- Left to the headset: a frame's end told early (395, 397, 769: tried on a monitor, flickers and gains nothing), the copy of the per-frame memory (303: bindless draws have one of their own, `frame_copy.h`; off, `SHADGT_GT7_FRAME_COPY=1` turns it on and `3` takes turns of 16 frames and logs both times), draws repeated from the one before and remembered choices (384, 396, 404, 714: they need descriptor sets, a monitor runs bindless), larger far shadows (454: `SHADGT_GT7_FAR_SHADOW` works there), and what is about two eyes.
+- Left to the headset: a frame's end told early (395, 397, 769: tried on a monitor, flickers and gains nothing), the copy of the per-frame memory (303: bindless draws have one of their own, `frame_copy.h`; off, `SHADGT_GT7_FRAME_COPY=1` turns it on and `3` takes turns of 16 frames and logs both times), draws repeated from the one before and remembered choices (384, 396, 404, 714: a monitor runs bindless; there only the headset has them, PERF-GT7-992), larger far shadows (454: `SHADGT_GT7_FAR_SHADOW` works there), and what is about two eyes.
 
 ### Switches to try, all off (GFX-GT7-731 to 735, PERF-GT7-734)
 
@@ -1355,18 +1364,21 @@ Also found:
   hangs on that step. Default unchanged.
 - 915: the check of repeated jobs with 854, 861 and 862: 3.4 million at SUGO, none differs.
 
-### Stored pipelines and NVIDIA's own cache; the reflection cubes (863 to 868, 2026-12-24)
+### Stored pipelines and NVIDIA's own cache; the reflection cubes (865 to 868 and 928, 2026-12-24)
 
-- FIX-GT7-863: every file of a stored pipeline holds a 2 MB block that only fits the base in NVIDIA's own cache on the disk (`%LOCALAPPDATA%/NVIDIA/GLCache`). That
+- FIX-GT7-928: every file of a stored pipeline holds a 2 MB block that only fits the base in NVIDIA's own cache on the disk (`%LOCALAPPDATA%/NVIDIA/GLCache`). That
   cache was emptied after it had grown to about 10 GB, and from then on the driver refused all files: 246 ms each instead of 0.3. It gives back what it was started with,
-  so a refused file was never replaced. Now it is dropped, and written anew at the next start. `KeyVersion` 3 makes a finished precompile count as not done; it does not
+  so a refused file was never replaced. Now the pipeline is made once more from an empty cache (2.5 ms as a
+  rule, the driver knows it by then) and that is written over the file, in the same start; only if the driver gives nothing new is the file dropped and written at the next one. `KeyVersion` 3 makes a finished precompile count as not done; it does not
   change the keys, so old files have to be moved away by hand.
 - PERF-GT7-865: the driver's own cache is off in GT7 on NVIDIA (`SHADGT_DRIVER_SHADER_CACHE=1`: on). The files hit just as well (4,960 of them, 0.3 ms) and the cache no longer
   grows. It does **not** help when that cache is emptied: with its file moved aside all were refused again.
 - FIX-GT7-897 (`SHADGT_CACHE_BASE_GUARD=0`: off; written, not yet built or tried): the start asks whether the driver still takes the files. It makes up to 8 compute pipelines from the
   very files that were taken at the last good start (`base.txt` in the pipelines folder). One taken: all is well. All refused, at least 4: everything is built once more on the splash
   screen into files with a number in their names (`<key>-g1.vkpc`); nothing is deleted, and an earlier generation is used again when its files are taken again. Generation 0 is the
-  names and the precompile record of the builds before. With bindless on (GT7 on a monitor) there are no recipes to ask with; the generation in `base.txt` is used unasked.
+  names and the precompile record of the builds before. With bindless on a monitor nothing is asked; the generation in `base.txt` is used.
+  Bindless in the headset asks with its own recipes and keeps them in `base-bindless.txt` (since 2026-12-26); the first time it goes on from the generation in
+  `base.txt`, which it never writes. A first start of all has nothing known to be taken, so a loss before the second one is not noticed.
   All refused but no room for new ones (less than 20 GB free), another copy of the game writing the store, or `base.txt` not writable: nothing is built, and for that start no refused
   file is removed or written over and no compute pipeline gets a new file, so the store stays whole and the next start notices the loss again. Until there is room the shaders are
   compiled in the race at every start; the log says so.
@@ -1404,6 +1416,13 @@ Also found:
   PERF-GT7-880 (`SHADGT_MIRROR_NARROW=0`: off) makes such a mirror anew without what nobody reads; `[narrow]` lines tell. Seen to work in two starts. Not raced yet: Tokyo for long (FIX-180, mirrors without slack), the monitor.
 - FIX-GT7-874 (`SHADGT_VR_HUD_STEADY=0`: off): the panels take the car of the camera's tick. `RYGT_TEST_HUD_GAP=400` brings the fault about at will: 1,338 wrong updates without, 0 with it. With a pause and Retry (gap 400): one picture wrong around the pause (its three panels), none in 40 s after Retry. Replay not tested.
 - FEAT-GT7-881: number, Sophy sign and test title on one card. **No second quad layer:** with two, Varjo's compositor went to half its refreshes now and then ("refresh told 11.11 to 22.22 ms", 714 to 851 of 900 used), 74 instead of 84. Each alone cost nothing.
+- FEAT-GT7-954: with frame generation the card and the monitor counter show all three: total, real, generated. A real picture that came too late counts as generated, since a made-up one stood in for it. Counted per refresh of the headset, not per picture taken.
+- **PERF-GT7-955: Varjo's runtime tells one place of the head whatever time it is asked for** (0.000 mm between two refreshes asked at once, 1314 of 1341 test lines; a moving head fits). So `SHADGT_VR_FILL_HEAD` moved nothing in the real headset: both places were asked for at once. The gain noted for 949 (0.40 to 0.10 mm) came from `shake=`, which kept to the time; now it answers as Varjo does (`heeds`: the old way). The shift of a made-up picture is now what the runtime said in the refresh of the picture's own place against `steps` refreshes later: both equally old. Asked for now, it would be fresher than a real picture's place, and the cockpit would leap ahead and back.
+- **PERF-GT7-957 (`SHADGT_VR_HEAD_EVEN`, letter `E`): even at 90 real pictures/s a picture's place of the head was one or two refreshes from its race step, by chance**, as the two clocks are not locked: the cockpit jumped by a refresh of the head's way. Now the place comes from a ring by refresh at a fixed distance from the step (`HeadsAsked::For`: the least distance that keeps coming: down after 4 of 90 pictures, up after 180 with at most one, at once together with the delay (PERF-GT7-960: before, a late refresh made each place 11 ms older for 5 to 10 s, 24 % of the pictures in a race), anew after a pause). Simulated at 5 cm/s: error change 0.23 to 0.45 mm rms a refresh, now 0; price: a place up to one refresh older. A made-up picture takes the place `steps` further on in the same ring.
+- DIAG-GT7-958 (`RYGT_TEST_EVEN=1`, test builds): "[even]" lines, whether camera, own car, wheels, hands and other cars move with each 90 Hz step or only with the 60 ticks. From older logs: own car and camera are even (24 single steps of 26.6 to 28.4 cm, doubles twice that). The "11 conversions" do not place the cars: most return a time stamp.
+- DIAG-GT7-959 (`SHADGT_VR_LOAD_LOG=0`: off; all builds): every ten seconds of a race a line with the card's load, clock, heat, limits (0x4 power, 0x20/0x40 heat) and share by program, the number of cars and the cores by program; from a thread of its own at the lowest priority.
+- DIAG-GT7-955 (log, release builds too): the place asked again some ms later in the same refresh, a refresh on and 100 ms ago. "Head shown 15 ms late" is the time asked for, not the age; "place off by" compares two askings.
+- PERF-GT7-956: `SHADGT_VR_HEAD_CALM_HZ` (1): what is slower goes through. DIAG-GT7-956: `SHADGT_VR_HEAD_RECORD=<file>`, 88 bytes a refresh, for tuning the filter on a real drive. 5 mm at 1 Hz left 78 % there; both designs before were tuned on invented shakes.
 - The headset's pace, by turns at SUGO (`RYGT_VR_AB_STRETCH=10`): 875 (`SHADGT_VR_HEAD_AT_SHOW=1`, `_AHEAD_MS=15`) head's age 16.2 +-4.8 ms instead of 18.4 +-8.2, same speed; 876 `SHADGT_VR_DELAY_KEEP=360` 0.64 wrong pictures a second instead of 1.58, but with 875 on 2.45 instead of 1.15: off; 877 clock lock 1.19 and 1.29: off; `SHADGT_VR_WAIT_LATE_MS=3` 1.73 instead of 0.50: worse.
 - PERF-GT7-879 (letters, hulls as repeats): 120,000 compared, none differs; -3.2 % and -2.0 % ns a job, +0.4 % (+-1.1) and +1.0 % (+-1.3) pictures: off.
 - 875 is on by default, 15 ms ahead: 4.4 ms give or take instead of 7.8, 15.6 ms old instead of 22.2. Its price: 1.2 wrong pictures a second instead of 0.8. Not judged by a wearer yet.
@@ -1466,7 +1485,7 @@ Also found:
 
 - FIX-GT7-905, a rare crash while a race loads (7 of 1,837 test starts): when a piece of game memory is imported for the card (`vkAllocateMemory` with a host pointer), Windows reads the first byte of each 4 KB page and writes it back.
   A byte the game writes in between is lost. `renderer/tests/import_hold_test.cpp` shows it on its own: 150,000 to 180,000 bytes lost in 3 s, all at offset 0 of a page. Now the pages of the piece are
-  read-only for the import (`video_core/buffer_cache/import_hold.h`): the game's writes wait in the fault handler (6 to 13 a race start, 2.2 ms at most), changes of protection wait too, and what
+  read-only for the import (`video_core/buffer_cache/import_hold.h`): the game's writes wait in the fault handler (6 to 13 a race start; usually under 2 ms, up to about 25 ms for a large piece, nearly always while loading), changes of protection wait too, and what
   Windows itself writes (ReadFile below the runtime's fread, recv) fails and is repeated with the piece to itself. Windows has two errors for that, 998 and 1784. `SHADGT_IMPORT_HOLD=0` is the old way.
   About 0.05 ms more for each import. The first form, a shared mutex, stood still once in the opening screens; the cause was not found. A wait of more than 0.5 s now names both threads in the log.
 - FIX-GT7-906 (`SHADGT_VR_REPLAY_60=0`: off): a race in the headset has 90 steps a second and wrote a frame of its replay at each, while the player shows 60. With it the recorder and the ghosts go by the
@@ -1482,4 +1501,428 @@ Also found:
 - PERF-GT7-909 (`SHADGT_VR_KEEP_SETUP`, still off): a job beside the drawing that writes where a target of the kept pass lies ends that pass; `=c` with `SHADGT_MEMO_COUNTS=1` counts and compares.
   0 of some 1,500 states and 3,800 passes a picture differed at rainy Spa and SUGO. DIAG-GT7-910: `copied late` in the `[early]` lines, 0 there.
 - FIX-GT7-911, after a review for players without a headset: `SHADGT_VR_EXACT_USES` (854) holds in the headset only, as planned buffers are bound without a note on a monitor; a pipeline whose refused file
-  was taken away (863) stays out of the precompile's record, so the next start writes it; 863 looks at NVIDIA's files only; 865 only where pipelines are kept as files.
+  was taken away (928) stays out of the precompile's record, so the next start writes it; 928 looks at NVIDIA's files only; 865 only where pipelines are kept as files.
+
+### Black opponents and the slow seconds before a race (2026-12-24, builds 981 to 989)
+
+- FIX-GT7-1259 (`SHADGT_VR_COMPILE_AHEAD=0`: off): a car whose paint pipeline is not built yet is drawn without it and looks black (word `skippair` leaves chosen programs out in turn: the same Porsche blinks black). In play
+  two are built at once; now as many as in a menu until the driver sits in the car, then two, or four while something seen is missing. Never-seen opponents at Daytona, draws left out a second in the first three seconds of
+  driving: 5,950, 6,625, 4,998 before, 1,480, 162, 112 after. On a monitor, in both games (not measured): two, or four while
+  something seen is missing, but no more than in a menu on a processor with few threads; before the countdown nothing is held back there.
+- PERF-GT7-917 (`SHADGT_MIRROR_SLOTS=1`: off): in the view before a race a new course's meshes are read from the PC's memory (10 to 70 us a draw on the card, 1 to 5 in the race), 10 pictures a second for some 9 s. Their copies
+- The flat pictures before a start come at exactly half the refresh rate (30, then 45): the game counts two refreshes a picture there (FIX-GT7-901). Letting them overlap like the stereo ones (PERF-GT7-937, build 1019, taken out again) changed nothing at rainy SUGO. The four seconds before, 2 to 25 pictures a second, are the course's loading: 160,000 jobs a second for a dozen pictures.
+  were prepared one at a time, with a budget per picture, so slow pictures copied little. `AsyncMirrorPool`: eight at once, and a slow picture has the budget of those it stands for (twice at the most while driving).
+- DIAG-GT7-916: the look at the culling's counters (785) copied up to 1 MB a round in test builds: with `RYGT_LOG_COUNTERS=1` only. PERF-GT7-918: of the 32 notes on ranges the card wrote only those in use are looked at.
+- PERF-GT7-919 (`SHADGT_GPU_WROTE_LOCK=1`: off): each write of a shader took the lock that the game's threads hold while their write faults change a page's protection; the culling's jobs waited for it (3.3 % of the
+  recorder's samples at Daytona). Where no picture lies it is not needed. By turns (letter `z`, build 990): Daytona a job 1790 -> 1763 ns, -1.3 % (+-1.25), SUGO 1800 -> 1781, -1.05 % (+-0.76); pictures +0.6 % (+-1.1) and +0.1 % (+-0.8).
+- `SHADGT_VR_KEEP_SETUP=1` by turns at Daytona (build 989): -0.6 % (+-1.0) work, pictures -0.1 % (+-0.9): stays off.
+- PERF-GT7-920: with clang-cl and MSVC's headers `_mm_prefetch(.., _MM_HINT_T0)` became PREFETCHT2 and `_m_prefetchw` a prefetch for reading. `common/prefetch.h` asks for the right ones. By turns at Daytona (letter `z`, build 992) no difference: +0.3 % (+-1.25).
+- PERF-GT7-921 (`SHADGT_PIPELINE_PREFETCH=0`: off, letter `+`): the lines of the next full draw's pipeline object are asked for one job ahead: a job 1634 -> 1585 ns, -2.9 % (+-1.4).
+- PERF-GT7-925 (`SHADGT_STAGE_PREFETCH=0`: off, letter `=`): with them there, the recorder asks for the next draw's stages through their pointers: 1633 -> 1585 ns, -2.8 % (+-1.7), pictures +3.2 % (+-1.3).
+- At SUGO: 921 1833 -> 1783 ns, -2.7 % (+-1.2); 925 no difference (+0.35 % +-1.2). Build 992 (all numbers of 920 to 925) read the values of queued labels from an object already gone: FIX-GT7-926, from 993 on.
+- PERF-GT7-922 (no look at each sampled picture in a frame without a skipped draw), 923 (the job queue as a vector: MSVC's deque has two jobs a block), 924 (`pending_labels.h`: a waited label is looked up, not searched): not measured alone.
+- The grip feel of the wheel's force (FEAT-GT7-1102, `FfbFeel`, off by default) is in `ryty_wheel_feel.h`: worked out from the car's motion, with and without a headset. In menus and pauses the game's spring to the middle is left out, since it made a strong wheel swing (FIX-GT7-1107; `FfbMenuSpring = 1` keeps it). Both, and the sliders' effect in a running race, need the game to be given a Fanatec wheel (`Present`).
+
+### Made-up pictures for refreshes without one (PERF-GT7-930, `SHADGT_VR_FILL=1`, letter `t`, 2026-12-25)
+
+Below 90 pictures/s the headset showed the last picture again now and then: the world stood still for a refresh and jumped two steps with the next. Now such a refresh gets the last picture moved on (`ryty_vr_fill.h`).
+
+- Forward only: from the last picture, never between two. Nothing is held back, so nothing is shown later than before. It keeps the head's place it was drawn for: the runtime turns it as before.
+- With each picture (`Keep`, end of its command list, about 0.18 ms of the card, the copies before the panels 0.08 ms): how many metres each pixel's surface goes in a step of the race, seen from the car, from the game's depth and motion, the depth kept with the picture before, both head poses; and the scene without the display's panels. Final colour and panels share one pass: it is ended before the first panel, both views are copied, and it goes on.
+- When one is missing (`MakeUp`, on the headset's compute queue beside the drawing, 0.6 to 0.7 ms): `vr_fill_move.comp` sends each pixel to where it is by then (the nearest wins), `vr_fill_show.comp` looks each place up where it came from. What comes into sight takes the farthest colours around it, or the wide view's where it comes from outside the sharp one.
+- Everything nearer than 1.3 m stays (own car, hands, wipers), so do the panels. The drops on the glass have the depth of what is behind them: their draw (`f13d135c`) sets the stencil's bit 2. Bits 0x80, 0x40, 0x20 are the game's, 0x10 is cleared after the drops, 0x08 covers the whole view in Tokyo's tunnel: with that bit the world stood still there. Look at pictures on more than one track.
+- How far: the refreshes since the one it was due at, 2 at most, never more than the race has made (pause), never behind what was shown last. A picture that comes a refresh late goes on by that step as well.
+- Known: a car's heads-up display glass (the game gives what is behind it the glass's motion) may keep the world behind it still; wipers of the own car move only with real pictures; mirrors, too.
+- Checks: word `fgshot` keeps 14 pictures in a row with the depth, motion, scene, stencil and what would have been made up, to compare with the real one.
+- Scenery seen through a rival's windows has its own motion but the glass's distance and slid over the car's body: of things as near as each other (6 %) the one that goes along with us wins.
+- By turns on the Varjo (builds 1010 to 1012), real pictures/s before -> with it (made-up ones), uneven steps a second (the world standing still or jumping) before -> after: SUGO rain 77.4 -> 75.8 (15.3), 24.8 -> 1.2; Suzuka rain 79.9 -> 78.8 (11.7), 19.8 -> 0.8; Spa rain 80.2 -> 79.6 (10.7), 19.6 -> 0.1; Tokyo rain 81.0 -> 80.5 (10.1), 17.4 -> 0.4; Nürburgring wet 79.3 -> 77.4 (13.0), 21.2 -> 0.3; Daytona 84.1 -> 82.3 (8.2), 11.5 -> 0.8; SUGO dry 77.6 -> 75.9 (14.8), 24.7 -> 0.3; Spa dry 86.5 -> 85.9 (4.6), 6.7 -> 0.5; Tokyo dry 88.1 -> 87.0 (3.6), 3.2 -> 0.7; Suzuka dry 89.6 -> 88.7 (1.8), 1.2 -> 0.9; Trial Mountain 89.5 -> 88.1 (2.3), 1.2 -> 1.0. The comparison by groups (`[ab]`) gives -0.7 % real pictures on average, -1.9 to +1.7 %.
+
+## The recorder in rain, 25 December (builds 1012 to 1018)
+
+- Of a 14.9 ms picture at rainy SUGO the card works 8.3 ms and the recorder 14.1, stops included (`GPU-LIST` lines with `SHADGT_DIAG_GPU_TIME=1`). Its profile is flat: no function of its own over 3.2 %.
+- PERF-GT7-932, on: shadow maps from 1024 wide on keep both their pictures (`SHADGT_KEPT_MAP_TWINS=4096`: as before). SUGO's is 3584 wide: 25 MB made and filled seven times in 10 s, none since. `SHADGT_DIAG_REMADE=1` lists what is made again.
+- PERF-GT7-934, off (`SHADGT_GT7_PAGE_NEIGHBOURS=1`): the culling's jobs bring some 43 pages a picture to the card, with 33 changes of protection. Taking waiting neighbours along: +0.5 % +-0.6. Most have none waiting. `SHADGT_DIAG_REFRESH=1` lists the pages, the programs and what changed.
+- PERF-GT7-936, off (`SHADGT_GT7_OWN_COPIES=1`): the recorder stops 50 to 65 times in 600 frames until the last frame's draws are done with a page (`[stops]`, 1.7 ms each, 1.2 to 1.8 % of its time). Without most of these stops: -1.25 % +-0.74. The stops are slack: do not try a third time (whole copies by turns were -1.1 % at Suzuka).
+
+## The wet road's mirrored view (GFX-GT7-941, `SHADGT_VR_WET_MIRROR`, letter `W`, 25 December)
+
+On a wet road the game draws the scene once more, upside down (kind of view 3, some 130 to 200 draws), and the road and its puddles
+look into that picture and its ten smaller copies. It is 512x256 an eye for the whole view: one of its pixels is some 15x30 of the
+sharp view's, so reflections in puddles have blocks and hard upright edges.
+
+- `0x37dd790` (all addresses 1.73) makes the picture and its depth each frame, `0x37dd500` settles the size: the smallest of the
+  target's own (virtual calls 6 and 7), the view's limit (`+0x26c`) and the scene's (`+0x2804`, `+0x2808`; 0: none). In stereo the
+  target is 1024x512 and the scene's limit 512x256. The limit is raised in a hook on `0x37dd500`; no more memory is asked for.
+- 2: 1024x512, blocks half as large. By turns at rainy SUGO (1034, 23 groups): pictures -1.30 % (+-1.05). Off by default until 1058, on since.
+- Not it: `0x22d651e` and `0x22dc1b6` (car mirrors on a base PS4), `0x24d3f1c` and `0x24d3fcc` (the pyramid of depths for culling;
+  larger, the game stops while loading), `0x1e5e795` (a divisor in a text setting, not used in a race).
+- `0xaffa50` builds every picture from a description (`+4` width, `+8` height, `+0x18` slices, `+0x1c` format). Test builds log
+  who asks for 512x256 with `SHADGT_DIAG_VIEWS=1` (DIAG-GT7-942): the quick way from a picture's size to its maker.
+
+## Mirrors that rest for longer, and a count at Spa (25 December, build 1035)
+
+- PERF-GT7-944 (`SHADGT_VR_MIRROR_REST=2`, letter `M`; 1: every other frame, the default): the car's mirrors are drawn every third
+  frame. In rain they take 14 % of the recorder's time (d1024x256 8.6, r1024x256 5.3), the wet road's view 3 %. By turns at rainy
+  SUGO, 23 groups: +0.89 % (+-0.58) a job, pictures +1.34 % (+-0.53). Off: to be tied to where the driver looks first.
+- DIAG-GT7-943 (`SHADGT_DIAG_REPEAT_WORDS=1`, test builds): repeats that differ only in where their vertex buffers are, a frame at
+  rainy Spa: 110 to 224 of 1,010 to 2,240. Keeping the bindings for those needed about 700 to pay: not built.
+- 14 courses at dusk or night, or without a figure on 1.73 so far, one race each (1034): 85.8 (Yas Marina) to 89.7, lowest second 73 (Spa).
+- PERF-GT7-945: the longer rest holds only while no mirror is seen in the sharp view, which follows the eyes. All cars' mirrors use
+  one program (ps 0x840de550); its draws in the sharp view get an occlusion query each, read some pictures later without waiting.
+  Seen within the last 45 pictures, or no answers for 90: every other frame, as before. By turns (1037, gaze ahead, 23 groups a race):
+  rainy SUGO, every third frame +1.98 % (+-0.57) pictures, every fourth +3.76 % (+-0.70); with a wandering gaze (a mirror in view 45 %
+  of the time) every third +0.12 % (+-0.75). Rainy Suzuka, both together, 11 and 12 groups: every third +3.08 % (+-0.70), the finer
+  wet road -1.98 % (+-0.92). Off by default, not judged in the headset yet.
+- After a review (1039): the longer rest needs followed eyes (lost: as before, 300 of 600 frames drawn, checked in a race); the first
+  answer after a gap counts as seen; the wet road's view is left out of the frame's jitter, which it had only got by being 1024 wide.
+  Both at rainy SUGO, 12 and 11 groups: every fourth frame +3.57 % (+-0.70), the finer wet road -0.56 % (+-0.53). Known limit: a car
+  with camera displays in place of mirrors draws them with another program; they then rest longer as well.
+- Release builds do not unlock courses: on a save without all courses SUGO is not on the map there. Test them at Suzuka.
+- xacidr4inx's PERF-SGT-499 to 503 are merged (they stay off while a headset is asked for). Release builds without and with them, one
+  race each: rainy Suzuka 88.3 and 88.5, rainy Spa 89.3 and 89.6 once settled: no cost in the headset.
+- PERF-GT7-946 (`SHADGT_REPEAT_JOBS_WRITES=1`, off): with some cars at the start the game writes memory all through a picture, and any such
+  write kept a culling job from being repeated: 65 % were, with others 85 %. Asking whether a write meets one of the job's buffers brings
+  it to 84 % (of 20,000 with writes in between 19,950 are left alone); 700,000 compared with the full way, none wrong. No gain: -0.02 %
+  (+-0.78) a job, pictures -1.5 % (+-0.6), rainy SUGO, 31 groups. What such a race costs is its 4,136 repeated draws a picture instead of
+  3,164: the opponents are matched to the player's car. Compare races only with the same save.
+- PERF-GT7-948 (`SHADGT_GPU_WROTE_NOTES=0`: off): what the card writes is noted at the pictures there. That waited for the lock which the
+  game's threads hold while a write fault changes a page's protection. Writes that are no fills now have a lock of their own for the notes
+  alone. Rainy SUGO, by turns, 31 groups each: a job -3.50 % (+-0.84), pictures +3.03 % (+-0.96); and -3.83 % (+-1.13), +3.49 % (+-1.49) in a
+  run in which other programs loaded the PC. After 919 a fifth to a quarter of these notes still took the lock. Rainy Suzuka +0.72 % (+-0.61),
+  dry Daytona at sunrise +0.23 % (+-0.96): it helps where the game writes much. Reviewed: no order of the two sides gives a new result.
+- The card's holes at rainy SUGO (25 Dec): of 13 ms a picture it works 8.5 and stands still 4.4, 2.4 of that in holes of 0.4 to
+  2 ms and 1.8 in holes of 0.1 to 0.4, all over the picture. It waits for the recorder's next list each time, there is no one place to mend.
+- Snow and dirt on 1.73 need saves with those tires: the shop sells them only at a higher level. A whole
+  1.71 save put into 1.73's shape starts the first-time set-up (its OPTION record is shorter); only the garage can be moved into a 1.73 save.
+- `start_project=leavedemo skip_op autodemo_course=oval_01` on the game's command line opens a demo race 25 s after the start, but without
+  the headset view and with a wrong picture.
+- TEST-GT7-947 (test builds, `RYGT_TEST_RACE=<course label>,<condition 0..4>[,<difficulty>]`): the game's boot goes straight into the normal
+  Quick Race, with the headset view, the garage's car and the field: rainy SUGO (`sugo,3`) runs 24 s after the start instead of 60. Only the
+  pre-race menu still needs cross. `RYGT_TEST_RACE=list` writes the labels to `APP_DATA/rygt_course_labels.txt`. Not yet compared for speed
+  with a start through the menus.
+
+## Frame generation that moves with the head and the hands (25 December, builds 1052 to 1058)
+
+With build 1050 the motion was not fluid yet. In made-up pictures all that is nearer than 1.3 m stood still for a refresh and jumped with the
+next, and the scenery jumped 0.4 to 0.8 times a second, nearly always when the delay changed. On by default with `SHADGT_VR_FILL=1` since 1058:
+
+- PERF-GT7-949 (`SHADGT_VR_FILL_HEAD`, letter `H`; `SHADGT_VR_ONE_COPY`, letter `O`): a made-up picture goes by where the head is by then: the
+  place's error changes by 0.10 instead of 0.40 mm a refresh (rainy SUGO), pictures -0.58 % (+-0.73). Both views go over with one submission: takes
+  over 6 ms 4.1 instead of 6.8 a second, -0.27 % (+-0.62). Known limit: the display's panels do not slip with the head in a made-up picture.
+- PERF-GT7-950 (`SHADGT_VR_DELAY_LATE`, 6, letter `L`): the delay rises only if more than 6 of 90 pictures would be late and falls at a quarter
+  of that. Uneven steps a second, stretches of 10 s: rainy SUGO 0.85 -> 0.56, dry Suzuka 0.96 -> 0.68 (on a loaded PC, both sides alike).
+- PERF-GT7-952 (`SHADGT_VR_FILL_NEAR`, letter `N`): wheel, hands and wipers go on by the game's own motion, across the line of sight only, faded in
+  from 0.6 to 1.2 mm a step, at most 80 mm. The motion matches the pixels (wheel's turn: slope 0.996 to 1.003). Mirror glass has none and stays,
+  so do drops. Pictures -0.35 % (+-0.64). Against the real next picture the car's inside is off by 3.03 instead of 4.49 (sharp view, two
+  steps on, a turning wheel), 3.45 to 5.49 instead of 3.53 to 5.71 with little turning. Not seen yet: fast steering, gear changes, other cars.
+- `SHADGT_VR_HEAD_CALM` (mm, off): leaves a quick shake of a rig out of the head's place.
+
+Bindless in the headset (FIX-GT7-951): two of our shader patches (TAA, spray) used descriptor sets on the heap and restarted the PC twice. What
+does not fit the heap is left out now (`heap_fit.h`). Six dry races ran since; rain only 20 s. A job took 2.6 to 2.8 us then, with
+sets 2.0 to 2.2 (dry SUGO, both without the sharp view, quiet PC): its own shortcuts are off in the headset, ours were off with it.
+
+**On by default in the headset since PERF-GT7-1260 (2026-12-28), in GT7 only; `SHADGT_BINDLESS=0`: descriptor sets as before.** What was missing came with FIX-GT7-951, 995 to 997 and
+PERF-GT7-992 to 994 and 1155 (below). One race each at rainy Suzuka on the XR-4 (1143): 89.7 and 89.4 pictures/s with and without, the recorder 6.69 and 7.10 ms a picture, the processor about one core less, the card some 20 W more.
+It has a store of shaders of its own, empty at first: expect stutter and missing objects in the first races until they are there. The old store stays, and `SHADGT_BINDLESS=0` goes back to it.
+The rain cull (803, 855) works with it since PERF-GT7-1262: the same change to the hull shader with that translation's own numbers (`kRainHeap...` in ryty_vr_rain_patch.h). Measured on the XR-4, rainy Suzuka, 20 cars, two races each: the rain takes 245 us a picture in the sharp view with it and 255 without (all rain: some 0.4 ms), so nothing to see in pictures/s in this rain. The +3.2 % of 849 were in much heavier rain, with sets. Tried on an RTX 5090 only; a card that lacks what it needs goes back to sets by itself.
+
+PERF-GT7-992 to 994 (`SHADGT_BINDLESS_REPEAT=0`: off; letter `@`; not measured on its own): with bindless in the headset a draw is repeated from the
+one before it (384, 404, 761, 768) and choices of a pipeline are remembered (396). The tables of the draw before are changed in place: a row stays
+if the four descriptor words it was made from are the same, a table without a new row is not uploaded again. `SHADGT_DRAW_REPEAT=c` compares each
+with the full way, table words too. The two eyes' draws are joined into one (714, 837) from PERF-GT7-1155 on (below). The line after the recorder's in the log (`[vr] draws in that time`) has the draws repeated and those recorded in full.
+
+### Bindless: the sharp view, our own shaders, the mirrors (FIX-GT7-995 to 997, 2026-12-26)
+
+All of it needs `SHADGT_VR=1` and bindless; with descriptor sets nothing changes, nor on a monitor, where bindless is GT7's default.
+
+Here since 2026-12-26 (992 to 999, 1155). The figures and races are from a development build that also had several
+recorders and the replay tool; those are not here. Together with PERF-GT7-1160 (on by itself with NVIDIA) it has run with the simulated headset only; `SHADGT_VR_FOLD_PASS=0` parts the two.
+A first start with an empty store leaves draws out for a while (56,079 in 22 s in one): judge neither the picture nor the speed by it. What keeps the two ways apart on disk: the store of translated shaders is looked for by its version text
+(cache_storage.cpp, StoreVersion), which has ", bindless uniform tables" and more in it with bindless; a store of another text is never renamed, emptied or written
+to, and the next free name (`.v1`, `.v2`, ...) is taken. But a store can be **deleted**: each start keeps the four used last (FIX-SGT-442), whichever way they belong to. Tests with several
+bindless variants (each a store: `SHADGT_BINDLESS_CONSTANTS=0`, `SHADGT_TESS_IN_PLACE=0`, ...) need `SHADGT_STORE_KEEP=0`. The record of what was built ahead goes by `PrecompiledFingerprint`: "|vr-places-29" with sets, "|vr-places-31" and "|pairs-1"
+with bindless ("|vr-places-30" without 995 and 997). The driver's file for each pipeline lies in one folder for both, by a hash of all the pipeline is made of.
+
+The sharp view (995): its full-screen steps were known by their descriptor pushes. With bindless there are none, so they were drawn again with the wide
+view's pictures and constants: the wide view, enlarged. `PushBindless` now tells the pixel stage's table (`HeapTable`, `TableNext`) for the pipelines the sharp
+view needs, and `MakeTable` copies it with the twins' slots and our constants in it; the replay pushes that table's place, then the wide view's again. The slots
+are our own (`BindlessHeap::OwnSlot`), freed when the twin goes; a window of tables is written again after 16 pictures at the earliest. Without room a step is
+drawn as before, and the log says so. Lamp glass (GlassPatch) works the same way. `SHADGT_VR_BINDLESS_VIEW=0`: none of 995 and 997.
+
+Our shaders (997): `vr_taa.frag` and `vr_spray.frag` have a version for the heap (`vr_heap.glsl`); `OnHeap` reads the words of the table out of the game's
+shader and leaves the game's in place when anything is not as expected. The interface's lettering counts its pictures by those words. Checked outside the game
+against the 18295 heap shaders of a test store. The eyes' draws in one came with PERF-GT7-1155, the rain cull with PERF-GT7-1262.
+
+The mirrors (996): the picture they are drawn into has two layers, but the left eye's resolve names one. If that resolve came first, while the mirrors' shaders
+were still being built, `Find` made a picture of one layer and kept to it: dark for good. It now takes the one with two layers whenever there is one.
+
+Both together: a repeated draw goes through `PushBindless` like any other, so the sharp view and the lamp glass are told its table anew each
+time, also when the table was not uploaded again: its words, pictures and first buffer are this draw's, and the place told is the one it pushes. All of the push
+constants are pushed at each draw, and the replay puts the wide view's table back after its own; a repeat never leaves the open pass, so it never takes the other
+view's targets.
+
+FIX-GT7-998: with bindless our smoothing's constants (5, 7, 10, 22, 23) are told only to a pipeline that runs `vr_taa.frag`. Before, they were also written when
+`OnHeap` or the heap's fit had left the game's shader in place, which has its own use for them. A sharp step whose constants are read by guest address
+(`SHADGT_FRAGMENT_IN_PLACE=0` only: pixel shaders are not translated with that path else) gets its own table too, from the imported buffer that holds them.
+
+PERF-GT7-999, how to check repeats with bindless: `SHADGT_DRAW_REPEAT=c` never draws a repeat, so 0 differ there clears neither the tables taken as uploaded
+nor the table told to the sharp view. `SHADGT_DRAW_REPEAT=u` draws them and reads the tables back where the push block points: `[vr] repeat table check`.
+Run both, then judge the picture. Reading that memory back is slow: no speed numbers with either.
+
+PERF-GT7-1155, both eyes' draws in one command with bindless too (`SHADGT_VR_BINDLESS_PAIRS=0`: off, and the shaders stay as they were; nothing without
+bindless and the sharp view; run in the game in a development build only, 1149: one lap in rain on the XR-4, no lost card, nothing to compare its speed with). A shader reads its flat words through one pointer, made at main's start from the
+address in the stage's table ("flat_constants", PERF-SGT-478). `EyesPatchCode` (ryty_vr_eyes_patch.h) adds the eye's distance to that address; the reads stay as
+they are. The eye comes from the layer (pixels; its lowest bit only, as these reads are not checked and a cube has six layers) or the instance (vertices), as with
+sets. A shader that takes its words another way as well is left alone and its draws are not joined, also with `SHADGT_BINDLESS_CONSTANTS=0`. The bind lays the words
+down twice and the table's row says that size. The store keeps the shaders from before this change; pipelines are stored by the changed code's hash, and the
+record of what was built ahead has a name of its own ("|pairs-1").
+
+- `RepeatTables` keeps a stage's constants where they are while its words are the same. After a join their right half may hold other words, so then they are bound and
+  uploaded again (`right_other`). And a join never writes other words behind constants an earlier draw reads too (`right_shared`): that draw is recorded by itself,
+  "words shared" in the log's line of joined draws.
+- Checks: with `SHADGT_DRAW_REPEAT=c` or `u` every row of doubled words is read back after a repeat and before a join: size, address, and both halves this draw's words
+  (`[vr] eye words check`). `c` compares both halves with the full way's (`differs at 5000` and up) and still joins, else the case above would never come up.
+  `RYGT_TEST_JOIN_CHECK=1` works as with sets. `c` binds in full after every repeat, so there no constants are shared and "words shared" never comes up: only `u`
+  meets that case. The check's line counts both cases (words bound again after a join, joins refused); a 0 there means not tested. With `SHADGT_VR_JOIN_AHEAD=0`
+  the right eye's draws take the longer way to a join. All of this looks at what the processor wrote, not at what a shader reads.
+- Only with a headset: `SHADGT_VR=1` and the sharp view started. Reviewed on 2026-12-26: on a monitor with `SHADGT_VR_FOCUS=1` left on (bindless is GT7's default there), or
+  with `SHADGT_VR=1` and no headset found, shaders were changed while their words were laid down once; a pixel in an odd layer then read behind them, unchecked.
+- `SHADGT_VR_PAIRS=0` joins nothing, but the shaders stay changed. The way before all this is `SHADGT_VR_BINDLESS_PAIRS=0`.
+- To be measured with it: the card's time too. The words' address now differs within a draw, and after a join with other words the next repeat uploads its table again.
+- `SHADGT_KEEP_PIXEL` and `SHADGT_REPEAT_DRAWS` (off by default) do nothing while this is on.
+- Draws whose numbers the card writes are not joined. If they ever are, by two draws from one command, only the line that works the eye out has to change.
+
+FIX-GT7-953: input events reached ImGui without a lock; "Unknown event!" closed a race once.
+
+- **PERF-GT7-969** (`SHADGT_VR_HEAD_LATE=1`, off, letter `T`; with `SHADGT_VR_FILL=1`): each real picture is moved on to the head's newest place when it is handed over (`MakeUp` with 0 steps: near things and the display's panels, which
+  hang 2.5 m away; at most 2 cm). The place was 48 to 61 ms old in rain, now 0. On recorded drives: off by 0.5 mm instead of 1.5 to 1.8. Rainy Suzuka -2.6 % (+-1.0), 0.7 ms of the card a picture. Hairlines stay where a pillar's edge was.
+  `SHADGT_VR_DELAY_LATE` (950) now goes to 60; above 6 it holds only below some 86 pictures/s (at a full 90 each late one costs a real picture) and the delay comes down again at two thirds of it. Rainy Suzuka, step to headset: 54 ms with 6, 45 with 25, 42 to 48 with 45.
+- **DIAG-GT7-970** (`RYGT_TEST_NO_GAZE=1`, test builds): the eyes are not asked for. **DIAG-GT7-971** (test builds): the log's "a picture's way": step, build 9 ms, decoded 13 ms later, the card 10, then the wait. Nothing queues but that last wait.
+
+FIX-GT7-964: in the headset the swapchain waits for its own queue before it goes, not for the whole device: the headset's threads submit to
+other queues without that lock. Changing the window's size in a race lost the card once; 100 changes since without a fault.
+
+DIAG-GT7-963: every load interval (`SHADGT_VR_LOAD_LOG`, seconds, 10) a line with the pictures a second, the sizes drawn, and the window's size and screen.
+
+GFX-GT7-965 (`SHADGT_VR_CUBE_EVERY`, 2): the live picture around the player's car, which paint, chrome and glass mirror. In a race the game draws it in
+three steps, one a frame: the whole of it, the cockpit's own, a shadow step of the cockpit. So it was new every third frame, 30 times a second at 90.
+2 runs the last two in one frame (new every second frame), 1 all three (every frame), 3 is the game's way. By turns (letter `B`) at rainy Suzuka: 2 costs
+1.4 % of the pictures (+-0.7; stretches of 2 s, both orders), 1 costs at least 4.0 % (+-0.6, half-second stretches, which showed nothing for 2). `RYGT_TEST_CUBE_LOG=1` (test builds) logs the draws into it.
+
+PERF-GT7-966 (letter `D`): with 2 the mirrors, drawn every second frame too, share the frame with the whole reflections. That is 0.9 %
+(+-0.6) faster than in the frames between.
+
+DIAG-GT7-968: long stretches by turns (`RYGT_VR_AB_STRETCH`) fall on the same places of the track in every race. A letter that switches nothing
+came out 1.7 to 3.3 % slower with 5 s. Run a second race with `RYGT_VR_AB_FLIP=1` and take the mean.
+
+DIAG-GT7-972 (test builds): logs how often a second the sharp view moves. The rule was rebuilt outside the game for the word `gazeswing`: 1.75 moves a second
+expected at 8.5 degrees, 1.6 to 1.9 logged.
+
+PERF-GT7-973 (letter `Q`): the block rates (GFX-GT7-712) are not sent to the card while no pass takes them (`SHADGT_VR_RATES` below 2, the default). They
+followed the eyes from 0.3 degrees on, so nearly every picture sent 12.8 KB with a full stop of the card for nothing.
+
+FEAT-GT7-974/975: the launcher's Graphics page, "VR headset", has the sharp view in percent and degrees: focus resolution (`SHADGT_VR_SHARP_DENSITY`, now 0.5 to 2),
+its width (`SHADGT_VR_FOCUS_WIDTH`), outer resolution (`SHADGT_VR_OUTER_PERCENT`) and how far the eyes move before it follows (`SHADGT_VR_FOCUS_STILL`, degrees;
+without it 0.05 tangent by the density: 1.9 degrees at 1.5). The renderer works out the pixels: it asks the headset right after the OpenXR system is there, before
+the game makes its eye pictures (`SetEyeSize` runs then, no longer in DllMain). The height of the view, which only a session tells, is kept in
+`user/vr-headset.txt` for the next start, and the launcher reads it to show the pixels; a headset's first start takes a usual height, so the width is a little off
+once. These settings come before the ones in pixels (`SHADGT_VR_EYE_PIXELS`, `SHADGT_VR_SHARP_PIXELS`). On a Varjo XR-4 150 %, 30 degrees and 20 % are 2048 and
+1280 pixels. By turns (letter `S`, both orders, rainy Suzuka, swinging eyes) 8.5 degrees gave +1.6 % of the pictures (+-1.6): not proven.
+Displays that are turned outwards are drawn as if they were not, with wider views (`AlignEyes`). Still made for 90 Hz: the race's rate (`SHADGT_VR_RATE`).
+Test another headset with the stand-in: `FAKEHMD_SIZE`, `FAKEHMD_FOV`, `FAKEHMD_CANT`, `FAKEHMD_TWO`.
+`SHADGT_VR_FOCUS_OUTLINE=1` (FEAT-GT7-1233, a switch there too) draws a green line around the sharp view: `vr_focus.comp`, a specialization constant, so it costs nothing while it is off. The view fades out over the 12 % next to the line, it is fully sharp only further in.
+
+FEAT-GT7-1283 (`SHADGT_VR_COLOR=1`, off by default): color correction in the headset, six sliders in the same section of the launcher. `vr_color.glsl` runs at the end
+of the eyes' post pass (`vr_aa.comp`, `vr_focus.comp`) and in the menus' panel; made-up pictures are made from corrected ones, and what lies under the display's panels, which comes from the game's own picture, is corrected in `vr_fill_keep.comp`. The monitor keeps the game's colors. It works on
+the picture's encoded values: gains (brightness, temperature, tint), contrast around 0.5, saturation, gamma. While the game runs the launcher writes each change to
+`user/vr-color.txt`, which the game looks at five times a second. Asked for at the start only, because the post pass and its images are chosen then.
+
+## Made-up pictures between two real ones (PERF-GT7-1170, `SHADGT_VR_FILL=2`, letter `G`, 26 December)
+
+Method 1 (930) guesses ahead from the last picture. Often the next one is finished by then and only waits for its refresh. Method 2 then makes the step between from both;
+where the next one is not there, it does as method 1. Method 1's shaders are byte for byte what they were (`vr_fill_keep.comp` until 1171, below). Run on the stand-in headset only (builds
+1156 to 1158, rainy SUGO), not worn yet; 1174 and the counters below are not built or run yet.
+
+- Which (`Choose`): the refresh's step is refreshes - delay, never less than what was shown last. If it lies between the held picture and the next finished one (four steps
+  apart at most, the middle of the room the same, a headset at the race's own rate, the race going on), it is blended. A step guessed already is not made again. Real
+  pictures are all still shown, at their own steps.
+- How (`Blend`): the later picture goes back by its own kept motion. That leads exactly to the picture recorded before it (`Kept::from`), shown or not. What it leaves open
+  is looked up in the earlier one, moved on and turned into the later one's view: outside the later view or under its lens rim, or if it lies behind what hid it (1174); of the own car's inside only what
+  stands still or has gone behind something by the later one (1173), else a needle or a glove would be there twice. Then as method 1: the wide view, or the colours around. The display's panels, the drops, the mirrors' picture and
+  what has no motion are the later picture's. `vr_fill_move.comp` and `vr_fill_show.comp` with `BLEND` (`vr_blend_*_comp`).
+- Eyes: turn, width and sharp part of the later picture, the place between the two (with `SHADGT_VR_HEAD_LATE=1` the newest). Over 0.2 m apart: without the
+  earlier picture. So too after a blend with it that took over 7 ms (`blend_took`), until that time (9 ms at most), less a tenth with each blend without, is below 7: three blends at most. A new race starts at 0. (Until 1174 the refresh before counted, whatever it did.)
+- The later picture is marked (`reading`) until its copy is done; eight places for pictures instead of six (some 370 MiB more, and 135 MiB for the earlier one's images,
+  both calculated). RecordFrame counts finished ones it draws over before they were shown, with method 1 too, from the race's first shown picture on: should be 0. Not in it: one skipped because two were due at once. A picture it had to leave out
+  leaves the next one without motion: the game's is from the one left out.
+- Delay: as with method 1 where `SHADGT_VR_DELAY_LATE` is 6 or less (not set: 6). `SHADGT_VR_BLEND_DELAY=1` (off) adds one refresh, never two, when 4 of the last 90 pictures came too late to blend with, until 10 s had one at
+  most; not where nothing can be blended (no sharp view, a headset at another rate, no programs). The clock lock and `SHADGT_VR_WAIT_LATE_MS` go by the delay without it. `SHADGT_VR_DELAY_LATE` counts as 6 at most: a shorter delay leaves no later picture. The log says so once. So with 25,
+  which gave 45 instead of 54 ms (969), changing to method 2 makes the delay longer.
+  From recorded lags (a replay): 93, 71 and 62 % of the made pictures can be blended without the refresh more, 97, 71 and 83 % with it.
+- Every 10 s `PERF-GT7-1170: .. made between two pictures (.. without the earlier one), .. guessed ahead, .. repeated; a blended one .. ms ..; of the card ..; delay .. and .. refreshes; ..`. The
+  times in the `PERF-GT7-930` line are the guessed ones' only with method 2; its count is both. With either method also `PERF-GT7-1170: guessed ahead: .. next late, no gap; .. gap, next missing;
+  .. with the next one there; .. pictures drawn over before they were shown`: the step guessed was the next picture's own, which came late (nothing to blend); it lay before that one, which was
+  not finished yet (a longer delay would have blended it); that one was finished (method 1: what method 2 would blend at most, as `Choose` asks for more than that; method 2: not allowed). A guess is counted when the next picture is finished, so the
+  three can differ a little from the number guessed. `RYGT_TEST_LAGS` has the delay
+  without and that refresh as fourth and fifth column with method 2.
+- By turns: `t` is method 2 against none, `G` method 2 against method 1. The limit of 6 holds on both sides of `G`: if `SHADGT_VR_DELAY_LATE` is above it, compare the delay in two runs,
+  `SHADGT_VR_FILL=1` and `2`.
+- Checks: word `fgshot` with method 2 keeps `<n>-blend`, too: the real picture n-1, made from n and n-2 with the head's place of n-1 and the view of n, and a line `blend` with the three
+  steps in the notes. Beside it lie the real one (`<n-1>-shown`) and method 1's guess of it (`<n-1>-made`). It is kinder than a race: picture n's motion begins at n-1, which
+  in a race was never drawn. Word `fillalone`: without the earlier picture, `fillpaint`: what came from it in blue. The capture takes 2.9 instead of 2.5 GB of memory.
+
+- No memory for a picture: RecordFrame takes the oldest free place that has its memory already. It chose the same empty one each time, and the headset stood still. Only with `SHADGT_VR_FILL`; without, as before.
+- `SHADGT_VR_LOCK_CLOCK=1` (off) probably works against blending: it makes pictures finish just before they are due. Not tried.
+- PERF-GT7-1172: where both pictures show the same surface in like colours, some of each, the more the nearer in time; else the nearer in time alone (`Both` in `vr_fill_show.comp`).
+  Before, all but the holes came from the later one: on rainy SUGO (1156) it was better than method 1 one step before the later picture and worse two steps before it.
+  1157 on other recordings of the same track, mean error of blend / guess, 23 pictures each: outside the car sharp 1.54 / 2.25, wide 2.21 / 2.19; own car 1.30 / 2.06, 1.30 / 1.45.
+- PERF-GT7-1173: a dark patch above a display on the dashboard as a wiper passed behind it: what moves inside the car is taken from the earlier picture after all if something nearer hides
+  it in the later one (`HiddenLater`). Built and run (1158, rainy SUGO, few pictures a row): error outside the
+  car blend / guess sharp 1.07 to 1.99 / 1.09 to 4.05, wide 1.44 to 2.75 / 1.37 to 4.71; one step before the later picture clearly better, two or three steps before it level or a little worse.
+- The rim of the wide view (1158, the head turning): its outermost 15 pixels or so, on the side the head turns away from, were torn, though the earlier picture had them whole (own car, wide: 1.70 / 1.45).
+  What comes in there lies under the lens's corner in the later picture, which has no distance there, and passed for hidden by something. Now the earlier picture's is taken, but for a moving hand or needle
+  the later one shows elsewhere. No switch; not built or run yet.
+- PERF-GT7-1174 (letter `#`, as `U` is 991's window test; word `fillstrips`: as before): a second strip beside poles, posts and kerbs when a turn begins or a kerb shakes the car. The earlier picture's copy of the pole passed for what
+  lies behind it, as it is as far off. Now not if it is less than 1.2 times as far as what hid the place and something 1.4 times as far as it is around (`FarthestAround`); those
+  pixels are filled from around. Not where the earlier picture is the nearer in time (the first step of three): there it is shown wherever the two differ, so its pole keeps its piece. Nor where nothing
+  would be filled in (something nearer hid the place, or nothing around is far enough off): the later picture's pixel, which is the pole itself, stayed there. In a model of one row of pixels all false ones went, at a cost of a pixel at most elsewhere; its time on the card is not measured. Always on, without the switch: a still pixel
+  that went along at the smooth edge of a hand goes by the hand's motion (`WentWith`), it was a faint line beside it.
+
+## Half the headset's rate, a blend between each two (FEAT-GT7-1195, `SHADGT_VR_FILL=3`, 27 December)
+
+Method 2 fills gaps only, so at 70 to 80 real pictures a second real and made ones come in no steady order. Method 3 has the game make a picture for every second refresh (45 at
+90 Hz) and blends the one between each two as method 2 does. Even, at the price of delay, and half of what is seen is made up. No optical flow.
+
+- When (`KeepHalf`): in a race in the headset where blending is possible, at the race's own rate; through its pause menu it stays as it was. `EverySecond()` is off outside a race and when the
+  headset's session stops. The log says each change.
+- How: GT7's update loop makes one step of the race and one packet for the render thread each refresh, and the render thread leaves out a packet that comes less than the number at +0x30 after the last one
+  it drew (the game's own cameras of 30 pictures a second have 2 there). `MailboxPutHook` writes 2. The race, its physics and the wheel keep 90 steps a second. Where the call is not the known one there is
+  no half rate, and 3 blends as 2.
+- Two ways that failed: holding the flips back (1195) let the game run ahead, 92 ms from a step to the headset instead of 35, with steps of 1, 2 and 3 (109, 234, 105 of 450); waiting for two refreshes in
+  the update loop (1197) halved the race's speed, as each pass makes one step however long it took.
+- Measured (1199, rainy Suzuka, 20 cars, Varjo, bindless, 27 December): 45 real and 45 blended a second, 449 of 450 pictures two steps on, 0.1 % guessed, none too late. A step reaches the headset after some
+  47 to 52 ms (methods 1 and 2: 32 to 44). The card 63 % busy (94 and 88 %, at 90 real pictures).
+- Delay: always the refresh more of method 2's `SHADGT_VR_BLEND_DELAY`, as each step between needs the picture after it a refresh before that is due.
+- Mirrors and the cars' live reflections are drawn in every picture while it holds, so they stay as quick as at 90 (`SHADGT_VR_CUBE_EVERY` set: that).
+- Open: a PC too slow for 45 still draws mirrors and reflections in every picture, also with `SHADGT_VR_MIRROR_REST`, and with gaps of 3 the first picture between is guessed, not blended.
+- Every 10 s: `FEAT-GT7-1195: every second refresh on; pictures 1, 2, 3, 4 and more steps after the last one: ..`. Nearly all should be 2.
+- By turns `G` and `t` compare half the rate against the full one here, not blend against guess.
+- `SHADGT_VR_HALF_RATE=1` is something else: each picture twice, nothing made up, for the headset's own motion smoothing.
+
+## Overlays of other programs (FEAT-GT7-1196, `SHADGT_VR_DIRECT3D=1`, 27 December)
+
+Many overlays are OpenXR layers that draw with Direct3D 11 or 12 only: in a Vulkan game they load but show nothing.
+With the switch the headset's session is a Direct3D 11 one (`ryty_vr_direct3d.h`). The way of a picture: Vulkan copies it into a texture made by Direct3D (`D3D11_RESOURCE_MISC_SHARED`, one for each layer, imported as `D3D11_TEXTURE_KMT`),
+the processor waits for that copy as before, then Direct3D copies the texture into the headset's image. Each kind of picture has two such textures in turn, and Vulkan writes one only when Direct3D is done with it (an event query). So neither ever writes while the other reads.
+Whatever is missing (extension, same graphics card, sharing) is found before the session is made, and then it is a Vulkan session as without the switch; the log's line with FEAT-GT7-1196 says which.
+OpenXR Toolkit (1.3.2) wakes up in Direct3D sessions as well, and does not know four views: the first xrBeginFrame fails with XR_ERROR_RUNTIME_FAILURE (a small program of its own does the same, and runs without the Toolkit).
+With two views it ran, but the wide view was black and the race fell from 90 to some 60 pictures a second. So the Toolkit is kept out of the game's process with its own `DISABLE_XR_APILAYER_MBUCCHIA_toolkit`.
+Measured on the Varjo, rainy Suzuka, 20 cars, bindless: 90 pictures a second with the switch and such an overlay's panel, with the switch alone, and without; the panel is seen in Varjo Base's preview. Such a program may have to be switched on for the game first.
+
+### Without Direct3D's copy (PERF-GT7-1197, `SHADGT_VR_DIRECT3D_WRITE=1`, off, 27 December)
+
+Direct3D's copy goes to the card's graphics queue and is done 4.6 to 5.1 ms later (word `d3dtime`), where Vulkan's copy queue takes 0.3. So Vulkan opens Varjo's images (`SHARED_NTHANDLE`, `D3D11_TEXTURE`) and writes them itself.
+Varjo gives a Direct3D image at once and lets the card wait until it was read. Vulkan does not see that wait: an event query, sent right after the image is given, has to be over before Vulkan writes.
+**No gain, so it is off.** That query waits for the same queue: the time went from the copy to the image (1.6 to 6 ms), and frame end is shorter by as much. Varjo, rainy Suzuka, 20 cars, an overlay with its turbo on, by turns every 10 s (word `d3dturns`):
+refreshes skipped in 10 s, copy against direct: 0.1 and 0.7 in one race, 0 and 0 in another; handed over at least 35 against 22 to 25 ms ahead. Two pairs of whole races had said 11 to 1, then 1 to 16: the order, not the way.
+The card was 69 to 81 % busy in these; not tried with it nearly full, where a drive had 8 to 11 skipped in 10 s.
+
+## The counter with details (FEAT-GT7-1198, `SHADGT_VR_FPS=2`, 27 December)
+
+GPU: the graphics queue at work for a picture, from time stamps around each submission (`CardTime`), without gaps and overlaps; the compute queue is not in it. CPU: the recorder's working time a picture, the busiest thread. Mean of the last second.
+Load and clock are the driver's and Windows' (`ryty_vr_load.h`, once a second; not with `SHADGT_VR_LOAD_LOG=0`); the processor's clock is its fastest core's. Missed: refreshes of a moving race without a new picture of the game's (made-up ones count), skipped: not used at all.
+A bar is half a second of GPU time, red with more than two missed; the line is one refresh of 90 Hz. The card is painted on a thread of its own. The log has every half second with the car's place (x, z in metres) and draws a picture.
+First seen with it, rainy Suzuka, '69 Chevrolet, 12 cars, Vulkan: at the end of turns 1 and 2 (about 980,440 to 855,490) draws a picture go from 4000 to 7300, the card from 9-10 to 10.2-11 ms, the recorder from 7.3-8.7 to 10.4-11.5 ms, and pictures are missed: both are at the refresh's 11.1 ms.
+
+## The jitter out of made-up pictures (PERF-GT7-1171, `SHADGT_VR_FILL_JITTER`: on, 0: off, letter `Z`, 26 December)
+
+GT7's motion holds the sub-pixel shift its own picture was drawn with for the TAA (`SHADGT_VR_JITTER`), another one each picture. The finished picture has none, so what
+was made up from it lay up to half a pixel off for each step of the race, each time another way. `vr_fill_keep.comp` takes it out where it looks up where a surface was:
+`then = now - motion * motion_scale + eye.now.zw * jitter`, in the view's own pixels, the same number in the wide and the sharp one (`OwnJitter`). It is the jitter the sharp view was drawn
+with (`Twin::aim`), not the one set for the next picture. Methods 1 and 2 both go by what is kept there. No delay, no more reads of pictures.
+
+- Measured on recorded pictures, with a copy of the shaders in Python, method 1 only: error outside the car, without the holes, wide 2.70 -> 2.49 (-7.9 %, 19 pictures), sharp 2.42 -> 2.27
+  (-6.4 %, 13); 31 of 32 better. The motion of what stands still was 0.28 of a pixel off in the wide view, then 0.085 across and 0.064 up. The wrong shift was 0.3 on average, 0.92 at most.
+- It is a small thing: outlines and what is there twice come from holes, which this leaves as they are.
+- The log says once `PERF-GT7-1171: the jitter is taken out ..` with the first one's size; without `SHADGT_VR_JITTER` it never does, and nothing changes.
+- Built and run in the game (1156 on), but not by turns yet; its time on the card is not measured.
+
+## Fewer cuts of the eyes' pass (PERF-GT7-1160, `SHADGT_VR_FOLD_PASS`: on with NVIDIA, letter `X`, 26 December)
+
+GT7 ends the eyes' pass some twenty times a picture, with no barrier in between, for draws that write the depth only, or the colour without the motion, and goes on in
+the same pictures after them. Such a draw now stays in the open pass (`pass_fold.h`, `FoldOf`). Its pipeline is the one it always had: that has no format in the slots it
+does not know, which `VK_EXT_dynamic_rendering_unused_attachments` allows (vkCmdDraw 08911; without it 06179 asks for the same number), and the write masks sent with each
+draw are 0 there. The sharp view repeats the pass as it was, so it follows by itself.
+- On by default with NVIDIA's driver only (`0`: off); all runs were on one RTX 5090. Elsewhere `1` switches it on: nobody has tried it there, and on AMD's RDNA2 the
+  names of the stored pipelines hold a key from the driver that the extension may change, so that all would be compiled again (the old store stays whole).
+- The extension is asked for with GT7 and a headset on the game's card only; without it, on a monitor and in GT Sport all is as before.
+- A draw stays only if depth picture, layouts, size, shading rates and samples are the same, nothing is cleared, and no barrier is due. Not with: a slot whose picture could
+  not be made (it has a format and a mask), a picture read that the pass draws into, occlusion counts open or not copied yet, our tessellation, feedback, the interface,
+  shader objects (they set the blending of their own slots only, 07476).
+- A pass that began with a clear is noted without it once a draw went on in it (`ForgetClears`). Else the same clear asked for again looked like the same pass and was lost.
+- Measured in a development build with several recorders and joined bindless draws (build 1149, rainy Suzuka, both orders). Simulated headset, bindless: 45.1 and
+  42.3 pass starts a picture became 22.0 and 21.5, the card's time -2.16 % (+-0.37) and -1.25 % (+-0.38). Varjo XR-4, with sets: 45.3 and 39.4 became 28.3 and 27.2,
+  -1.88 % (+-0.76) and -1.86 % (+-1.43). This line itself has no number yet.
+- Played back there (without bindless): scene colour, motion and depth equal in all runs. In one of two recordings the finished eyes differ by up to 2
+  of 255, as two runs of the old way do. One 64 KB block of memory differed in 1 of 270 loops of the new way and 0 of 120 of the old: not explained.
+- `[fold]` (development builds, every 10 s, both sides of the letter): eye pass starts a picture, what went on and why others did not. The old side says what could have. 0
+  "cleared again" at its end means a comparison of pictures says nothing about a second clear.
+- The extension is on for both sides of the letter. What it costs by itself shows only against a run with `SHADGT_VR_FOLD_PASS=0`.
+
+## Shaders built off the busy threads' cores (PERF-GT7-1184, `SHADGT_VR_BUILDERS_AWAY`: 1, letter `A`, 27 December)
+
+In a race in the headset the renderer's threads have cores of their own (848), but the pipeline builders kept the last six cores they had chosen at their start, those of the
+recorder, the decoder and the command thread among them. The driver's own compiler threads were let go onto the game's half, at normal priority: `thread.cpp` takes the
+race's process default for a choice made outside and stops placing anything. Now `ThreadPlaces` tells it (`Common::SetCompileHome`), and compile work gets the cores of the
+renderer's half that no thread has for itself: 8 to 11 on a 9950X3D2, and the binder's with bindless.
+- `1`: builders, translators and the driver's threads, all below normal priority. `2`: the driver's stay on the game's half, below normal priority. Only while the driver
+  sits in the car; before that, in menus and on processors without two groups of 8 cores nothing changes. Needs `SHADGT_VR_HELPERS_AWAY=1`.
+- A thread moves between two jobs, the driver's at once. The log says how many of the driver's are known; 0 means that `1` moves only our own.
+- Rainy Suzuka, 20 cars, bindless, stand-in headset, every stored pipeline built again in the race: 75 to 104 pictures/s in the first 40 s against 60 to 82, a job of the
+  recorder 1,450 ns against 1,820, as many pipelines built. No difference once they are there.
+- The driver's threads are searched for outside headset races only: the search stops unknown threads for a moment, the headset's among them.
+- Not on a processor whose first half has the larger cache (7950X3D, 9950X3D): there the builders share nothing with the renderer.
+- DIAG-GT7-1185, `RYGT_TEST_BUILD_AGAIN=<percent>` (test builds): that share of the stored pipelines, the same at every start, is compiled anew when a race draws with it.
+  Their keys and files are not written. Needs the driver's own cache off, as it is in GT7 on NVIDIA.
+
+**PERF-GT7-1177** (`SHADGT_VR_KEEP_PASS`, on; `SHADGT_VR_KEEP_PASS_US`, 20): the recorder looks for the next job for that long before it sends a list, so fewer lists are sent in the middle of the eyes' pass, each of which makes the card begin it again.
+
+**PERF-GT7-1188** (`SHADGT_PLAY_ENDS_BOOST`, on; 0 = as before): the splash's boost was never ended, so 32 shaders were built at once on every core in races as well. On the XR-4, rainy Suzuka, 20 cars, every pipeline built again: 87 pictures/s instead of 52, with a third fewer built a second. **PERF-GT7-1184** (`SHADGT_VR_BUILDERS_AWAY`) and **1186** (`SHADGT_VR_LOOP_FIRST`) treated the symptom: off, nothing on top.
+
+**PERF-GT7-1189** (`SHADGT_VR_POP_WAKE`, 0; letter `~`): with the card still at the last frame the submit thread sees the next built one some 0.6 ms late (DIAG-GT7-1190). 1 (woken by the builder, 0.01 ms): no fps (+0.46 / -0.43 %, heavier pictures +0.24 / -0.60 %) and no younger head: off. 2 (wait for the card): -11.3 / -9.1 % fps. The card's time a picture (990) falls with less overlap alone: judge by pictures.
+
+**FEAT-GT7-1191** (`SHADGT_VR_MONITOR_EVERY=0`, the launcher's "Show the game on the monitor too"): while the headset runs, menus too, the window is made black once and then nothing is drawn there (`Frame::hidden`): neither the passes that make the monitor's picture nor a present. The emulator's own dialogs and toasts live in that window only and do not show then (on purpose). The start-up screen shows as ever. Before, 0 skipped the present in stereo alone: the last menu picture stood still there, and the game's frames were not counted (`NoteGameFrame`). What waits for that window does not wait then: a name entry (`sceImeDialog`) ends at once with the text it came with (cancelled without one), and the Controllers, camera and quit windows do not open. With `SHADGT_REPLAY_VIDEO=1` the window keeps its picture. Speed, rainy Suzuka, 20 cars: +5 % without the 90 limit (107.5 to 113, simulated headset, bindless, by turns), none where 90 is held.
+
+## The wet road's view without hidden draws (PERF-GT7-1199, `SHADGT_GT7_SKIP_HIDDEN_WET`: on, letter `}`, 27 December)
+
+On a wet road the game draws the scene once more, upside down (1024x512, both eyes). At the end of Suzuka's first turns more than 80 % of those draws give no pixel.
+`hidden_draws.h` remembers draws by what they draw (pipeline, indices, counts) and asks with occlusion queries in every fourth picture; after two looks without a pixel they are left out in between.
+
+- Recorder's time for this view (build 1221, rainy Suzuka, whole races, off / on): 0.76 / 0.52 ms at the spot, 0.52 / 0.39 ms on the straight. In all jobs together (some 8.2 ms) and in pictures a second that is within the noise of two races.
+- Only between a race's countdown and its finish: a replay's cuts and photos would show what is late.
+- What comes back into view is late by up to about 6 pictures: 0.5 to 0.8 a picture, 4 to 8 pixels each on average, 1166 of a million at most.
+- The left out draws' jobs stay: their registers are needed by the next draw. That is why it saves less than half of what was reckoned (0.55 ms).
+- Not for the main view: late there is seen. Tried on 27 December and dropped: GT7 tests boxes against its own small depth picture of the same picture. With the course's large fixed surfaces added to it, 1 % fewer draws (PERF-GT7-1225); the last finished real depth is always four pictures old when GT7 asks, and moved to the new camera with a safe margin it saves 0.06 ms (PERF-GT7-1229).
+
+## A lighter command thread (PERF-GT7-1236, 1239, 1243, 1244, 28 December)
+
+With a focus area of 125 % the processor sets the pace in rain, not the card: the command thread (decoder) was 99 % busy, the recorder waited for it. Now the decoder is at 88 % and the recorder limits at 96 %.
+
+- **PERF-GT7-1239** (`SHADGT_VR_WALK_DATA`: on, letter `-`): each shader's generated walker (3.7 KB of code on average, 3,230 of them) is read once into a short list of steps; one loop runs the lists. The code of so many walkers never stayed in the processor's cache. 91 % of the walks are plain enough, the others call their walker. +5.6 and +5.3 % (+-0.8). A fault on the way falls back to the walker, eight of them switch the list off.
+- **PERF-GT7-1236** (`SHADGT_VR_DELTA_MASKS`, letter `:`, +2.1 %; `SHADGT_VR_SPARSE_COMPARE`, letter `_`, about +0.5 %): registers and a repeated draw's words are compared eight at a time.
+- **PERF-GT7-1243** (`SHADGT_VR_NUMBERS_AHEAD`: on, letter `.`): for a remembered draw the decoder also makes the numbers of its pictures and vertex buffers that recognised draws have (PERF-SGT-490, 491), so the recorder neither reads nor hashes them. Recorder -2.6 and -1.9 % a job, +0.5 and +1.1 % pictures.
+- On the XR-4, rainy Suzuka, 20 cars, with bindless, old / new by turns of races: 83.4, 82.6 / 88.6, 86.8 pictures/s, recorder 11.38 / 10.75 ms, card 9.03 / 9.17 ms.
+- `RYGT_TEST_DECODER_CHECK=1` (test builds) does all of it twice and compares: 0 wrong in 94 million walks and 23 million draws, 0 of some 5,000 lookups each for 1243.
+- **PERF-GT7-1244** (`SHADGT_VR_LIST_PREFETCH`: on, letter `^`): with bindless the recorder asks early for a draw's buffer lists. -2.5 (+-0.3) and -0.9 % (+-0.7) a job, +0.7 and +1.4 % pictures. `SHADGT_FILL_LOCK_SPIN_US` (50, 0: off, letter `,`): it tries again for the watches' lock for that long before it sleeps. -1.4 (+-0.4) and -1.0 % (+-0.5) a job, +0.7 and +0.4 % pictures (measured again with 1246: letter `5` was taken).
+- Seven tracks on the XR-4 with 1244, 20 cars, pictures/s and ms of card / recorder: SUGO in rain 83.8 (8.5 / 11.0), Daytona 83.9 (8.1 / 11.7), Spa 86.7 (8.0 / 10.4), Nürburgring 88.9 (8.7 / 10.0), Le Mans at night 90.7, Monza 91.0, Tokyo 91.1. Where 90 is missed it is the recorder, never the card.
+- Tried without a gain: the walkers' code asked for ahead (1237), a draw's picture records asked for in four steps (1245, reverted), a new usage profile (1242, kept), two recorders on top (+0.2 ms a picture).
+
+## Hiding the driver and the steering wheel (FEAT-GT7-1290)
+
+`SHADGT_GT7_HIDE_DRIVER=1` and `SHADGT_GT7_HIDE_WHEEL=1`, both off by default, GT7 1.73 only, on a monitor and in a headset; in the
+launcher "Hide driver" and "Hide steering wheel" under Graphics > Cockpit (FEAT-GT7-1291). The code and what the game does are in
+`ryty_vr_cockpit.h`. Only the player's car: the game's objects tell its number. Without either switch nothing in the game is changed.
+The driver is hidden in every view of that car, not only from the seat.
+
+Seen in one race (Suzuka, 12 cars, one car): both gone in both eyes, the others keep theirs. Frame rate at the 90 limit with and without.
+Not tested: other cars, mirrors, shadows, replays, online.

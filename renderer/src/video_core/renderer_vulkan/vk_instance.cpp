@@ -4,9 +4,11 @@
 #include "common/bindless_switch.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #include <array>
 #include <boost/container/static_vector.hpp>
@@ -22,6 +24,7 @@
 #include "common/perf_monitor.h"
 #include "common/report_once.h"
 #include "common/types.h"
+#include "common/vr_switch.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/kernel/process.h"
 #include "imgui/renderer/imgui_core.h"
@@ -35,6 +38,7 @@
 #include "video_core/renderer_vulkan/sample_locations.h"
 #include "video_core/renderer_vulkan/vk_bindless_heap.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
+#include "video_core/renderer_vulkan/pass_fold.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/image_allocation.h"
@@ -561,8 +565,8 @@ bool Instance::CreateDevice() {
         return false;
     }
 
-    // NEO-GTS-508: room for every extension asked for below (over 48 call sites).
-    boost::container::static_vector<const char*, 64> enabled_extensions;
+    // NEO-GTS-508: room for every extension asked for below (over 60 call sites, and what the headset's runtime and the upscalers want).
+    boost::container::static_vector<const char*, 96> enabled_extensions;
     const auto add_extension = [&](std::string_view extension) -> bool {
         const auto result =
             std::find_if(available_extensions.begin(), available_extensions.end(),
@@ -751,6 +755,9 @@ bool Instance::CreateDevice() {
             enabled_extensions.pop_back();
         }
     }
+#ifdef RYGT_VR_DEV
+    if (std::getenv("RYGT_TEST_NO_FEEDBACK")) attachment_feedback_loop = false;
+#endif
     depth_range_unrestricted = add_extension(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
     dynamic_state_3 = add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
     // PERF-017: build runtime pipelines from separately compiled stage libraries.
@@ -998,6 +1005,10 @@ bool Instance::CreateDevice() {
             off = "not the PS4 Pro mode";
         } else if (const char* env = std::getenv("SHADGT_SAMPLE_LOCATIONS"); env && env[0] == '0') {
             off = "SHADGT_SAMPLE_LOCATIONS=0";
+#ifdef RYGT_VR_DEV
+        } else if (std::getenv("RYGT_TEST_NO_SAMPLE_LOC")) { // without the stores' key
+            off = "RYGT_TEST_NO_SAMPLE_LOC";
+#endif
         } else if (const char* reason = SampleLocations::BackendDisableReason(NativeModeRequested(),
                                                                               shader_object)) {
             off = reason;
@@ -1353,6 +1364,15 @@ bool Instance::CreateDevice() {
         return added;
     });
     RytyVr::AddDeviceExtensions(*instance, physical_device, add_extension); // FEAT-GT7-300
+    if (Common::IsGt7() && RytyVr::WantsQueue() && PassFold::Wanted(driver_id == vk::DriverId::eNvidiaProprietary)) { // PERF-GT7-1160: with a headset on this card only
+        unused_attachments = physical_device
+                                 .getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>()
+                                 .get<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>()
+                                 .dynamicRenderingUnusedAttachments &&
+                             add_extension(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME);
+        LOG_WARNING(Render_Vulkan, "PERF-GT7-1160: draws with fewer colours {}",
+                    unused_attachments ? "go on in the eyes' open pass" : "keep a pass of their own: the driver lacks VK_EXT_dynamic_rendering_unused_attachments");
+    }
     if (RytyVr::WantsFoveation()) {
         const auto rates =
             physical_device
@@ -1424,8 +1444,15 @@ bool Instance::CreateDevice() {
     // Of that family one queue for the lanes (PERF-GT7-318, 321) and one for PERF-SGT-496. Where it has only one they share it:
     // the command thread submits for both.
     // PERF-GT7-329: both are used by default where they were tried: GT7 on a monitor, bindless, NVIDIA (1.71 and 1.73).
+    // PERF-SGT-566: and on Intel Arc, tried on an RTX 4070 taken for an A750: on a wet Tsukuba a frame took 9 ms, not 15.
+    // PERF-SGT-571: and on AMD, tried on a Radeon 610M on Windows: over an hour of GT7 without a lost card.
     g_compute_queues_by_default = VideoCore::CurrentTitleDefaults().compute_queues && Common::BindlessOn() &&
-                                  driver_id == vk::DriverId::eNvidiaProprietary && beside != ~0u;
+                                  (driver_id == vk::DriverId::eNvidiaProprietary ||
+                                   driver_id == vk::DriverId::eIntelProprietaryWindows ||
+                                   driver_id == vk::DriverId::eAmdProprietary ||
+                                   driver_id == vk::DriverId::eAmdOpenSource ||
+                                   driver_id == vk::DriverId::eMesaRadv) &&
+                                  beside != ~0u;
     const char lanes = AsyncCompute::Asked();
     second = SecondQueueMode() != 0 && lanes != '4';
     if (lanes == '4') {
@@ -1531,6 +1558,7 @@ bool Instance::CreateDevice() {
                 .multiViewport = features.multiViewport,
                 .samplerAnisotropy = features.samplerAnisotropy,
 #ifdef RYGT_VR_DEV
+                .occlusionQueryPrecise = features.occlusionQueryPrecise, // DIAG-GT7-980
                 .pipelineStatisticsQuery = features.pipelineStatisticsQuery, // "passstats"
 #endif
                 .vertexPipelineStoresAndAtomics = features.vertexPipelineStoresAndAtomics,
@@ -1672,6 +1700,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT{
             .attachmentFeedbackLoopDynamicState = true,
         },
+        vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT{
+            .dynamicRenderingUnusedAttachments = true, // PERF-GT7-1160
+        },
         vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT{
             .shaderBufferFloat32AtomicMinMax =
                 shader_atomic_float2_features.shaderBufferFloat32AtomicMinMax,
@@ -1807,6 +1838,9 @@ bool Instance::CreateDevice() {
     if (!attachment_feedback_loop) {
         device_chain.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>();
         device_chain.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT>();
+    }
+    if (!unused_attachments) {
+        device_chain.unlink<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>();
     }
     if (!shader_atomic_float2) {
         device_chain.unlink<vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT>();
@@ -2029,7 +2063,10 @@ void Instance::CollectDeviceParameters() {
         const auto part = [](std::string_view name) {
             return GetSimulatedGpu() != SimulatedGpu::Arc || Simulates(name);
         };
-        intel_parts = {.list = part("intel-list"),
+        // PERF-SGT-566: off by default: a compute queue of its own (SHADGT_ASYNC_COMPUTE) needs
+        // separate lists.
+        const char* const main_list = std::getenv("SHADGT_INTEL_MAIN_LIST");
+        intel_parts = {.list = main_list && main_list[0] == '1' && part("intel-list"),
                        .session = part("intel-session"),
                        .sync = part("intel-sync"),
                        .cached = part("intel-cached"),

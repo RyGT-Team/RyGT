@@ -1,4 +1,4 @@
-// Copyright 2026 RyGT team. SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2027 RyGT team. SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <chrono>
 #include <cstddef>

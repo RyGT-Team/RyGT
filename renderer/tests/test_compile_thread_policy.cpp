@@ -3,6 +3,48 @@
 #include <cstdlib>
 #include <vector>
 #include "common/thread.h"
+// PERF-GT7-1184: a compile thread goes to the race's home and back, also while the process's default stays the race's.
+static int TestHome(ULONG process, ULONG home) {
+    const auto own = [] {
+        ULONG needed = 0;
+        GetThreadSelectedCpuSets(GetCurrentThread(), nullptr, 0, &needed);
+        std::vector<ULONG> ids(needed);
+        if (needed) GetThreadSelectedCpuSets(GetCurrentThread(), ids.data(), needed, &needed);
+        return ids;
+    };
+    Common::PreferCompileCores();
+    const auto usual = own();
+    if (usual.empty()) { std::puts("no compile cores here; home check skipped"); return 0; }
+    const Common::CompileHome race{.builders = {home}, .process_default = {process}}, trial{.process_default = {process}};
+    Common::SetCompileHome(race);
+    if (!SetProcessDefaultCpuSets(GetCurrentProcess(), &process, 1)) return 20;
+    if (own() != usual) return 21; // only between two jobs
+    Common::FollowCompileHome(true);
+    if (own() != race.builders) return 22;
+    Common::ReleaseCompileCores();
+    if (!own().empty()) return 23;
+    Common::PreferCompileCores();
+    if (own() != race.builders) return 24;
+    Common::SetCompileHome(trial);
+    Common::FollowCompileHome(true);
+    if (own() != usual) return 25;
+    Common::SetCompileHome(race);
+    Common::FollowCompileHome(true);
+    if (own() != race.builders) return 26;
+    SetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0);
+    Common::SetCompileHome({});
+    Common::FollowCompileHome(true);
+    if (own() != usual) return 27;
+    Common::ReleaseCompileCores();
+    Common::SetCompileHome(race); // a translator: no cores of its own otherwise
+    Common::FollowCompileHome(false);
+    if (own() != race.builders) return 28;
+    Common::SetCompileHome({});
+    Common::FollowCompileHome(false);
+    if (!own().empty()) return 29;
+    std::puts("compile threads go to the race's home and back");
+    return 0;
+}
 int main() {
     unsigned count = 0;
     bool saw_self = false;
@@ -23,6 +65,8 @@ int main() {
     if (!GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(data.data()),bytes,&bytes,GetCurrentProcess(),0)) return 2;
     const auto* first=reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(data.data());
     const ULONG selected=first->CpuSet.Id;
+    if (std::getenv("SHADGT_POLICY_TEST_HOME"))
+        return TestHome(selected, reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(data.data() + first->Size)->CpuSet.Id);
     if (std::getenv("SHADGT_POLICY_TEST_LATE")) {
         _putenv_s("SHADGT_COMPILE_CORES","0");
         _putenv_s("SHADGT_CORE_OWNERS","2");

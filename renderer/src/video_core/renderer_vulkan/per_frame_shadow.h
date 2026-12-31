@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -129,6 +130,22 @@ public:
         return std::pair{buffer.Handle(), offset};
     }
 
+    /// PERF-GT7-936: would Read() stop until the card is done with an older frame? Then the reader is better off with bytes of its
+    /// own. Not for pages with bytes of the card's: the game's memory has not got those. Changes nothing.
+    bool WouldStop(VAddr address, u64 size, u64 frame) {
+        if (!Usable(address, size)) return false;
+        const u64 first = (address - begin) >> PageBits, last = (address - begin + size - 1) >> PageBits;
+        const u32 epoch = VideoCore::g_upload_epoch.load(std::memory_order_acquire);
+        if (epoch == fresh_epoch && Fresh(first, last)) return false;
+        bool stop = false;
+        for (u64 page = first; page <= last; ++page) {
+            const Page& at = pages[page];
+            if (at.owned || at.refused_until > frame || at.frame == ~u64{0}) return false;
+            stop |= at.epoch != epoch && !stop && ((at.frame + 1 < frame && !Finished(at.frame)) || LastDrawn(page, page, frame) != 0);
+        }
+        return stop;
+    }
+
     /// PERF-GT7-826: how much of a binding of `size` bytes a draw may read: all of it, or with no end known the first bytes.
     u64 Needed(VAddr address, u64 size) const {
         return size <= MaxRange || OfCard(address, size) ? size : std::min(Reach(), Left(address));
@@ -166,7 +183,7 @@ public:
         if (Mode() >= 2 && Usable(address, size, true) && Refresh(offset, size, frame, true)) {
             NoteLane(offset, size);
             // PERF-GT7-769: over what the last frame's draws may still read.
-            if (const u64 of = LastDrawn(offset >> PageBits, last, frame)) AwaitDrawn(of, frame);
+            if (const u64 of = LastDrawn(offset >> PageBits, last, frame)) AwaitDrawn(of, frame, true);
             // PERF-GT7-826: one more job of the same list. The game's bytes were compared in this epoch: they need not be read again.
             // SUGO has some 20 jobs a list, each read all of it: 300 MB a frame.
             if (std::ranges::any_of(owned, [&](const Owned& o) {
@@ -262,7 +279,7 @@ private:
     void AwaitReaders(u64 of, u64 frame) {
         if (of == ~u64{0} || of + 1 >= frame || Finished(of)) return;
         ++CardWrites::g_early_pages;
-        Await(of, frame);
+        Await(of, frame, 0);
     }
 
     /// PERF-GT7-769: a frame is built while the card still draws the one whose memory it takes over, and GT7's compute
@@ -307,23 +324,26 @@ private:
         return std::memcmp(now.data(), buffer.mapped_data.data() + from, PageBytes) != 0;
     }
 
-    void AwaitDrawn(u64 of, u64 frame) {
+    void AwaitDrawn(u64 of, u64 frame, bool write) {
         static const bool wait = [] {
             const char* env = std::getenv("SHADGT_VR_BUILD_EARLY_WAIT");
             return !(env && env[0] == '0');
         }();
         if (!wait) return;
         ++RytyVr::Early::g_page_waits;
-        Await(of, frame);
+        Await(of, frame, write ? 2 : 1);
     }
 
-    void Await(u64 of, u64 frame) {
+    void Await(u64 of, u64 frame, u32 kind) {
         CardWrites::g_last_early = frame;
         static const bool wait = [] {
             const char* env = std::getenv("SHADGT_GT7_FRAME_COPY_WAIT");
             return !(env && env[0] == '0');
         }();
-        if (wait) wait_for(scheduler, last_use[of % last_use.size()].second);
+        if (!wait) return;
+        const auto from = std::chrono::steady_clock::now(); // DIAG-GT7-935: seldom, and each stops the recorder
+        wait_for(scheduler, last_use[of % last_use.size()].second);
+        RytyVr::Early::NoteStop(kind, u32(frame - of), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count());
     }
 
     bool Refresh(u64 offset, u64 size, u64 frame, bool write = false) {
@@ -351,7 +371,7 @@ private:
             AwaitReaders(at.frame, frame); // FIX-GT7-459
             if (const u64 of = at.frame != ~u64{0} ? LastDrawn(page, page, frame) : 0) {
                 if (Changed(page, at)) {
-                    AwaitDrawn(of, frame);
+                    AwaitDrawn(of, frame, false);
                 } else {
                     // FIX-GT7-779: nothing to copy. The command thread would do it later, over bytes the card still reads,
                     // and by then the game may have filled the page for the next frame. (at.frame stays.)
@@ -457,7 +477,7 @@ private:
             if (o.last < frame && !Finished(o.last)) { // FIX-GT7-459: its draws are still to come
                 ++(old ? CardWrites::g_early_owned : CardWrites::g_early_changed);
                 if (changed) CardWrites::NoteSaved(begin + o.begin, o.end - o.begin, o.frame, frame, 1);
-                Await(o.last, frame);
+                Await(o.last, frame, 3);
             } else if (changed && o.last == frame) { // this frame's own draws may read it: no waiting for those
                 ++CardWrites::g_changed_now;
                 CardWrites::NoteSaved(begin + o.begin, o.end - o.begin, o.frame, frame, 2);
@@ -587,6 +607,10 @@ public:
     /// PERF-GT7-871 (not where copies take turns)
     bool OnlyGames(u64 offset, u64 size) const {
         return Count() == 1 && copies[0]->OnlyGames(offset, size);
+    }
+
+    bool WouldStop(VAddr address, u64 size, u64 frame) {
+        return Count() == 1 && copies[0]->WouldStop(address, size, frame);
     }
 
     std::optional<std::pair<vk::Buffer, u64>> Read(VAddr address, u64 size, u64 frame) {

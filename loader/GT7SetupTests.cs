@@ -1,6 +1,7 @@
 // GT7 setup regression checks (from ryGT7, FEAT-GTS-290). Built with test-launcher.cmd; uses synthetic dumps beside its folder.
 // SPDX-License-Identifier: GPL-2.0-only
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -80,6 +81,43 @@ namespace RyGT
             Check(!OfflinePatch.Current171(Gt7Update173.Stamp, path), "A 1.73 stamp matched 1.71");
         }
 
+        // FEAT-GT7-917: synthetic locale fields at arbitrary alignment, without game files.
+        static void ThaiChecks()
+        {
+            Check(Gt7Thai.Requested("CUSA24769", true, "27"), "Thai selected");
+            Check(!Gt7Thai.Requested("CUSA24767", true, "27"), "Wrong region");
+            Check(!Gt7Thai.Requested("CUSA24769", false, "27"), "Wrong version");
+            Check(!Gt7Thai.Requested("CUSA24769", true, "1"), "English selected");
+            Check(!Gt7Thai.Requested("CUSA24769", true, null), "No selection");
+            byte[] table = new byte[547];
+            Encoding.ASCII.GetBytes("GB,FR,DE,IT,ES,PT,NL,RU,PL,TR,EL,CZ,AR,JP").CopyTo(table, 17);
+            Encoding.ASCII.GetBytes("US,FR,JP,BP,MS").CopyTo(table, 209);
+            Encoding.ASCII.GetBytes("US,TW,KR,TH,CN").CopyTo(table, 401);
+            var expected = (byte[])table.Clone();
+            var duplicate = table.Concat(table).ToArray();
+            Reject(() => Gt7Thai.IncludeThai(duplicate), "Ambiguous list accepted");
+            Check(duplicate.SequenceEqual(table.Concat(table)), "Partial edit on failure");
+            var dirty = (byte[])table.Clone();
+            dirty[225] = 1;
+            Reject(() => Gt7Thai.IncludeThai(dirty), "Nonzero padding accepted");
+            Reject(() => Gt7Thai.IncludeThai(table.Take(510).ToArray()), "Truncated field accepted");
+            Reject(() => Gt7Thai.IncludeThai(new byte[0]), "Empty data accepted");
+            var other = (byte[])table.Clone();
+            other[401] = 0;
+            Reject(() => Gt7Thai.IncludeThai(other), "Missing Asian field accepted");
+            Encoding.ASCII.GetBytes(",TH").CopyTo(expected, 223);
+            Check(Gt7Thai.IncludeThai(table) && table.SequenceEqual(expected), "Only TH should be appended");
+            Check(!Gt7Thai.IncludeThai(table) && table.SequenceEqual(expected), "Thai repeated");
+            string name = "\u0e2a\u0e21\u0e0a\u0e32\u0e22";
+            Check(PlayerProfile.ValidLocalName(name, GameKind.GT7), "15 byte Thai name");
+            Check(PlayerProfile.ValidLocalName(name + "1", GameKind.GT7), "16 byte mixed name");
+            Check(!PlayerProfile.ValidLocalName(name + "12", GameKind.GT7), "17 bytes accepted");
+            Check(!PlayerProfile.ValidLocalName("\u0e48" + name, GameKind.GT7), "Leading tone mark accepted");
+            Check(!PlayerProfile.ValidName(name), "Online ID changed");
+            Check(!PlayerProfile.ValidLocalName(name, GameKind.GTSport), "GT Sport changed");
+            Check(PlayerProfile.ValidLocalName("Abc-123_", GameKind.GT7), "ASCII ID rejected");
+        }
+
         static void Update173Checks(string root)
         {
             // FEAT-GT7-313: a modified input requires a validated local reference.
@@ -144,6 +182,75 @@ namespace RyGT
             // FEAT-GT7-319: with 1.71 too.
             Check(new GameLayout(europe, null, runtime).Update == "01.71", "European 1.71 dump accepted");
             Check(GameLayout.Describe(europe, "", out usable) == "Found: Europe (CUSA24767), update 1.71." && usable, "European 1.71 described");
+            // FEAT-RT-185: missing archives are named; the update's and the base game's count together, an empty one does not.
+            // For a version that is listed the sizes count too, and the full check compares the SHA-256.
+            foreach (var which in new[] { GameKind.GT7, GameKind.GTSport })
+            {
+                bool gt7 = which == GameKind.GT7;
+                string where = gt7 ? " in the contents folder: " : ": ", at = GameArchives.Folder(which);
+                var names = GameArchives.Names(which);
+                Check(names.Count == (gt7 ? 33 : 68) && names.Distinct().Count() == names.Count, "Archive count " + which);
+                string part = Path.Combine(root, "archives-" + which), more = part + "-update";
+                Put(part, at + "gt.idx", "index of " + which);
+                foreach (string name in names)
+                    if (name != at + "gt40.vol" && name != at + "gt70.vol") Put(part, name, "data");
+                Check(GameArchives.Text(which, GameArchives.Problems(which, part, "")) == "2 game files are missing or damaged" + where + "gt40.vol, gt70.vol.", "Missing archives named " + which);
+                Check(GameArchives.Text(which, GameArchives.Problems(which, part, ""), 1) == "2 game files are missing or damaged" + where + "gt40.vol and 1 more (all of them are in the log).", "A long list is cut " + which);
+                Put(more, at + "gt40.vol", "data");
+                Put(part, at + "gt70.vol", "");
+                Check(GameArchives.Text(which, GameArchives.Problems(which, part, more)) == "1 game file is missing or damaged" + where + "gt70.vol.", "An empty archive counts as missing " + which);
+                Put(part, at + "gt70.vol", "data");
+                Check(GameArchives.Text(which, GameArchives.Problems(which, part, more)) == null, "A complete game has no message " + which);
+                var find = GameArchives.InFolders(more, part);
+                Check(!GameArchives.Version(which, find).Known, "Another version is not known " + which);
+                var report = new List<string>();
+                long last = 0, all = 0;
+                Check(GameArchives.Verify(which, find, true, report.Add, (d, n) => { last = d; all = n; }, () => false).Count == 0 && report.All(l => l.EndsWith(" not known")) &&
+                      last == all && all == 4 * names.Count, "The full check reads every file " + which);
+                Check(GameArchives.Verify(which, find, false, report.Add, (d, n) => { }, () => true) == null, "The check stops " + which);
+                var before = GameArchives.Lists;
+                try
+                {
+                    string right = GameLayout.Sha256(Encoding.UTF8.GetBytes("data")).ToLowerInvariant();
+                    GameArchives.Lists = new[] { which + "|Test version|" + GameLayout.Sha256(Encoding.UTF8.GetBytes("index of " + which)).ToLowerInvariant() + "\ngt40.vol 4 " + right + " " + right + "\ngt50.vol 4 " + right + " " + right +
+                                                 "\ngt60.vol 5 " + right + " " + right + "\ngt61.vol 3 " + right + " " + right + "\ngt62.vol 4 " + new string('0', 64) + " " + right + "\n" };
+                    Check(GameArchives.Version(which, find).Label == "Test version", "The version is found by its index " + which);
+                    string absent = gt7 ? "gt50.vol, " : "";
+                    Check(string.Join(", ", GameArchives.Problems(which, part, more)) == absent + "gt60.vol (cut short), gt61.vol (wrong size)", "Sizes are compared " + which);
+                    Check(string.Join(", ", GameArchives.Verify(which, find, false, report.Add, (d, n) => { }, () => false)) == absent + "gt60.vol (cut short), gt61.vol (wrong size)", "Samples miss what they did not read " + which);
+                    Check(string.Join(", ", GameArchives.Verify(which, find, true, report.Add, (d, n) => { }, () => false)) ==
+                          absent + "gt60.vol (cut short), gt61.vol (wrong size), gt62.vol (damaged)", "Hashes are compared " + which);
+                }
+                finally { GameArchives.Lists = before; }
+            }
+            string locked = Path.Combine(root, "archives-locked");
+            Put(locked, "gt.idx", "index");
+            using (File.Open(Path.Combine(locked, "gt.idx"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                Check(GameArchives.Warning(GameKind.GTSport, GameArchives.InFolders(locked)) == null, "An index that can't be read gives no error");
+            Check(GameArchives.Warning(GameKind.GTSport, GameArchives.InFolders(locked)).StartsWith("68 game files are missing"), "Read again once it can be");
+            Check(GameArchives.Warning(GameKind.GTSport, GameArchives.InFolders("a|b")) == null, "What is no path gives no error");
+            // The samples: every 32 MB and the end; a change between them is only found by reading the whole file.
+            string big = Path.Combine(root, "samples.vol");
+            using (var stream = File.Create(big)) stream.SetLength(70L << 20);
+            Func<long, string[]> change = delegate (long place)
+            {
+                using (var stream = File.OpenWrite(big)) { stream.Position = place; stream.WriteByte(1); }
+                var now = new[] { GameArchives.SampleHash(big, null, null), GameArchives.Hash(big, null, null) };
+                using (var stream = File.OpenWrite(big)) { stream.Position = place; stream.WriteByte(0); }
+                return now;
+            };
+            string sampled = GameArchives.SampleHash(big, null, null), whole = GameArchives.Hash(big, null, null);
+            Check(change(32L << 20)[0] != sampled && change((70L << 20) - 1)[0] != sampled, "Samples see a change in them");
+            Check(change(40L << 20)[0] == sampled && change(40L << 20)[1] != whole, "The full check sees every change");
+            Check(GameArchives.Problems(GameKind.GT7, new GameLayout(europe, null, runtime).Get).Count == 32, "Set up counts the files it found");
+            foreach (var list in GameArchives.Lists)
+            {
+                var lines = list.Trim().Split('\n');
+                var head = lines[0].Split('|');
+                var names = GameArchives.Names((GameKind)Enum.Parse(typeof(GameKind), head[0])).Select(Path.GetFileName);
+                Check(head.Length == 3 && head[2].Length == 64 && lines.Skip(1).All(l => System.Text.RegularExpressions.Regex.IsMatch(l, "^gt\\w\\w\\.vol [1-9][0-9]+ [0-9a-f]{64} [0-9a-f]{64}$")) &&
+                      new HashSet<string>(names).SetEquals(lines.Skip(1).Select(l => l.Split(' ')[0])), "The list of " + head[1]);
+            }
             Sfo(europe, GameLayout.EuropeanTitleId, "01.55");
             Check(GameLayout.Describe(europe, "", out usable).EndsWith("not supported.") && !usable, "Another European update described");
             var elf = new byte[64];
@@ -817,6 +924,7 @@ namespace RyGT
                     Console.WriteLine("PASS: " + checks + " bundled GT7 profile checks");
                     return 0;
                 }
+                ThaiChecks();
                 Update173Checks(root);
                 Nightly173Checks(root);
                 SaveGuard171Checks(root);

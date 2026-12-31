@@ -23,6 +23,17 @@
 #version 450
 #extension GL_EXT_fragment_shader_barycentric : require
 #extension GL_EXT_samplerless_texture_functions : require
+#ifdef VR_HEAP // FIX-GT7-997
+#extension GL_GOOGLE_include_directive : require
+#include "vr_heap.glsl"
+#define depths heap_pictures[AT(2u)]
+#define motions heap_pictures[AT(3u)]
+#define now heap_pictures[AT(4u)]
+#define before heap_pictures[AT(5u)]
+#define depth_sampler heap_samplers[AT(6u)]
+#define motion_sampler heap_samplers[AT(7u)]
+#define smooth_sampler heap_samplers[AT(8u)]
+#else
 
 layout(push_constant) uniform Push {
     layout(offset = 16) uvec4 offsets;
@@ -35,14 +46,17 @@ layout(set = 0, binding = 5) uniform texture2D before;
 layout(set = 0, binding = 6) uniform sampler depth_sampler;
 layout(set = 0, binding = 7) uniform sampler motion_sampler;
 layout(set = 0, binding = 8) uniform sampler smooth_sampler;
+#endif
 
 layout(location = 0) pervertexEXT in vec4 places[3];
 layout(location = 0) out vec4 kept;  // speed and swing, blue, green, red: the next picture's "before"
 layout(location = 1) out vec4 shown;
 
+#ifndef VR_HEAP
 float C(uint index) {
     return uintBitsToFloat(words[index + (bitfieldExtract(offsets.x, 0, 8) >> 2)]);
 }
+#endif
 
 vec3 Light(vec3 c) { // Pressed's other way
     c.x = min(c.x, 0.99998);

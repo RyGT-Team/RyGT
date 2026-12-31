@@ -52,8 +52,10 @@
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "ryty_gpu/ryty_input_bridge.h"
 #include "ryty_gpu/ryty_camera.h"
+#include "ryty_gpu/ryty_wheel_overlay.h"
 #include "ryty_gpu/ryty_library.h"
 #include "ryty_gpu/ryty_upscaler_status.h"
+#include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_cards.h"
 #include "ryty_gpu/native/gts_hooks.h"
 #include "ryty_gpu/native/image_registry.h"
@@ -566,6 +568,7 @@ void DrawTestTitle(float top) {
 void DrawFpsCounter() {
     DrawWatermark();
     Ryty::DrawControllerOverlay();
+    Ryty::DrawWheelOverlay();
     Ryty::Camera::DrawOverlay();
     DrawPrecompileProgress(); // FIX-SGT-411: PERF-100's "Compiling new shaders..." notice is gone
     DrawPrepareProgress();    // FEAT-SGT-315
@@ -581,6 +584,8 @@ void DrawFpsCounter() {
     static u64 window_shown = Vulkan::RytyFrameGen::ShownFrames();
     static double fps = 0.0;
     static double shown_fps = 0.0;
+    static u64 window_real = 0, window_made = 0;
+    static int vr_real = 0, vr_made = 0; ///< FEAT-GT7-954: what the headset shows with frame generation
     const auto now = Clock::now();
     const double seconds = std::chrono::duration<double>(now - window_start).count();
     if (seconds >= 0.5) {
@@ -589,13 +594,18 @@ void DrawFpsCounter() {
         fps = (frames - window_frames) / seconds;
         // With frame generation: the frames on screen too (game and generated).
         shown_fps = shown > window_shown ? (shown - window_shown) / seconds : 0.0;
+        const u64 real = Vulkan::RytyVr::g_shown_real.load(std::memory_order_relaxed), made = Vulkan::RytyVr::g_shown_made.load(std::memory_order_relaxed);
+        vr_real = int(std::lround(double(real - window_real) / seconds)), vr_made = int(std::lround(double(real + made - window_real - window_made) / seconds)) - vr_real;
+        window_real = real, window_made = made;
         window_frames = frames;
         window_shown = shown;
         window_start = now;
     }
     char text[192];
     int written = 0;
-    if (shown_fps > 0.0) {
+    if (vr_real + vr_made > 0) {
+        written = std::snprintf(text, sizeof(text), "%d FPS (%d real, %d generated)", vr_real + vr_made, vr_real, vr_made);
+    } else if (shown_fps > 0.0) {
         written = std::snprintf(text, sizeof(text), "%.0f FPS (%.0f shown)", fps, shown_fps);
     } else {
         written = std::snprintf(text, sizeof(text), "%.0f FPS", fps);

@@ -510,6 +510,23 @@ void ClearEntry(u64 records, int car) {
     entry[kEntryPending] = 0;
 }
 
+// DIAG-GT7-978 (RYGT_TEST_SOPHY_PLAYER=1): Sophy drives the player's car too, so that a test race stays among the others at
+// their speed; the game's own driver falls behind them within 20 s. Only without wheel force: never while somebody drives.
+bool DrivesPlayer() {
+#ifdef RYGT_VR_DEV
+    static const bool on = [] {
+        const char* const want = std::getenv("RYGT_TEST_SOPHY_PLAYER");
+        const char* const dry = std::getenv("RYGT_WHEEL_DRY");
+        const bool both = want && want[0] == '1' && dry && dry[0] == '1';
+        if (want) std::fprintf(stderr, "[sophy] DIAG-GT7-978: the player's car is %s\n", both ? "Sophy's too" : "left alone (wheel force is on)");
+        return both;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
 // FEAT-GT7-467: a car Sophy drives shows it wherever the game shows its driver: "(Sophy)" after the name
 // ("T. Reyes (Sophy)": the standings of a race on a screen, the results) and Polyphony's own flag in place of the
 // country's (also in the tag over a car, which is all the headset shows). Both are in the engine's list of the race's
@@ -622,7 +639,7 @@ void Command(u64 records, int player, double now, const std::vector<int>& answer
     // Sophy's commands: the entry's command with "from outside" set, kept until the next one.
     for (size_t i = 0; i < answer_drive.size(); ++i) {
         const int car = answer_drive[i];
-        if (car == player) continue;
+        if (car == player && !DrivesPlayer()) continue;
         u8* entry = reinterpret_cast<u8*>(records + kEntries + car * kEntryStride);
         // FIX-GT7-339: a car in the pits is the game's too (0: on the track, 4: parked in practice or qualifying). She
         // held the throttle of the parked ones down and turned their wheels until the game sent them out.
@@ -726,7 +743,7 @@ void OnFrame() {
     const s32 player = player_car(At<s32>(grid + 0xd0), At<u64>(race + 0x540));
     *reinterpret_cast<s32*>(records + kPlayerIndex) = player;
     // FIX-GT7-791: whatever happened before, no command may be there for the player's own car.
-    if (player >= 0 && player < kMaxCars) {
+    if (player >= 0 && player < kMaxCars && !DrivesPlayer()) {
         const u8* entry = reinterpret_cast<const u8*>(records + kEntries + player * kEntryStride);
         if (entry[kEntryOn] || entry[kEntryPending]) {
             ClearEntry(records, player);
@@ -807,7 +824,7 @@ void OnFrame() {
     for (int c = 0; c < kMaxCars; ++c) {
         if (!states[kStatesHead + kStateStride * c + kStateThere]) continue;
         cars = c + 1;
-        if (c != player) drive.push_back(c);
+        if (c != player || DrivesPlayer()) drive.push_back(c);
     }
     if (player < 0 || player >= cars || drive.empty()) {
         Release(); // no player's car: a replay or a demonstration, which is not Sophy's to drive

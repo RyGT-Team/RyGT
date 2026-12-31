@@ -143,6 +143,11 @@ public:
     /// FEAT-SGT-083: a window slot over buffer [offset, offset + range) that is never freed (the
     /// retained draws' table pages, which live as long as the renderer). 0: the heap is full.
     u32 KeptWindow(vk::Buffer buffer, u64 offset, u64 range);
+    /// FIX-GT7-995: a slot for one view or whole buffer of the headset's own. It is no answer of Slots, so handles that die
+    /// or come back do not touch it: it stays until FreeOwn. 0: the heap is full.
+    u32 OwnSlot(Kind kind, u64 handle);
+    /// The GPU must be done with every list whose tables name the slot.
+    void FreeOwn(Kind kind, u32 slot);
     /// FEAT-SGT-083: moves on whenever handles are dropped (odd while they are): a table whose
     /// slots were looked up at one even value still holds while it stays.
     u64 DropSequence() const {

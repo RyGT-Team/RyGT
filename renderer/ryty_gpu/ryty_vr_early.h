@@ -32,6 +32,11 @@ inline void Note(Reads kind) noexcept {
 constexpr std::uint32_t Held = (1u << NewMirror) | (1u << Gather) | (1u << NoCopy); // ByDispatch: see how often
 /// Of the per-frame copy: pages due again that the last frame's draws may still read, and those that had changed (the recorder).
 inline std::uint64_t g_pages_due = 0, g_page_waits = 0;
+/// DIAG-GT7-935: the recorder's stops until the card is done with a page's last readers: why (0 a read two frames old, 1 a read over the
+/// last frame's draws, 2 a write over them, 3 what the card wrote), how many frames back; in number and ms, the longest too.
+struct Stop { std::uint32_t times = 0, compute = 0; double ms = 0, most = 0; };
+inline std::array<std::array<Stop, 4>, 4> g_stops{};
+inline std::uint64_t g_own_copies = 0, g_own_bytes = 0; ///< PERF-GT7-936
 /// A list for the compute queue is being recorded (the recorder): a frame counts as recorded only when those are done.
 inline bool g_compute_list = false;
 /// A dispatch is being recorded, not a draw (the recorder).
@@ -43,4 +48,9 @@ struct DispatchScope {
     DispatchScope(const DispatchScope&) = delete;
     DispatchScope& operator=(const DispatchScope&) = delete;
 };
+inline void NoteStop(std::uint32_t kind, std::uint32_t back, double ms) noexcept {
+    Stop& stop = g_stops[kind & 3][back < 3 ? back : 3];
+    ++stop.times, stop.compute += g_compute_list, stop.ms += ms;
+    if (ms > stop.most) stop.most = ms;
+}
 } // namespace Vulkan::RytyVr::Early

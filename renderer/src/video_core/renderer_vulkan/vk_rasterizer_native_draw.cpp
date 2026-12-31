@@ -4,11 +4,14 @@
 #include "ryty_gpu/ryty_vr_focus.h"
 #include "ryty_gpu/ryty_vr_programs.h"
 #include "common/read_once.h"
+#include "common/vr_switch.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "video_core/renderer_vulkan/vk_bindless_heap.h"
 #include "video_core/renderer_vulkan/glass_motion.h"
 #include "video_core/renderer_vulkan/card_writes.h"
 #include "video_core/renderer_vulkan/corner_in_place.h"
 #include "video_core/renderer_vulkan/level_in_place.h"
+#include "video_core/renderer_vulkan/pass_fold.h"
 #include "video_core/renderer_vulkan/cull_watch.h"
 
 #ifdef RYGT_VR_DEV
@@ -121,6 +124,8 @@ template<class F> auto TimedProofInvoke(ProofPhaseStats&,bool,F&& fn) {
 
 bool RytyGt7RacePaused();
 bool RytyRaceStartSignal(); // GAME-006: a hook reads the race's state
+bool RytyRaceRunning();     // the same: from the countdown to the finish, not while paused, never in a replay
+bool RytyIdleDemo();        // FEAT-SGT-387
 namespace {
 
 
@@ -882,9 +887,14 @@ void NativeRenderer::YieldToMappingChanges() {
 // pipeline, targets, state, vertices, textures and unchanged buffers, nothing looked up again.
 static int DrawRepeatMode() {
     static const int mode = [] {
-        // PERF-GT7-318: draws bound without sets, or recognised before their pipeline is looked up, have upstream's
-        // ways of their own for the draws that come again (SelectSeenAhead, FEAT-SGT-083 to 095).
-        if (Common::BindlessOn() || Rasterizer::SeenSelectOn()) return 0;
+        // PERF-GT7-318: draws recognised before their pipeline is looked up have upstream's ways of their own for the draws
+        // that come again (SelectSeenAhead, FEAT-SGT-083 to 095).
+        if (Rasterizer::SeenSelectOn()) return 0;
+        // PERF-GT7-992 (SHADGT_BINDLESS_REPEAT=0: off): draws bound without sets are repeated in the headset only.
+        if (Common::BindlessOn()) {
+            const char* const bindless = std::getenv("SHADGT_BINDLESS_REPEAT");
+            if (!Common::VrAsked() || (bindless && bindless[0] == '0')) return 0;
+        }
         const char* env = std::getenv("SHADGT_DRAW_REPEAT");
         return env && env[0] == '0' ? 0 : env && env[0] == 'c' ? 2 : 1;
     }();
@@ -895,8 +905,26 @@ bool Rasterizer::ChecksRepeats() {
     return DrawRepeatMode() == 2;
 }
 
+// PERF-GT7-999 (SHADGT_DRAW_REPEAT=u, bindless): the repeats are drawn, and the tables they take as uploaded are read back.
+bool Rasterizer::ChecksTables() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_DRAW_REPEAT");
+        return Common::BindlessOn() && env && (env[0] == 'u' || env[0] == 'c') && DrawRepeatMode() != 0;
+    }();
+    return on;
+}
+
 bool Rasterizer::RepeatsDraws() {
     return DrawRepeatMode() != 0;
+}
+
+bool Rasterizer::JoinsEyePairs() {
+    static const bool wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_PAIRS");
+        if (env && (env[0] == '0' || env[0] == 'o')) return false;
+        return Common::BindlessOn() ? RytyVr::BindlessPairs() && DrawRepeatMode() != 0 : DrawRepeatMode() == 1; // PERF-GT7-1155
+    }();
+    return wanted;
 }
 
 // PERF-GT7-879 (SHADGT_REPEAT_LETTERS=1; no gain at rainy Spa): draws with a geometry shader (GT7's lettering, two vertices each) are recorded
@@ -930,9 +958,12 @@ struct RepeatCheck {
     vk::Buffer args{}, count{}; ///< PERF-GT7-761
     u64 args_offset = 0, count_offset = 0;
     u32 max_count = 0;
+    u32 table_sets = 0; ///< PERF-GT7-992: the stages' tables with bindless
+    std::array<std::vector<u32>, Shader::Backend::MaxDescriptorSets> tables;
+    std::array<std::vector<u8>, Shader::MaxStageTypes> eyes; ///< PERF-GT7-1155: both eyes' flat words
 } g_repeat_check;
 #ifdef RYGT_VR_DEV
-std::array<u64, 6> g_joins{}; ///< DIAG-GT7-714: joined; not: no other eye, pipeline, nothing kept, other mesh, handed over
+std::array<u64, 7> g_joins{}; ///< DIAG-GT7-714: joined; not: no other eye, pipeline, nothing kept, other mesh, handed over, words shared (PERF-GT7-1155)
 enum RepeatEnd : u32 { Done, NothingBefore, OtherPipeline, OtherVertices, OtherTextures, BindFailed, RepeatEnds };
 std::array<u64, RepeatEnds> g_repeat_ends{};
 void CountRepeat(RepeatEnd end, u64 frame) {
@@ -944,9 +975,9 @@ void CountRepeat(RepeatEnd end, u64 frame) {
                      g_repeat_ends[2] / double(frame - since), g_repeat_ends[3] / double(frame - since),
                      g_repeat_ends[4] / double(frame - since), g_repeat_ends[5] / double(frame - since));
         g_repeat_ends = {};
-        std::fprintf(stderr, "[vr] draws put into the other eye's, a frame: %.1f; not: other words %.1f, pipeline %.1f, nothing kept %.1f, mesh %.1f, handed over %.1f\n",
+        std::fprintf(stderr, "[vr] draws put into the other eye's, a frame: %.1f; not: other words %.1f, pipeline %.1f, nothing kept %.1f, mesh %.1f, handed over %.1f, words shared %.1f\n",
                      g_joins[0] / double(frame - since), g_joins[1] / double(frame - since), g_joins[2] / double(frame - since),
-                     g_joins[3] / double(frame - since), g_joins[4] / double(frame - since), g_joins[5] / double(frame - since));
+                     g_joins[3] / double(frame - since), g_joins[4] / double(frame - since), g_joins[5] / double(frame - since), g_joins[6] / double(frame - since));
         g_joins = {};
         since = frame;
     }
@@ -958,6 +989,227 @@ void CountRepeat(RepeatEnd end, u64 frame) {
 #endif
 } // namespace
 
+#ifdef RYGT_VR_DEV
+namespace {
+/// PERF-GT7-1160 (by turns with RYGT_VR_AB=X): what became of the eyes' passes, for each side. The old side is asked
+/// too, and does not do it. The recorder's.
+struct FoldCounts {
+    struct Side {
+        u64 pictures = 0, begun = 0, back = 0, lost = 0, cleared = 0, again = 0;
+        std::array<u64, u32(PassFold::Fit::Count)> of{}; ///< fits: once for each row of draws; else each draw that began a pass for it
+    };
+    std::array<Side, 2> sides{};
+    u64 frame = ~u64{0};
+    bool side = false, folded = false;
+    bool away = false; ///< old side: the last draws have a pass of their own that would have gone on in the one into `whole`
+    std::array<const Native::ImageEntry*, 8> last{}, whole{};
+    std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+
+    u64 cleared_list = 0, cleared_pass = 0; ///< the last pass that began with a clear, which s.render no longer names: a draw went on in it
+
+    void WentOnCleared(u64 list, u64 pass) {
+        cleared_list = list, cleared_pass = pass;
+        ++sides[side].cleared;
+    }
+    /// A draw into the same pictures as that pass, if it is still open, clears them.
+    void ClearedAgain(u64 list, u64 pass) { sides[side].again += pass != 0 && list == cleared_list && pass == cleared_pass; }
+    /// A full draw into the eyes. `fit`: Count if it was not asked (the same pass goes on). `stayed`: it went on in a pass that is not its own.
+    void Drawn(u64 now, PassFold::Fit fit, bool stayed, bool began, const std::array<const Native::ImageEntry*, 8>& colors) {
+        if (now != frame) {
+            Tell();
+            frame = now;
+            side = RytyVr::Ab::Side('X');
+            ++sides[side].pictures;
+            folded = away = false;
+        }
+        Side& s = sides[side];
+        s.begun += began;
+        if (stayed) {
+            if (!folded || colors != last) ++s.of[u32(fit)];
+        } else if (side && PassFold::DoesFit(fit)) {
+            ++s.lost; // something ended the pass after it was asked
+        } else if (fit != PassFold::Fit::Count) {
+            if (PassFold::DoesFit(fit)) {
+                if (!away) whole = last;
+                away = colors != whole;
+                ++s.of[u32(fit)];
+            } else if (!side && away && fit == PassFold::Fit::More && Within(colors)) {
+                ++s.back; // on the new side the pass into `whole` would still be open
+                away = colors != whole;
+            } else {
+                away = false;
+                ++s.of[u32(fit)];
+            }
+        } else if (folded && !began) {
+            ++s.back;
+        }
+        folded = stayed;
+        last = colors;
+    }
+    bool Within(const std::array<const Native::ImageEntry*, 8>& colors) const {
+        for (u32 i = 0; i < colors.size(); ++i) {
+            if (colors[i] && colors[i] != whole[i]) return false;
+        }
+        return true;
+    }
+    void Tell() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - since < std::chrono::seconds{10}) return;
+        since = now;
+        for (const u32 which : {1u, 0u}) {
+            const Side& s = sides[which];
+            if (s.pictures == 0) continue;
+            const auto of = [&](PassFold::Fit fit) { return double(s.of[u32(fit)]) / double(s.pictures); };
+            using enum PassFold::Fit;
+            std::fprintf(stderr,
+                         "[fold] PERF-GT7-1160, %s side, %llu pictures: eye pass starts a picture %.1f; %s: depth only %.1f, fewer colours %.1f, after a clear %.1f, ways back %.1f; "
+                         "not: no pass open %.1f, clear %.1f, other depth %.1f, other shape %.1f, open pass is the smaller %.1f, formats %.1f, samples %.1f, reads %.1f, "
+                         "counting %.1f, tessellation %.1f, special %.1f, ended meanwhile %.1f; in all: %llu passes that began with a clear went on, %llu of them were then cleared again\n",
+                         which ? "new" : "old", (unsigned long long)s.pictures, double(s.begun) / double(s.pictures), which ? "gone on in it" : "could go on in it", of(DepthOnly), of(Fewer),
+                         of(Cleared), double(s.back) / double(s.pictures), of(NoPass), of(Clears), of(OtherDepth), of(OtherShape), of(More), of(Formats), of(Samples), of(Reads),
+                         of(Counting), of(Tessellated), of(Special), double(s.lost) / double(s.pictures),
+                         (unsigned long long)s.cleared, (unsigned long long)s.again);
+        }
+        sides = {};
+    }
+};
+FoldCounts g_fold_counts;
+} // namespace
+#endif
+
+u32 NativeRenderer::FoldOf(const Targets& targets, const GraphicsPipeline& pipeline, const DrawBindings& b) const {
+    using enum PassFold::Fit;
+    const Stream& s = Ctx().stream;
+    const auto& open = s.open_pass;
+    if (!s.rendering || open.pass != s.pass_serial || open.list != s.serial) return u32(NoPass);
+    // (Shader objects set the blending of their own slots only; all of the pass's would need it: vkCmdDraw 07476.)
+    if (pipeline.UsesShaderObjects() || s.hud || s.fb_open || s.fb_held || s.open_writeback || !b.stored.empty() || b.writes_buffers || !b.gpu_writes.empty() || b.region_writeback || b.failed) {
+        return u32(Special);
+    }
+    const auto& key = pipeline.GetGraphicsKey();
+    std::array<bool, 8> writes{};
+    for (u32 cb = 0; cb < writes.size(); ++cb) {
+        const auto& color = key.color_buffers[cb];
+        // (Behind the pipeline's last slot there is no format, whatever the key says.)
+        writes[cb] = bool(key.write_masks[cb]) || (cb < key.num_color_attachments && (color.data_format != AmdGpu::DataFormat::FormatInvalid || color.hdr_ui_layer));
+    }
+    const auto fit = PassFold::Of(s.render, targets.state, writes);
+    if (!PassFold::DoesFit(fit)) return u32(fit);
+    if (open.samples != pipeline.RasterSamples()) return u32(Samples);
+    if (pipeline.LdsEmulation() != 0 || !s.lds_readers.empty()) return u32(Tessellated);
+    // The end of the pass copies the counts: a later one would give a glare an older answer.
+    if (!OcclusionIdle() || (occlusion && occlusion->book.HasPending())) return u32(Counting);
+    // What is attached and not the draw's own target must not be read. NeedsBarrierFor finds what the pass's draws noted; a pass begun
+    // again behind a barrier may have noted nothing yet.
+    for (const auto* entry : b.sampled) {
+        if (entry && (entry == open.depth || std::ranges::find(open.colors, entry) != open.colors.end())) return u32(Reads);
+    }
+    return u32(fit);
+}
+
+// PERF-GT7-1199 (SHADGT_GT7_SKIP_HIDDEN_WET=0: off): see hidden_draws.h. What is left out costs the recorder nothing but this look-up.
+static bool WetSkipOn() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_GT7_SKIP_HIDDEN_WET");
+        return Common::IsGt7() && !(env && env[0] == '0');
+    }();
+    return on;
+}
+// Only while somebody drives: where the camera jumps (a replay's cuts, photos) what comes into view would be missing for some pictures.
+static bool WetSkipNow() {
+    return RytyRaceRunning() && !RytyIdleDemo(); // (the demo at the title is a race with such cuts)
+}
+bool NativeRenderer::IsWetView() const {
+    const Stream& s = Ctx().stream;
+    const u32 width = RytyVr::WetViewWidth();
+    return s.rendering && width != 0 && s.render.width == width && s.render.height == width / 2 && s.render.num_layers == (RytyVr::InStereo() ? 2 : 1);
+}
+/// Whether a draw none of whose pixels pass writes the stencil all the same.
+static bool StencilWithoutPixels(const AmdGpu::Regs& regs) {
+    constexpr auto keep = AmdGpu::StencilFunc::Keep;
+    const auto& s = regs.stencil_control;
+    return regs.depth_control.stencil_enable && (s.stencil_fail_front != keep || s.stencil_zfail_front != keep || s.stencil_fail_back != keep || s.stencil_zfail_back != keep);
+}
+static std::array<u64, 5> WhatIsDrawn(const auto& selected, const AmdGpu::Regs& regs, bool is_indexed, u32 index_offset) {
+    return {u64(selected.pipeline), is_indexed ? regs.index_base_address.Address<u64>() : 0, u64{regs.num_indices} << 32 | regs.num_instances.NumInstances(),
+            u64{index_offset} << 32 | regs.index_offset, is_indexed};
+}
+static bool WritesMemory(const GraphicsPipeline& pipeline) {
+    for (const Shader::Info* const stage : pipeline.CanonicalStages()) {
+        if (!stage) continue;
+        for (const auto& one : stage->buffers) if (one.is_written) return true;
+        for (const auto& one : stage->images) if (one.is_written) return true;
+    }
+    return false;
+}
+bool NativeRenderer::LeaveOutOfWetView(bool is_indexed, u32 index_offset) {
+    WetView& w = wet_view;
+    w.asks = false;
+    w.draws.Forget();
+    if (w.failed || in_async || Ctx().side.open) return false;
+    const auto& regs = r.liverpool->DrawRegs();
+    const auto* const selected = r.Rec().selected_pipeline;
+    // Every draw into the view is counted, the one that opens its pass and those that are never left out as well.
+    const auto extent = r.liverpool->DrawCbExtent(0);
+    const u32 wide = RytyVr::WetViewWidth();
+    if (!regs.color_buffers[0] || wide == 0 || extent.width != wide || extent.height != wide / 2 || !selected || selected->is_compute || !selected->pipeline) return false;
+    // It does more than draw, or draws in more than one command.
+    const bool plain = !selected->is_quad_list && !StencilWithoutPixels(regs) && !regs.depth_render_control.depth_clear_enable && !regs.depth_render_control.stencil_clear_enable &&
+                       selected->pipeline->LdsEmulation() == 0 && Classify(regs) == Filter::Draw && OcclusionIdle();
+    if (!w.pool) {
+        if (!r.instance.IsHostQueryResetSupported()) return w.failed = true, false;
+        const auto [result, pool] = r.instance.GetDevice().createQueryPool({.queryType = vk::QueryType::eOcclusion, .queryCount = HiddenDraws::Slots});
+        if (result != vk::Result::eSuccess) return w.failed = true, false;
+        r.instance.GetDevice().resetQueryPool(pool, 0, HiddenDraws::Slots);
+        w.pool = pool; // for as long as the game runs
+    }
+    if (std::exchange(w.read_frame, frame) != frame) {
+        w.draws.Read([&](u64 tick) { return r.scheduler.IsFree(tick); }, [&](u32 first, u32 count, u64* pixels) {
+            const vk::Device device = r.instance.GetDevice();
+            if (device.getQueryPoolResults(w.pool, first, count, count * sizeof(u64), pixels, sizeof(u64), vk::QueryResultFlagBits::e64) != vk::Result::eSuccess) {
+                std::fill_n(pixels, count, u64{1}); // no answer counts as seen
+            }
+            device.resetQueryPool(w.pool, first, count);
+        });
+        if (frame >= w.told_frame + 900) {
+            const double pictures = double(frame - w.told_frame);
+            if (w.told_frame != 0) {
+                std::fprintf(stderr, "[vr] PERF-GT7-1199: the wet road's view, a picture: %.0f draws, %.0f left out; %.2f came back, with %.0f pixels each, %llu at most\n", w.drawn / pictures, w.left_out / pictures,
+                             w.draws.came_back / pictures, w.draws.came_back ? double(w.draws.back_pixels) / w.draws.came_back : 0.0, (unsigned long long)w.draws.back_most);
+            }
+            w.told_frame = frame, w.drawn = w.left_out = w.draws.came_back = w.draws.back_pixels = w.draws.back_most = 0;
+        }
+    }
+    const auto what = WhatIsDrawn(*selected, regs, is_indexed, index_offset);
+    const u64 key = XXH3_64bits(what.data(), sizeof(what));
+    const auto say = w.draws.Next(key, frame, plain && WetSkipNow() && IsWetView() && regs.color_buffers[0].Address() == w.target && RytyVr::Ab::Side('}'));
+    if (say == HiddenDraws::Say::LeaveOut) return ++w.left_out, w.left_out_job = r.Rec().job, w.left_out_what = what, true;
+    ++w.drawn;
+    if (say == HiddenDraws::Say::DrawAndAsk) w.asks = plain && !WritesMemory(*selected->pipeline); // (never asked: never left out)
+    return false;
+}
+/// Around the draw's own command.
+class NativeRenderer::WetQuery {
+public:
+    explicit WetQuery(NativeRenderer& n) : renderer{n} {
+        WetView& w = n.wet_view;
+        if (n.in_async || !n.IsWetView()) return;
+        if (const auto& target = n.r.liverpool->DrawRegs().color_buffers[0]; target) w.target = target.Address();
+        if (!std::exchange(w.asks, false) || !n.OcclusionIdle()) return;
+        slot = w.draws.Ask(n.r.scheduler.CurrentTick());
+        if (slot != HiddenDraws::NoSlot) CmdBuf{n.Ctx().stream.cmd}.beginQuery(w.pool, slot);
+    }
+    ~WetQuery() {
+        if (slot != HiddenDraws::NoSlot) CmdBuf{renderer.Ctx().stream.cmd}.endQuery(renderer.wet_view.pool, slot);
+    }
+    WetQuery(const WetQuery&) = delete;
+    WetQuery& operator=(const WetQuery&) = delete;
+
+private:
+    NativeRenderer& renderer;
+    u32 slot = HiddenDraws::NoSlot;
+};
+
 bool NativeRenderer::OcclusionIdle() const {
     const auto* const o = occlusion.get();
     return !o || (!o->book.IsOpen() && o->predicate == OcclusionQueryBook::NoSlot);
@@ -967,6 +1219,17 @@ bool NativeRenderer::OcclusionIdle() const {
 #define JOIN_END(why) ++g_joins[why]
 #else
 #define JOIN_END(why) ((void)0)
+#endif
+#ifdef RYGT_VR_DEV
+// DIAG-GT7-1216 (RYGT_TEST_WHERE=1)
+static void NoteJobDraw(const Rasterizer::SelectedPipeline* chosen, const auto& regs) {
+    static const bool on = std::getenv("RYGT_TEST_WHERE") != nullptr;
+    if (!on || !chosen || chosen->is_compute || !chosen->pipeline) return;
+    const auto& stages = chosen->pipeline->CanonicalStages();
+    const auto hash = [&](Shader::SwStage stage) { return stages[u32(stage)] ? stages[u32(stage)]->pgm_hash : 0; };
+    AmdGpu::g_job_draw = {hash(Shader::SwStage::Vertex), hash(Shader::SwStage::Fragment), regs.index_base_address.template Address<VAddr>(),
+                          u64{regs.num_indices} * regs.num_instances.NumInstances()};
+}
 #endif
 #ifdef RYGT_VR_DEV
 // DIAG-GT7-887 (RYGT_TEST_CEILING=1, by turns with RYGT_VR_AB=x): what joining the two eyes of draws the card counts could bring at most. The second
@@ -993,6 +1256,8 @@ static void CheckJoined(const GraphicsPipeline& pipeline, const Rasterizer::Sele
         u64 several{}, pixels{};  ///< more than one went up; the pixel program's words differ too
         u64 pixel_program{};
     };
+    static std::mutex mutex; // (several recorders join: PERF-GT7-1155)
+    std::scoped_lock lock{mutex};
     static std::map<u64, Seen> programs;
     static u64 since = frame, joined = 0, layout = 0;
     const auto stages = pipeline.GetStages();
@@ -1036,14 +1301,54 @@ static void CheckJoined(const GraphicsPipeline& pipeline, const Rasterizer::Sele
     since = frame;
 }
 #endif
+// PERF-GT7-1155 (SHADGT_DRAW_REPEAT=c or u): a stage's table row for its flat words covers both eyes' and names the memory that a join
+// writes to; before a join both hold this draw's words, whatever was joined there earlier.
+// How often the two cases came up that this is about: 0 faults say nothing about one that never did. (c binds in full after each
+// repeat, so there no constants are shared and no join is refused for it: only u meets that one.)
+static thread_local u64 g_eye_rebound = 0, g_eye_refused = 0;
+void NativeRenderer::CheckEyeWords(const DrawBindings& b, std::span<const Shader::Info* const> stages, const char* when) {
+    static thread_local u64 checked = 0, wrong = 0;
+    std::array<u32, Shader::Backend::MaxDescriptorSets> rows{};
+    size_t buffer = 0;
+    for (const auto* const stage : stages) {
+        if (!stage) continue;
+        const u32 set = Shader::Backend::StageSet(u32(stage->sw_stage));
+        for (size_t k = 0; k < stage->buffers.size(); ++k, ++buffer) {
+            const u32 row = 8 + rows[set]++ * 4;
+            if (stage->buffers[k].buffer_type != Shader::BufferType::Flatbuf || stage->eye_words == 0) continue;
+            const char* fault = nullptr;
+            const u32 one = stage->eye_words * u32(sizeof(u32));
+            const size_t used = std::min<size_t>(one, stage->flattened_ud_buf.size() * sizeof(u32));
+            const u8* const right = b.right_eye[u32(stage->sw_stage)];
+            const auto& table = b.tables[set];
+            const u8* mapped = nullptr;
+            u64 address = 0;
+            if (buffer < b.buffers.size()) {
+                for (const auto& chunk : Ctx().stream.chunks) {
+                    if (chunk.buffer->NativeHandle() != u64(VkBuffer(b.buffers[buffer].buffer)) || !chunk.buffer->Mapped()) continue;
+                    mapped = chunk.buffer->Mapped() + b.buffers[buffer].offset;
+                    address = chunk.buffer->GpuAddress() + b.buffers[buffer].offset;
+                }
+            }
+            if (!right || !mapped) fault = "no memory";
+            else if (mapped + one != right) fault = "the right eye's words are elsewhere";
+            else if (row + 4 > table.size() || table[row + 3] != 2) fault = "no address in the table";
+            else if (table[row + 2] != 2 * one) fault = "the size in the table";
+            else if ((u64(table[row]) | u64(table[row + 1]) << 32) != address) fault = "the address in the table";
+            else if (std::memcmp(mapped, stage->flattened_ud_buf.data(), used) != 0) fault = "the left eye's words";
+            else if (std::memcmp(right, stage->flattened_ud_buf.data(), used) != 0) fault = "the right eye's words";
+            ++checked;
+            if (fault && wrong++ < 40) std::fprintf(stderr, "[vr] eye words check: %s, %s, program %llx stage %u\n", when, fault, (unsigned long long)stage->pgm_hash, u32(stage->sw_stage));
+            if (checked % 100000 == 0) std::fprintf(stderr, "[vr] eye words check: %llu stages looked at, %llu faults; words bound again after a join %llu, joins refused as words are shared %llu\n",
+                                                        (unsigned long long)checked, (unsigned long long)wrong, (unsigned long long)g_eye_rebound, (unsigned long long)g_eye_refused);
+        }
+    }
+}
+
 // PERF-GT7-714 (SHADGT_VR_PAIRS=0: off): the second draw of an eye pair becomes more instances of the first, whose
 // command still lies in the ring; only the right eye's flat words are written (RytyVr::EyesPatch reads them).
 bool NativeRenderer::JoinDraw(const GraphicsPipeline& pipeline, bool is_indexed, u32 index_offset) {
-    static const bool wanted = [] {
-        const char* const env = std::getenv("SHADGT_VR_PAIRS");
-        return !(env && (env[0] == '0' || env[0] == 'o')) && DrawRepeatMode() == 1;
-    }();
-    if (!wanted) return false;
+    if (!Rasterizer::JoinsEyePairs()) return false;
     RepeatedDraw& last = repeated;
     const auto* const selected = r.Rec().selected_pipeline;
     if (!selected->repeats || !selected->other_eye) return JOIN_END(1), false;
@@ -1071,11 +1376,32 @@ bool NativeRenderer::JoinDraw(const GraphicsPipeline& pipeline, bool is_indexed,
     CheckJoined(pipeline, *selected, frame);
 #endif
     const auto& stages = pipeline.GetStages();
+    // PERF-GT7-1155: with bindless a stage's constants stay where they are while its words are the same (RepeatTables). An earlier draw
+    // reads them there too, so other words for the right eye can't be put behind them: that draw is recorded by itself.
+    u32 other = 0;
+    if (Common::BindlessOn()) {
+        for (u32 i = 0; i < Shader::MaxStageTypes; ++i) {
+            const Shader::Info* const stage = stages[i];
+            if (!stage || stage->eye_words == 0) continue;
+            if (!last.bindings->right_eye[u32(stage->sw_stage)]) return JOIN_END(2), false;
+            const auto& flat = selected->stages[i].flattened;
+            const auto& left = stage->flattened_ud_buf;
+            const size_t count = std::min<size_t>(flat.size(), stage->eye_words);
+            if (left.size() < count || std::memcmp(flat.data(), left.data(), count * sizeof(u32)) != 0) other |= 1u << u32(stage->sw_stage);
+        }
+        if (other & last.bindings->right_shared) {
+            if (Rasterizer::ChecksTables()) ++g_eye_refused;
+            return JOIN_END(6), false;
+        }
+        if (Rasterizer::ChecksTables()) CheckEyeWords(*last.bindings, stages, "before a join");
+        last.bindings->right_other |= other;
+    }
     for (u32 i = 0; i < Shader::MaxStageTypes; ++i) {
         const Shader::Info* const stage = stages[i];
         if (!stage || stage->eye_words == 0) continue;
         u8* const to = last.bindings->right_eye[u32(stage->sw_stage)];
         if (!to) return JOIN_END(2), false;
+        if (Common::BindlessOn() && !(other & (1u << u32(stage->sw_stage)))) continue; // they lie there
         const auto& flat = selected->stages[i].flattened;
         std::memcpy(to, flat.data(), std::min<size_t>(flat.size(), stage->eye_words) * sizeof(u32));
     }
@@ -1101,7 +1427,8 @@ bool NativeRenderer::FollowsRepeated(bool is_indexed, bool indirect) {
              selected->is_quad_list || last.job + 1 != r.Rec().job || last.frame != frame || last.list != s.list ||
              last.stream_serial != s.serial || last.recording_serial != s.resource_recording_serial || !s.rendering ||
              last.generation != ReuseGeneration() || last.is_indexed != is_indexed ||
-             !binder || !s.cmd.Ring() || temporal.hud_batch_open || in_async || s.fb_held || s.fb_open ||
+             (Common::BindlessOn() ? !RytyVr::Ab::Side('@') || last.bindings->cleared != last.bindings_cleared : !binder) || // PERF-GT7-992
+             !s.cmd.Ring() || temporal.hud_batch_open || in_async || s.fb_held || s.fb_open ||
              RytyVr::t_star_box.known || !late_bound_done.empty() || !binder_held.empty());
 }
 
@@ -1111,8 +1438,13 @@ bool NativeRenderer::FollowsRepeated(bool is_indexed, bool indirect) {
 bool NativeRenderer::JoinNext(u32 index_offset) {
     YieldToMappingChanges();
     std::scoped_lock lock{mutex};
-    if (Ctx().side.open || !FollowsRepeated(true, false)) return false;
     const auto* const selected = r.Rec().selected_pipeline;
+    if (WetView& w = wet_view; w.left_out_job + 1 == r.Rec().job && !in_async && selected->repeats && selected->other_eye &&
+        w.left_out_what == WhatIsDrawn(*selected, r.liverpool->DrawRegs(), true, index_offset) && w.draws.LeftOutToo(frame)) { // PERF-GT7-1199
+        ++w.left_out;
+        return true;
+    }
+    if (Ctx().side.open || !FollowsRepeated(true, false)) return false;
     const GraphicsPipeline* const pipeline = repeated.pipeline;
     if (!selected->repeats || !selected->other_eye || selected->pipeline != pipeline ||
         !PipelineOwnerMatches(pipeline, selected->keepalive[0]) || GlassMotion::Concerns(pipeline->GetGraphicsKey())) {
@@ -1122,8 +1454,11 @@ bool NativeRenderer::JoinNext(u32 index_offset) {
     if (RytyVr::DrawLog::On(frame)) return false; // it is logged there
 #endif
     if (!JoinDraw(*pipeline, true, index_offset)) return false;
+    AmdGpu::CountDraw(true);
+    if (WetSkipOn()) wet_view.draws.JoinedUnasked(); // PERF-GT7-1199
     Ctx().last_draw.plain = false; // FEAT-SGT-095: as with every draw
 #ifdef RYGT_VR_DEV
+    NoteJobDraw(selected, r.liverpool->DrawRegs());
     CountRepeat(Done, frame);
     AmdGpu::g_job_kind = 2; // [jobs] shows these as r1x<height>
     AmdGpu::g_job_width = 1;
@@ -1284,6 +1619,98 @@ void NativeRenderer::CheckNoSpray(Native::ImageEntry& entry) {
 }
 #endif
 
+// PERF-GT7-992: with bindless a draw's bindings are a table a stage: a row a buffer, then a slot a picture and a sampler. All draws
+// take turns with one DrawBindings, so the tables of the draw before still lie there. A row stays if the four descriptor words it was
+// made from are the same; the constants' stays if all of the stage's words are. The others are bound as on the full way, each into its
+// own row. A table without a new row needs no upload either: the list keeps its upload memory until the card is done with it.
+bool NativeRenderer::RepeatTables(std::span<const Shader::Info* const> stages, const AmdGpu::Regs& regs,
+                                  const std::array<std::span<const u32>, Shader::MaxStageTypes>& before, bool other_pictures, DrawBindings& b) {
+    size_t count = 0;
+    for (const auto* const stage : stages) count += stage ? stage->buffers.size() : 0;
+    // SlotsHold: no view, sampler or buffer died since the slots were looked up.
+    if (!b.TablesOnly() || b.failed || b.buffers.size() != count || b.buffer_places.size() != count || count >= b.buffers.capacity() ||
+        b.image_places.size() != b.images.size() || !b.heap->SlotsHold(b.slot_sequence)) {
+        return false;
+    }
+    b.clean_sets = 0;
+    b.pixel.run = 0;
+    b.pixel.kept = false;
+    const Shader::PushData pushed = b.push;
+    std::array<u32, Shader::Backend::MaxDescriptorSets> rows{};
+    rows.fill(8); // as BeginTables
+    u32 changed = 0;
+    size_t at = 0;
+    for (u32 i = 0; i < stages.size(); ++i) {
+        const Shader::Info* const stage = stages[i];
+        if (!stage || stage->buffers.empty()) continue;
+        const u32 set = Shader::Backend::StageSet(u32(stage->sw_stage));
+        const std::span<const u32> flat{stage->flattened_ud_buf}, flat_before = before[i];
+        const bool same_words = std::ranges::equal(flat, flat_before);
+        const auto start = PlanStageResourceBindings(*stage, Shader::Backend::StageStart(u32(stage->sw_stage)), false).buffers;
+        for (u32 k = 0; k < stage->buffers.size(); ++k, ++at, rows[set] += 4) {
+            const auto& desc = stage->buffers[k];
+            if (desc.IsSpecial()) {
+                // The clip planes are registers, which are the same; the direct table is no row with bindless.
+                if (desc.buffer_type == Shader::BufferType::ClipPlanes || desc.buffer_type == Shader::BufferType::DirectTable) continue;
+                const u32 bit = 1u << u32(stage->sw_stage);
+                if (same_words && desc.buffer_type == Shader::BufferType::Flatbuf && !(b.right_other & bit)) {
+                    b.right_shared |= bit;
+                    continue;
+                } // (PERF-GT7-1155: else what a joined draw put behind them for the right eye would be this draw's too)
+                if (same_words && desc.buffer_type == Shader::BufferType::Flatbuf && Rasterizer::ChecksTables()) ++g_eye_rebound;
+            } else if (!desc.is_written) { // (what the card writes is noted at every bind)
+                if (same_words) continue;
+                std::array<u32, 4> now{}, was{};
+                desc.sharp_fetch.Fetch(flat.data(), reinterpret_cast<AmdGpu::Buffer*>(now.data()));
+                desc.sharp_fetch.Fetch(flat_before.data(), reinterpret_cast<AmdGpu::Buffer*>(was.data()));
+                if (now == was) continue;
+            }
+            auto& table = b.tables[set];
+            if (rows[set] + 4 > table.size()) return false;
+            std::fill_n(table.begin() + rows[set], 4, 0u); // a buffer bound empty writes none of them
+            b.table_next[set] = rows[set];
+            auto binding = start;
+            binding.unified += k;
+            binding.buffer += k;
+            BindBuffers(*stage, regs, false, binding, b, k, k + 1);
+            if (b.failed || b.buffers.size() != count + 1 || b.buffer_places.size() != count + 1) return false;
+            b.buffers[at] = b.buffers.back();
+            b.buffers.pop_back();
+            b.buffer_places[at] = b.buffer_places.back();
+            b.buffer_places.pop_back();
+            changed |= 1u << set;
+        }
+    }
+    if (other_pictures) {
+        const size_t images = b.images.size();
+        for (const auto* const stage : stages) {
+            if (!stage || (stage->images.empty() && stage->samplers.empty())) continue;
+            const u32 set = Shader::Backend::StageSet(u32(stage->sw_stage));
+            if (rows[set] > b.tables[set].size()) return false;
+            b.tables[set].resize(rows[set]);
+            changed |= 1u << set;
+        }
+        b.images.clear();
+        b.image_places.clear();
+        b.sampled.clear();
+        b.stored.clear();
+        b.image_entries.clear();
+        b.cube_parts.clear();
+        for (const auto* const stage : stages) {
+            if (!stage) continue;
+            auto binding = PlanStageResourceBindings(*stage, Shader::Backend::StageStart(u32(stage->sw_stage)), false).textures;
+            BindPictures(*stage, regs, binding, b);
+        }
+        if (b.failed || b.images.size() != images || b.image_places.size() != images) return false;
+    }
+    // A buffer's offset byte may lie where the push block says where a table is (the bind of a vertex stage's first ones).
+    for (u32 set = 0; set < Shader::Backend::MaxDescriptorSets; ++set) {
+        if (b.table_sets & (1u << set)) b.push.SetBindlessTable(set, pushed.BindlessTable(set));
+    }
+    b.clean_sets = b.table_sets & ~changed;
+    return true;
+}
+
 bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const IndirectDraw* indirect) {
     RepeatedDraw& last = repeated;
     Stream& s = Ctx().stream;
@@ -1422,11 +1849,13 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
             ring->Published() > c.at) {
             return ++c.elsewhere, false;
         }
+        if (last.bindings->right_shared != 0) return ++c.elsewhere, false; // PERF-GT7-1155
         for (u32 i = 0; i < Shader::MaxStageTypes; ++i) {
             const Shader::Info* const stage = stages[i];
             u8* const to = stage && stage->eye_words != 0 ? last.bindings->right_eye[u32(stage->sw_stage)] : nullptr;
             const auto& flat = selected->stages[i].flattened;
             if (to) std::memcpy(to, flat.data(), std::min<size_t>(flat.size(), stage->eye_words) * sizeof(u32));
+            if (to) last.bindings->right_other |= 1u << u32(stage->sw_stage);
         }
         kept->draws = 2;
         last.job = r.Rec().job;
@@ -1449,6 +1878,50 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
         Report();
         return true;
     }
+#ifdef RYGT_VR_DEV
+    static const bool counts_tables = std::getenv("SHADGT_DIAG_REPEAT_WORDS") != nullptr;
+    if (counts_tables && !indirect) { // DIAG-GT7-943: repeats that only point to other vertex buffers
+        static std::unordered_map<const GraphicsPipeline*, std::vector<bool>> of_tables; // the flat words that say where the vertex buffers are
+        static std::array<u64, 6> kinds{}; // all, the same words, only those of the tables; the same three in the eyes' wide pass
+        static u64 since = frame;
+        const auto [it, fresh] = of_tables.try_emplace(pipeline);
+        const Shader::Info* const vs = stages[u32(Shader::SwStage::Vertex)];
+        if (fresh && vs) {
+            it->second.resize(vs->flattened_ud_buf.size());
+            if (const auto& fetch = pipeline->GetFetchShader(); !fetch.Empty()) {
+                for (const auto& attribute : fetch.attributes) {
+                    const bool in_registers = attribute.sgpr_base == Shader::IR::NumScalarRegs;
+                    const u32 at = in_registers ? attribute.dword_offset : attribute.sgpr_base;
+                    for (u32 i = 0; i < (in_registers ? 4u : 2u); ++i) {
+                        if (at + i < it->second.size()) it->second[at + i] = true;
+                    }
+                }
+            }
+        }
+        u32 differ = 0, elsewhere = 0;
+        for (u32 i = 0; i < Shader::MaxStageTypes; ++i) {
+            const Shader::Info* const stage = stages[i];
+            if (!stage) continue;
+            const auto& next = selected->stages[i].flattened;
+            for (size_t k = 0; k < next.size() && k < stage->flattened_ud_buf.size(); ++k) {
+                if (stage->flattened_ud_buf[k] == next[k]) continue;
+                ++differ;
+                if (stage != vs || k >= it->second.size() || !it->second[k]) ++elsewhere;
+            }
+        }
+        const u32 kind = differ == 0 ? 1 : elsewhere == 0 ? 2 : 0;
+        const bool wide = std::abs(last.viewports.empty() ? 0.0f : last.viewports[0].width) >= 1000.0f;
+        ++kinds[0];
+        if (wide) ++kinds[3];
+        if (kind) ++kinds[kind], kinds[3 + kind] += wide;
+        if (frame >= since + 90) {
+            const double frames = double(frame - since);
+            std::fprintf(stderr, "[words] repeats alone a frame %.0f: same words %.0f, only the vertex tables %.0f; in the eyes %.0f: same %.0f, only tables %.0f\n",
+                         kinds[0] / frames, kinds[1] / frames, kinds[2] / frames, kinds[3] / frames, kinds[4] / frames, kinds[5] / frames);
+            kinds = {}, since = frame;
+        }
+    }
+#endif
     // The new words go into the stages; the selection takes the old ones (and gives them back below).
     if (!r.InstallDrawStages(pipeline, selected->stages, true)) return false;
     pipeline->NoteEyeWords();
@@ -1470,10 +1943,18 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
     if (indirect) arguments = ResolveIndirect(*indirect, is_indexed);
     DrawBindings& before = *last.bindings;
     DrawBindings& b = NextBindings();
-    b.Clear();
-    b.push = before.push;
-    repeating = &last;
-    for (u32 i = 0; i < Shader::MaxStageTypes; ++i) {
+    const bool bindless = Common::BindlessOn(); // PERF-GT7-992
+    bool tables = true;
+    if (bindless) {
+        std::array<std::span<const u32>, Shader::MaxStageTypes> words{};
+        for (u32 i = 0; i < words.size(); ++i) words[i] = selected->stages[i].flattened;
+        tables = &b == &before && RepeatTables(stages, regs, words, other_pictures, b);
+    } else {
+        b.Clear();
+        b.push = before.push;
+        repeating = &last;
+    }
+    for (u32 i = 0; !bindless && i < Shader::MaxStageTypes; ++i) {
         const Shader::Info* const stage = stages[i];
         if (!stage) continue;
         last.stage_flat = selected->stages[i].flattened.data();
@@ -1482,7 +1963,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     repeating = nullptr;
     const size_t buffers = b.writes.size();
-    if (other_pictures && !b.failed) {
+    if (other_pictures && !b.failed && !bindless) {
         for (u32 i = 0; i < Shader::MaxStageTypes; ++i) {
             const Shader::Info* const stage = stages[i];
             if (!stage) continue;
@@ -1492,6 +1973,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     const VertexRecord* vertex_record = nullptr; // PERF-GT7-907: brings its indices too
     const bool recordable = other_vertices && !indirect && !pipeline->LdsEmulation();
+    b.failed |= !tables; // (the full way empties it)
     if (recordable && !b.failed) vertex_record = FindVertexRecord(*pipeline, regs, is_indexed, index_offset, indices);
     if (other_vertices && !b.failed && !vertex_record) {
         indices.attributes.clear();
@@ -1527,7 +2009,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
             for (const auto* const entry : b.sampled) s.read.Add(entry, s.hud);
         }
     } else if (good) {
-        b.images.assign(before.images.begin(), before.images.end());
+        if (!bindless) b.images.assign(before.images.begin(), before.images.end());
         for (size_t i = buffers; i < before.writes.size(); ++i) {
             const auto& from = before.writes[i];
             if (!from.pImageInfo || from.pNext) {
@@ -1537,7 +2019,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
             b.writes.emplace_back(from).pImageInfo = b.images.data() + (from.pImageInfo - before.images.data()); // PERF-GT7-716
             b.write_sets.push_back(before.write_sets[i]);
         }
-        b.sampled.assign(before.sampled.begin(), before.sampled.end());
+        if (!bindless) b.sampled.assign(before.sampled.begin(), before.sampled.end());
         // PERF-GT7-768: as BindTextures would find them: a picture with work due goes the full way.
         const auto twin_newer = [&](const Native::ImageEntry& entry) {
             if (!entry.possible_depth_twin.load(std::memory_order_acquire)) return false;
@@ -1553,14 +2035,28 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
                                     : !twin_newer(*entry));
         }
     }
+    if (good && bindless && Rasterizer::ChecksTables()) CheckEyeWords(b, stages, "repeat"); // PERF-GT7-1155
     if (!good || (DrawRepeatMode() == 2)) {
         if (good) {
+            for (const auto* const stage : stages) { // PERF-GT7-1155
+                if (!stage) continue;
+                const u8* const right = bindless && stage->eye_words != 0 ? b.right_eye[u32(stage->sw_stage)] : nullptr;
+                const size_t one = stage->eye_words * sizeof(u32);
+                auto& eyes = g_repeat_check.eyes[u32(stage->sw_stage)];
+                if (right) eyes.assign(right - one, right + one);
+                else eyes.clear();
+            }
+            if (bindless) CheckUploaded(b, b.clean_sets, false, false); // PERF-GT7-999
             g_repeat_check.waiting = true;
             g_repeat_check.buffers.assign(b.buffers.begin(), b.buffers.end());
             g_repeat_check.images.assign(b.images.begin(), b.images.end());
             g_repeat_check.sampled.assign(b.sampled.begin(), b.sampled.end());
             g_repeat_check.push = b.push;
             g_repeat_check.writes = b.writes.size();
+            g_repeat_check.table_sets = b.table_sets;
+            for (u32 set = 0; bindless && set < b.tables.size(); ++set) {
+                if (b.table_sets & (1u << set)) g_repeat_check.tables[set] = b.tables[set];
+            }
             if (arguments) {
                 g_repeat_check.args = arguments->args, g_repeat_check.args_offset = arguments->args_offset;
                 g_repeat_check.count = arguments->count, g_repeat_check.count_offset = arguments->count_offset;
@@ -1597,6 +2093,11 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
     } ring_hold{r.scheduler.CommandThreadRing()};
     binding_prepared = nullptr;
     PushBindings(*pipeline, vk::PipelineBindPoint::eGraphics, b);
+    if (bindless && b.failed) { // no memory for a table: nothing was bound
+        r.InstallDrawStages(pipeline, selected->stages, true);
+        REPEAT_END(BindFailed);
+        return false;
+    }
     if (last.moved_viewports) {
         s.cmd.setViewportWithCount(vk::ArrayProxy<const vk::Viewport>(u32(last.viewports.size()), last.viewports.data()));
     }
@@ -1622,6 +2123,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
             DrawOffsets(regs, pipeline->GetStage(Shader::SwStage::Vertex), pipeline->GetFetchShader());
         const CmdBuf cmdbuf{s.cmd};
         const OcclusionScope occlusion_scope{*this, regs};
+        const WetQuery wet_query{*this};
         last.numbers = cmdbuf.drawKept({regs.num_indices, regs.num_instances.NumInstances(), instance_offset, s32(vertex_offset), is_indexed}, last.numbers_at);
         if (!OcclusionIdle() || !pipeline->JoinsEyes()) last.numbers = nullptr;
         if (last.numbers) s.cmd.Ring()->ExpectMore();
@@ -1634,6 +2136,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
     NATIVE_DIAGNOSTIC(++stats.draws);
     ++s.commands;
     last.bindings = &b;
+    last.bindings_cleared = b.cleared;
     last.job = r.Rec().job;
     last.recording_serial = s.resource_recording_serial;
     REPEAT_END(Done);
@@ -1642,7 +2145,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
     return true;
 }
 
-void NativeRenderer::CheckRepeat(const DrawBindings& b, const IndirectBuffers* arguments) {
+void NativeRenderer::CheckRepeat(const DrawBindings& b, const IndirectBuffers* arguments, std::span<const Shader::Info* const> stages) {
     auto& check = g_repeat_check;
     check.waiting = false;
     static u64 checked = 0, wrong = 0;
@@ -1651,8 +2154,13 @@ void NativeRenderer::CheckRepeat(const DrawBindings& b, const IndirectBuffers* a
             return vk::Buffer{Handle<VkBuffer_T>(chunk.buffer->NativeHandle())} == buffer;
         });
     };
+    const bool bindless = Common::BindlessOn(); // PERF-GT7-992
+    auto push = b.push;
+    for (u32 set = 0; bindless && set < Shader::Backend::MaxDescriptorSets; ++set) { // where the tables went
+        if (b.table_sets & (1u << set)) check.push.SetBindlessTable(set, 0), push.SetBindlessTable(set, 0);
+    }
     bool same = check.buffers.size() == b.buffers.size() && check.images.size() == b.images.size() &&
-                check.writes == b.writes.size() && std::memcmp(&check.push, &b.push, sizeof(b.push)) == 0;
+                check.writes == b.writes.size() && std::memcmp(&check.push, &push, sizeof(push)) == 0;
     int at = -1;
     for (size_t i = 0; same && i < b.buffers.size(); ++i) {
         const auto &x = check.buffers[i], &y = b.buffers[i];
@@ -1667,6 +2175,40 @@ void NativeRenderer::CheckRepeat(const DrawBindings& b, const IndirectBuffers* a
     if (same && !std::ranges::equal(check.sampled, b.sampled)) { // PERF-GT7-768
         same = false;
         at = 3000;
+    }
+    if (same && bindless) { // the tables behind their first words: a copied buffer's row says another place, but the same size
+        same = check.table_sets == b.table_sets;
+        std::array<u32, Shader::Backend::MaxDescriptorSets> rows{};
+        std::vector<std::pair<u32, u32>> copies; // set, word
+        size_t buffer = 0;
+        for (const auto* const stage : stages) {
+            if (!stage) continue;
+            const u32 set = Shader::Backend::StageSet(u32(stage->sw_stage));
+            for (size_t k = 0; k < stage->buffers.size() && buffer < b.buffers.size(); ++k, ++buffer) {
+                const u32 row = 8 + rows[set]++ * 4;
+                if (uploaded(check.buffers[buffer].buffer) && uploaded(b.buffers[buffer].buffer)) copies.emplace_back(set, row);
+            }
+        }
+        for (u32 set = 0; same && set < b.tables.size(); ++set) {
+            if (!(b.table_sets & (1u << set))) continue;
+            auto mine = check.tables[set], full = b.tables[set];
+            for (const auto& [of, row] : copies) {
+                if (of != set) continue;
+                for (auto* const table : {&mine, &full}) {
+                    if (row + 2 <= table->size()) (*table)[row] = (*table)[row + 1] = 0;
+                }
+            }
+            same = mine.size() == full.size() && mine.size() >= 8 && std::equal(mine.begin() + 8, mine.end(), full.begin() + 8);
+            if (!same) at = int(4000 + set);
+        }
+    }
+    for (const auto* const stage : stages) { // PERF-GT7-1155: both eyes' words, before the other eye's draw is joined
+        if (!same || !bindless || !stage || stage->eye_words == 0) continue;
+        const auto& eyes = check.eyes[u32(stage->sw_stage)];
+        const u8* const right = b.right_eye[u32(stage->sw_stage)];
+        const size_t one = stage->eye_words * sizeof(u32), used = std::min(one, stage->flattened_ud_buf.size() * sizeof(u32));
+        same = right && eyes.size() == 2 * one && std::memcmp(eyes.data(), right - one, used) == 0 && std::memcmp(eyes.data() + one, right, used) == 0;
+        if (!same) at = int(5000 + u32(stage->sw_stage));
     }
     static u64 with_arguments = 0;
     if (same && arguments) { // PERF-GT7-761
@@ -1687,7 +2229,7 @@ void NativeRenderer::CheckRepeat(const DrawBindings& b, const IndirectBuffers* a
     if (!same && wrong++ < 40) {
         std::fprintf(stderr, "[vr] draw repeat check: differs at %d (buffers %zu/%zu images %zu/%zu writes %zu/%zu push %d)\n", at,
                      check.buffers.size(), b.buffers.size(), check.images.size(), b.images.size(), check.writes,
-                     b.writes.size(), std::memcmp(&check.push, &b.push, sizeof(b.push)));
+                     b.writes.size(), std::memcmp(&check.push, &push, sizeof(push)));
     }
     if (checked % 100000 == 0) {
         std::fprintf(stderr, "[vr] draw repeat check: %llu checked (%llu indirect), %llu differ\n", (unsigned long long)checked,
@@ -1922,6 +2464,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         AmdGpu::g_job_width = Ctx().stream.render.width;
         AmdGpu::g_job_height = Ctx().stream.render.height;
     };
+    NoteJobDraw(r.Rec().selected_pipeline, r.liverpool->DrawRegs());
     if (AmdGpu::g_anew.what != 0) { // DIAG-GT7-878
         AmdGpu::g_anew.indexed = is_indexed;
         if (const auto* const chosen = r.Rec().selected_pipeline; chosen && !chosen->is_compute && chosen->pipeline) {
@@ -1933,12 +2476,19 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
     }
 #endif
+    if (WetSkipOn()) { // PERF-GT7-1199
+        if (world_hud || indirect) wet_view.asks = false, wet_view.draws.Forget();
+        else if (LeaveOutOfWetView(is_indexed, index_offset)) return;
+    }
     if (!world_hud && r.Rec().same_registers && RepeatDraw(is_indexed, index_offset, indirect)) {
+        if (std::exchange(wet_view.asks, false)) wet_view.draws.Joined(); // it went into the draw before: no command of its own
 #ifdef RYGT_VR_DEV
         AmdGpu::g_job_kind = 2;
 #endif
+        AmdGpu::CountDraw(true); // PERF-GT7-994
         return; // PERF-GT7-384
     }
+    AmdGpu::CountDraw(false);
     repeated.pipeline = nullptr;
     bool plain_draw = false;
     CmdBuf::DrawNumbers* kept_numbers = nullptr; // PERF-GT7-714
@@ -2273,6 +2823,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                                      e.info.num_samples == info.num_samples;
                           });
                 if (existing && skipped_read_first) {
+                    last_skip_frame.store(frame, std::memory_order_relaxed); // PERF-GT7-922
                     existing->skipped_frame.store(frame, std::memory_order_relaxed);
                     promote |= existing->read_after_skip.load(std::memory_order_relaxed);
                 }
@@ -3812,6 +4363,40 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
 #endif
     const bool sampled_depth = targets.depth &&
         std::ranges::find(b.sampled, targets.depth) != b.sampled.end();
+    // FIX-GT7-986: the depth picture a draw reads is cleared in a pass of its own before it, not by the draw's own pass. GT7's garage
+    // fast-clears the depth and then reads it in a full screen pass (ps df9189f9); with both in one pass the card (RTX 5090) tested
+    // nearly all depth after the pixel shader for the rest of the process: every later race shaded twice the pixels and cost 0.7 to
+    // 1 ms a picture more. SHADGT_CLEAR_BEFORE_READ=0: as before.
+    static const bool clear_before_read = [] {
+        const char* env = std::getenv("SHADGT_CLEAR_BEFORE_READ");
+        return !(env && env[0] == '0');
+    }();
+    if (auto& own = targets.state.depth_stencil_attachment;
+        clear_before_read && sampled_depth && (own.depth_clear || own.stencil_clear)) {
+        RenderState only = targets.state;
+        only.num_color_attachments = 0;
+        only.color_attachments = {};
+        only.depth_stencil_attachment.image_layout = vk::ImageLayout::eGeneral;
+        GlobalBarrier(); // what read or wrote it before
+        BeginRendering(only);
+        EndRendering();
+        GlobalBarrier();
+        // The draw itself may only read it: the clear counts as a write here.
+        Written(targets.depth);
+        registry->ForgetFillHistory(targets.depth->info.guest_address, targets.depth->info.guest_size, targets.depth);
+        own.depth_clear = own.stencil_clear = false;
+        own.clear_value = {};
+        for (auto* const copy : {&hud_black_state, &hud_white_state}) { // made from targets.state above
+            if (!*copy) continue;
+            auto& depth = (*copy)->depth_stencil_attachment;
+            depth.depth_clear = depth.stencil_clear = false;
+            depth.clear_value = {};
+        }
+#ifdef RYGT_VR_DEV
+        static std::atomic<u32> told{};
+        if (told.fetch_add(1) < 8) std::fprintf(stderr, "[vr] FIX-GT7-986: a depth picture %ux%u cleared before the draw that reads it\n", only.width, only.height);
+#endif
+    }
     const auto& db_feedback = targets.state.depth_stencil_attachment;
     // PERF-SGT-150: the stencil counts as written only when the draw can change it (a write mask
     // and an op other than Keep), not for every stencil test. GT7's full-screen passes test the
@@ -4168,6 +4753,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if (CornerInPlace::On() && !targets.level && fs && CornerInPlace::Is(fs->pgm_hash)) covered = DrawCornerInPlace(targets, b, regs, fs);
     }
     PhaseClock record_clock{stats.phase_ns[7]};
+    // PERF-GT7-1160
+    const bool folds = r.instance.IsUnusedAttachmentsOn() && r.instance.IsDynamicColorWriteMaskSupported() && !in_async && !s.hud &&
+                       PassFold::OfEyes(targets.state);
+    auto fold = PassFold::Fit::Count; // not asked
+    u64 fold_pass = 0;                // the open pass the draw is to go on in
     {
         PhaseClock part{stats.record_ns[0]}; // OPT-011
         // NAT-140: a full barrier only when the draw reads what was written since the last
@@ -4178,7 +4768,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             const char* env = std::getenv("SHADGT_NATIVE_PASS_BARRIERS");
             return !(env && env[0] == '0');
         });
-        const bool pass_change =
+        bool pass_change =
             !s.rendering || !(s.render == (hud_black_state ? *hud_black_state : targets.state));
         // FIX-183 (diagnosis, SHADGT_NATIVE_DRAW_BARRIER=1): a full barrier before every draw.
         static constinit Common::ReadOnce<bool> draw_barrier_once;
@@ -4226,6 +4816,26 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             return env && env[0] == '1';
         });
         const bool reads_written = !no_draw_barriers && NeedsBarrierFor(b);
+        if (folds && pass_change) [[unlikely]] { // PERF-GT7-1160
+            const bool special = world_hud || use_game_taa || raw_scene_state || kept_result_state || hud_black_state || hud_white_state || hud_batched || hud_layer ||
+                                 scale_composition || native_fsr_composition || scale_guest_display || !feedback.empty() || depth_feedback.active ||
+                                 depth_feedback.read_only || depth_snapshot || covered || targets.level || FindParallelRuntime(this);
+            // (What it draws into was read since the last barrier: never so in a pass that is open. If it is, the barrier below.)
+            fold = !s.rendering                                                   ? PassFold::Fit::NoPass
+                   : reads_written || reads_arguments || targets_in(s.read)       ? PassFold::Fit::Reads
+                   : special                                                      ? PassFold::Fit::Special
+                                                                                  : PassFold::Fit(FoldOf(targets, *pipeline, b));
+#ifdef RYGT_VR_DEV
+            if (fold == PassFold::Fit::Clears) { // the same pictures again, and a clear: it needs the pass of its own that it now gets
+                RenderState own = targets.state;
+                if (PassFold::ForgetClears(own) && own == s.render) g_fold_counts.ClearedAgain(s.serial, s.pass_serial);
+            }
+#endif
+            if (PassFold::DoesFit(fold) && RytyVr::Ab::Side('X')) {
+                fold_pass = s.pass_serial;
+                pass_change = false;
+            }
+        }
         // FEAT-SGT-095: a repeat is given up there too.
         if (reads_written || !s.rendering || b.region_writeback) check_repeat = false;
         if (!pass_barriers) {
@@ -5565,7 +6175,25 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
 #endif
     {
         PhaseClock part{stats.record_ns[1]};
-        if(!parallel_draw) BeginRendering(hud_black_state ? *hud_black_state : targets.state); // GT7-UW
+        const bool goes_on = fold_pass != 0 && s.rendering && s.pass_serial == fold_pass; // PERF-GT7-1160
+        if (fold_pass != 0 && !goes_on) [[unlikely]] PassBarrier(); // something ended the pass meanwhile: the draw gets its own, as before
+        [[maybe_unused]] const u64 pass_before = s.pass_serial;
+        if(!parallel_draw && !goes_on) BeginRendering(hud_black_state ? *hud_black_state : targets.state); // GT7-UW
+        if (folds) [[unlikely]] {
+            if (goes_on) {
+                [[maybe_unused]] const bool cleared = PassFold::ForgetClears(s.render);
+#ifdef RYGT_VR_DEV
+                if (cleared) g_fold_counts.WentOnCleared(s.serial, s.pass_serial);
+#endif
+            } else if (hud_black_state || parallel_draw) {
+                s.open_pass = {};
+            } else {
+                s.open_pass = {.list = s.serial, .pass = s.pass_serial, .depth = targets.depth, .colors = targets.colors, .samples = pipeline->RasterSamples()};
+            }
+#ifdef RYGT_VR_DEV
+            g_fold_counts.Drawn(frame, fold, goes_on, s.pass_serial != pass_before, targets.colors);
+#endif
+        }
     }
     // PERF-GT7-303: behind the draw's stops and layout changes, which look at what was recorded since the last one.
     if (frame_copy) frame_copy->Hand(s.cmd.Ring(), false);
@@ -6024,6 +6652,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                                    instance_offset);
             }
         } else {
+            const WetQuery wet_query{*this};
             numbers = cmdbuf.drawKept({regs.num_indices, instances, instance_offset, s32(vertex_offset), is_indexed}, numbers_at);
         }
         };
@@ -6340,6 +6969,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 s.cmd.setViewportWithCount(vk::ArrayProxy<const vk::Viewport>(u32(viewports.size()), viewports.data()));
             } else if (float jx, jy; targets.depth &&
                        targets.depth->info.resources.layers == 2 && targets.depth->info.size.width >= 1024 &&
+                       targets.depth->info.size.width != 2 * targets.depth->info.size.height && // the wet road's mirrored view: never smoothed over time
                        !s.dynamic.viewports.empty() && RytyVr::FrameJitter(jx, jy)) {
                 // GFX-GT7-366: the scene's draws into the eyes moved by this frame's sub-pixel
                 // jitter, as the game moves its flat view for its TAA (the motion stays as it is).
@@ -6920,15 +7550,16 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
     }
     tail_partition.Finish();
-    if (g_repeat_check.waiting) CheckRepeat(b, arguments ? &*arguments : nullptr);
+    if (g_repeat_check.waiting) CheckRepeat(b, arguments ? &*arguments : nullptr, pipeline->GetStages());
     // PERF-GT7-384: what the next draw needs to be recorded from this one.
     if (plain_draw && !result_read && r.Rec().job != ~u64{0} && !quad_list && !quad_triangles && !from_prepared &&
         !prepared && feedback.empty() && !depth_snapshot && !scale_composition && !native_fsr_composition &&
         !use_game_taa && !hud_layer && !hud_black_state && !hud_white_state && !hud_batched && !lds_safe_draw &&
         !pipeline->LdsEmulation() && (!regs.stage_enable.hs_en || Rasterizer::RepeatsHulls()) && b.stored.empty() && !b.writes_buffers &&
         b.gpu_writes.empty() && !b.region_writeback && !b.failed && !in_async && !world_hud &&
-        !r.FrameDumpActive() && !Gt7TemporalActive() && s.rendering && s.list && binder && s.lds_readers.empty()) {
+        !r.FrameDumpActive() && !Gt7TemporalActive() && s.rendering && s.list && (binder || (Rasterizer::RepeatsDraws() && b.TablesOnly())) && s.lds_readers.empty()) {
         repeated.bindings = &b;
+        repeated.bindings_cleared = b.cleared; // PERF-GT7-992
         repeated.list = s.list;
         repeated.stream_serial = s.serial;
         repeated.recording_serial = s.resource_recording_serial;
@@ -6943,6 +7574,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         repeated.indirect = indirect ? *indirect : IndirectDraw{};
         std::ranges::copy(targets.colors, repeated.targets.begin());
         repeated.targets[8] = targets.depth;
+        if (s.open_pass.list == s.serial && s.open_pass.pass == s.pass_serial) { // PERF-GT7-1160: what else the pass it went on in has attached
+            for (size_t cb = 0; cb < s.open_pass.colors.size(); ++cb) {
+                if (!repeated.targets[cb]) repeated.targets[cb] = s.open_pass.colors[cb];
+            }
+        }
         repeated.pipeline = pipeline;
         repeated.numbers = pipeline->JoinsEyes() && OcclusionIdle() ? kept_numbers : nullptr;
         repeated.numbers_at = kept_numbers_at;

@@ -17,6 +17,7 @@ namespace Vulkan {
  * @param device The vulkan device handle
  */
 vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool keep_code = false);
+inline thread_local u64 g_diag_program = 0; ///< DIAG-GT7-939: the game's program the next CompileSPV is for
 
 std::vector<u32> ModuleCode(vk::Device device, vk::ShaderModule module);
 /// shadgt7 form: looks the module up on every device (handles are unique per device).

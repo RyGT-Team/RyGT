@@ -16,6 +16,7 @@
 // this file has no answer for goes through BindBuffers, one buffer at a time.
 #include <chrono>
 #include <cstdlib>
+#include "common/prefetch.h"
 #include "common/read_once.h"
 #include "common/vr_switch.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
@@ -368,7 +369,7 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
 #else
     static constexpr bool allowed = false; // debug builds watch every bind
 #endif
-    if (!allowed) return false;
+    if (!allowed || stage.eye_words != 0) return false; // PERF-GT7-1155: (such a shader's words have to lie there twice)
     const u32 parts = Common::BufferParts();
     if (!(parts & Common::BufferPlans) || !b.TablesOnly() || Ctx().active_slots || widen_flat ||
         Native::OrderedTiming::Enabled() || r.FrameDumpCollecting() || SceneTrace::Id() ||
@@ -411,7 +412,7 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
         if (InFrameCopy(base, base + size)) continue; // (the command thread copies it)
         const VAddr to = base + std::min<u64>(size, 512);
         for (VAddr at = Common::AlignDown(base, 64); at < to; at += 64) {
-            _mm_prefetch(reinterpret_cast<const char*>(at), _MM_HINT_T0);
+            Common::FetchRead(reinterpret_cast<const char*>(at));
         }
     }
 

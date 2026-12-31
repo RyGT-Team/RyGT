@@ -29,6 +29,7 @@
 #include "common/thread.h"
 #include "core/emulator_settings.h"
 #ifdef RYTY_GPU
+#include "ryty_gpu/ryty_vr.h"
 #include "core/libraries/system/systemservice.h"
 #ifdef _WIN32
 #include "ryty_gpu/ryty_dlssg_options.h"
@@ -583,8 +584,8 @@ bool Swapchain::FrameGenStartDue() const {
 #endif
 
 void Swapchain::Recreate(u32 width_, u32 height_) {
-    LOG_DEBUG(Render_Vulkan, "Recreate the swapchain: width={} height={} HDR={}", width_, height_,
-              needs_hdr);
+    LOG_INFO(Render_Vulkan, "Recreate the swapchain: width={} height={} HDR={}", width_, height_,
+             needs_hdr);
     const auto previous = needs_hdr ? SURFACE_FORMAT_HDR : surface_format;
     const bool previous_hdr = needs_hdr;
     Create(width_, height_);
@@ -1023,7 +1024,15 @@ void Swapchain::SetSurfaceProperties() {
 
 void Swapchain::Destroy() {
     vk::Device device = instance.GetDevice();
+#ifdef RYTY_GPU
+    // FIX-GT7-964: waiting for the whole device needs every queue of it held still, and in the headset its own threads hand work to
+    // three more of them: a window that changed its size in a race lost the device. The draws' queue alone uses these pictures,
+    // and whoever makes them anew holds its lock. (Frame generation on the monitor has queues that do use them.)
+    const bool own_queue = RytyVr::WantsQueue() && !framegen.Active() && !framegen.ManualActive() && !hybrid_hdr;
+    const auto wait_result = own_queue ? instance.GetGraphicsQueue().waitIdle() : device.waitIdle();
+#else
     const auto wait_result = device.waitIdle();
+#endif
     if (wait_result != vk::Result::eSuccess) {
         LOG_WARNING(Render_Vulkan, "Failed to wait for device to become idle: {}",
                     vk::to_string(wait_result));

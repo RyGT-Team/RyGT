@@ -187,6 +187,40 @@ TEST(DriverBaseGuard, NoAlarm) {
     EXPECT_EQ(contents.taken, good.taken);
 }
 
+// Bindless in the headset keeps its own list; what the other way knows is never touched by it.
+TEST(DriverBaseGuard, BindlessStartsFromTheOthersGeneration) {
+    const auto sets = Recipes(20);
+    std::vector<std::string> heap;
+    for (int i = 0; i < 20; ++i) heap.push_back(fmt::format("{:#018x}-{:#018x}.bin", i, 9));
+    Driver driver;
+    driver.Build(1, sets);
+    driver.Build(1, heap);
+    driver.bases = {1};
+    DB::Contents today{.current = 1, .newest = 1};
+    ASSERT_EQ(driver.Start(today, sets), DB::Verdict::Good);
+    const DB::Contents before = today;
+
+    DB::Contents own = DB::StartFrom(today);
+    EXPECT_EQ(own.current, 1u);
+    EXPECT_EQ(own.newest, 1u);
+    EXPECT_TRUE(own.taken.empty()); // the others' recipes say nothing here
+    ASSERT_EQ(driver.Start(own, heap), DB::Verdict::Good);
+    EXPECT_EQ(own.taken[1].size(), DB::Wanted);
+    for (const auto& name : own.taken[1]) EXPECT_TRUE(name.recipe.ends_with("9.bin"));
+
+    driver.bases = {}; // NVIDIA's cache is emptied: each way finds it by itself
+    ASSERT_EQ(driver.Start(own, heap), DB::Verdict::Gone);
+    DB::BeginGeneration(own);
+    EXPECT_EQ(own.current, 2u);
+    EXPECT_EQ(today.current, before.current);
+    EXPECT_EQ(today.taken, before.taken);
+    EXPECT_EQ(driver.Start(today, sets), DB::Verdict::Gone);
+
+    // Nothing known yet, all refused (a first bindless start after the loss): no alarm.
+    DB::Contents fresh = DB::StartFrom(before);
+    EXPECT_EQ(driver.Start(fresh, heap), DB::Verdict::Unknown);
+}
+
 TEST(DriverBaseGuard, NoPipelineIsAskedForTwice) {
     const auto recipes = Recipes(40);
     Driver driver;

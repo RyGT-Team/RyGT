@@ -75,6 +75,26 @@ public:
         else if(observation)*observation=Observation::Pending;
         return {};
     }
+    /// PERF-GT7-917: what is prepared can be fetched now. A lock taken meanwhile: not now.
+    bool IsReady() {
+        std::unique_lock lock(mutex, std::try_to_lock);
+        return lock.owns_lock() && state == State::Ready;
+    }
+    bool IsIdle() {
+        std::unique_lock lock(mutex, std::try_to_lock);
+        return lock.owns_lock() && state == State::Idle;
+    }
+    /// PERF-GT7-917: nobody comes for it any more; the worker frees it. False: it is still being made, ask again.
+    bool Drop() {
+        std::unique_lock lock(mutex, std::try_to_lock);
+        if (!lock.owns_lock() || state == State::Queued || state == State::Running) return false;
+        if (state == State::Ready) {
+            state = State::Discard;
+            lock.unlock();
+            cv.notify_one();
+        }
+        return true;
+    }
     // Queue only an idle slot. Never consume or replace an existing result.
     // The recorder charges budget only while holding this lock and only for a new request.
     template <class Start> bool TryPrepare(Request next, Start&& start) {

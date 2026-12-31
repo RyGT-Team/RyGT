@@ -1,0 +1,113 @@
+// SPDX-FileCopyrightText: Copyright 2026 RyGT Team
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// PERF-GT7-930 (ryty_gpu/ryty_vr_fill.cpp): kept with each picture for the headset, to make one up after it when the next
+// comes late: how far each pixel's surface goes in a step of the race, seen from the car, and what lies under the display's panels.
+
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2DArray depths;
+layout(set = 0, binding = 1) uniform texture2DArray motions;
+layout(set = 0, binding = 2) uniform texture2DArray whole;
+layout(set = 0, binding = 3) uniform texture2DArray scene;
+layout(set = 0, binding = 4) uniform sampler2DArray way_before;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2DArray way;  // metres a step, and how far away
+layout(set = 0, binding = 6, rgba8) uniform writeonly image2DArray under;  // the scene without the panels; alpha: there is one
+layout(set = 0, binding = 7) uniform utexture2DArray stencils; // bit 2: a drop on the own car's glass
+layout(set = 0, binding = 8) uniform sampler2DArray wide_before; // the wide view's, for where this one was not looking
+
+struct Eye {
+    vec4 now;    // tangents of a pixel: xy + zw * pixel
+    vec4 before; // the same of the picture before
+    vec4 turn;   // from that picture's eye to this one's
+    vec4 wide;   // as `before`, of the wide view
+    vec4 move;   // w: 1 / the steps between the two
+};
+layout(push_constant) uniform Push {
+    Eye eyes[2];
+    vec2 motion_scale; // a unit of the game's motion as tangents
+    float near, far;
+    uint drops; // some were drawn
+    uint is_wide;
+    uint near_goes; // PERF-GT7-952: the wheel, the hands and the wipers go on too
+    vec4 hidden; // of the wide view, in pixels: under the sharp one
+    vec2 jitter; // PERF-GT7-1171: how far this picture was drawn aside for the TAA, in the view's pixels; 0: leave it in the motion
+    uint color_0, color_1, color_2, color_3; // FEAT-GT7-1283: `scene` is as the game drew it, the pictures are corrected
+};
+#include "vr_color.glsl"
+
+float Away(float depth) {
+    return min(near * far / (depth * (far - near) + near), 60000.0);
+}
+vec3 Turned(vec4 q, vec3 v) {
+    const vec3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+float Nearest(bool in_wide, vec2 place, float z) { // of the four around it; 0: outside
+    const vec2 size = vec2(in_wide ? textureSize(wide_before, 0).xy : textureSize(way_before, 0).xy);
+    if (!(all(greaterThan(place, vec2(0.0))) && all(lessThan(place, size)))) return 0.0;
+    const vec3 to = vec3((floor(place - 0.5) + 1.0) / size, gl_GlobalInvocationID.z);
+    const vec4 four = in_wide ? textureGather(wide_before, to, 3) : textureGather(way_before, to, 3);
+    const vec2 two = mix(four.zw, four.xy, lessThan(abs(four.xy - z), abs(four.zw - z)));
+    return abs(two.x - z) < abs(two.y - z) ? two.x : two.y;
+}
+
+void main() {
+    const ivec3 at = ivec3(gl_GlobalInvocationID);
+    const ivec2 size = textureSize(depths, 0).xy;
+    if (any(greaterThanEqual(at.xy, size))) return;
+
+    const float depth = texelFetch(depths, at, 0).r;
+    if (is_wide != 0u) { // nobody sees the lenses' corners, which are left empty, and what the sharp view covers
+        const vec2 pixel = vec2(at.xy);
+        if (all(greaterThan(pixel, hidden.xy)) && all(lessThan(pixel, hidden.zw)) || depth == 0.0 && texelFetch(stencils, at, 0).r == 0u) {
+            imageStore(under, at, vec4(0.0));
+            imageStore(way, at, vec4(0.0)); // no distance: vr_fill_move.comp leaves it alone
+            return;
+        }
+    }
+    const vec3 lies = texelFetch(scene, at, 0).rgb, seen = texelFetch(whole, at, 0).rgb;
+    imageStore(under, at, vec4(Colored(lies, uvec4(color_0, color_1, color_2, color_3)), any(greaterThan(abs(seen - lies), vec3(1.5 / 255.0))) ? 1.0 : 0.0));
+
+    float z = Away(depth);
+    const bool drop = drops != 0u && (texelFetch(stencils, at, 0).r & 0x04u) != 0u;
+    if (drop) z = 1.0; // it stays with the car; its depth is that of what is behind
+    vec3 goes = vec3(0.0);
+    const bool inside = z <= 1.3; // the own car
+    if (!inside || (near_goes != 0u && !drop)) {
+        vec2 motion = texelFetch(motions, at, 0).rg;
+        if (motion.x <= -1000.0 && !inside) { // (the own mirrors' glass has none and stays) // left out by the game, as the glass of a rival's mirror: as the same thing around it
+            const int radii[10] = int[](2, 4, 7, 11, 16, 23, 32, 45, 64, 90);
+            for (int i = 0; i < 80; ++i) {
+                const float turn = float(i & 7) * 0.7853982;
+                const ivec3 beside = ivec3(clamp(at.xy + ivec2(round(vec2(cos(turn), sin(turn)) * float(radii[i >> 3]))), ivec2(0), size - 1), at.z);
+                const vec2 its = texelFetch(motions, beside, 0).rg;
+                if (its.x > -1000.0 && abs(Away(texelFetch(depths, beside, 0).r) - z) < 0.1 + 0.04 * z) {
+                    motion = its;
+                    break;
+                }
+            }
+        }
+        if (motion.x > -1000.0) {
+            const Eye eye = eyes[at.z];
+            const vec2 now = eye.now.xy + eye.now.zw * (vec2(at.xy) + 0.5), then = now - motion * motion_scale + eye.now.zw * jitter;
+            // How far away it was: the nearest to that of four places there. A thing's edge would find what is behind it.
+            float was = inside ? z : Nearest(false, (then - eye.before.xy) / eye.before.zw, z);
+            if (was == 0.0) was = Nearest(true, (then - eye.wide.xy) / eye.wide.zw, z);
+            if (was == 0.0 || abs(was - z) * eye.move.w > max(1.6, 0.03 * z)) was = z;
+            goes = (vec3(now * z, -z) - Turned(eye.turn, vec3(then * was, -was)) - eye.move.xyz) * eye.move.w;
+            if (inside) { // PERF-GT7-952: across the line of sight only, and not the dashboard's trembling (under 0.6 mm a step)
+                const vec3 ray = vec3(now, -1.0);
+                goes -= ray * (dot(goes, ray) / dot(ray, ray));
+                const float way_long = length(goes);
+                goes = way_long <= 0.08 ? goes * smoothstep(0.0006, 0.0012, way_long) : vec3(0.0);
+            } else if (!(dot(goes, goes) < (2.2 + 0.04 * z) * (2.2 + 0.04 * z))) goes = vec3(0.0); // a cut, or not known
+        }
+    }
+    imageStore(way, at, vec4(goes, z));
+}

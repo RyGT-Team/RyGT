@@ -26,6 +26,7 @@ namespace Vulkan::RytyVr::Cards {
 struct Colour {
     u8 r, g, b;
 };
+inline constexpr Colour kMade{104, 168, 255}; ///< FEAT-GT7-954: made-up pictures
 inline constexpr Colour kBack{14, 17, 22}, kText{244, 246, 248}, kSoft{168, 176, 186}, kGood{88, 214, 120}, kFair{247, 190, 72}, kPoor{255, 98, 92};
 inline constexpr float kBackAlpha = 0.74f;
 /// What the number is worth at the headset's 90 Hz.
@@ -131,14 +132,17 @@ private:
 // All of it is one picture, one layer for the headset: with two of them Varjo's compositor fell back to half its refreshes now and then
 // (SUGO 74 instead of 84 pictures/s; each alone cost nothing).
 inline constexpr u32 kRateWidth = 264, kSophyWidth = 176, kRateHeight = 120;
+/// FEAT-GT7-954: with frame generation the card tells the game's own pictures, the made-up ones and both together.
+inline constexpr u32 kSplitWidth = 540;
 /// The grounds and what does not change with the number.
-inline void Base(Card& card, bool rate, bool sophy) {
+inline void Base(Card& card, bool rate, bool sophy, bool split = false) {
+    const u32 width = split ? kSplitWidth : kRateWidth;
     if (rate) {
-        card.Ground(0, 0, kRateWidth, kRateHeight, 20);
-        card.Bar(24, 96, 216, 8, kSoft, 0.28f);
+        card.Ground(0, 0, width, kRateHeight, 20);
+        card.Bar(24, 96, float(width - 48), 8, kSoft, 0.28f);
     }
     if (sophy) { // FEAT-GT7-468
-        const LONG left = rate ? kRateWidth + 10 : 0;
+        const LONG left = rate ? LONG(width) + 10 : 0;
         card.Ground(u32(left), 0, kSophyWidth, 64, 20);
         card.Text(L"SOPHY", {left, 0, left + LONG(kSophyWidth), 62}, 34, FW_SEMIBOLD, kText, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     }
@@ -149,6 +153,65 @@ inline void Rate(Card& card, u32 pictures) {
     const u32 across = card.Text(std::to_wstring(std::min(pictures, 999u)), {24, 0, 200, 98}, 74, FW_SEMIBOLD, kText, DT_SINGLELINE | DT_VCENTER);
     card.Text(L"fps", {LONG(24 + across + 10), 42, 264, 84}, 30, FW_SEMIBOLD, colour, DT_SINGLELINE | DT_VCENTER);
     card.Bar(24, 96, 216.0f * float(std::min(pictures, 90u)) / 90.0f, 8, colour);
+}
+/// FEAT-GT7-954: "90 fps", and beside it "62 real" and "28 generated"; the bar in the same two colours.
+inline void SplitRate(Card& card, u32 real, u32 made) {
+    const Colour colour = Worth(real);
+    const u32 total = std::min(real + made, 999u);
+    const u32 across = card.Text(std::to_wstring(total), {24, 0, 200, 98}, 74, FW_SEMIBOLD, kText, DT_SINGLELINE | DT_VCENTER);
+    card.Text(L"fps", {LONG(24 + across + 10), 42, 250, 84}, 30, FW_SEMIBOLD, kSoft, DT_SINGLELINE | DT_VCENTER);
+    const auto row = [&](LONG top, u32 value, const wchar_t* name, Colour own) {
+        card.Text(std::to_wstring(std::min(value, 999u)), {250, top, 324, top + 40}, 34, FW_SEMIBOLD, own, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+        card.Text(name, {334, top + 2, LONG(kSplitWidth) - 12, top + 42}, 28, FW_SEMIBOLD, kSoft, DT_SINGLELINE | DT_VCENTER);
+    };
+    row(8, real, L"real", colour);
+    row(48, made, L"generated", kMade);
+    const float whole = float(kSplitWidth - 48), most = float(std::max(total, 90u)), first = whole * float(std::min(real, 999u)) / most;
+    card.Bar(24, 96, first, 8, colour);
+    card.Bar(24 + first + 3, 96, whole * float(made) / most - 3, 8, kMade);
+}
+
+/// FEAT-GT7-1198 (SHADGT_VR_FPS=2): below the number, what the card and the processor need for a picture, how busy they are, their clocks, the
+/// refreshes without a new picture, and the last 24 seconds of the card's time.
+struct Detail {
+    float card_ms = 0, cpu_ms = 0;
+    u32 card_load = 0, cpu_load = 0, card_mhz = 0, cpu_mhz = 0; ///< 0: not known
+    u32 missed = 0, skipped = 0;                                ///< in the last second: without a new picture of the game's; not even used
+    struct Past {
+        float card_ms = 0;
+        u32 missed = 0; ///< in that half second
+    };
+    std::array<Past, 48> past{}; ///< the newest last
+};
+inline constexpr u32 kDetailTop = kRateHeight + 10, kDetailHeight = 282;
+inline void Details(Card& card, const Detail& now) {
+    constexpr LONG top = LONG(kDetailTop), wide = LONG(kSplitWidth);
+    constexpr float kRefresh = 1000.0f / 90.0f, kMost = 18.0f;
+    card.Ground(0, kDetailTop, kSplitWidth, kDetailHeight, 20);
+    const auto worth = [](float ms) { return ms < 10.0f ? kGood : ms < kRefresh ? kFair : kPoor; };
+    constexpr UINT right = DT_SINGLELINE | DT_VCENTER | DT_RIGHT;
+    const auto row = [&](LONG y, const wchar_t* name, float ms, u32 load, u32 mhz) {
+        wchar_t text[32];
+        card.Text(name, {24, y, 110, y + 44}, 30, FW_SEMIBOLD, kSoft, DT_SINGLELINE | DT_VCENTER);
+        swprintf_s(text, L"%.1f ms", ms);
+        card.Text(ms > 0 ? text : L"-", {100, y, 240, y + 44}, 32, FW_SEMIBOLD, ms > 0 ? worth(ms) : kSoft, right);
+        swprintf_s(text, L"%u %%", load);
+        card.Text(load ? text : L"-", {240, y, 350, y + 44}, 30, FW_SEMIBOLD, kText, right);
+        swprintf_s(text, L"%.2f GHz", mhz / 1000.0);
+        card.Text(mhz ? text : L"-", {350, y, wide - 24, y + 44}, 30, FW_SEMIBOLD, kText, right);
+    };
+    row(top + 10, L"GPU", now.card_ms, now.card_load, now.card_mhz);
+    row(top + 54, L"CPU", now.cpu_ms, now.cpu_load, now.cpu_mhz);
+    card.Text(L"Missed", {24, top + 98, 150, top + 142}, 30, FW_SEMIBOLD, kSoft, DT_SINGLELINE | DT_VCENTER);
+    card.Text(std::to_wstring(now.missed) + L" / s", {140, top + 98, 260, top + 142}, 32, FW_SEMIBOLD, now.missed <= 2 ? kGood : now.missed <= 10 ? kFair : kPoor, right);
+    card.Text(std::to_wstring(now.skipped) + L" skipped", {270, top + 98, wide - 24, top + 142}, 30, FW_SEMIBOLD, now.skipped ? kPoor : kSoft, right);
+    // Half a second a bar; red where more than one picture in twenty was missing. The line is one refresh.
+    const float floor = float(top + 270), high = 116.0f, step = float(wide - 48) / float(now.past.size());
+    for (size_t i = 0; i < now.past.size(); ++i) {
+        const float tall = high * std::min(now.past[i].card_ms, kMost) / kMost;
+        card.Bar(24 + step * float(i), floor - tall, step - 2, tall, now.past[i].missed > 2 ? kPoor : worth(now.past[i].card_ms) , 0.9f);
+    }
+    card.Bar(24, floor - high * kRefresh / kMost, float(wide - 48), 2, kText, 0.6f);
 }
 
 #ifdef RYGT_VR_DEV
@@ -175,9 +238,9 @@ inline std::wstring Wide(const std::string& text) {
     return wide;
 }
 inline constexpr u32 kTitleWidth = 760, kTitleHeight = 200, kTitleTop = kRateHeight + 10;
-inline void Title(Card& card, const TestRun& run) {
-    const LONG top = LONG(kTitleTop);
-    card.Ground(0, kTitleTop, kTitleWidth, kTitleHeight, 20);
+inline void Title(Card& card, const TestRun& run, u32 at = kTitleTop) {
+    const LONG top = LONG(at);
+    card.Ground(0, at, kTitleWidth, kTitleHeight, 20);
     card.Bar(20, float(top + 24), 7, float(kTitleHeight - 48), {92, 168, 255});
     card.Text(Wide(run.title), {44, top + 14, LONG(kTitleWidth - 20), top + 66}, 38, FW_SEMIBOLD, kText, DT_SINGLELINE | DT_VCENTER);
     card.Text(Wide(run.about), {44, top + 68, LONG(kTitleWidth - 20), top + LONG(kTitleHeight - 12)}, 28, FW_NORMAL, {206, 212, 220}, DT_WORDBREAK | DT_EDITCONTROL);

@@ -27,7 +27,7 @@ constexpr char QueueSwitch(const char* value, std::string_view known, bool by_de
 
 /// PERF-SGT-496 (SHADGT_ASYNC_COMPUTE): jobs of the game's compute queues on the card's compute-only queue, beside the
 /// draws instead of between them. 0: off; 1: on; 2: in turns of 16 frames, with a line comparing them every 10 s.
-/// It needs bindless, which is off in a headset unless asked for (vr_switch.h): off there too then, with all that goes by it
+/// It needs bindless. In a headset it is off, unless both are asked for by hand, with all that goes by it
 /// (the card's queues, the buffers' sharing, OcclusionMode).
 inline int SecondQueueMode() {
     static const int mode = [] {

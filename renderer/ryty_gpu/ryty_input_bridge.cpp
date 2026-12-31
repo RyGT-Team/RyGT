@@ -33,6 +33,7 @@
 #include "video_core/renderdoc.h"
 #include "ryty_gpu/ryty_input_bridge.h"
 #include "ryty_gpu/ryty_camera.h"
+#include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_camera_input.h"
 
 extern "C" void RytyReplayVideoToggle(const char* source); // GTS-015, gts_replay_video.cpp
@@ -389,7 +390,7 @@ void ForwardInput() {
             combo_latched = true;
             Ryty::ToggleControllerOverlay();
         }
-        const bool released = g_overlay_open.load(std::memory_order_relaxed);
+        const bool released = Ryty::ControllerOverlayOpen();
         for (int slot = 0; slot < players; ++slot) {
             if (slot > 0 && (mask >> slot & 1u) == 0) {
                 continue;
@@ -614,11 +615,15 @@ void InstallControllerPorts() {
     Input::g_preferred_controller_slot = PreferredSlot;
 }
 
+// FEAT-GT7-1191: nobody sees the window while the game has no picture on the monitor.
 bool ControllerOverlayOpen() {
-    return g_overlay_open.load(std::memory_order_relaxed);
+    return g_overlay_open.load(std::memory_order_relaxed) && !Vulkan::RytyVr::MonitorHidden();
 }
 
 void ToggleControllerOverlay() {
+    if (Vulkan::RytyVr::MonitorHidden()) {
+        return;
+    }
     g_overlay_open = !g_overlay_open.load();
 }
 

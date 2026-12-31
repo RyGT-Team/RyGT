@@ -98,6 +98,7 @@ extern char** environ; // FIX-SGT-255
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/build_queue.h"
 #include "common/read_capture.h"
+#include "common/vr_switch.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "video_core/renderer_vulkan/compile_pack.h"
 #include "video_core/renderer_vulkan/compile_pack_pipeline.h"
@@ -695,6 +696,7 @@ private:
                 job->new_shader_work.Release(); // FIX-SGT-411
                 continue;
             }
+            Common::FollowCompileHome(Common::HybridCpu()); // PERF-GT7-1184
             const bool want_low = Common::CompileThreadsLow();
             if (want_low != low_priority) {
                 low_priority = want_low;
@@ -766,6 +768,7 @@ private:
         if (!Common::PerfFeatureEnabled(44)) {
             info->resource_usage_known = false;
         }
+        g_diag_program = job.hash; // PERF-GT7-981
         job.module = CompileSPV(job.spv, device, keep_code);
         if (TranslateJobsDiag()) { // DIAG-GT7-073 (port)
             LOG_WARNING(Render_Vulkan,
@@ -1194,6 +1197,29 @@ public:
         ApplyLimit();
         Common::SetCompileInPlay(on);
     }
+    /// FIX-GT7-1259: how many builds at once in play, for now (0: PlayWidth's own); as wide as a catch-up at the most.
+    std::string Running() { return queue.Running() + ", threads " + std::to_string(threads.size()); } // DIAG-GT7-1187
+    void SetPlayWidth(u32 width) {
+        if (width > NumWorkers() && !GrowExtraWorkers()) width = NumWorkers();
+        play_width = std::min(width, ExtraWidth());
+        ApplyLimit();
+    }
+    /// FIX-GT7-1259: four on a monitor, or the menu's number where that is less (3 with 8 threads, 1 with 4); 0 where a race has as many anyway.
+    static u32 SomeMoreInPlay() {
+        const u32 width = std::min(4u, NumWorkers());
+        return width > PlayWidth() ? width : 0;
+    }
+    /// FIX-GT7-1259: SHADGT_COMPILE_PLAY_WIDTH and SHADGT_VR_COMPILE_AHEAD=0 leave the width alone.
+    static bool PlayWidthMoves() {
+        static const bool on = [] {
+            const char* const width = std::getenv("SHADGT_COMPILE_PLAY_WIDTH");
+            const char* const ahead = std::getenv("SHADGT_VR_COMPILE_AHEAD");
+            return !(width && *width) && !(ahead && ahead[0] == '0') && NarrowInPlay();
+        }();
+        return on;
+    }
+    bool InPlay() const { return in_play; } ///< held to a race's few builds at once (catch_up_mutex)
+    static bool Narrows() { return NarrowInPlay(); }
     bool Busy() { return queue.Busy(); }
 
     size_t BackgroundQueued() {
@@ -1253,7 +1279,7 @@ private:
         return width;
     }
     void ApplyLimit() {
-        queue.SetForegroundLimit(in_play                ? PlayWidth()
+        queue.SetForegroundLimit(in_play                ? (play_width != 0 ? play_width : PlayWidth())
                                  : catch_up || backlog ? ExtraWidth()
                                                        : NumWorkers());
     }
@@ -1293,6 +1319,7 @@ private:
                 if (all_cores) Common::ReleaseCompileCores();
                 else Common::PreferCompileCores();
             }
+            if (!all_cores) Common::FollowCompileHome(true); // PERF-GT7-1184
             const bool want_low = preload || backlog || Common::CompileThreadsLow();
             if (want_low != low_priority) {
                 low_priority = want_low;
@@ -1322,6 +1349,7 @@ private:
     bool catch_up{};
     bool backlog{}; ///< FIX-GT7-106 (port)
     bool in_play{}; ///< FIX-GT7-109 (port)
+    u32 play_width{}; ///< FIX-GT7-1259; 0: PlayWidth
     bool boost_wide{}; // FEAT-GTS-470: SetBoost widened the compile cores
 };
 
@@ -1395,6 +1423,7 @@ inline bool ForegroundCompileOn() {
 
 
 size_t UnoccupiedShaderSlot(u64 pgm_hash, size_t candidate); // PERF-GT7-117
+bool TranslatedEverySession(u64 pgm_hash); // FIX-SGT-572, vk_pipeline_cache_stored.cpp
 
 // FIX-SGT-097: pre-translation writes each translation itself, before recipe-perms.txt names it and
 // before the precompile stops waiting for it. Queued for the store's one writer, 26,624 of 73,754

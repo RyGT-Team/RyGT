@@ -1,0 +1,299 @@
+// SPDX-FileCopyrightText: Copyright 2026 RyGT Team
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// PERF-GT7-930: the made-up picture. The own car and the display's panels are the last picture's; everything else is looked up where
+// it came from. What nothing came to was hidden before: more of the same thing where it goes on, else what is farthest around it.
+// PERF-GT7-1170 (BLEND): a picture between two real ones. "The last picture" is the later of them, taken back; what is hidden there is
+// looked up in the earlier one first, moved on.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2DArray way;
+layout(set = 0, binding = 1, r32ui) uniform readonly uimage2DArray came;
+layout(set = 0, binding = 2, r32ui) uniform readonly uimage2DArray gone;
+layout(set = 0, binding = 3, rgba8) uniform readonly image2DArray last;
+layout(set = 0, binding = 4, rgba8) uniform readonly image2DArray under;
+layout(set = 0, binding = 5, rgba8) uniform writeonly image2DArray made;
+layout(set = 0, binding = 6, rgba8) uniform readonly image2DArray clean; // the last without the panels
+layout(set = 0, binding = 7, rgba8) uniform readonly image2DArray wide;  // for the sharp view: the wide one as made up already
+#ifdef BLEND
+layout(set = 0, binding = 8, r32ui) uniform readonly uimage2DArray came_a; // of the earlier picture, as the later one's
+layout(set = 0, binding = 9, r32ui) uniform readonly uimage2DArray gone_a;
+layout(set = 0, binding = 10, rgba8) uniform readonly image2DArray clean_a;
+layout(set = 0, binding = 11, rgba16f) uniform readonly image2DArray way_a;
+#endif
+layout(push_constant) uniform Push {
+    vec4 in_wide; // where a pixel of the sharp view is in the wide one: xy + zw * pixel; z 0: this is the wide one
+    vec4 panels; // PERF-GT7-969: how far the display's panels go, in pixels; xy and zw: the two eyes
+    uint paint; // word "fillpaint": what was hidden in green, what was filled from around in pink
+#ifdef BLEND
+    uint has_a; // (in blue then)
+    float share; // PERF-GT7-1172: how much of the earlier one, by how near each is in time
+    float ahead; // PERF-GT7-1173: steps from here to the later one
+    vec4 eyes[2]; // tangents of a pixel of the later one: xy + zw * pixel
+    uint no_strips; // PERF-GT7-1174
+#endif
+};
+
+const uint STILL = 0x80008000u;
+int layer;
+ivec2 size;
+bool of_panel = false; // Tap: the last picture as it was seen
+#ifdef BLEND
+bool of_a = false; // Tap: the earlier picture
+vec2 GoneA(ivec2 from) {
+    const uint both = imageLoad(gone_a, ivec3(from, layer)).r;
+    return both == STILL ? vec2(0.0) : vec2(bitfieldExtract(int(both), 0, 16), bitfieldExtract(int(both), 16, 16)) / 64.0;
+}
+#endif
+
+vec2 Gone(ivec2 from) {
+    const uint both = imageLoad(gone, ivec3(from, layer)).r;
+    return both == STILL ? vec2(0.0) : vec2(bitfieldExtract(int(both), 0, 16), bitfieldExtract(int(both), 16, 16)) / 64.0;
+}
+vec3 Tap(ivec2 at) { // under a panel: the scene
+    const ivec3 from = ivec3(clamp(at, ivec2(0), size - 1), layer);
+#ifdef BLEND
+    if (of_a) return imageLoad(clean_a, from).rgb;
+#endif
+    return of_panel ? imageLoad(last, from).rgb : imageLoad(clean, from).rgb;
+}
+vec3 Wide(vec2 pixel) {
+    const vec2 to = in_wide.xy + in_wide.zw * pixel - 0.5, corner = floor(to), f = to - corner;
+    const ivec2 from = ivec2(corner), most = imageSize(wide).xy - 1;
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < 4; ++i) {
+        const ivec2 one = ivec2(i & 1, i >> 1);
+        const vec2 share = mix(1.0 - f, f, vec2(one));
+        sum += share.x * share.y * imageLoad(wide, ivec3(clamp(from + one, ivec2(0), most), layer)).rgb;
+    }
+    return sum;
+}
+vec3 Colour(vec2 at) { // Catmull-Rom, between its four nearest
+    const vec2 corner = floor(at - 0.5), f = at - 0.5 - corner;
+    const ivec2 from = ivec2(corner);
+    if (all(lessThan(f, vec2(0.02)))) return Tap(from);
+    const vec4 wx = vec4(f.x * (-0.5 + f.x * (1.0 - 0.5 * f.x)), 1.0 + f.x * f.x * (-2.5 + 1.5 * f.x), f.x * (0.5 + f.x * (2.0 - 1.5 * f.x)), f.x * f.x * (-0.5 + 0.5 * f.x));
+    const vec4 wy = vec4(f.y * (-0.5 + f.y * (1.0 - 0.5 * f.y)), 1.0 + f.y * f.y * (-2.5 + 1.5 * f.y), f.y * (0.5 + f.y * (2.0 - 1.5 * f.y)), f.y * f.y * (-0.5 + 0.5 * f.y));
+    vec3 sum = vec3(0.0), low = vec3(1.0), high = vec3(0.0);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const vec3 c = Tap(from + ivec2(x - 1, y - 1));
+            sum += c * wx[x] * wy[y];
+            if ((x == 1 || x == 2) && (y == 1 || y == 2)) low = min(low, c), high = max(high, c);
+        }
+    }
+    return clamp(sum, low, high);
+}
+ivec2 From(uint code, ivec2 to) {
+    return to - (ivec2(bitfieldExtract(code, 10, 10), bitfieldExtract(code, 0, 10)) - 512);
+}
+float Away(uint code) {
+    return 0.04 * exp2(float(4095u - (code >> 20)) / 199.0);
+}
+#ifdef BLEND
+/// The same search as in main, among what came from the earlier picture. 0: nothing did, 1: only loosely, 2: something did.
+int FindA(ivec2 at, out vec2 look_at, out ivec2 best_from, out uint best) {
+    const vec2 pixel = vec2(at) + 0.5;
+    uint loose = 0u;
+    ivec2 loose_from = at;
+    vec2 loose_at = pixel;
+    look_at = pixel, best_from = at, best = 0u;
+    for (int i = 0; i < 9; ++i) {
+        const int n = i == 0 ? 4 : i <= 4 ? i - 1 : i;
+        const ivec2 to = at + ivec2(n % 3 - 1, n / 3 - 1);
+        if (any(lessThan(to, ivec2(0))) || any(greaterThanEqual(to, size))) continue;
+        const uint code = imageLoad(came_a, ivec3(to, layer)).r;
+        if (code == 0u) continue;
+        const uint nearness = code >> 20;
+        if (best != 0u && nearness <= best + 9u) continue;
+        const ivec2 from = From(code, to);
+        const vec2 look = pixel - GoneA(from), off = abs(look - vec2(from) - 0.5);
+        const float far = max(off.x, off.y);
+        if (far <= (i == 0 ? 0.51 : 0.75)) best = nearness, look_at = look, best_from = from;
+        if (far <= 1.7 && nearness > loose) loose = nearness, loose_at = look, loose_from = from;
+    }
+    if (best != 0u) return 2;
+    best = loose, look_at = loose_at, best_from = loose_from;
+    return best != 0u ? 1 : 0;
+}
+/// PERF-GT7-1173: something of the car's inside that moves, `lies` in the earlier picture: does the later one hide it, where it has gone by then?
+bool HiddenLater(vec2 pixel, vec4 lies) {
+    const vec4 eye = eyes[layer];
+    const vec3 then = vec3((eye.xy + eye.zw * pixel) * lies.w, -lies.w) + lies.xyz * ahead;
+    if (then.z > -0.05) return false;
+    const ivec2 there = ivec2(floor((then.xy / -then.z - eye.xy) / eye.zw));
+    if (any(lessThan(there, ivec2(0))) || any(greaterThanEqual(there, size))) return true;
+    const float seen = imageLoad(way, ivec3(there, layer)).w;
+    return seen < 0.88 * lies.w; // (0: under the lens's rim, or the sharp view: not shown there either)
+}
+/// PERF-GT7-1174: which thing a pixel of the earlier picture went with: vr_fill_move.comp's nearest within two pixels, not always its own.
+vec4 WentWith(ivec2 from) {
+    vec4 with = imageLoad(way_a, ivec3(from, layer));
+    for (int y = -2; y <= 2; ++y) {
+        for (int x = -2; x <= 2; ++x) {
+            if (abs(x) + abs(y) == 4) continue;
+            const vec4 beside = imageLoad(way_a, ivec3(clamp(from + ivec2(x, y), ivec2(0), size - 1), layer));
+            if (beside.w > 0.0 && beside.w < with.w * 0.98) with = beside;
+        }
+    }
+    return with;
+}
+/// How far off the farthest around a hole outside of the car is, as the first pass of the search in main has it.
+float FarthestAround(ivec2 at) {
+    const float radii[12] = float[](1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 11.0, 15.0, 21.0, 30.0, 42.0, 60.0);
+    float farthest = 0.0;
+    for (int a = 0; a < 12; ++a) {
+        const float turn = float(a) * 0.5235988;
+        for (int r = 0; r < 12; ++r) {
+            const ivec2 to = at + ivec2(round(vec2(cos(turn), sin(turn)) * radii[r]));
+            if (any(lessThan(to, ivec2(0))) || any(greaterThanEqual(to, size))) break;
+            const uint code = imageLoad(came, ivec3(to, layer)).r;
+            if (code == 0u) continue;
+            farthest = max(farthest, Away(code));
+            break;
+        }
+    }
+    return farthest;
+}
+/// For what is hidden in the later one. False: nothing came, or it may be what the later one shows elsewhere.
+/// `over`: how far off what the later one shows is where this place lies in it; below 0: outside of it, 0: under the lens's rim.
+bool FromA(ivec2 at, float here, float over, out vec2 look_at) {
+    ivec2 from;
+    uint best;
+    if (FindA(at, look_at, from, best) == 0) return false;
+    if (over < 0.0) return true; // the later picture does not reach there
+    const float its = Away(best << 20);
+    // In the car a needle lies on its dial and a hand has the dashboard close behind it: of it only what stands still, or they are there twice.
+    // Or what has gone behind something by the later one, as a wiper behind a display on the dashboard.
+    // (A still pixel that went along at a hand's smooth edge goes by the hand: it was a faint line beside it.)
+    const vec4 lies = WentWith(from);
+    if (lies.w > 0.0 && lies.w <= 1.3 && lies.xyz != vec3(0.0)) return HiddenLater(vec2(at) + 0.5, lies);
+    if (over == 0.0) return true; // nothing hid it, the rim did: refused, a torn strip stood there while the head turned
+    if (here > 0.0 && here <= 1.3) return its >= 0.88 * here;
+    if (its < 0.9 * here) return false; // what comes into sight lies behind what hid it
+    // PERF-GT7-1174: as far off as what hid it, and something much farther around: it is that pole or kerb itself, which the later picture shows
+    // a few pixels beside. When a turn begins or a kerb shakes the car the two ways do not meet, and there was a second strip of it.
+    // Not where the earlier one is shown wherever the two differ (Both): its pole stands there, and lost a piece. Nor where main would leave the place
+    // as it is, and so show that thing itself: something nearer hid it, or nothing around is far enough off to fill it from.
+    if (no_strips == 0u || share > 0.5 || its >= 1.2 * here || over <= 0.9 * here) return true;
+    const float farthest = FarthestAround(at);
+    return farthest <= 1.4 * its || here > 0.7 * farthest;
+}
+/// PERF-GT7-1172: both show it. The same surface in like colours: some of each, the more the nearer in time. Else one of them alone, the nearer in
+/// time, over the whole picture the same one: a needle or a drop that lies a little off in one is not there twice.
+vec3 Both(ivec2 at, vec2 look_b, uint nearness_b) {
+    const vec3 b = Colour(look_b);
+    vec2 look_a;
+    ivec2 from;
+    uint nearness_a;
+    if (has_a == 0u || share <= 0.0 || FindA(at, look_a, from, nearness_a) != 2) return b;
+    const bool same = abs(int(nearness_a) - int(nearness_b)) <= 34; // some 12 %
+    if (!same && share <= 0.5) return b;
+    of_a = true;
+    const vec3 a = Colour(look_a), apart = abs(a - b);
+    of_a = false;
+    const float alone = share > 0.5 ? 1.0 : 0.0;
+    return mix(b, a, same ? mix(share, alone, smoothstep(0.05, 0.16, max(apart.r, max(apart.g, apart.b)))) : alone);
+}
+#endif
+
+void main() {
+    const ivec3 at = ivec3(gl_GlobalInvocationID);
+    size = imageSize(last).xy, layer = at.z;
+    if (any(greaterThanEqual(at.xy, size))) return;
+    const vec4 stays = imageLoad(last, at);
+    const vec2 pixel = vec2(at.xy) + 0.5;
+    // PERF-GT7-969: the panels hang in the car and follow the head with it. Left at their pixels they shook against the dashboard.
+    const vec2 panel = pixel - (layer == 0 ? panels.xy : panels.zw);
+    const ivec2 of = ivec2(floor(panel));
+    if (all(greaterThanEqual(of, ivec2(0))) && all(lessThan(of, size)) && imageLoad(under, ivec3(of, layer)).a > 0.5) {
+        of_panel = true;
+        imageStore(made, at, vec4(Colour(panel), stays.a));
+        return;
+    }
+    if (imageLoad(gone, at).r == STILL) {
+        imageStore(made, at, vec4(Tap(at.xy), stays.a));
+        return;
+    }
+    uint best = 0u, loose = 0u;
+    vec2 best_at = pixel, loose_at = pixel;
+    for (int i = 0; i < 9; ++i) { // its own place first; a surface that grows leaves places between
+        const int n = i == 0 ? 4 : i <= 4 ? i - 1 : i;
+        const ivec2 to = at.xy + ivec2(n % 3 - 1, n / 3 - 1);
+        if (any(lessThan(to, ivec2(0))) || any(greaterThanEqual(to, size))) continue;
+        const uint code = imageLoad(came, ivec3(to, layer)).r;
+        if (code == 0u) continue;
+        const uint nearness = code >> 20;
+        if (best != 0u && nearness <= best + 9u) continue;
+        const ivec2 from = From(code, to);
+        const vec2 look = pixel - Gone(from), off = abs(look - vec2(from) - 0.5);
+        const float far = max(off.x, off.y);
+        if (far <= (i == 0 ? 0.51 : 0.75)) best = nearness, best_at = look;
+        if (far <= 1.7 && nearness > loose) loose = nearness, loose_at = look;
+    }
+    if (best == 0u) best = loose, best_at = loose_at;
+    if (best != 0u) {
+#ifdef BLEND
+        imageStore(made, at, vec4(Both(at.xy, best_at, best), stays.a));
+#else
+        imageStore(made, at, vec4(Colour(best_at), stays.a));
+#endif
+        return;
+    }
+
+    vec3 colour = Tap(at.xy);
+    vec3 mark = vec3(0.0, 1.0, 0.0);
+    const float here = imageLoad(way, at).w;
+    const ivec2 behind = ivec2(floor(pixel - Gone(at.xy)));
+#ifdef BLEND
+    vec2 look_a;
+    const bool outside = any(lessThan(behind, ivec2(0))) || any(greaterThanEqual(behind, size));
+    if (has_a != 0u && FromA(at.xy, here, outside ? -1.0 : imageLoad(way, ivec3(behind, layer)).w, look_a)) {
+        of_a = true;
+        imageStore(made, at, vec4(paint != 0u ? vec3(0.0, 0.0, 1.0) : Colour(look_a), stays.a));
+        return;
+    }
+#endif
+    if (any(lessThan(behind, ivec2(0))) || any(greaterThanEqual(behind, size))) {
+        if (in_wide.z != 0.0) colour = Wide(pixel); // from outside this view: the wide one has it
+    } else if (imageLoad(way, ivec3(behind, layer)).w > 0.9 * here) {
+        // Not from behind something nearer: a thing left this place.
+        const float radii[12] = float[](1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 11.0, 15.0, 21.0, 30.0, 42.0, 60.0);
+        // PERF-GT7-952: in the car a hand has the dashboard close behind it, and a gauge's needle lies on its dial: there it is what goes
+        // another way that shows a thing left, not how far off it is. (Still things read some 6 % nearer, see `along` in vr_fill_move.comp.)
+        const bool inside = here > 0.0 && here <= 1.3;
+        const vec2 went = Gone(at.xy);
+        const float other = max(0.75, 0.4 * length(went));
+        float farthest = 0.0, weights = 0.0;
+        vec3 sum = vec3(0.0);
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1 && !inside && here > 0.7 * farthest) break; // it is what lies behind itself
+            for (int a = 0; a < 12; ++a) {
+                const float turn = float(a) * 0.5235988;
+                for (int r = 0; r < 12; ++r) {
+                    const ivec2 to = at.xy + ivec2(round(vec2(cos(turn), sin(turn)) * radii[r]));
+                    if (any(lessThan(to, ivec2(0))) || any(greaterThanEqual(to, size))) break;
+                    const uint code = imageLoad(came, ivec3(to, layer)).r;
+                    if (code == 0u) continue;
+                    const float away = Away(code);
+                    if (inside && (away < 0.88 * here || distance(Gone(From(code, to)), went) < other)) break; // nearer, or of the same thing
+                    if (pass == 0) {
+                        farthest = max(farthest, away);
+                    } else if (away > 0.6 * farthest) {
+                        float weight = 1.0 / (radii[r] * radii[r]);
+                        // A needle goes less far the nearer to its hub, and so passed for another thing: what stands still in the car counts.
+                        const vec4 theirs = imageLoad(way, ivec3(From(code, to), layer));
+                        if (inside && theirs.w <= 1.3 && theirs.xyz != vec3(0.0)) weight *= 0.001;
+                        sum += weight * Tap(From(code, to)), weights += weight;
+                    }
+                    break;
+                }
+            }
+        }
+        if (weights > 0.0) colour = sum / weights, mark = vec3(1.0, 0.0, 1.0);
+    }
+    imageStore(made, at, vec4(paint != 0u ? mark : colour, stays.a));
+}

@@ -360,6 +360,9 @@ public:
     /// pipelines and queues their builds (all of them as fast as the workers go while the
     /// splash screen shows).
     void IdlePrewarm(bool splash);
+    /// PERF-GT7-1188: the splash's boost, which its last IdlePrewarm leaves on; off in races. Switched under catch_up_mutex once the splash is gone.
+    std::atomic<bool> splash_boost{};
+    std::atomic<bool> tour_boost{}; ///< the preparation tour asked for the boost itself: it keeps it
 
 private:
     bool RefreshGraphicsKey();
@@ -789,6 +792,8 @@ private:
         std::chrono::steady_clock::time_point play_window{};
         u64 play_frames{}, play_us{}, play_draws{};
         bool in_play{};
+        u32 play_width{}; ///< FIX-GT7-1259
+        std::chrono::steady_clock::time_point width_checked{};
         bool narrow{}; ///< PERF-SGT-505: builds held to a race's few at a time
         std::chrono::steady_clock::time_point stall_since{}; ///< FIX-GTS-519
         bool backlog{}; ///< FIX-GT7-106 (port)

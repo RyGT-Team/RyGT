@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <thread>
 
+namespace RytyWheel { void CarData(const unsigned char*, double) {} } // no wheel here
 Vulkan::RytyVr::Places::Update Vulkan::RytyVr::Places::Running() { return Update::None; } // no game here
 
 int main() {

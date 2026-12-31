@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <tsl/robin_map.h>
+#include "video_core/renderer_vulkan/pending_labels.h"
 #include "common/fast_hash.h"
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
@@ -55,6 +56,7 @@ inline constinit Common::DiagSwitch g_trace_range{[] {
 }};
 #endif
 
+class StagePlan;
 class Rasterizer {
 public:
     explicit Rasterizer(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
@@ -179,8 +181,20 @@ public:
     /// PERF-GT7-384 (command thread, under the lookup lock): the last selection for this draw's user
     /// data; false: another variant, picture or vertex buffer (selected the usual way).
     bool RepeatSelection(SelectedPipeline& selected, bool& other_textures);
+    /// PERF-GT7-1239: what a stage's generated walker does, as data: some 100 bytes instead of 4 KB of code a shader.
+    struct WalkData {
+        const void* code = nullptr;  ///< the walker it was read from
+        bool usable = false;
+        u8 faults = 0;               ///< walks that met a table the game took away
+        u16 user_words = 0;          ///< as many registers as it takes addresses from
+        u32 flat_words = 0;
+        std::array<u16, 5> counts{}; ///< tables, then runs of 8, 4, 2 and 1 words
+        std::vector<u16> steps;
+        std::shared_ptr<const StagePlan> plan; ///< PERF-GT7-1243: where the stage's pictures and samplers lie
+    };
     struct RepeatRules {
         u64 identity = 0;
+        mutable WalkData walk; ///< the command thread's, under the lookup lock
         std::vector<u32> same;                       ///< bits of the flat words that must not change
         std::vector<u32> tables;                     ///< of those, the ones not of a picture or sampler
         std::vector<u32> pictures;                   ///< PERF-GT7-768: and the ones of a picture or sampler
@@ -373,6 +387,8 @@ public:
     /// registers are the last draw job's but for user data. ~0: not in a draw job.
     static bool RepeatsDraws();
     static bool ChecksRepeats();
+    static bool JoinsEyePairs(); ///< PERF-GT7-714, 1155: whether the other eye's draw may go into the command of the one before it
+    static bool ChecksTables(); ///< PERF-GT7-999 (bindless): a table a repeat takes as uploaded is compared with what lies there
     static bool RepeatsLetters(); ///< PERF-GT7-879
     static bool RepeatsHulls();
     /// FIX-GT7-763 (recorder's thread): called once the command thread has done all that is recorded so far
@@ -478,6 +494,14 @@ public:
                           bool flush = true);
     /// D5: submits fences deferred without a submit of their own (recorder out of work).
     void FlushDeferredFences();
+    /// The recorder's queue is empty: the same, unless they went out with another list meanwhile (PERF-GT7-1177).
+    void FlushWhenIdle();
+    /// PERF-GT7-1177: signals wait for the next submit and the recorder has nothing to do: whether it looks for a job a little longer
+    /// before it cuts the eyes' pass for them. The tick of the card's work to watch meanwhile, 0: no.
+    u64 MayKeepPass() noexcept;
+    /// How long at most, in us; 0: never (SHADGT_VR_KEEP_PASS).
+    static u32 KeepPassWait() noexcept;
+    bool CardWorksOn(u64 tick) noexcept;
     /// PERF-GT7-008: the recorder ran out of work (the native renderer begins its next list).
     void OnRecorderIdle();
     /// D6: the imported guest memory holding a range read in place, when direct mode can.
@@ -487,6 +511,9 @@ public:
     /// the memory now, in command order, as hardware does.
     void InlineDeferredWrite(VAddr address, std::span<const u8> data);
     std::atomic<bool> deferred_unflushed{false}; // D5
+    std::atomic<s64> unflushed_since_ns{0};      ///< PERF-GT7-1177: when the oldest of them was recorded
+    std::atomic<u64> unflushed_tick{0};          ///< and the list the latest one waits for
+    void NoteUnflushed() noexcept;
     /// PERF-014: the dword at address once all deferred fence writes that cover it land.
     std::optional<u32> PendingFenceDword(VAddr address);
     /// PERF-SGT-496: a wait of this one of the game's queues (0: the draws', else vqid + 1) was ended by a fence that has not
@@ -922,8 +949,7 @@ private:
         u64 total_us{};
         u64 max_us{};
     } deferred_fence_stats;
-    tsl::robin_map<VAddr, u32, Common::AddressHash> deferred_fence_addresses; // PERF-GT7-721: and those below
-    std::unordered_map<VAddr, std::vector<u8>> pending_fence_bytes;
+    PendingLabels deferred_labels; // PERF-GT7-924; robin maps below since PERF-GT7-721
     // FEAT-GT7-300, guarded by deferred_fences_mutex: labels the graphics work still writes (how
     // many times, its last value), and the last compute fence of a label.
     tsl::robin_map<VAddr, std::pair<u32, u64>, Common::AddressHash> graphics_fence_ticks;

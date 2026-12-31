@@ -145,6 +145,15 @@ static void ApplyJobAffinity(PthreadPrivate& thread, void* handle) {
     CpuTopology::PinTraced(thread.name.c_str(), handle, mask);
 }
 
+// FIX-RT-184: GT7's sound engine has a second thread that prepares what SceSndzAudioOutMain puts out (libSceAudioOut raises
+// that one, as whatever thread puts out sound). RYGT_SOUND_FIRST=0: as before.
+static void RaiseSoundHelper(const PthreadPrivate& thread, HANDLE handle) {
+    if (thread.name != "SNDZ") return;
+    const char* env = std::getenv("RYGT_SOUND_FIRST");
+    if (env && env[0] == '0') return;
+    SetThreadPriority(handle, THREAD_PRIORITY_TIME_CRITICAL);
+}
+
 struct NativeThreadArgs {
     std::unique_ptr<ThreadArgs> guest;
     std::future<bool> start;
@@ -173,6 +182,7 @@ static unsigned __stdcall StartNativeThread(void* opaque) {
             const std::wstring description(self->name.begin(), self->name.end());
             SetThreadDescription(GetCurrentThread(), description.c_str());
             ApplyJobAffinity(*self, nullptr);
+            RaiseSoundHelper(*self, GetCurrentThread());
         }
         args->initialized.set_value();
     } catch (...) {
@@ -403,6 +413,7 @@ int APS5_VABI scePthreadRename(Pthread thread, const char* name) {
     const std::wstring description(thread->name.begin(), thread->name.end());
     SetThreadDescription(static_cast<HANDLE>(thread->nativeHandle), description.c_str());
     ApplyJobAffinity(*thread, thread->nativeHandle);
+    RaiseSoundHelper(*thread, static_cast<HANDLE>(thread->nativeHandle));
 #endif
     return SCE_OK;
 }

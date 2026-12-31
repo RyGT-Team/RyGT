@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's guest buffers, snapshots and per-frame ranges, moved from vk_rasterizer_native.cpp.
+#include "common/prefetch.h"
 #include "ryty_gpu/ryty_vr_in_place.h"
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
@@ -28,7 +29,7 @@ bool NativeRenderer::PolledFrameTexture(VAddr address, u64 size) {
 /// FIX-194: written ranges up to this size have their recently CPU-written pages written back.
 constexpr u64 MaxRegionWriteback = 4_MB;
 
-/// FIX-GT7-862 (SHADGT_PERFRAME_LOOK_AGAIN=0: as before)
+/// FIX-GT7-927 (SHADGT_PERFRAME_LOOK_AGAIN=0: as before)
 static bool PerFrameLooksAgain() {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_PERFRAME_LOOK_AGAIN");
@@ -65,12 +66,12 @@ void NativeRenderer::NotePerFrameRange(VAddr address, u64 size) {
             mapped = next;
         }
 #ifdef RYGT_VR_DEV
-        if (static const char* const hole = std::getenv("RYGT_TEST_PERFRAME_HOLE"); hole) { // FIX-GT7-862: as if not mapped yet, for so many frames
+        if (static const char* const hole = std::getenv("RYGT_TEST_PERFRAME_HOLE"); hole) { // FIX-GT7-927: as if not mapped yet, for so many frames
             static const u64 until = frame + std::strtoull(hole, nullptr, 10);
             if (frame < until) mapped = end;
         }
 #endif
-        // FIX-GT7-862: the game maps it in blocks of 2 MB on several threads. What it asks for may lie in a block that came before
+        // FIX-GT7-927: the game maps it in blocks of 2 MB on several threads. What it asks for may lie in a block that came before
         // the one in front of it. It belongs to this memory all the same: a region made there grew over its neighbours, half of the
         // culling's tables were in it (150 pages back a job, half the pictures, one start of a hundred at SUGO), and when the end
         // was known at last, what was written went to the per-frame copy while reads still took the region.
@@ -127,12 +128,12 @@ void NativeRenderer::NotePerFrameRegion(const Region& region) {
     // next work binds anything. A region reaching out of the per-frame memory stays (its bytes
     // outside it exist only there).
     const VAddr begin = PerFrameListed().first;
-    // FIX-GT7-862: one that reaches past the end known so far shows that the memory goes on, if it does.
+    // FIX-GT7-927: one that reaches past the end known so far shows that the memory goes on, if it does.
     if (begin != 0 && region.begin >= begin && region.end > PerFrameEnd() && PerFrameLooksAgain()) {
         NotePerFrameRange(region.end - 1, 1);
     }
 #ifdef RYGT_VR_DEV
-    if (static u32 told = 0; begin != 0 && region.end > begin && region.begin < PerFrameEnd() && told < 400) { // FIX-GT7-862
+    if (static u32 told = 0; begin != 0 && region.end > begin && region.begin < PerFrameEnd() && told < 400) { // FIX-GT7-927
         if (++told % 20 == 1) {
             std::fprintf(stderr, "[per-frame] region %llx-%llx, memory %llx-%llx, frame %llu, due %d\n", (unsigned long long)region.begin,
                          (unsigned long long)region.end, (unsigned long long)begin, (unsigned long long)PerFrameEnd(), (unsigned long long)frame,
@@ -181,6 +182,7 @@ void NativeRenderer::DropDuePerFrameRegions() {
     }
     ++drops;
     per_frame_drop_frame = frame;
+    CloseHeldWritebacks(); // PERF-GT7-833: a held one goes back out of its region before that is gone
     u32 dropped = 0;
     for (const auto& [from, to] : inside) {
         dropped += DropRegionsOver(from, to - from); // the region and the mirrors over it
@@ -319,6 +321,23 @@ PerFrameCopies* NativeRenderer::FrameShadow(VAddr address) {
     return shadow;
 }
 
+/// PERF-GT7-936 (SHADGT_GT7_OWN_COPIES=1: on; off: -1.25 % +-0.74 at rainy SUGO, the stops are slack the recorder has anyway): the game fills a page of its per-frame memory anew while the card still draws the frame
+/// before from the copy of it. The recorder stopped until those draws were done: 50 to 65 times in 600 frames at SUGO in rain, 1.7 ms
+/// each and up to 7.5. Now such a read gets a copy of its own bytes, in the list's upload memory.
+std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::OwnCopy(PerFrameCopies& shadow, VAddr address, u64 size) {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_GT7_OWN_COPIES");
+        return env && env[0] == '1';
+    }();
+    if (!on || size > 256_KB || !RytyVr::Ab::Side('R') || !shadow.WouldStop(address, size, frame)) return std::nullopt;
+    Begin();
+    bool valid = false;
+    const auto [buffer, offset, mapped] = Allocate(size, 256, &valid);
+    if (!valid || !mapped || !Core::RytyMemory::GuardedCopy(mapped, reinterpret_cast<const void*>(address), size)) return std::nullopt;
+    ++RytyVr::Early::g_own_copies, RytyVr::Early::g_own_bytes += size;
+    return std::pair{vk::Buffer{buffer}, u64{offset}};
+}
+
 /// PERF-GT7-769: per-frame memory the graphics list reads where it is: the frame is held back.
 void NativeRenderer::NoteNotCopied(VAddr address, u64 size) {
     if (in_async) return;
@@ -373,7 +392,9 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
                 return found;
             }
         } else if (!RegionOver(address, size)) {
-            if (const auto found = shadow->Read(address, size, frame)) {
+            auto found = OwnCopy(*shadow, address, size); // PERF-GT7-936
+            if (!found) found = shadow->Read(address, size, frame);
+            if (found) {
                 Ctx().last_bound = Bound::InPlace;
                 Ctx().memo_kind = MemoKind::None;
                 return found;
@@ -426,18 +447,18 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
         auto& c = Ctx();
         const size_t n = c.order_last.size(), at = c.order_cursor;
         if (at + 3 < n) {
-            _mm_prefetch(reinterpret_cast<const char*>(&c.order_last[at + 3]), _MM_HINT_T0);
+            Common::FetchRead(reinterpret_cast<const char*>(&c.order_last[at + 3]));
             const BufferMemo& due = c.order_last[at + 1];
             if (const Region* const region = due.RegionOf()) {
-                _mm_prefetch(reinterpret_cast<const char*>(&region->dirty_pages), _MM_HINT_T0);
+                Common::FetchRead(reinterpret_cast<const char*>(&region->dirty_pages));
             } else if (const Mirror* const mirror_due = due.MirrorOf()) {
-                _mm_prefetch(reinterpret_cast<const char*>(&mirror_due->begin), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(&mirror_due->dirty_pages), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(&mirror_due->used_frame), _MM_HINT_T0);
+                Common::FetchRead(reinterpret_cast<const char*>(&mirror_due->begin));
+                Common::FetchRead(reinterpret_cast<const char*>(&mirror_due->dirty_pages));
+                Common::FetchRead(reinterpret_cast<const char*>(&mirror_due->used_frame));
             }
         }
         if (c.order_now.size() + 3 < c.order_now.capacity()) {
-            _m_prefetchw(c.order_now.data() + c.order_now.size() + 2);
+            Common::FetchWrite(c.order_now.data() + c.order_now.size() + 2);
         }
     }
     BufferMemo* memo_at = order_entry;
@@ -451,7 +472,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
             // order of the frame before that.
             auto& c = Ctx();
             c.buffer_memo_order.Seen(u32(memo_slot));
-            _mm_prefetch(reinterpret_cast<const char*>(&c.buffer_memos[c.buffer_memo_order.Expected(2)]), _MM_HINT_T0);
+            Common::FetchRead(reinterpret_cast<const char*>(&c.buffer_memos[c.buffer_memo_order.Expected(2)]));
         }
     }
     BufferMemo& memo = *memo_at;

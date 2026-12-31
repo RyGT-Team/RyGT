@@ -112,7 +112,8 @@ inline const TitleDefaults& CurrentTitleDefaults() {
     static const TitleDefaults defaults = [] {
         TitleDefaults now = TitleDefaultsOf(Common::CurrentGameTitle());
         if (Common::VrAsked()) { // FEAT-GT7-300: a race in a headset has its own ways (vr_switch.h)
-            now.bindless = now.recognise_draws = now.joined_mad = now.draw_markers = now.compute_queues = false;
+            if (Common::CurrentGameTitle() != Common::GameTitle::Gt7) now.bindless = false; // PERF-GT7-1260: GT7's work with it
+            now.recognise_draws = now.joined_mad = now.draw_markers = now.compute_queues = false;
         }
         return now;
     }();

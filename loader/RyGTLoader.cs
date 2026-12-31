@@ -16,7 +16,7 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyCompany("RyGT-Team")]
-[assembly: System.Reflection.AssemblyCopyright("Copyright © 2026 RyGT-Team")]
+[assembly: System.Reflection.AssemblyCopyright("Copyright © 2027 RyGT-Team")]
 [assembly: System.Reflection.AssemblyProduct("RyGT Launcher")]
 [assembly: System.Reflection.AssemblyTitle("RyGT Launcher")]
 [assembly: System.Reflection.AssemblyDescription("Gran Turismo Sport and Gran Turismo 7 launcher for Windows")]
@@ -754,6 +754,8 @@ namespace RyGT
     /// white border once Windows has painted it (its items are drawn by Dark.Apply).
     class DarkComboBox : ComboBox
     {
+        internal const int WM_MOUSEWHEEL = 0x20A;
+        [DllImport("user32.dll")] internal static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
         bool hover;
 
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover = true; Invalidate(); }
@@ -767,6 +769,13 @@ namespace RyGT
 
         protected override void WndProc(ref Message m)
         {
+            // Windows changes a closed list's choice with the wheel: whoever scrolled the page changed a setting unseen. The page gets it.
+            if (m.Msg == WM_MOUSEWHEEL && !DroppedDown)
+            {
+                if (Parent != null) SendMessage(Parent.Handle, m.Msg, m.WParam, m.LParam);
+                m.Result = IntPtr.Zero;
+                return;
+            }
             base.WndProc(ref m);
             if (m.Msg != 0xF || !IsHandleCreated) return; // WM_PAINT
             using (var g = Graphics.FromHwnd(Handle))
@@ -1175,6 +1184,8 @@ namespace RyGT
         /// FIX-RT-095: without that font (Wine, Proton) the gear is drawn.
         public bool Glyph;
         static readonly int sweepStart = Environment.TickCount;
+        /// PERF-GT7-1178: no sweeping light while the home view stands still, or it would stop halfway.
+        public static bool Still;
 
         public GlowButton()
         {
@@ -1231,7 +1242,7 @@ namespace RyGT
                 using (var brush = new SolidBrush(fill)) g.FillPath(brush, path);
                 // The sweeping light: 1.1 s across, every 3.5 s, while not filled.
                 double phase = ((Environment.TickCount - sweepStart) % 3500) / 1100.0;
-                if (Enabled && h < 0.99f && phase < 1)
+                if (!Still && Enabled && h < 0.99f && phase < 1)
                 {
                     float band = 70, x = r.X - band + (float)phase * (r.Width + band);
                     var bandRect = new RectangleF(x, r.Y, band, r.Height);
@@ -1294,8 +1305,15 @@ namespace RyGT
         Size scaledFor;
         Bitmap overlay, frame;
         int current, next = -1, fadeFrom, shownSince;
-        readonly int started = Environment.TickCount;
+        int started = Environment.TickCount;
         readonly System.Windows.Forms.Timer ticker;
+        /// PERF-GT7-1178 (RYGT_LAUNCHER_STILL=0: not): while a game runs the pictures stand still. Painted 30 times a second, they took
+        /// a part of the graphics card from the game. What changes (the status, a button under the mouse) is painted by its own events.
+        static readonly bool stillInGame = Environment.GetEnvironmentVariable("RYGT_LAUNCHER_STILL") != "0";
+        bool still;
+        int ticked = Environment.TickCount, painted;
+        Size paintedFor;
+        const int StillMs = 1000; // a repaint now and then all the same, should an event have missed something
         const int ShowMs = 10000, FadeMs = 1400;
         const int Left_ = 56, Bottom_ = 46, Gap = 10;
 
@@ -1324,11 +1342,25 @@ namespace RyGT
         {
             var form = FindForm();
             if (!Visible || form == null || form.WindowState == FormWindowState.Minimized) return;
-            if (pictures.Count > 1 && next < 0 && Environment.TickCount - shownSince > ShowMs)
+            int now = Environment.TickCount, gone = now - ticked;
+            ticked = now;
+            bool inGame = stillInGame && (LoaderForm.GameRuns || LoaderForm.gt7Runs);
+            if (!inGame && pictures.Count > 1 && next < 0 && now - shownSince > ShowMs)
             {
                 next = (current + 1) % pictures.Count;
-                fadeFrom = Environment.TickCount;
+                fadeFrom = now;
             }
+            // A fade that has begun ends first. The first tick after the game's end moves on from where the pictures stood.
+            bool wasStill = still;
+            still = GlowButton.Still = inGame && next < 0 && switchedFrom == null;
+            if (still && wasStill)
+            {
+                started += gone;
+                shownSince += gone;
+                if (Size == paintedFor && now - painted < StillMs) return;
+            }
+            painted = now;
+            paintedFor = Size;
             Compose();
             // The view and the controls drawn over its picture (Play, the gear, the update button) follow
             // each frame. The game list does not: it paints in two steps (Windows' box, then its dark frame),
@@ -2561,7 +2593,7 @@ namespace RyGT
             RefreshState();
             // GT7 (from ryGT7): Play and Set up follow whether GT7.exe is running.
             var stateTimer = new System.Windows.Forms.Timer { Interval = 1000 };
-            stateTimer.Tick += delegate { if (!busy && target == GameKind.GT7) RefreshState(); };
+            stateTimer.Tick += delegate { if (target != GameKind.GT7) gt7Runs = false; else if (!busy) RefreshState(); };
             stateTimer.Start();
             FormClosed += delegate { stateTimer.Dispose(); };
         }
@@ -2869,6 +2901,9 @@ namespace RyGT
             open.Click += delegate { OpenFolder(); };
             actions.Controls.Add(setup);
             actions.Controls.Add(open);
+            checkFiles = new Button { Text = CheckFilesText, AutoSize = true, Margin = new Padding(10, 0, 0, 0) }; // FEAT-RT-185
+            checkFiles.Click += delegate { CheckGameFiles(); };
+            actions.Controls.Add(checkFiles);
             if (target == GameKind.GT7)
             {
                 // Allow rollback even before setup or after switching versions.
@@ -2927,6 +2962,23 @@ namespace RyGT
                 boxes[i].Enabled = ready;
                 boxes[i].Leave += delegate { CommitPaths(game); };
             }
+            if (game == GameKind.GTSport && ready)
+            {
+                // FEAT-RT-185
+                var missingFiles = Hint("");
+                missingFiles.ForeColor = Dark.Text;
+                Action check = delegate
+                {
+                    string baseFolder = boxes[1].Text.Trim();
+                    string text = Directory.Exists(baseFolder) ? GameArchives.Warning(game, GameArchives.InFolders(boxes[2].Text.Trim(), baseFolder)) : null;
+                    missingFiles.Text = text ?? "";
+                    missingFiles.Visible = text != null;
+                };
+                boxes[1].TextChanged += delegate { check(); };
+                boxes[2].TextChanged += delegate { check(); };
+                check();
+                files.Controls.Add(missingFiles);
+            }
             if (game == GameKind.GT7) AddSophyFolder(files, ready);
             if (game == GameKind.GT7 && ready)
             {
@@ -2936,7 +2988,10 @@ namespace RyGT
                 {
                     bool usable;
                     found.Text = GameLayout.Describe(boxes[1].Text.Trim(), boxes[2].Text.Trim(), out usable) ?? "Select the folder of your own Gran Turismo 7 dump.";
-                    found.ForeColor = usable ? Dark.DimText : Dark.Text;
+                    // FEAT-RT-185
+                    string missing = usable ? GameArchives.Warning(game, GameArchives.InFolders(boxes[2].Text.Trim(), boxes[1].Text.Trim())) : null;
+                    if (missing != null) found.Text += " " + missing;
+                    found.ForeColor = usable && missing == null ? Dark.DimText : Dark.Text;
                 };
                 boxes[1].TextChanged += delegate { describe(); };
                 boxes[2].TextChanged += delegate { describe(); };
@@ -3173,14 +3228,14 @@ namespace RyGT
                     // FIX-RT-009: the same notice as GT Sport's, with the RyGT-Team copyright.
                     ? "RyGT converts your own copy of Gran Turismo 7 to run on Windows. You need your own copy of the game." +
                       Environment.NewLine + Environment.NewLine +
-                      "Copyright © 2026 RyGT-Team." + Environment.NewLine +
+                      "Copyright © 2027 RyGT-Team." + Environment.NewLine +
                       "Gran Turismo is a trademark of Sony Interactive Entertainment. " +
                       "This project is independent of Sony and Polyphony Digital." + Environment.NewLine +
                       // FEAT-GTS-269: the attribution the NVIDIA RTX SDKs License asks for (the DLSS plugin).
                       "This software uses NVIDIA DLSS. NVIDIA, the NVIDIA logo and DLSS are trademarks and/or registered trademarks of NVIDIA Corporation in the U.S. and other countries."
                     : "RyGT converts your own copy of Gran Turismo Sport to run on Windows. You need your own copy of the game." +
                       Environment.NewLine + Environment.NewLine +
-                      "Copyright © 2026 RyGT-Team." + Environment.NewLine +
+                      "Copyright © 2027 RyGT-Team." + Environment.NewLine +
                       "Gran Turismo is a trademark of Sony Interactive Entertainment. " +
                       "This project is independent of Sony and Polyphony Digital." + Environment.NewLine +
                       // FEAT-GTS-287: the attribution the NVIDIA RTX SDKs License asks for (the DLSS plugin).
@@ -3201,7 +3256,7 @@ namespace RyGT
             var updates = Section(aboutPage, "Updates");
             AddUpdateSettings(updates);
 
-            // ---- About > Logging, and whether the Advanced page shows
+            // ---- About > Logging
             var logging = Section(aboutPage, "Logging");
             var logLevel = new DarkComboBox { Width = 230, DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat };
             logLevel.Items.AddRange(LogFiles.Levels);
@@ -3216,16 +3271,36 @@ namespace RyGT
             logging.Controls.Add(new SettingRow("stdout.log minimum level", logLevel));
             logging.Controls.Add(Hint("The selected level and below, from the next launch. All logs are in the logs folder; previous logs are kept with a timestamp."));
             // FEAT-GTS-438: the Advanced page (experimental renderer switches) only for those who want it.
-            var advancedShown = new ToggleRow { Text = "Show the Advanced page (experimental renderer switches)", Checked = settings.ShowAdvanced };
+            // FEAT-RT-182: seven clicks on the line with the launcher's version, as Android's developer options;
+            // this section is there only once it is on.
+            var developer = Section(aboutPage, "Developer mode");
+            developer.Visible = settings.ShowAdvanced;
+            var advancedShown = new ToggleRow { Text = "Developer mode (shows the Advanced page)", Checked = settings.ShowAdvanced };
+            var title = aboutPage.Controls[0]; // PageTitle: the large title, then the line with the version
+            var said = new Label { AutoSize = true, ForeColor = Dark.AccentText, Tag = "heading", Margin = new Padding(2, 6, 0, 0), Visible = false };
+            title.Controls.Add(said);
+            int clicks = 0;
             advancedShown.CheckedChanged += delegate
             {
-                settings.ShowAdvanced = advancedShown.Checked;
-                if (showAdvanced != null) showAdvanced(advancedShown.Checked);
+                bool on = advancedShown.Checked;
+                clicks = 0;
+                if (!on) said.Visible = false;
+                developer.Visible = on;
+                settings.ShowAdvanced = on;
+                if (showAdvanced != null) showAdvanced(on);
                 try { settings.Save(); }
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
             };
-            logging.Controls.Add(advancedShown);
-            logging.Controls.Add(Hint("Hiding it keeps the switches already set there; they still apply when the game starts."));
+            title.Controls[1].MouseDown += delegate // (Click leaves out every second one of quick clicks)
+            {
+                string text = DeveloperMode.Say(advancedShown.Checked, ++clicks);
+                if (!advancedShown.Checked && clicks >= DeveloperMode.Clicks) advancedShown.Checked = true;
+                said.Text = text;
+                said.Visible = text.Length != 0;
+            };
+            developer.Controls.Add(advancedShown);
+            developer.Controls.Add(Hint("The Advanced page is for testing. We don't look into problems reported with switches set there, unless we asked you to set them."));
+            developer.Controls.Add(Hint("Turning this off hides the page and keeps its switches; they still apply when the game starts."));
         }
 
         /// FEAT-GTS-437: Advanced, the experimental renderer and runtime switches (RYGT_*, SHADGT_* and
@@ -3537,6 +3612,79 @@ namespace RyGT
             MigrateSharedNames(target); // FEAT-GTS-291: the settings file, convert, temp0 and data too
             try { foreach (string note in App0Layout.Migrate(root, info, false)) Log(note); }
             catch (Exception e) { Log("app0: " + e.Message); }
+        }
+
+        const string CheckFilesText = "Check game files";
+        Button checkFiles;
+        volatile bool checkingFiles, stopChecking;
+
+        /// FEAT-RT-185: compares samples from the game's archives with the listed ones, beside the window, and then offers to
+        /// read all of them, which can take many minutes. The button stops it. The hashes go to logs\game-files-<serial>.txt,
+        /// also for a version the launcher doesn't know.
+        void CheckGameFiles(bool full = false)
+        {
+            if (checkingFiles) { stopChecking = true; return; }
+            if (busy) return;
+            CommitPaths();
+            var game = target;
+            Func<string, string> find = GameArchives.InFolders(settings.Update, settings.Game);
+            if (find(GameArchives.Folder(game) + "gt.idx") == null)
+            {
+                MessageBox.Show(this, "Select the game folder first: it has no " + GameArchives.Folder(game) + "gt.idx.");
+                return;
+            }
+            string file = Path.Combine(root, "logs", "game-files-" + info.TitleId + ".txt"), name = info.Short;
+            busy = checkingFiles = true;
+            stopChecking = false;
+            checkFiles.Text = "Stop checking";
+            RefreshState();
+            var thread = new Thread(delegate ()
+            {
+                string result = null;
+                bool good = false, broken = false;
+                try
+                {
+                    var version = GameArchives.Version(game, find);
+                    var lines = new List<string> { name + ": " + (version.Label ?? "a version the launcher doesn't know") };
+                    lines.Add("gt.idx " + GameArchives.Hash(find(GameArchives.Folder(game) + "gt.idx"), null, null));
+                    int shown = -1;
+                    var problems = GameArchives.Verify(game, find, full, lines.Add, delegate (long done, long total)
+                    {
+                        int percent = total == 0 ? 100 : (int)(done * 100 / total);
+                        if (percent == shown) return;
+                        shown = percent;
+                        SetStatus((full ? "Reading all game files: " : "Checking samples of the game files: ") + percent + "% of " + (total / 1073741824.0).ToString("0.#") + " GB...");
+                    }, () => stopChecking);
+                    if (problems != null)
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(file));
+                        File.WriteAllLines(file, lines);
+                        string text = GameArchives.Text(game, problems);
+                        good = text == null && version.Known;
+                        result = text != null ? GameArchives.Text(game, problems, 12) + " " + GameArchives.Effect(game) + "\n\nCopy these files into your game folder again."
+                            : version.Known ? "All " + version.Files.Count + " game files are right (" + version.Label + (full ? ", read completely)." : ", samples checked).")
+                            : "No file is missing, but the launcher doesn't know this version of " + name + ", so it can't tell whether the files are right.";
+                        Log((good ? "" : "Warning: ") + (text ?? result) + " List: logs\\" + Path.GetFileName(file));
+                        broken = text != null;
+                    }
+                }
+                catch (Exception e) { broken = true; result = "The game files could not be checked: " + e.Message; Log("ERROR: " + result); }
+                PostIfAlive(this, new Action(delegate
+                {
+                    busy = checkingFiles = false;
+                    if (!checkFiles.IsDisposed) checkFiles.Text = CheckFilesText;
+                    RefreshState();
+                    status.Text = result == null ? "Check stopped." : good ? "The game files are right." : "Game files checked; see the log.";
+                    if (result == null) return;
+                    var icon = good ? MessageBoxIcon.Information : MessageBoxIcon.Warning;
+                    if (full || broken) MessageBox.Show(this, result, "Check game files", MessageBoxButtons.OK, icon);
+                    else if (MessageBox.Show(this, result + "\n\nRead all files completely too? That also finds small damage. It can take from one minute to " +
+                                             "half an hour, depending on the drive.", "Check game files", MessageBoxButtons.YesNo, icon,
+                                             MessageBoxDefaultButton.Button2) == DialogResult.Yes && target == game) CheckGameFiles(true);
+                }));
+            });
+            thread.IsBackground = true;
+            thread.Start();
         }
 
         void StartSetup()
@@ -4183,6 +4331,31 @@ namespace RyGT
         }
 
 
+        /// FEAT-RT-185: Set up says which of the game's archives are missing.
+        void LogMissingArchives(GameKind game, Func<string, string> find)
+        {
+            string text = GameArchives.Warning(game, find);
+            if (text != null) Log("Warning: " + text);
+        }
+
+        /// FEAT-RT-185: asked when Play is pressed and archives of the game are missing. False when the game should not
+        /// start now. After "Yes" it is asked again only when other files are missing.
+        bool ConfirmArchives()
+        {
+            List<string> missing;
+            try { missing = GameArchives.Problems(info.Kind, GameFile); }
+            catch (Exception e) { Log("Could not check the game files: " + e.Message); return true; }
+            string text = GameArchives.Text(info.Kind, missing), names = string.Join(",", missing);
+            if (text == null || ReadStringSetting("Launcher", "archives_warned", "") == names) return true;
+            Log("Warning: " + text);
+            if (MessageBox.Show(this, GameArchives.Text(info.Kind, missing, 12) + "\n\n" + info.Short + " can start, but it isn't complete. " + GameArchives.Effect(info.Kind) +
+                                " Copy the missing files into your game folder.\n\nPlay anyway?", info.Short + " files are missing",
+                                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return false;
+            try { WriteSetting("Launcher", "archives_warned", names); } catch { }
+            return true;
+        }
+
         /// FEAT-RT-080: asked when Play is pressed. False when the game should not start now.
         bool ConfirmPageFile()
         {
@@ -4599,7 +4772,9 @@ namespace RyGT
         void BuildDisplaySettings(TableLayoutPanel page)
         {
             bool gts = target == GameKind.GTSport;
-            AddScreenSettings(Section(page, "Screen"));
+            var screen = Section(page, "Screen");
+            if (!gts) AddVrSwitch(page, screen); // FEAT-GT7-1282
+            AddScreenSettings(screen);
             // FEAT-RT-096: the camera is set in the game (the renderer's Camera Manager,
             // docs/user/CAMERA_MANAGER.md), not here, so the page says where.
             var cameraHint = Hint(gts
@@ -5265,6 +5440,9 @@ namespace RyGT
         static Form mainForm;
         /// FIX-RT-075: games started from this launcher that have not ended yet.
         static int runningGames;
+        internal static bool GameRuns { get { return Thread.VolatileRead(ref runningGames) > 0; } }
+        /// PERF-GT7-1178: GT7 runs, whoever started it, as of the last look (once a second while GT7 is the game picked).
+        internal static bool gt7Runs;
 
         internal static void GameStarted()
         {

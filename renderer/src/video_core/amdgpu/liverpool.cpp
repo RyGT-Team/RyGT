@@ -1,4 +1,5 @@
 #include <map>
+#include "common/prefetch.h"
 #include "common/read_once.h"
 #include "common/vr_switch.h"
 #include "common/debug_environment.h"
@@ -65,6 +66,7 @@
 #include "ryty_gpu/ryty_diag.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_ab.h"
+#include "ryty_gpu/ryty_vr_focus.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #ifdef RYTY_GPU
@@ -306,16 +308,27 @@ static void RecordFrontendWait(FrontendWait kind, uintptr_t address,
 }
 
 // PERF-014: the bytes a fence packet writes, when they are known when it is processed.
-static std::vector<u8> FenceValueBytes(DataSelect data_sel, u32 low, u64 qword) {
-    std::vector<u8> bytes;
-    if (data_sel == DataSelect::Data32Low) {
-        bytes.resize(sizeof(u32));
-        std::memcpy(bytes.data(), &low, sizeof(u32));
-    } else if (data_sel == DataSelect::Data64) {
-        bytes.resize(sizeof(u64));
-        std::memcpy(bytes.data(), &qword, sizeof(u64));
+struct FenceValue { // PERF-GT7-924: the recorder takes them without the heap
+    std::array<u8, sizeof(u64)> bytes{};
+    size_t size = 0;
+    operator std::span<const u8>() const {
+        return {bytes.data(), size};
     }
-    return bytes;
+};
+static FenceValue FenceValueOf(DataSelect data_sel, u32 low, u64 qword) {
+    FenceValue value;
+    if (data_sel == DataSelect::Data32Low) {
+        value.size = sizeof(u32);
+        std::memcpy(value.bytes.data(), &low, sizeof(u32));
+    } else if (data_sel == DataSelect::Data64) {
+        value.size = sizeof(u64);
+        std::memcpy(value.bytes.data(), &qword, sizeof(u64));
+    }
+    return value;
+}
+static std::vector<u8> FenceValueBytes(DataSelect data_sel, u32 low, u64 qword) {
+    const FenceValue value = FenceValueOf(data_sel, low, qword); // (a span of the temporary itself would outlive it)
+    return {value.bytes.begin(), value.bytes.begin() + value.size};
 }
 
 // PERF-014: whether a WAIT_REG_MEM on memory is satisfied by the value a fence the command
@@ -585,12 +598,13 @@ void Liverpool::StartDrawPipe() {
         // publishing its next command buffer. Submit it before the recorder
         // sleeps instead of requiring another draw or EOP to trigger a flush.
         if (rasterizer) {
-            rasterizer->FlushDeferredFences();
+            rasterizer->FlushWhenIdle();
 #ifdef RYTY_GPU
             if (auto* native = rasterizer->Native()) native->BeginAhead();
 #endif
         }
-    });
+    }, DrawPipe::IdleWait{Vulkan::Rasterizer::KeepPassWait(), [this] { return rasterizer ? rasterizer->MayKeepPass() : u64{0}; },
+                          [this](u64 tick) { return rasterizer->CardWorksOn(tick); }});
     pipe_report_start = std::chrono::steady_clock::now();
     pipelined.store(true, std::memory_order_release);
     // PERF-063: SHADGT_EARLY_FENCES=1 signals graphics fences at decode when the work before
@@ -1006,7 +1020,7 @@ static bool FilteredDraw(const Regs& state);
 /// PERF-GT7-396: what a delta changes in the hash of the registers a pipeline depends on (those of
 /// ReadAheadStates::PipelineStateHash without the instance count). Registers written again with the same
 /// value cost a comparison.
-static u64 PipelineStateChange(std::span<const u32> delta, std::span<const u32, Regs::NumRegs> regs) {
+static u64 PipelineStateChange(std::span<const u32> delta, std::span<const u32, Regs::NumRegs> regs, bool masks) {
     using Delta = RegsDelta<Regs::NumRegs>;
     static const auto marks = [] {
         std::array<u32, Delta::NumBlocks> result{};
@@ -1035,6 +1049,27 @@ static u64 PipelineStateChange(std::span<const u32> delta, std::span<const u32, 
             }
             const u32* const now = &delta[at + 2 + i * 32];
             const u32* const was = &regs[(block + i) * 32];
+            if (masks) { // PERF-GT7-1236: which of the 32 differ, eight (without AVX2: four) at a time
+                u32 other = 0;
+#if defined(__AVX2__) // PERF-GT7-1236, FEAT-SGT-536
+                for (u32 k = 0; k < 32; k += 8) {
+                    const __m256i same = _mm256_cmpeq_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(now + k)),
+                                                            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(was + k)));
+                    other |= (~u32(_mm256_movemask_ps(_mm256_castsi256_ps(same))) & 0xffu) << k;
+                }
+#else // four at a time
+                for (u32 k = 0; k < 32; k += 4) {
+                    const __m128i same = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(now + k)),
+                                                         _mm_loadu_si128(reinterpret_cast<const __m128i*>(was + k)));
+                    other |= (~u32(_mm_movemask_ps(_mm_castsi128_ps(same))) & 0xfu) << k;
+                }
+#endif
+                for (other &= mark; other != 0; other &= other - 1) {
+                    const u32 k = std::countr_zero(other), reg = (block + i) * 32 + k;
+                    change ^= mix(reg, was[k]) ^ mix(reg, now[k]);
+                }
+                continue;
+            }
             for (u32 k = 0; k < 32; ++k) {
                 if (now[k] != was[k] && (mark >> k & 1)) {
                     const u32 reg = (block + i) * 32 + k;
@@ -1159,14 +1194,62 @@ void Liverpool::LeadFrame() {
                 line, kept.waits / frames, kept.us / 1000.0 / frames, kept.gave_up);
 }
 
+// FIX-GT7-1193: the glare of the headlights behind you is drawn into the mirrors four times a frame: for the right eye and the left
+// into the picture with two samples, then for both again into the resolved one. For the last two the game names both layers of
+// the picture, and the vertex shader names none: the right eye's went into the left eye's mirrors too, shifted, and the right
+// eye's had none. Which eye a draw is for is told by its matrices: they are those of the first pass, where the game names the
+// right eye's layer. SHADGT_VR_MIRROR_LAMPS=0: as before.
+bool Liverpool::RightEyesLamps() {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
+        const char* const env = std::getenv("SHADGT_VR_MIRROR_LAMPS");
+        return !(env && env[0] == '0');
+    });
+    const auto& view = regs.color_buffers[0].view;
+    if (!on || !Vulkan::RytyVr::Ab::Side('{') || view.slice_max != 1 || std::bit_cast<u32>(regs.stage_enable) != 0 || regs.vs_program.Address<u64>() == 0 || !Vulkan::RytyVr::InStereo() ||
+        SearchBinaryInfo(regs.vs_program.Address<const u32*>()).shader_hash != 0x128e5aa8) {
+        return false;
+    }
+    const auto& words = regs.vs_program.user_data;
+    const VAddr address = VAddr{words[5] & 0xff} << 32 | words[4]; // a buffer's address: 40 bits
+    if (address == 0) return false;
+    std::array<u32, 16> matrices{};
+    Common::CopyGuest(matrices.data(), reinterpret_cast<const void*>(address), sizeof(matrices)); // zeros where there is no memory
+    if (matrices == std::array<u32, 16>{}) return false;
+    if (view.slice_start == 1) {
+        right_eyes_lamps = matrices;
+        return false;
+    }
+    // Only in the resolved picture, and only with both layers of the depth bound as well.
+    return view.slice_start == 0 && regs.color_buffers[0].NumSamples() == 1 && regs.depth_view.slice_start == 0 && regs.depth_view.slice_max == 1 &&
+           matrices == right_eyes_lamps;
+}
+
 void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bool direct_draw,
                            const IndirectSgprs* indirect) {
     const std::optional<u32> join_offset = std::exchange(join_index_offset, std::nullopt); // PERF-GT7-837
+    struct ViewsBack { // FIX-GT7-1193: the game's own values again, for the draws that come after
+        Liverpool& self;
+        std::optional<std::array<u32, 2>> views{};
+        ~ViewsBack() {
+            if (views) self.WriteRegs(ColorViewReg, &(*views)[0], 1), self.WriteRegs(DepthViewReg, &(*views)[1], 1);
+        }
+    } views_back{*this};
     if (!compute) { // FEAT-GT7-300
         const CbDbExtent target =
             (regs.color_target_mask.raw & 0xf) != 0 ? last_cb_extent[0] : last_db_extent;
+#ifdef RYGT_VR_DEV
+        Vulkan::RytyVr::CountCubeDraw(target.width, target.height, regs.color_buffers[0].Address(), regs.color_buffers[0].view.slice_start,
+                                      regs.color_buffers[0].view.slice_max, (regs.color_target_mask.raw & 0xf) == 0);
+#endif
         if (Vulkan::RytyVr::SkipMirrorDraw(target.width, target.height)) {
             return;
+        }
+        if (Vulkan::RytyVr::IsMirrorPicture(target.width, target.height, 2) && RightEyesLamps()) { // FIX-GT7-1193
+            views_back.views = {regs.reg_array[ColorViewReg], regs.reg_array[DepthViewReg]};
+            const u32 color = (*views_back.views)[0] | 1, depth = (*views_back.views)[1] | 1; // the first layer: the right eye's
+            WriteRegs(ColorViewReg, &color, 1);
+            WriteRegs(DepthViewReg, &depth, 1);
         }
         if (regs.primitive_type == PrimitiveType::PatchPrimitive && regs.stage_enable.hs_en &&
             regs.ls_hs_config.hs_input_control_points == 1 && Vulkan::RytyVr::SceneRuns()) {
@@ -1388,7 +1471,26 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             last_draw = job;
         }
 #endif
-        pipeline_state ^= PipelineStateChange(delta, sent);
+        // PERF-GT7-1236 (SHADGT_VR_DELTA_MASKS=0 off): a draw that changes nothing but user data or the piece of mesh
+        // changes no register the hash is of.
+        static const bool masks_on = [] {
+            const char* const env = std::getenv("SHADGT_VR_DELTA_MASKS");
+            return !(env && env[0] == '0');
+        }();
+        const bool masks = masks_on && Vulkan::RytyVr::Ab::Side(':');
+#ifdef RYGT_VR_DEV
+        static const bool check = std::getenv("RYGT_TEST_DECODER_CHECK") != nullptr; // both ways, compared
+        if (check) {
+            static u64 draws = 0, wrong = 0;
+            const u64 before = PipelineStateChange(delta, sent, false);
+            wrong += before != PipelineStateChange(delta, sent, true) || (!changes && before != 0);
+            if (++draws % 1'000'000 == 0) {
+                std::fprintf(stderr, "[decoder check] %llu draws, register changes told wrong: %llu\n",
+                             (unsigned long long)draws, (unsigned long long)wrong);
+            }
+        }
+#endif
+        if (!masks || changes) pipeline_state ^= PipelineStateChange(delta, sent, masks);
         Delta::Apply(delta, sent);
         sent_job = plain ? job : ~u64{1};
         sent_cb_extent = last_cb_extent;
@@ -1567,6 +1669,12 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                                                     chosen->vertices.count * sizeof(AmdGpu::Buffer)};
         }
     }
+    // PERF-GT7-921 (SHADGT_PIPELINE_PREFETCH=0: off): and the pipeline object of a draw that is recorded in full.
+    const Vulkan::GraphicsPipeline* pipeline_hint = nullptr;
+    if (const auto* const chosen = staged ? staged->selected.get() : selected.get(); chosen && !chosen->is_compute && !chosen->repeats && !chosen->is_quad_list) {
+        static const bool pipeline_prefetch = [] { const char* const env = std::getenv("SHADGT_PIPELINE_PREFETCH"); return !(env && env[0] == '0'); }();
+        if (pipeline_prefetch && Vulkan::RytyVr::Ab::Side('+')) pipeline_hint = chosen->pipeline;
+    }
     const void* const delta_hint = delta.data();
     const size_t delta_hint_bytes = std::min<size_t>(delta.size() * sizeof(u32), 512);
     // PERF-GT7-722 (SHADGT_RETURN_JOBS=0: off): the recorder doesn't free the job; it comes back here and runs again.
@@ -1595,7 +1703,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
 #ifdef RYTY_GPU
     static const bool joins_ahead = [] {
         const char* const env = std::getenv("SHADGT_VR_JOIN_AHEAD");
-        return !(env && env[0] == '0');
+        return !(env && env[0] == '0') && (!Common::BindlessOn() || Vulkan::RytyVr::BindlessPairs()); // PERF-GT7-1155
     }();
     join_ahead = joins_ahead && join_offset && repeats && direct_draw && !compute && selected && selected->repeats &&
                  selected->other_eye && !staged && !expected && !capture && rasterizer->Native();
@@ -1702,6 +1810,11 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     job.SetPrefetchHint(5, stages_hint.first, stages_hint.second);
     if (vertices_hint.first) job.SetPrefetchHint(4, vertices_hint.first, vertices_hint.second);
     job.SetPrefetchHint(1, delta_hint, delta_hint_bytes);
+    if (pipeline_hint) {
+        static const u64 lines = pipeline_hint->LinesOfADraw();
+        static const bool stage_prefetch = [] { const char* const env = std::getenv("SHADGT_STAGE_PREFETCH"); return !(env && env[0] == '0'); }(); // PERF-GT7-925
+        job.SetPrefetchLines(pipeline_hint, lines, stage_prefetch && Vulkan::RytyVr::Ab::Side('=') ? &Vulkan::GraphicsPipeline::AskStages : nullptr);
+    }
     for (u32 i = 0; i < data_hints.size(); ++i) {
         if (data_hints[i].first) job.SetPrefetchHint(2 + i, data_hints[i].first, data_hints[i].second);
     }
@@ -2713,8 +2826,8 @@ static void PrefetchUserData(u32 first, const u32* values, u32 count) {
         // A pointer: 40 bits, above 4 GB, aligned. A wrong guess only fetches a line for nothing.
         if (const u32 high = values[i + 1]; high != 0 && high < 0x100 && (values[i] & 3) == 0) {
             const char* const at = reinterpret_cast<const char*>(u64{high} << 32 | values[i]);
-            _mm_prefetch(at, _MM_HINT_T0);
-            _mm_prefetch(at + 64, _MM_HINT_T0);
+            Common::FetchRead(at);
+            Common::FetchRead(at + 64);
             ++i;
         }
     }
@@ -3562,7 +3675,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                     });
                                 },
                                 false,
-                                FenceValueBytes(DataSelect::Data32Low, event_eos->DataDWord(), 0),
+                                FenceValueOf(DataSelect::Data32Low, event_eos->DataDWord(), 0),
                                 false); // D5: rides the next submit
                         if (!deferred) {
                             if (rasterizer) {
@@ -3694,7 +3807,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                         });
                                 },
                                 false,
-                                FenceValueBytes(event_eop->data_sel.Value(), event_eop->DataDWord(),
+                                FenceValueOf(event_eop->data_sel.Value(), event_eop->DataDWord(),
                                                 event_eop->DataQWord()),
                                 true); // D5: EOP submits; labels before it ride along
                         if (early && !deferred) {
@@ -5083,7 +5196,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                                 }
                             },
                             true,
-                            FenceValueBytes(release.data_sel.Value(), release.DataDWord(),
+                            FenceValueOf(release.data_sel.Value(), release.DataDWord(),
                                             release.DataQWord()));
                     if (deferred) {
                         return;

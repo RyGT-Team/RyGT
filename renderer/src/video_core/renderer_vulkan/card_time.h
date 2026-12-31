@@ -82,6 +82,11 @@ public:
         return frames != 0 ? double(ns) / 1e6 / double(frames) : 0.0;
     }
 
+    /// Any thread: ns of the card's work in this arm since the last time.
+    u64 TakeNs(u32 arm) {
+        return sums[arm].ns.exchange(0, std::memory_order_relaxed);
+    }
+
 private:
     struct Slot {
         vk::CommandBuffer before, after;

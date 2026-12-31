@@ -1,3 +1,4 @@
+#include "video_core/renderer_vulkan/hidden_draws.h"
 #include "video_core/renderer_vulkan/per_frame_shadow.h"
 #include "common/read_once.h"
 #include "shader_recompiler/gt7_map.h"
@@ -5,6 +6,7 @@
 #include "video_core/renderer_vulkan/page_watch_tracker.h"
 #include "video_core/renderer_vulkan/descriptor_set_reserve.h"
 #include "video_core/renderer_vulkan/prepared_descriptor_key.h"
+#include "video_core/renderer_vulkan/async_mirror_pool.h"
 #include "video_core/renderer_vulkan/optional_mirror_budget.h"
 #include "ryty_gpu/native/prepared_sampled_view_proof.h"
 #include "ryty_gpu/native/prepared_proof_context.h"
@@ -186,6 +188,9 @@ public:
     /// buffer (called before anything else is recorded there or it is submitted).
     /// DIAG-SGT-023: `where` names the most frequent callers.
     void Splice(std::source_location where = std::source_location::current());
+
+    /// PERF-GT7-1177 (whoever has the recorder's caches): a pass into the eyes' own pictures is open. A list sent now cuts it.
+    bool EyesPassOpen() const noexcept;
 
     /// FEAT-GT7-300 (vk_rasterizer_native_async.cpp), on the recorder's thread. Submits the compute
     /// list recorded so far.
@@ -411,6 +416,10 @@ private:
         boost::container::static_vector<ImagePlace, Shader::NUM_IMAGES> image_places;
         BindlessHeap* heap = nullptr;
         u64 slot_sequence = 0; ///< the heap's drop sequence before the first look-up
+        /// PERF-GT7-992: how often this was emptied for new work, and the sets whose tables are word for word what the draw
+        /// before uploaded in this list (`push` still says where): PushBindless leaves those out.
+        u64 cleared = 0;
+        u32 clean_sets = 0;
         Shader::PushData push{};
         std::vector<const Native::ImageEntry*> sampled;
         std::vector<const Native::ImageEntry*> stored;
@@ -440,6 +449,9 @@ private:
         std::array<FlatCopy, Shader::MaxStageTypes> flats{};
         u32 num_flats = 0;
         std::array<u8*, Shader::MaxStageTypes> right_eye{}; ///< PERF-GT7-714: where the right eye's flat words go
+        /// PERF-GT7-1155 (bindless), a bit a stage: a joined draw put other words there than the left eye's; an earlier draw reads
+        /// the same memory (RepeatTables kept its row).
+        u32 right_other = 0, right_shared = 0;
         boost::container::static_vector<CubePart, 8> cube_parts; ///< PERF-GT7-867: of `sampled` and `stored`
         mutable u64 noted_job = 0; ///< PERF-SGT-503: the job NoteJob left these for (0: bound anew since)
         /// FEAT-SGT-094: the pixel stage's part of all this, always the first of each list.
@@ -685,6 +697,13 @@ private:
             std::array<const Native::ImageEntry*, 8> colors{};
             std::array<DrawnRange, 8> color_ranges{};
         } kept_pass;
+        /// PERF-GT7-1160: what the eyes' open pass draws into, by the last draw that had all of it for its own targets.
+        struct OpenPass {
+            u64 list = 0, pass = 0; ///< serial and pass_serial
+            const Native::ImageEntry* depth = nullptr;
+            std::array<const Native::ImageEntry*, 8> colors{};
+            u32 samples = 0;
+        } open_pass;
     };
 
     struct ViewRecord {
@@ -1198,6 +1217,7 @@ private:
         std::unique_ptr<Native::Rhi::Buffer> buffer;
         u32 next = 0;
         bool lent = false; ///< for the job being bound
+        bool may_lend = false; ///< it is DispatchDirect's, which returns them, and has enough groups
         vk::Buffer guest;
         u64 guest_offset = 0, offset = 0;
     } lent_counters;
@@ -1211,6 +1231,7 @@ private:
     bool NothingToRead(const VideoCore::ImageInfo& info);
     Region* MakeRegion(VAddr address, u64 size, bool write);
     void RefreshRegion(Region& region, VAddr address, u64 size);
+    void TakeNeighbours(Region& region, std::vector<VAddr>::iterator& first, std::vector<VAddr>::iterator& last);
     /// PERF-GT7-720 (SHADGT_HELD_DOWNLOADS: 1 on; c on, and what is left out is compared; 0 off, but counted).
     enum class HeldMode : u8 { Off, Count, On, Compare };
     static HeldMode HeldDownloads();
@@ -1632,6 +1653,7 @@ private:
     std::optional<std::pair<vk::Buffer, u64>> SnapshotRange(VAddr address, u64 size);
     /// PERF-GT7-303: the video-memory copy of GT7's per-frame memory, when on and `address` is in it.
     PerFrameCopies* FrameShadow(VAddr address);
+    std::optional<std::pair<vk::Buffer, u64>> OwnCopy(PerFrameCopies& shadow, VAddr address, u64 size);
     void NoteNotCopied(VAddr address, u64 size);
     void ClearCullCounters(const Shader::Info& stage, u64 program, Stream& s); ///< FIX-GT7-785
     PerFrameShadow* RewrittenShadow(VAddr address); // PERF-GT7-307
@@ -1723,6 +1745,8 @@ private:
                       const std::shared_ptr<const void>& owner, bool is_indexed, u32 index_offset);
     /// The same later in the draw: `targets` are still the noted ones and nothing was written.
     bool PassStillKept(const Targets& targets);
+    /// PERF-GT7-1160: whether the draw can go on in the eyes' open pass, though its own would be another one. A PassFold::Fit.
+    [[gnu::noinline]] u32 FoldOf(const Targets& targets, const GraphicsPipeline& pipeline, const DrawBindings& b) const;
     /// Whether the noted writes of them stand for this draw's too.
     bool WritesAlreadyNoted(const Targets& targets);
     /// This draw's targets are noted: keeps them for the next one (whole: and nothing about them
@@ -1834,6 +1858,7 @@ private:
     struct RepeatedDraw {
         const GraphicsPipeline* pipeline = nullptr; ///< null: nothing to repeat
         DrawBindings* bindings = nullptr;
+        u64 bindings_cleared = 0; ///< PERF-GT7-992: DrawBindings::cleared of then; another: it holds other work's
         const void* list = nullptr;
         u64 stream_serial = 0, recording_serial = 0, job = 0, frame = 0, generation = 0;
         u32 index_offset = 0, num_indices = 0;
@@ -1850,6 +1875,20 @@ private:
         IndirectDraw indirect{}; ///< PERF-GT7-761: its numbers' place, if in the card's memory
         bool is_indirect = false;
     } repeated;
+    /// PERF-GT7-1199: the draws of the wet road's mirrored view that show nothing.
+    struct WetView {
+        HiddenDraws draws;
+        vk::QueryPool pool{};
+        u64 target = 0;     ///< the address the view was last drawn to
+        u64 left_out_job = ~u64{1}; ///< the last draw left out, and what it was
+        std::array<u64, 5> left_out_what{};
+        u64 read_frame = 0; ///< the answers are taken once a picture
+        bool failed = false, asks = false; ///< asks: the draw being recorded is to get a query
+        u64 left_out = 0, drawn = 0, told_frame = 0; ///< for the log
+    } wet_view;
+    bool IsWetView() const; ///< the open pass draws it
+    bool LeaveOutOfWetView(bool is_indexed, u32 index_offset); ///< true: the draw is done with
+    class WetQuery;
     /// Records the draw from the one before; false: nothing was done, the full way it is.
     bool RepeatDraw(bool is_indexed, u32 index_offset, const IndirectDraw* indirect);
     /// PERF-GT7-714: puts the draw into the one before, the same for the other eye; false: nothing was done.
@@ -1858,7 +1897,12 @@ private:
     bool FollowsRepeated(bool is_indexed, bool indirect);
     bool OcclusionIdle() const;
     struct IndirectBuffers;
-    void CheckRepeat(const DrawBindings& b, const IndirectBuffers* arguments);
+    void CheckEyeWords(const DrawBindings& b, std::span<const Shader::Info* const> stages, const char* when);
+    void CheckRepeat(const DrawBindings& b, const IndirectBuffers* arguments, std::span<const Shader::Info* const> stages);
+    /// PERF-GT7-992 (bindless): makes the last draw's tables this draw's, in place; false: they are no draw's, the full way.
+    /// `before`: the flat words of each stage they were made from.
+    bool RepeatTables(std::span<const Shader::Info* const> stages, const AmdGpu::Regs& regs,
+                      const std::array<std::span<const u32>, Shader::MaxStageTypes>& before, bool other_pictures, DrawBindings& b);
     const RepeatedDraw* repeating = nullptr; ///< BindBuffers takes unchanged buffers from it
     /// FIX-GT7-090: BindStages again when a region made while binding took in one an earlier
     /// binding of the same draw or dispatch was given (its writes would go to the old buffer).
@@ -1996,6 +2040,9 @@ private:
     void VerifyTables(const DrawBindings& b, std::span<const std::vector<u32>> built, u32 used);
     /// The tables into the list's upload memory, their places into the push block.
     bool UploadTables(DrawBindings& b, std::span<const std::vector<u32>> tables, u32 used);
+    /// PERF-GT7-999 (test): whether at the places the push block names lie the words of these sets' tables, and in them the slots
+    /// of what the draw binds. `pushed`: the repeat is drawn; `told`: the sharp view is told its table.
+    void CheckUploaded(const DrawBindings& b, u32 sets, bool pushed, bool told);
     /// DIAG-SGT-085 (verify phase): which slots of the draw `key` moved since the frame before.
     void NoteChangedSlots(const DrawBindings& b, std::span<const Shader::Info* const> stages, u64 key);
     std::once_flag bindless_pages_once;
@@ -2741,6 +2788,7 @@ private:
         mutable std::atomic<u64> no_changed{0}, no_lost{0};
     };
     ChangeLog buffer_log;
+    ChangeLog written_log; ///< PERF-GT7-946: the pages the CPU wrote, as SortRegionWrites took them (recorder)
     /// PERF-GTS-405: whether no region or mirror the prepared draw depends on changed after
     /// `since` (SHADGT_PREPARED_MIRROR_EXACT=1: a mirror only when the draw holds it).
     bool PreparedBuffersUntouched(const PreparedDraw& p, u64 since) const;
@@ -2956,7 +3004,10 @@ private:
     const bool in_place_storage_writes;
     std::unique_ptr<Native::Rhi::Device> device;
     std::shared_ptr<OneOffObserver> one_off_observer;
-    std::unique_ptr<AsyncMirrorBuffer<Native::Rhi::Buffer>> mirror_preparation;
+    std::unique_ptr<AsyncMirrorPool<Native::Rhi::Buffer>> mirror_preparation;
+    bool mirrors_wide{}; ///< PERF-GT7-917: every slot of it
+    std::chrono::steady_clock::time_point mirrors_since{};
+    u64 mirrors_frame{};
     std::unique_ptr<Native::Rhi::Fence> timeline;
     // FEAT-GT7-300
     std::unique_ptr<AsyncCompute> async;
@@ -3078,6 +3129,9 @@ private:
         return program == 0x5972569e || program == 0x7dd8d7b6;
     }
     RepeatedJob::Stamps JobStamps(const Stream& s) const;
+    /// PERF-GT7-946 (SHADGT_REPEAT_JOBS_WRITES=1; else any write counts): whether `now` is as good as `before` for a job with these
+    /// user data: the CPU's writes in between count only where they meet a buffer of it. The last `own` stamps are left out.
+    bool SameForJob(const Shader::Info& cs, const std::vector<u32>& flat, const RepeatedJob::Stamps& before, const RepeatedJob::Stamps& now, size_t own) const;
     /// Records the job from the one before; false: nothing was done, the full way it is.
     bool RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u32 z);
     /// PERF-SGT-503: with bindless there is one place for the bindings of all work, and the job before is still in it, its table
@@ -3088,6 +3142,7 @@ private:
     void NoteJob(const ComputePipeline& pipeline, const DrawBindings& b, const RepeatedJob::Stamps& before, u32 rows_before);
     void CheckRepeatedJob(const DrawBindings& b, bool barrier);
     bool AsyncRangeOk(VAddr address, u64 size, u64& wait);
+    bool AsyncPageFree(VAddr page);
     bool AsyncShaderOk(const Shader::Info& cs, u64& wait);
     /// PERF-SGT-500: a copy of the game's, from or to memory or the global counters.
     struct AsyncCopy {
@@ -3661,6 +3716,8 @@ private:
     void SendSide();
     bool center_wide_menu = false;
     u64 frame = 0;
+    /// PERF-GT7-922: the last frame in which a draw was left out for want of its pipeline (NoteSkippedReads).
+    std::atomic<u64> last_skip_frame{0};
     u64 timing_tick = 0; ///< OPT-001
     u64 ui_draws = 0;
     u64 ui_resolves = 0;
@@ -3817,6 +3874,8 @@ private:
     PageWatchTracker page_watches;
     // Serializes fill-journal publication with page-unwatch and CPU fault invalidation.
     std::mutex fill_watch_mutex;
+    /// PERF-GT7-948: what the CPU's and the card's writes note at pictures. Taken after fill_watch_mutex, never held over a system call.
+    std::mutex picture_notes_mutex;
     std::vector<std::pair<VAddr, VAddr>> fill_watched_ranges;
 
     /// CMASK / HTILE addresses the game cleared: the next pass into their target clears it.

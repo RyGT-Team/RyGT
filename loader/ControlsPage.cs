@@ -262,6 +262,16 @@ namespace RyGT
         protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); int h = IndexAt(e.X); if (h != hover) { hover = h; Invalidate(); } }
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = -1; Invalidate(); }
         protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left) SelectedIndex = IndexAt(e.X); }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+        protected override bool IsInputKey(Keys key) { return key == Keys.Left || key == Keys.Right || base.IsInputKey(key); }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode != Keys.Left && e.KeyCode != Keys.Right) return;
+            SelectedIndex = Math.Max(0, Math.Min(items.Length - 1, selected + (e.KeyCode == Keys.Left ? -1 : 1)));
+            e.Handled = true;
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -271,7 +281,7 @@ namespace RyGT
             var r = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
             Dark.FillRounded(g, Color.FromArgb(14, 15, 19), r, r.Height / 2);
             using (var path = Dark.RoundedRect(r, r.Height / 2))
-            using (var pen = new Pen(Dark.Border))
+            using (var pen = new Pen(Focused ? Dark.Accent : Dark.Border))
                 g.DrawPath(pen, path);
             var pill = new RectangleF(4 + at * Slot, 4, Slot, Height - 8);
             Dark.FillRounded(g, Color.White, pill, pill.Height / 2);
@@ -1106,11 +1116,13 @@ namespace RyGT
         DateTime listenUntil;
         readonly List<string> keyQueue = new List<string>();
 
+        readonly string root;
         static readonly string[] StickKeys = { "_x_minus", "_x_plus", "_y_minus", "_y_plus" };
         static readonly string[] StickKeyNames = { "Left", "Right", "Up", "Down" };
 
         public ControlsPage(string root, GameInfo game, Func<string, string, int, int> readInt, Action<string, string, object> write, Action openPorts, bool rig = false, Control programs = null)
         {
+            this.root = root;
             this.rig = rig;
             this.programs = programs;
             this.readInt = readInt;
@@ -1900,21 +1912,32 @@ namespace RyGT
             to.Controls.Add(new SettingRow("Rotation", WheelSlider(90, 2880, 10, (char)0xB0 + "", () => wheel.Rotation, v => wheel.Rotation = v)));
             to.Controls.Add(Note("Degrees, as set in your wheel's software."));
             to.Controls.Add(new Heading("Force feedback"));
-            to.Controls.Add(new SettingRow("Strength", WheelSlider(0, 200, 5, "%", () => wheel.Gain, v => wheel.Gain = v)));
-            to.Controls.Add(new SettingRow("Damping", WheelSlider(0, 100, 5, "%", () => wheel.Damping, v => wheel.Damping = v)));
-            to.Controls.Add(new SettingRow("Road detail", WheelSlider(0, 200, 5, "%", () => wheel.Detail, v => wheel.Detail = v)));
+            to.Controls.Add(new SettingRow("Strength", WheelSlider(0, 200, 1, "%", () => wheel.Gain, v => wheel.Gain = v)));
+            to.Controls.Add(new SettingRow("Damping", WheelSlider(0, 100, 1, "%", () => wheel.Damping, v => wheel.Damping = v)));
+            to.Controls.Add(new SettingRow("Road detail", WheelSlider(0, 200, 1, "%", () => wheel.Detail, v => wheel.Detail = v)));
             if (game.TitleId == GameInfo.GT7.TitleId) // FEAT-GT7-450: the renderer plays GT7's force
             {
-                to.Controls.Add(new SettingRow("Smoothing", WheelSlider(0, 100, 5, "%", () => wheel.Smoothing, v => wheel.Smoothing = v)));
+                to.Controls.Add(new SettingRow("Smoothing", WheelSlider(0, 100, 1, "%", () => wheel.Smoothing, v => wheel.Smoothing = v)));
                 to.Controls.Add(Note("Joins the steps in the game's force. Higher is smoother but a little later: 50% adds about a hundredth of a second."));
+                // FEAT-RT-177: the MOZA bridge's vibration stream gain; 200% is the tuned default.
+                to.Controls.Add(new SettingRow("Vibration", WheelSlider(0, 400, 1, "%", () => wheel.Vibration, v => wheel.Vibration = v)));
+                to.Controls.Add(Note("MOZA with GT7 1.73: strength of the game's vibration stream. 200% is the default; 0 turns it off."));
+                // FEAT-GT7-1102: worked out from the car's motion (ryty_wheel_feel.h)
+                to.Controls.Add(new SettingRow("Grip feel", WheelSlider(0, 100, 5, "%", () => wheel.Feel, v => wheel.Feel = v)));
+                to.Controls.Add(Note("Lets you feel the limit coming. Rear about to slide: the wheel pulls into the slide. Front out of grip: it goes light. 0% is the game's force alone. Smoothing and Grip feel need \"Game sees\" on a Fanatec wheel; the force sliders then also work during a race."));
+                // FIX-GT7-1107
+                to.Controls.Add(WheelSwitch("Menu spring", () => wheel.MenuSpring, on => wheel.MenuSpring = on));
+                to.Controls.Add(Note("GT7 pulls the wheel to the middle in menus and pauses. Off by default, as a strong direct drive wheel can swing to and fro on it. This too needs \"Game sees\" on a Fanatec wheel; with any other, the game decides."));
             }
             to.Controls.Add(WheelSwitch("Reverse the force direction", () => wheel.InvertForces, on => wheel.InvertForces = on));
             to.Controls.Add(WheelSwitch("Fix a force that drops out", () => wheel.RestartForce, on => wheel.RestartForce = on));
             to.Controls.Add(Note("Only for a wheel whose force stops now and then, such as the Simagic Alpha Mini: starts it again 20 times a second. On other wheels the force can feel rougher with it."));
             to.Controls.Add(new Heading("Compatibility"));
             present = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, Width = 150, DropDownWidth = 260 };
-            present.Items.AddRange(Wheel.PresentNames);
-            present.SelectedIndex = Math.Max(0, Math.Min(Wheel.PresentNames.Length - 1, wheel.Present));
+            bool moza = game.TitleId == GameInfo.GT7.TitleId && Gt7Update173.Installed(root);
+            if (!moza && wheel.Present == Wheel.PresentMoza) { wheel.Present = 0; Try(() => wheel.Save()); } // from 1.73 back to 1.71: no wheel at all otherwise
+            present.Items.AddRange(Wheel.PresentNamesFor(moza));
+            present.SelectedIndex = Math.Max(0, Math.Min(present.Items.Count - 1, wheel.Present));
             presentNote = Note("");
             present.SelectedIndexChanged += delegate { if (wheel.Present == present.SelectedIndex) return; wheel.Present = present.SelectedIndex; SaveWheel(); };
             to.Controls.Add(new SettingRow("Game sees", present));
@@ -1938,6 +1961,7 @@ namespace RyGT
                 : "Set for you when you pick your wheel." + (suits == 0 ? " The game gives a Fanatec base its finest force, so every make without a profile of its own gets this one."
                                                              : " The game's button layout is then your wheel's own.");
             if (wheel.Present == 2) note += " " + Wheel.T300ModeHint;
+            if (wheel.Present == Wheel.PresentMoza) note = "The game drives your wheel as a MOZA base. It works with any wheel that has force feedback. Changes count at the next game start.";
             if (presentNote.Text != note) presentNote.Text = note;
         }
 

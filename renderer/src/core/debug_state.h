@@ -153,6 +153,7 @@ class DebugStateImpl {
 
     s32 gnm_frame_dump_request_count = -1;
     std::unordered_map<size_t, FrameDump*> waiting_reg_dumps;
+    std::atomic<bool> reg_dumps_waiting{false}; ///< whether there are any (set under frame_dump_list_mutex)
     std::unordered_map<size_t, std::string> waiting_reg_dumps_dbg;
     bool waiting_submit_pause = false;
     bool should_show_frame_dump = false;
@@ -238,8 +239,7 @@ public:
     }
 
     bool DumpingCurrentReg() {
-        std::shared_lock lock{frame_dump_list_mutex};
-        return !waiting_reg_dumps.empty();
+        return reg_dumps_waiting.load(std::memory_order_acquire); // PERF-GT7-1236: asked at every draw, without the lock
     }
 
     bool ShouldPauseInSubmit() const {

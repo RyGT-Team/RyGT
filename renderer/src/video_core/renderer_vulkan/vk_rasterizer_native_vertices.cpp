@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's vertex and index buffers, moved from vk_rasterizer_native.cpp.
+#include "common/prefetch.h"
 #include "ryty_gpu/ryty_vr_ab.h"
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
@@ -758,8 +759,8 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
     }
     if (c.cursor < c.order_last.size()) {
         const auto* next = reinterpret_cast<const char*>(&c.pool[u32(c.order_last[c.cursor])]);
-        _mm_prefetch(next, _MM_HINT_T0);
-        _mm_prefetch(next + 64, _MM_HINT_T0);
+        Common::FetchRead(next);
+        Common::FetchRead(next + 64);
     }
     VertexRecord& record = c.pool[number];
     c.stale = number; // unless it holds

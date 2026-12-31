@@ -393,6 +393,8 @@ if(WIN32)
         NTDDI_VERSION=0x0A000006 _WIN32_WINNT=0x0A00 WINVER=0x0A00)
     target_link_libraries(shadps4_compile_thread_policy_test PRIVATE fmt::fmt)
     add_test(NAME compile_thread_policy_existing COMMAND shadps4_compile_thread_policy_test)
+    add_test(NAME compile_thread_policy_home COMMAND ${CMAKE_COMMAND} -E env SHADGT_POLICY_TEST_HOME=1
+        $<TARGET_FILE:shadps4_compile_thread_policy_test>)
     add_test(NAME compile_thread_policy_late COMMAND ${CMAKE_COMMAND} -E env SHADGT_POLICY_TEST_LATE=1
         $<TARGET_FILE:shadps4_compile_thread_policy_test>)
 endif()
@@ -439,6 +441,13 @@ target_include_directories(shadps4_draw_pipe_test PRIVATE ${CMAKE_SOURCE_DIR}/sr
 target_compile_features(shadps4_draw_pipe_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_draw_pipe_test PRIVATE GTest::gtest_main fmt::fmt Vulkan::Headers)
 gtest_discover_tests(shadps4_draw_pipe_test)
+
+# PERF-GT7-1155: shaders that draw both eyes at once, with sets and with bindless.
+add_executable(shadgt_eyes_patch_test test_eyes_patch.cpp)
+target_include_directories(shadgt_eyes_patch_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})
+target_compile_features(shadgt_eyes_patch_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_eyes_patch_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_eyes_patch_test)
 
 add_executable(shadps4_uploaded_pages_test test_uploaded_pages.cpp)
 target_include_directories(shadps4_uploaded_pages_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -645,6 +654,12 @@ target_include_directories(shadgt_gt7_race_clock_test PRIVATE ${CMAKE_SOURCE_DIR
 target_compile_features(shadgt_gt7_race_clock_test PRIVATE cxx_std_23)
 target_link_libraries(shadgt_gt7_race_clock_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadgt_gt7_race_clock_test)
+
+add_executable(shadgt_vr_color_test test_vr_color.cpp)
+target_include_directories(shadgt_vr_color_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_vr_color_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_vr_color_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_vr_color_test)
 # PERF-SGT-501: GT7 hears of a frame's end before the card is done with it.
 add_executable(shadgt_gt7_late_frames_test test_gt7_late_frames.cpp)
 target_include_directories(shadgt_gt7_late_frames_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
@@ -1271,3 +1286,9 @@ target_include_directories(shadgt_diag_switch_test PRIVATE ${CMAKE_SOURCE_DIR}/s
 target_compile_features(shadgt_diag_switch_test PRIVATE cxx_std_20)
 target_link_libraries(shadgt_diag_switch_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadgt_diag_switch_test)
+# PERF-GT7-1160: which draws can go on in the eyes' open pass.
+add_executable(shadgt_pass_fold_test test_pass_fold.cpp)
+target_include_directories(shadgt_pass_fold_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})
+target_compile_features(shadgt_pass_fold_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_pass_fold_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_pass_fold_test)

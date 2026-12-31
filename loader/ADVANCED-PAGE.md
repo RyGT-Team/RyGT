@@ -3,6 +3,9 @@
 The Advanced tab lists the experimental `SHADGT_*` (renderer), `RYGT_*` (runtime) and `SHARED_*` (both) switches of the installed build and sets them
 for `GTSport.exe` when the launcher starts it.
 
+It is hidden until developer mode is on: seven clicks on the line with the launcher's version on the About page
+(FEAT-RT-182; `show_advanced=1` in the game's `<serial>.RyGT.ini`). About > Developer mode turns it off again.
+
 ## Where the list comes from
 
 Nothing is listed in the launcher. When the launcher starts it reads `libs\libSceVideoOut.prx` (the copy the game loads) as a file
