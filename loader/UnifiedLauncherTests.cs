@@ -2362,6 +2362,26 @@ namespace RyGT
                   "The country patch is as long as the bytes it replaces");
         }
 
+        /// FIX-GT7-1313: General.console_language follows General.system_language without overwriting a chosen value.
+        static void ConsoleLanguageChecks(string root)
+        {
+            string folder = Folder(root, "console-language");
+            string configDir = Path.Combine(folder, "user", "custom_configs");
+            Directory.CreateDirectory(configDir);
+            string config = Path.Combine(configDir, GameInfo.GT7.TitleId + ".json");
+            File.WriteAllText(config, "{\"General\":{\"system_language\":\"10\"}}");
+            using (var form = new LoaderForm(GameKind.GT7, folder))
+                typeof(LoaderForm).GetMethod("SyncConsoleLanguage", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(form, null);
+            string text = File.ReadAllText(config);
+            Check(text.Contains("\"console_language\":10"), "A config with only system_language gets the matching console_language");
+            File.WriteAllText(config, "{\"General\":{\"system_language\":\"10\",\"console_language\":3}}");
+            using (var form = new LoaderForm(GameKind.GT7, folder))
+                typeof(LoaderForm).GetMethod("SyncConsoleLanguage", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(form, null);
+            text = File.ReadAllText(config);
+            Check(text.Contains("\"console_language\":3") && !text.Contains("\"console_language\":10"),
+                  "An explicit console_language is left alone");
+        }
+
         static int Main(string[] args)
         {
             // FIX-RT-084: the detached-start check starts this exe again with this variable.
@@ -2395,6 +2415,7 @@ namespace RyGT
                 RaceFrameRateChecks(root, args.Length > 0 ? args[0] : null);
                 PictureChecks(root);
                 PlayerProfileChecks(root);
+                ConsoleLanguageChecks(root);
             }
             catch (Exception e) { Console.Error.WriteLine("FAIL: " + e); return 1; }
             finally { try { Directory.Delete(root, true); } catch { } }
