@@ -120,8 +120,7 @@ public:
         // whole 2 KB, and each line comes from the command thread's core.
         std::array<std::shared_ptr<const void>, 3> keepalive;
         const GraphicsPipeline* pipeline{};
-        /// FEAT-SGT-083: the draw's identity tag as SelectSeenAhead saw it (0: none), for the
-        /// recorder's retained draws.
+        /// The draw's identity tag as SelectSeenAhead saw it (0: none), for the tables' verify phase (DIAG-SGT-085).
         u64 seen_tag{};
         /// PERF-055: a direct dispatch's compute pipeline (then `pipeline` is unused).
         bool is_compute{};
@@ -138,8 +137,6 @@ public:
         bool other_vertices{}; ///< PERF-GT7-404: and for the vertex buffers
         bool other_pictures{}; ///< PERF-GT7-768: with other_textures: a picture or sampler did change
         bool other_eye{}; ///< PERF-GT7-714: repeats, the same buffers too, and a vertex word went from 0 to 1
-        /// FEAT-SGT-083: SHADGT_RETAINED_AB's verify phase (the recorder checks its hits).
-        bool retained_verify{};
         u16 vertex_sgpr_offset{};
         bool has_vertices{}; ///< `vertices` was read (NoteContents)
         u32 instance_sgpr_offset{};
@@ -278,17 +275,6 @@ public:
         double ticks_per_us{1.0};
     };
     SeenPlanStats TakeSeenPlanStats();
-    /// NAT-030: on a game job thread whose registers Liverpool::SetThreadDrawState installed,
-    /// the built pipeline of its draw, or nullptr (special draws, quad lists, not built yet).
-    const GraphicsPipeline* LookupJobPipeline(std::shared_ptr<const void>& keepalive,
-                                              const char** miss = nullptr);
-    /// NAT-032: a hash of the resource descriptors (V#, T#, S#) the stages read for a draw.
-    static u64 SharpsHash(std::span<const Shader::Info* const> stages);
-    /// NAT-032: right after LookupJobPipeline found a pipeline, the sharps its draw reads, as
-    /// the job thread sees them.
-    static u64 JobSharpsHash();
-    /// NAT-032 (shadow mode): the guest packet of the draw this thread records now.
-    static inline thread_local const void* t_draw_packet = nullptr;
     /// PERF-062 (command thread): hashes the pages of the selected draw's read-only buffers for
     /// the upload epoch it is decoded in.
     void HashDrawPagesAhead(const SelectedPipeline& selected, u32 epoch);
@@ -839,8 +825,8 @@ private:
     /// PERF-055: the dispatch's compute pipeline, as selected ahead or looked up here.
     const ComputePipeline* AcquireComputePipeline();
     void CopySelectedStages(std::array<SelectedStage, Shader::MaxStageTypes>& out);
-    /// PERF-415: an already built pipeline for the draw, looked up under the shared lookup lock
-    /// as game job threads do (NAT-031), with its stages installed; nullptr when the full,
+    /// PERF-415: an already built pipeline for the draw, looked up under the shared lookup lock,
+    /// with its stages installed; nullptr when the full,
     /// exclusive lookup must run instead.
     const GraphicsPipeline* AcquireBuiltPipelineShared(const DrawIndirectParams& params,
                                                        std::shared_ptr<const void>* owner);

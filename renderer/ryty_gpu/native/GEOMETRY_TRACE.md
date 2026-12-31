@@ -1,8 +1,8 @@
 # Normal-play geometry queue trace
 
 DIAG-334 adds an opt-in Debug-only trace. `NDEBUG` removes its state, environment
-lookup and call sites from the renderer. It does not activate F8 or bypass normal
-prepared draws, and it does not change GDS settings or add GPU synchronization.
+lookup and call sites from the renderer. It does not activate F8,
+and it does not change GDS settings or add GPU synchronization.
 
 Set `SHADGT_GEOMETRY_TRACE=1` before starting a Debug build. Create
 `geometry-trace.arm` in the game's working directory immediately before entering

@@ -112,7 +112,7 @@ bool AsyncCompute::GridLaneChecked() {
 
 void NativeRenderer::StartAsync() {
     if (AsyncCompute::Asked() == '0' || !r.instance.GetAsyncComputeQueue() ||
-        !r.scheduler.CommandThreadRing() || ParallelRecordingRequested() || CpuWriteback()) {
+        !r.scheduler.CommandThreadRing() || CpuWriteback()) {
         return;
     }
     async = std::make_unique<AsyncCompute>(r.instance, *r.scheduler.GetWorkSemaphore());
@@ -126,7 +126,7 @@ void NativeRenderer::StartAsync() {
         reinterpret_cast<u64>(static_cast<VkSemaphore>(async->Timeline().Handle())));
     // Never mistaken for one of the main stream's.
     Stream& s = Ctx().async_stream;
-    s.serial = s.upload_incarnation = s.resource_recording_serial = u64{1} << 40;
+    s.serial = s.resource_recording_serial = u64{1} << 40;
     LOG_WARNING(Render_Vulkan,
                 "FEAT-GT7-300: guest compute queues {:#x} (0: the particles' ring) may use the card's compute queue",
                 AsyncQueues());
@@ -1361,7 +1361,6 @@ NativeRenderer::Stream& NativeRenderer::BeginAsync() {
     s.run_queue = ~0u;
     s.run_texels.Clear();
     ++s.serial;
-    ++s.upload_incarnation;
     ForgetBindings(s);
     s.full_barrier_mark = ~u64{0};
     s.fills.mark = ~u64{0};
@@ -1467,10 +1466,6 @@ void NativeRenderer::SubmitAsync() {
         RetireUploadChunks(s.chunks, retiring_chunks, s.chunk_used, tick, ChunkSize());
     }
     if (Ctx().snapshot_upload_memo) Ctx().snapshot_upload_memo->Clear();
-    for (auto& upload : s.flat_uploads) {
-        upload.bytes.clear();
-        upload.binding = {};
-    }
     LeaveBindPart(s, tick);
     for (auto& snapshot : s.pooled_snapshots) {
         if (!snapshot_pool.Retire(snapshot, tick)) s.keep.push_back(std::move(snapshot));

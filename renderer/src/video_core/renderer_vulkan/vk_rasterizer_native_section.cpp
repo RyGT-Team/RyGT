@@ -96,8 +96,7 @@ const char* NativeRenderer::WhyNoSections() const {
     if (r.instance.GetVendorID() != 0x10DE) return "the card is not NVIDIA's";
     if (!r.scheduler.CommandThreadRing()) return "there is no Vulkan command thread";
     if (r.scheduler.LaneRing()) return "SHADGT_VR_LANE_RING";
-    if (ParallelRecordingRequested()) return "SHADGT_PARALLEL_RECORDING";
-    if (RetainedDrawsOn() || Native::KeepPixelOn()) return "kept draws";
+    if (Native::KeepPixelOn()) return "SHADGT_KEEP_PIXEL";
     if (!OneDepthView()) return "SHADGT_ONE_DEPTH_VIEW=0";
     if (frame_copy) return "SHADGT_GT7_FRAME_COPY";
     if (const char* const env = std::getenv("SHADGT_UNMAP_HANDOFF"); env && env[0] == '1') return "SHADGT_UNMAP_HANDOFF";
@@ -339,12 +338,7 @@ void NativeRenderer::JoinSection() {
         }
     }
     if (s.serial != from.serial) { // another list: what was uploaded for the last one may be given back
-        UploadMemoFor(this).Clear();
         if (c.snapshot_upload_memo) c.snapshot_upload_memo->Clear();
-        for (auto& upload : s.flat_uploads) {
-            upload.bytes.clear();
-            upload.binding = {};
-        }
         s.gathers.clear();
         s.gather_max = 0;
         s.gather_bytes = 0;
@@ -354,7 +348,6 @@ void NativeRenderer::JoinSection() {
     ASSERT_MSG(part.lent, "PERF-SGT-516: the section's list has no ring");
     part.last = ~0u - 1;
     s.serial = from.serial;
-    s.upload_incarnation = from.upload_incarnation;
     s.list = part.lent.get();
     s.cmd = from.cmd.OnRing(ring);
     s.hud = false;

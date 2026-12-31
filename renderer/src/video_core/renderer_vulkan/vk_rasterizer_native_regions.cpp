@@ -552,7 +552,7 @@ void NativeRenderer::SortRegionWrites() {
                 StampBuffers(mirror.begin, mirror.end); // FEAT-SGT-084
                 Native::MemoCountNow(Native::MemoMoveMirrorDrop);
                 ++buffer_generation; // OPT-003
-                buffer_log.Note(mirror.begin, mirror.end, true); // OPT-010
+                buffer_log.Note(mirror.begin, mirror.end); // OPT-010
                 retired_watch_ranges.emplace_back(mirror.begin, mirror.end);
                 std::unique_lock map_lock{buffer_map_mutex};
                 NoteOwnedMapChange(); // PERF-GT7-133
@@ -1086,7 +1086,7 @@ void NativeRenderer::MakePendingMirrors() {
                     StampBuffers(it->second.begin, it->second.end); // FEAT-SGT-084
                     Native::MemoCountNow(Native::MemoMoveMirrorEvict);
                     ++buffer_generation;
-                    buffer_log.Note(it->second.begin, it->second.end, true);
+                    buffer_log.Note(it->second.begin, it->second.end);
                     retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
                     NoteOwnedMapChange(); // PERF-GT7-133
                     it = mirrors.erase(it);
@@ -1173,7 +1173,7 @@ void NativeRenderer::MakePendingMirrors() {
         promotion_trace.Next(3);
         StampBuffers(begin, end); // FEAT-SGT-084 (with the mirrors it takes in, all inside)
         Native::MemoCountNow(Native::MemoMovePromote);
-        ++buffer_generation; // Only actual map changes invalidate prepared draws.
+        ++buffer_generation; // Only actual map changes.
         {
             for (auto it = FirstMirror(begin); it != mirrors.end() && it->second.begin < end;) {
                 mirror_bytes -= it->second.end - it->second.begin;
@@ -1183,7 +1183,7 @@ void NativeRenderer::MakePendingMirrors() {
             }
             RebuildMirrorIndex(); // PERF-SGT-046
         }
-        buffer_log.Note(begin, end, true); // OPT-010 (PERF-GTS-405: with the mirrors it took in)
+        buffer_log.Note(begin, end); // OPT-010 (PERF-GTS-405: with the mirrors it took in)
         // Copy commands were recorded under the source-view guard above;
         // allocation and bounded import warming happened on the worker.
         // CPU writes to it from now on are copied in before its next use.
@@ -1261,7 +1261,7 @@ void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason)
         StampBuffers(it->second.begin, it->second.end); // FEAT-SGT-084
         Native::MemoCountNow(Native::MemoMoveMirrorDrop);
         ++buffer_generation; // OPT-003
-        buffer_log.Note(it->second.begin, it->second.end, true); // OPT-010
+        buffer_log.Note(it->second.begin, it->second.end); // OPT-010
         retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
         RytyVr::Events::Note("mirror dropped", it->second.begin, it->second.end);
         ReplayEvent("mirror dropped", it->second.begin, it->second.end);

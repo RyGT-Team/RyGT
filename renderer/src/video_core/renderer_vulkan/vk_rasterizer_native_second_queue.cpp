@@ -46,7 +46,6 @@ void NativeRenderer::InitSecondQueue() {
     const char* const ruled_out = !r.scheduler.CommandThreadRing() || !RingEnabled() ? "the lists need the command thread"
                                   : r.instance.Intel().list        ? "Intel GPUs record into the main command buffer"
                                   : !Common::BindlessOn()       ? "it needs bindless"
-                                  : ParallelRecordingRequested() ? "SHADGT_PARALLEL_RECORDING is on"
                                   : GridVramMode() != 0         ? "SHADGT_GT7_GRID_VRAM keeps the grid with the main queue"
                                   : GpuMarkers::On() || Native::GpuCheckpoints::Requested() ? "GPU markers are on"
                                                                                             : nullptr;

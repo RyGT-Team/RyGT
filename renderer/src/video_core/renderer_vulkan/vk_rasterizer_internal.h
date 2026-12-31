@@ -58,7 +58,6 @@
 #include "common/elf_info.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/native/image_registry.h"
-#include "ryty_gpu/native/shadow.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
 #endif
 #include "video_core/amdgpu/draw_pipe.h"

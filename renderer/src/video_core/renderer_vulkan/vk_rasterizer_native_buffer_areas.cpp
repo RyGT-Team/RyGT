@@ -368,7 +368,7 @@ bool NativeRenderer::AreasAllowed(u32 parts) const {
 #else
     static constexpr bool allowed = false; // debug builds watch every bind
 #endif
-    return allowed && (parts & Common::BufferPlans) && !Ctx().active_slots && !widen_flat && !Native::OrderedTiming::Enabled() &&
+    return allowed && (parts & Common::BufferPlans) && !widen_flat && !Native::OrderedTiming::Enabled() &&
            !r.FrameDumpCollecting() && !SceneTrace::Id() && !GpuMarkers::On() && !InPlaceSampled() && SnapshotBelow() == 0;
 }
 

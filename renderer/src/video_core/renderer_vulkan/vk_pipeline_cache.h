@@ -137,11 +137,11 @@ u32 PipelineBuildsRunning();
 bool CompilationInProgress();
 
 /// NAT-031: the pipeline cache's lookup lock. The command and recorder threads take it
-/// exclusively (as before); game job threads looking pipelines up take it shared, and step aside
+/// exclusively (as before); lookups that only read (LookupBuiltPipeline) take it shared, and step aside
 /// while one of the threads above waits for it.
 ///
 /// PERF-SGT-030 (SHADGT_LOOKUP_SPIN=0: as before): both sides spin a little before they sleep.
-/// With prepared draws on in GT7, the prepare workers' shared holds made the command thread block
+/// With four threads looking pipelines up in GT7, their shared holds made the command thread block
 /// on this lock about 7,600 times a second (3.6 us on average) and wait about as long again to
 /// run once woken; the workers spent a tenth of their time in yield. A hold is a few
 /// microseconds, so a bounded spin (about 20 us) takes the lock without the sleep and the wake.
@@ -303,8 +303,7 @@ public:
         return std::exchange(compute_deferred, false);
     }
 
-    /// NAT-030: the pipeline already built for the draw a game job thread is reading (its
-    /// registers installed with Liverpool::SetThreadDrawState), or nullptr. Nothing is
+    /// NAT-030: the pipeline already built for the calling thread's draw, or nullptr. Nothing is
     /// translated, loaded, built or waited for, and the selection made by the threads above is
     /// left as it was. Hold LookupMutex.
     const GraphicsPipeline* LookupBuiltPipeline(const DrawIndirectParams params);
@@ -344,10 +343,6 @@ public:
         seen_pins.insert(infos.begin(), infos.end());
     }
     void SeenRepin(std::vector<const Shader::Info*> infos);
-    /// NAT-030: why the last LookupBuiltPipeline found nothing.
-    const char* LookupMiss() const {
-        return t_last_miss;
-    }
     /// NAT-032: the stage infos of this thread's last LookupBuiltPipeline (its own copies, with
     /// the draw's user data), valid until its next lookup.
     static const std::array<const Shader::Info*, MaxShaderStages>& JobInfos() {
@@ -675,8 +670,8 @@ private:
     std::chrono::steady_clock::time_point retention_now{std::chrono::steady_clock::now()};
     std::chrono::steady_clock::time_point retention_last_scan{};
     /// NAT-031: what a key is computed in. The command and recorder threads use the cache's own
-    /// (scratch_, under the exclusive lock); a game job thread looking a pipeline up uses its
-    /// own (under the shared lock), so job threads look pipelines up at the same time.
+    /// (scratch_, under the exclusive lock); a lookup that only reads (LookupBuiltPipeline) uses
+    /// its thread's own (under the shared lock), so several threads look up at the same time.
     struct KeyScratch {
         std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
         std::array<const Shader::Info*, MaxShaderStages> infos{};
@@ -687,16 +682,14 @@ private:
         bool stage_deferred{};
         bool legacy_failed{};   ///< a stage had none
         bool key_uses_legacy{}; ///< the current key has a stage with an old translation
-        const char* lookup_miss{}; ///< NAT-030: why a job thread's lookup found nothing
     };
     KeyScratch scratch_;
     static inline thread_local KeyScratch* t_scratch = nullptr;
-    /// NAT-030: this thread is a game job thread looking a pipeline up (LookupBuiltPipeline).
+    /// NAT-030: this thread is in a lookup that only reads (LookupBuiltPipeline).
     static inline thread_local bool t_lookup_only = false;
     static inline thread_local bool t_promote_skipped = false; ///< FIX-SGT-048
     static inline thread_local const char* t_promote_stop = nullptr; ///< FIX-SGT-048
     static inline thread_local u64 t_promote_hash = 0;               ///< FIX-SGT-048
-    static inline thread_local const char* t_last_miss = nullptr; ///< of this thread's last lookup
     static inline thread_local const std::array<const Shader::Info*, MaxShaderStages>* t_job_infos =
         nullptr;
     KeyScratch& S() {
@@ -705,10 +698,10 @@ private:
     const KeyScratch& S() const {
         return t_scratch ? *t_scratch : scratch_;
     }
-    /// NAT-031: the info a job thread's lookup matches in: its own copy of a cached one (the
+    /// NAT-031: the info such a lookup matches in: its thread's own copy of a cached one (the
     /// threads above write the draw's user data into the cached ones).
     Shader::Info& MatchInfo(const Shader::Info& cached);
-    /// NAT-031: GetProgram for a game job thread's lookup (read-only).
+    /// NAT-031: GetProgram for such a lookup (read-only).
     Result GetProgramForJob(Shader::HwStage hw_stage, const Shader::ShaderParams& params,
                             const Shader::RuntimeInfo& runtime_info,
                             Shader::Backend::Bindings& binding);
@@ -950,7 +943,7 @@ private:
         std::chrono::steady_clock::time_point since{};
     } prewarm_stats;
     std::jthread prewarm_reader;
-    LookupLock lookup_mutex; // PERF-047, PERF-060; NAT-031: shared for job threads
+    LookupLock lookup_mutex; // PERF-047, PERF-060; NAT-031: shared for lookups that only read
     u32 unlocked_required_waits{}; // Protected by lookup_mutex.
     bool force_wait{};       ///< shadgt7 FIX-198 (lookup lock held)
     bool wait_for_shaders{}; ///< shadgt7 PERF-GT7-020 (lookup lock held)

@@ -22,19 +22,6 @@
 
 namespace Vulkan {
 
-namespace {
-
-static bool CanInlineContinuation(std::size_t draws,bool small_batch,bool closing,bool rendering,
-                                  bool same_target,bool same_list,bool same_cmd,bool same_epoch,
-                                  bool safe) noexcept {
-    return draws>0 && draws<8 && !small_batch && !closing && rendering && same_target &&
-           same_list && same_cmd && same_epoch && safe;
-}
-bool ParallelSmallPassBatchEnabled() { static const bool enabled=[] {const char* p=std::getenv("SHADGT_PARALLEL_SMALLPASS_BATCH");return !(p && p[0]=='0' && p[1]=='\0');}();return enabled; }
-} // namespace
-
-
-
 bool NativeRenderer::RingEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("SHADGT_NATIVE_RING");
@@ -82,39 +69,11 @@ void NativeRenderer::ApplyRingPriority(bool enabled) {
     }
 }
 
-Native::Rhi::CommandList* NativeRenderer::AcquireReplacementList() {
-    if (ParallelRingOn() && RingEnabled() && !Native::GpuCheckpoints::Requested() &&
-        !Scheduler::ThreadRing()) {
-        if (CommandRing* ring = r.scheduler.CommandThreadRing()) {
-            if (auto* list = device->AcquireDeferredCommandList(ring)) {
-                return list;
-            }
-        }
-    }
-    return device->AcquireCommandList(Native::Rhi::CommandListLevel::Secondary);
-}
-
-CmdBuf NativeRenderer::StreamCmdOf(Native::Rhi::CommandList& list) const {
-    if (const auto* slot = list.NativeHandleSlot()) {
-        return CmdBuf{r.scheduler.CommandThreadRing(),
-                      reinterpret_cast<const vk::CommandBuffer*>(slot)};
-    }
-    return CmdBuf{vk::CommandBuffer{Handle<VkCommandBuffer_T>(list.NativeHandle())}};
-}
-
 void NativeRenderer::AcquireList(Stream& s) {
     const bool enabled = RingEnabled();
-    static const bool logged = [enabled] {
-        if (enabled && ParallelRecordingRequested())
-            LOG_INFO(Render_Vulkan, "Native command ring {} while parallel recording is requested",
-                     ParallelRingOn() ? "kept on (SHADGT_PARALLEL_RING=1)" : "disabled");
-        return true;
-    }();
-    (void)logged;
     // ImageRegistry's optional checkpoint path records a raw Vulkan handle.
     // Keep that diagnostic on the direct path until it can enqueue its markers.
-    if (enabled && (!ParallelRecordingRequested() || ParallelRingOn()) &&
-        !Native::GpuCheckpoints::Requested() && !Scheduler::ThreadRing()) {
+    if (enabled && !Native::GpuCheckpoints::Requested() && !Scheduler::ThreadRing()) {
         if (CommandRing* ring = r.scheduler.CommandThreadRing()) {
             if (auto* list = device->AcquireDeferredCommandList(ring)) {
                 ApplyRingPriority(true);
@@ -137,12 +96,12 @@ void NativeRenderer::BeginAhead() {
         const char* value = std::getenv("SHADGT_NATIVE_REUSE");
         return !(value && value[0] == '0');
     });
-    const bool intel = r.instance.Intel().list, parallel = ParallelRecordingRequested();
+    const bool intel = r.instance.Intel().list;
     const bool worker = Scheduler::ThreadRing() != nullptr;
-    if (!reuse || intel || parallel || worker) return;
+    if (!reuse || intel || worker) return;
     std::scoped_lock lock{mutex};
     const bool ring_available = RingEnabled() && r.scheduler.CommandThreadRing() && !Native::GpuCheckpoints::Requested();
-    if (!NativeBeginAheadAllowed(reuse, intel, parallel, worker, Ctx().stream.list != nullptr, ring_available)) return;
+    if (!NativeBeginAheadAllowed(reuse, intel, worker, Ctx().stream.list != nullptr, ring_available)) return;
     Begin();
 }
 
@@ -168,10 +127,7 @@ NativeRenderer::Stream& NativeRenderer::Begin() {
     if (s.list) {
         return s;
     }
-    // Zero permanently disables receipts after incarnation overflow.
-    s.upload_incarnation=s.upload_incarnation && s.upload_incarnation!=UINT64_MAX ? s.upload_incarnation+1 : 0;
-    UploadMemoFor(this).Clear(); // new list: old upload-buffer bindings cannot be reused
-    if (Ctx().snapshot_upload_memo) Ctx().snapshot_upload_memo->Clear();
+    if (Ctx().snapshot_upload_memo) Ctx().snapshot_upload_memo->Clear(); // new list: old upload-buffer bindings cannot be reused
     if (r.instance.Intel().list) {
         // FIX-188: Intel Arc (#65) records into the scheduler's own command buffer.
         r.scheduler.EndRendering();
@@ -927,73 +883,9 @@ void NativeRenderer::FlushLdsReaders(u32) {
 
 void NativeRenderer::EndRendering(u32 reason, [[maybe_unused]] std::source_location where) {
     if (!Ctx().stream.lds_readers.empty()) FlushLdsReaders(reason);
-    RecordPartitionClock end_partition{t_record_partition_end};
-    auto* sidecar=FindParallelRuntime(this);
 #if !defined(NDEBUG)
-    if (Ctx().stream.rendering || (sidecar && sidecar->active)) DiagNotePassEnd(where);
+    if (Ctx().stream.rendering) DiagNotePassEnd(where);
 #endif
-    if(sidecar)sidecar->descriptor_updates.Flush(r.instance.GetDevice(),PendingDescriptorUpdates::EndPass);
-    if(sidecar)sidecar->FinishSerialEligibleRun();
-    if (sidecar && sidecar->active) {
-        auto& pass=*sidecar->active;
-        const auto captured_draws=pass.draws.size(); // transfer can swap the vector
-        NATIVE_DIAGNOSTIC(++sidecar->pass_size_hist[std::min<std::size_t>(8,pass.draws.size())]);
-        u64 coordinator_start=0,coordinator_end=0;const bool cpu_started=ParallelGateDiagEnabled() && DescriptorThreadCpu100ns(coordinator_start);
-        Ctx().stream.rendering=false; // the captured pass has not begun on stream.cmd
-        if(sidecar->draw_stream) {
-            // CPU recording may already be underway, but all draw preparation
-            // stays in this prefix until the complete rendering scope is sealed.
-            auto ticket=std::move(sidecar->draw_stream);
-            sidecar->coordinator->FinishStream(ticket);
-            Ctx().stream.list=sidecar->coordinator->StreamReplacement(ticket);
-            ASSERT_MSG(Ctx().stream.list,"stream replacement command list missing");
-            Ctx().stream.cmd=StreamCmdOf(*Ctx().stream.list); // PERF-GTS-399
-            Ctx().stream.dynamic.Invalidate();Ctx().stream.pipelines.Invalidate();Ctx().stream.vertex_state_known=false;
-            sidecar->sync_pins.Queued(sidecar->pin_slot);
-            NATIVE_DIAGNOSTIC(++sidecar->queued);
-            sidecar->pass_closure.Close(captured_draws,true,reason);
-            sidecar->pin_slot=Native::Parallel::SyncOwnerPins<>::Invalid;
-            // FinishStream transferred the stable Draw backing to its Job.
-            // It must remain untouched until the corresponding GPU fence.
-            sidecar->active.reset();sidecar->lease.reset();sidecar->stream_attempted=false;
-            if(cpu_started && DescriptorThreadCpu100ns(coordinator_end) && coordinator_end>=coordinator_start) {
-                NATIVE_DIAGNOSTIC(sidecar->coordinator_cpu_100ns+=coordinator_end-coordinator_start);NATIVE_DIAGNOSTIC(++sidecar->coordinator_cpu_samples);
-            }
-            return;
-        }
-        bool queued=false;
-        if((pass.draws.size()>=8 || ParallelSmallPassBatchEnabled()) && !sidecar->closing) {
-            const auto reset=[&]() noexcept {Ctx().stream.dynamic.Invalidate();Ctx().stream.pipelines.Invalidate();Ctx().stream.vertex_state_known=false;};
-            if(Native::Parallel::RotateSegment(*sidecar->coordinator,*device,sidecar->epoch,
-                    Ctx().stream.list,[this]{return AcquireReplacementList();},sidecar->lease,64*1024,reset,
-#if !defined(NDEBUG)
-                    &sidecar->rotation_diag
-#else
-                    nullptr
-#endif
-                    )) {
-                Ctx().stream.cmd = StreamCmdOf(*Ctx().stream.list); // PERF-GTS-399
-                std::size_t bytes=sizeof(pass)+pass.draws.capacity()*sizeof(Native::Parallel::Draw);
-                for(const auto& draw:pass.draws) bytes+=draw.descriptor_bytes;
-                try {queued=pass.draws.size()>=8 ? (sidecar->transfer_applied_mode.Enabled() ? sidecar->coordinator->TryPassTransfer(sidecar->epoch,pass,bytes) : sidecar->coordinator->TryPass(sidecar->epoch,pass,bytes)) : sidecar->coordinator->TrySmallPass(sidecar->epoch,pass,bytes);}
-                catch(const std::bad_alloc&) {if(pass.draws.size()<8)NATIVE_DIAGNOSTIC(++sidecar->small_admission_exceptions);else NATIVE_DIAGNOSTIC(++sidecar->large_admission_exceptions);queued=false;}
-            }
-        }
-        if(queued) {NATIVE_DIAGNOSTIC(++sidecar->queued);sidecar->sync_pins.Queued(sidecar->pin_slot);} else {
-            NATIVE_DIAGNOSTIC(++sidecar->synchronous);
-            ASSERT_MSG(Native::Parallel::RecordPass(Ctx().stream.cmd,r.instance,pass),"parallel pass synchronous fallback failed");
-            ASSERT_MSG(sidecar->sync_pins.Tag(sidecar->pin_slot,sidecar->epoch),"parallel synchronous owner pin failed");
-            Ctx().stream.dynamic.Invalidate();Ctx().stream.pipelines.Invalidate();Ctx().stream.vertex_state_known=false;
-        }
-        sidecar->pass_closure.Close(captured_draws,queued,reason);
-        pass.draws.clear();sidecar->scratch_draws.swap(pass.draws);
-        sidecar->pin_slot=Native::Parallel::SyncOwnerPins<>::Invalid;
-        sidecar->active.reset();sidecar->lease.reset();
-        if(cpu_started && DescriptorThreadCpu100ns(coordinator_end) && coordinator_end>=coordinator_start) {
-            NATIVE_DIAGNOSTIC(sidecar->coordinator_cpu_100ns+=coordinator_end-coordinator_start);NATIVE_DIAGNOSTIC(++sidecar->coordinator_cpu_samples);
-        }
-        return;
-    }
     if (Ctx().stream.rendering) {
 #ifdef RYGT_VR_DEV
         PassEnds::Ended(Ctx().stream.render, Ctx().stream.hud, where);
@@ -1394,42 +1286,6 @@ void NativeRenderer::FlushOcclusion() {
     barrier(vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
             vk::PipelineStageFlagBits2::eConditionalRenderingEXT,
             vk::AccessFlagBits2::eConditionalRenderingReadEXT);
-}
-
-bool NativeRenderer::ContinueSmallParallelPass(const RenderState& target,u32 reason,bool safe) {
-    auto* sidecar=FindParallelRuntime(this);
-    if(!sidecar || !sidecar->active || sidecar->draw_stream)return false;
-    auto& pass=*sidecar->active;
-    if(!CanInlineContinuation(pass.draws.size(),ParallelSmallPassBatchEnabled(),sidecar->closing,
-            Ctx().stream.rendering,Ctx().stream.render==target && pass.target==target,
-            Ctx().stream.list==sidecar->active_list,Ctx().stream.cmd.Direct()==sidecar->active_cmd,
-            r.scheduler.CurrentTick()==sidecar->epoch,safe))return false;
-    // Trace state can change during preflight; an open scope would suppress
-    // SceneTrace::Prepare at the common serial tail.
-    if(!RytyGtsInRace() || r.FrameDumpActive() || SceneTrace::Id() || Native::GpuCheckpoints::Requested() ||
-       GpuMarkers::On() || // DIAG-SGT-473
-       !Native::Parallel::ValidatePass(pass))return false;
-    sidecar->descriptor_updates.Flush(r.instance.GetDevice(),PendingDescriptorUpdates::EndPass);
-    sidecar->FinishSerialEligibleRun();
-    const auto draws=pass.draws.size();
-    NATIVE_DIAGNOSTIC(++sidecar->pass_size_hist[std::min<std::size_t>(8,draws)]);
-    u64 begin=0,end=0;const bool timed=ParallelGateDiagEnabled() && DescriptorThreadCpu100ns(begin);
-    vk::Pipeline last{};
-    ASSERT_MSG(Native::Parallel::RecordPassInline(Ctx().stream.cmd,r.instance,pass,Ctx().stream.dynamic,last),
-               "parallel pass inline continuation failed");
-    ASSERT_MSG(sidecar->sync_pins.Tag(sidecar->pin_slot,sidecar->epoch),"parallel synchronous owner pin failed");
-    NATIVE_DIAGNOSTIC(++sidecar->synchronous);NATIVE_DIAGNOSTIC(++sidecar->inline_continuations);
-    sidecar->pass_closure.Close(draws,false,reason);
-    // Only graphics was bound by replay; preserve independent compute binding.
-    Ctx().stream.pipelines.handles[0]=last;
-    Ctx().stream.vertex_state_known=false;
-    pass.draws.clear();sidecar->scratch_draws.swap(pass.draws);
-    sidecar->pin_slot=Native::Parallel::SyncOwnerPins<>::Invalid;
-    sidecar->active.reset();sidecar->lease.reset();
-    if(timed && DescriptorThreadCpu100ns(end) && end>=begin) {
-        NATIVE_DIAGNOSTIC(sidecar->coordinator_cpu_100ns+=end-begin);NATIVE_DIAGNOSTIC(++sidecar->coordinator_cpu_samples);
-    }
-    return true;
 }
 
 void NativeRenderer::BeginRendering(const RenderState& state) {

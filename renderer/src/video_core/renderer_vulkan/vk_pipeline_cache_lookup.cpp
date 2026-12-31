@@ -288,7 +288,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
 }
 
 namespace {
-// NAT-031: a job thread's own copies of the infos it matches (MatchInfo).
+// NAT-031: a reading thread's own copies of the infos it matches (MatchInfo).
 struct JobInfoCopy {
     u64 identity{};
     std::unique_ptr<Shader::Info> info;
@@ -303,8 +303,8 @@ const GraphicsPipeline* PipelineCache::LookupBuiltPipeline(const DrawIndirectPar
     // FIX-SGT-148 (RyGT #72): programs come and go, so the copies are not kept forever; they are
     // dropped here, before any stage is matched. MatchInfo dropped them itself once there were
     // 8192, in the middle of a lookup: the stages bound before it (the pixel shader first)
-    // pointed at freed infos, and PrepareJobDraw's StageHash read their user data through a
-    // null pointer (GT Sport, Prepare0, read of 0x0 at a race start). The last lookup's infos
+    // pointed at freed infos, whose user data was then read through a null pointer (GT Sport,
+    // read of 0x0 at a race start). The last lookup's infos
     // are valid only until the next one (JobInfos), so nothing still in use is dropped.
     if (t_job_info_copies.size() > 8192) {
         t_job_info_copies.clear();
@@ -312,7 +312,6 @@ const GraphicsPipeline* PipelineCache::LookupBuiltPipeline(const DrawIndirectPar
     KeyScratch* const saved = std::exchange(t_scratch, &scratch);
     t_lookup_only = true;
     scratch.draw_indirect_params = params;
-    scratch.lookup_miss = nullptr;
     const GraphicsPipeline* found = nullptr;
     if (RefreshGraphicsKey()) {
         if (const auto it = graphics_pipelines.find(scratch.graphics_key);
@@ -320,17 +319,10 @@ const GraphicsPipeline* PipelineCache::LookupBuiltPipeline(const DrawIndirectPar
             found = it->second.get();
             found->NoteRetentionUse(std::chrono::steady_clock::now());
         }
-        if (!found) {
-            scratch.lookup_miss = "pipeline not built";
-        }
-    } else if (!scratch.lookup_miss) {
-        scratch.lookup_miss = "no key (unsupported state or hull constants)";
     }
     t_lookup_only = false;
     t_scratch = saved;
     t_job_infos = &scratch.infos;
-    // The miss reason is read through LookupMiss() on this thread right after: keep it.
-    t_last_miss = scratch.lookup_miss;
     return found;
 }
 

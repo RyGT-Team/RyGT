@@ -78,7 +78,7 @@ void PipelineCache::RefreshSwizzledBlend(u32 cb, Shader::PsColorBuffer& color_bu
         u64(writes_other_mrt()) << 56 |
         u64((regs.color_shader_mask.GetMask(cb) & AmdGpu::ColorBufferMask::ComponentA) != 0) << 57;
     static constexpr size_t MaxLoggedSwizzledBlends = 32;
-    if (t_lookup_only || // NAT-031: job threads leave the log to the threads above
+    if (t_lookup_only || // NAT-031: a lookup that only reads leaves the log alone
         logged_swizzled_blends.size() >= MaxLoggedSwizzledBlends ||
         !logged_swizzled_blends.insert(config).second) {
         return;
@@ -318,7 +318,7 @@ bool PipelineCache::RefreshGraphicsStages() {
                 }
                 return false;
             }
-            if (!t_lookup_only) { // NAT-031: job threads only read the list
+            if (!t_lookup_only) { // NAT-031: only read then
                 checked[stage] = address;
             }
         }

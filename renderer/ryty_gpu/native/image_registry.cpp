@@ -941,7 +941,7 @@ void ImageRegistry::NoteChanges(std::span<const std::pair<VAddr, VAddr>> ranges,
     std::scoped_lock lock{changes_mutex};
     const u64 next = generation.load(std::memory_order_relaxed) + 1;
     for (const auto& [begin, end] : ranges) {
-        changes[change_count++ % changes.size()] = {next, begin, end, kind};
+        changes[change_count++ % changes.size()] = {next, begin, end};
         // FEAT-SGT-084: stamped before the generation is published (UntouchedRange); a range
         // of 4 GB or more stamps every slot.
         const u64 first = begin >> StampShift, last = (std::max(end, begin + 1) - 1) >> StampShift;
@@ -969,17 +969,9 @@ bool ImageRegistry::Untouched(u64 since, std::span<const std::pair<VAddr, VAddr>
             if (change.generation <= since) {
                 return true;
             }
-            if (overlaps(change)) {
-                untouched_no[change.kind >= 1 && change.kind <= 3 ? change.kind : 1].fetch_add(
-                    1, std::memory_order_relaxed); // DIAG-GTS-401
-                untouched_no_begin.store(change.begin, std::memory_order_relaxed); // DIAG-GTS-402
-                return false;
-            }
+            if (overlaps(change)) return false;
         }
         // Every change kept is newer: the log reaches back far enough only if none was lost.
-        if (change_count > changes.size()) {
-            untouched_no[0].fetch_add(1, std::memory_order_relaxed); // DIAG-GTS-401
-        }
         return change_count <= changes.size();
     };
     static const bool single_range = [] {
@@ -998,44 +990,6 @@ bool ImageRegistry::Untouched(u64 since, std::span<const std::pair<VAddr, VAddr>
         }
         return false;
     });
-}
-
-bool ImageRegistry::UntouchedHolding(u64 since, std::span<const std::pair<VAddr, VAddr>> ranges,
-                                     std::span<const std::pair<VAddr, VAddr>> held) {
-    if (generation.load(std::memory_order_acquire) == since) {
-        return true;
-    }
-    std::scoped_lock lock{changes_mutex};
-    const u64 kept = std::min<u64>(change_count, changes.size());
-    for (u64 i = 0; i < kept; ++i) {
-        const Change& change = changes[(change_count - 1 - i) % changes.size()];
-        if (change.generation <= since) {
-            return true;
-        }
-        if (change.kind == 2) {
-            // An evicted picture is gone for whoever held it, and for nobody else: a lookup
-            // that answered with another picture still answers with that one.
-            for (const auto& [begin, end] : held) {
-                if (change.begin == begin && change.end == end) {
-                    untouched_no[2].fetch_add(1, std::memory_order_relaxed);
-                    untouched_no_begin.store(change.begin, std::memory_order_relaxed);
-                    return false;
-                }
-            }
-            continue;
-        }
-        for (const auto& [begin, end] : ranges) {
-            if (change.begin < end && change.end > begin) {
-                untouched_no[change.kind == 3 ? 3 : 1].fetch_add(1, std::memory_order_relaxed);
-                untouched_no_begin.store(change.begin, std::memory_order_relaxed);
-                return false;
-            }
-        }
-    }
-    if (change_count > changes.size()) {
-        untouched_no[0].fetch_add(1, std::memory_order_relaxed);
-    }
-    return change_count <= changes.size();
 }
 
 bool ImageRegistry::HasImageAt(VAddr address) {
@@ -1650,7 +1604,7 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
         Shard& shard = shards[(first + i) % NumShards];
         std::unique_lock lock{shard.mutex};
         for (auto it = shard.images.begin(); it != shard.images.end();) {
-            // OPT-010: one a job thread found since the scan stays.
+            // One another thread found since the scan stays.
             if (gone.contains(it->second.get()) &&
                 it->second->last_use.load(std::memory_order_relaxed) < before) {
                 taken.push_back(std::move(it->second));
@@ -1729,7 +1683,7 @@ u32 ImageRegistry::EvictListed(std::span<const ImageEntry* const> listed, u64 be
         const auto [first, last] = shard.images.equal_range(wanted->info.guest_address);
         for (auto it = first; it != last; ++it) {
             if (it->second.get() != wanted) continue;
-            // OPT-010: one a job thread found since stays.
+            // One another thread found since stays.
             if (wanted->last_use.load(std::memory_order_relaxed) < before) {
                 taken.push_back(std::move(it->second));
                 shard.images.erase(it);

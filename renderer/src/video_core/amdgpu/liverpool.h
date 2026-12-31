@@ -124,11 +124,6 @@ public:
         CbDbExtent db_extent{};
         RegVersions versions{}; ///< FEAT-SGT-088: of regs and the extents (a pipe's recorder only)
     };
-    /// NAT-030: the calling thread's own draw registers (a native render job's, read from the
-    /// job's commands), or nullptr for the live ones. DrawRegs() and the extents follow it.
-    static void SetThreadDrawState(RecorderState* state) {
-        recorder_state = state;
-    }
 
     /// PERF-031: the registers of the draw or dispatch being recorded. On the recorder thread
     /// of the draw pipe these are its copy, up to date with that draw; otherwise the live ones.
@@ -205,7 +200,6 @@ public:
         vo_port = port;
     }
 
-    /// NAT-030: for the native renderer's job threads.
     Vulkan::Rasterizer* GetRasterizer() const {
         return rasterizer;
     }
@@ -855,11 +849,6 @@ private:
     static constexpr u32 ColorViewReg = 0xA31B, DepthViewReg = 0xA002;
     bool RightEyesLamps();
     std::array<u32, 16> right_eyes_lamps{}; ///< matrices of the draw the game named the right eye's layer for
-    /// OPT-012: the draw packet RecordDraw records (direct draws), for the prepared-draw check.
-    const void* decode_draw_packet{};
-    /// FIX-GTS-492: the command memory decoded since the last end-of-pipe interrupt (begin, end):
-    /// what the game takes back at the next one. Command thread only.
-    std::vector<std::pair<u64, u64>> decoded_command_ranges;
 
     using CmdBuffer = std::pair<std::span<const u32>, std::span<const u32>>;
     CmdBuffer CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb);

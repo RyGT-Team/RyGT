@@ -157,13 +157,12 @@ PipelineCache::Result PipelineCache::GetProgramForJob(HwStage hw_stage,
                                                       const Shader::ShaderParams& params,
                                                       const Shader::RuntimeInfo& runtime_info,
                                                       Shader::Backend::Bindings& binding) {
-    // NAT-031: GetProgram for a game job thread (shared lock): only the programs and
+    // NAT-031: GetProgram for LookupBuiltPipeline (shared lock): only the programs and
     // permutations the threads above made are matched, in this thread's own copies of their
     // infos; nothing is created, loaded, harvested or remembered.
     const auto none = [] { return std::make_tuple(nullptr, vk::ShaderModule{}, u64{0}); };
     const auto it_pgm = program_cache.find(params.hash);
     if (it_pgm == program_cache.end() || !else_scope_checked.contains(params.hash)) {
-        S().lookup_miss = "program not used yet";
         return none();
     }
     const Program& program = *it_pgm->second;
@@ -186,7 +185,6 @@ PipelineCache::Result PipelineCache::GetProgramForJob(HwStage hw_stage,
         if (hw_stage == HwStage::Hull && !tess_checked) {
             tess_checked = true; // FIX-058, as GetProgram
             if (!SaneTessConstants(info, liverpool, false)) {
-                S().lookup_miss = "hull constants";
                 return none();
             }
         }
@@ -194,11 +192,9 @@ PipelineCache::Result PipelineCache::GetProgramForJob(HwStage hw_stage,
             continue;
         }
         if (permutation.stored) {
-            S().lookup_miss = "stored translation not loaded";
             return none();
         }
         if (!info.attribute_flags_known && IsTessEmulatedDraw()) {
-            S().lookup_miss = "rect/quad list attribute flags";
             return none();
         }
         info.AddBindings(binding);
@@ -207,9 +203,6 @@ PipelineCache::Result PipelineCache::GetProgramForJob(HwStage hw_stage,
         }
         return std::make_tuple(&info, permutation.module, HashCombine(params.hash, perm_idx));
     }
-    S().lookup_miss = hw_stage == HwStage::Fragment ? "no fragment translation for these inputs"
-                      : hw_stage == HwStage::Vertex ? "no vertex translation for these inputs"
-                                                     : "no translation for these inputs";
     return none();
 }
 

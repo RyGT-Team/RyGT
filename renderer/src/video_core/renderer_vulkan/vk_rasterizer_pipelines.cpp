@@ -6,12 +6,12 @@ namespace Vulkan {
 
 
 // PERF-415: the recorder looked every draw's pipeline up under the exclusive lookup lock, even
-// when it was long built. Since GT7-PREP, four prepare workers look a pipeline up for each
-// prepared draw under the shared lock, and NAT-031's readers step aside while a writer waits:
+// when it was long built. Then four workers (gone since PERF-SGT-593) looked a pipeline up for each
+// draw they prepared under the shared lock, and NAT-031's readers step aside while a writer waits:
 // on GT Sport's transmission screen with a car of many draws, the recorder and the workers spent
 // most of their lookups taking, waiting for and handing over the lock (the recorder's lookups
 // ~60% of its draw recording once the command ring stopped sleeping). A pipeline already built
-// is now found as the job threads find theirs (LookupBuiltPipeline: nothing translated, built or
+// is now found by LookupBuiltPipeline (nothing translated, built or
 // waited for), under the shared lock. The full lookup still runs on a miss, while stored
 // pipelines wait to be installed, and every SHADGT_RECORDER_SHARED_LOOKUP-th lookup (default 8)
 // so its other work (read-ahead builds, PERF-034) goes on; 0 or 1: every lookup is the full one.

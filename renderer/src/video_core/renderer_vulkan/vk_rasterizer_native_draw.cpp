@@ -67,64 +67,6 @@ static std::string SkippedDrawText(const AmdGpu::Regs& regs) {
 }
 #endif
 
-namespace {
-
-
-std::shared_ptr<AheadContext> FindAheadBlocking(const NativeRenderer* renderer) {
-    if(!AheadRequested())return {};std::scoped_lock lock{ahead_context_mutex};const auto it=ahead_contexts.find(renderer);
-    return it==ahead_contexts.end()?std::shared_ptr<AheadContext>{}:it->second;
-}
-struct ScopedParallelBindingCapture {
-    ParallelBindingCapture* previous;
-    explicit ScopedParallelBindingCapture(ParallelBindingCapture& capture):previous(parallel_binding_capture) {parallel_binding_capture=&capture;}
-    ~ScopedParallelBindingCapture(){parallel_binding_capture=previous;}
-};
-// Recorder-owned interval diagnostics. Closure bits describe predicates that
-// actually caused the close; queued means accepted by the coordinator only.
-enum PassCloseReason : u32 { CloseFast=1,CloseIneligible=2,CloseNotRendering=4,
-    CloseTarget=8,CloseFull=16,CloseMissingSets=32 };
-std::atomic<bool> parallel_sidecar_init_failed{false};
-bool ParallelDirectVertexEnabled() { static const bool yes=[] {const char* p=std::getenv("SHADGT_PARALLEL_DIRECT_VERTEX");return p && p[0]=='1' && p[1]=='\0';}();return yes; }
-bool ParallelVertexEnabled() { static const bool yes=[] {const char* p=std::getenv("SHADGT_PARALLEL_VERTEX");return p && p[0]=='1' && p[1]=='\0';}();return yes; }
-// Experimental indexed/MRT/depth packet. Clear admission remains separately gated.
-bool ParallelExtendedEnabled() {static const bool on=[] {const char* p=std::getenv("SHADGT_PARALLEL_EXTENDED");return p && p[0]=='1' && !p[1];}();return on;}
-bool ParallelD2Enabled() { static const bool yes=[] {const char* p=std::getenv("SHADGT_PARALLEL_D2"); return p && p[0]=='1' && p[1]=='\0';}();return yes; }
-#if !defined(NDEBUG)
-struct SampledProofTimer {
-    ProofPhaseStats* stats{};std::chrono::steady_clock::time_point start{};
-    SampledProofTimer(ProofPhaseStats& s,bool sampled) noexcept {if(sampled){stats=&s;start=std::chrono::steady_clock::now();}}
-    ~SampledProofTimer() {if(!stats)return;const auto raw=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();const u64 wall=raw>0?u64(raw):0;
-        ++stats->count;stats->wall_ns+=wall;stats->wall_max=std::max(stats->wall_max,wall);}
-};
-// Sequential slices of the existing whole-preflight sample. Counts differ when
-// guards skip sections; intervals include instrumentation overhead.
-struct WholePhaseTimer {
-    std::array<ProofPhaseStats,8>* phases{};std::chrono::steady_clock::time_point start{};size_t current{};
-    WholePhaseTimer(std::array<ProofPhaseStats,8>& p,bool sampled) noexcept {if(sampled){phases=&p;start=std::chrono::steady_clock::now();}}
-    void Stop() noexcept {if(!phases)return;const auto now=std::chrono::steady_clock::now();
-        const auto raw=std::chrono::duration_cast<std::chrono::nanoseconds>(now-start).count();const u64 wall=raw>0?u64(raw):0;
-        auto& s=(*phases)[current];++s.count;s.wall_ns+=wall;s.wall_max=std::max(s.wall_max,wall);start=now;}
-    void Next(size_t phase) noexcept {if(!phases)return;Stop();current=phase;}
-    ~WholePhaseTimer() {Stop();}
-};
-template<class F> auto TimedProofInvoke(ProofPhaseStats& stats,bool sampled,F&& fn) {
-    if(!sampled)return std::forward<F>(fn)();
-    SampledProofTimer timer{stats,true};return std::forward<F>(fn)();
-}
-#else
-struct SampledProofTimer {
-    constexpr SampledProofTimer(ProofPhaseStats&,bool) noexcept {}
-};
-struct WholePhaseTimer {
-    constexpr WholePhaseTimer(std::array<ProofPhaseStats,8>&,bool) noexcept {}
-    constexpr void Stop() noexcept {}
-    constexpr void Next(size_t) noexcept {}
-};
-template<class F> auto TimedProofInvoke(ProofPhaseStats&,bool,F&& fn) {
-    return std::forward<F>(fn)();
-}
-#endif
-} // namespace
 
 bool RytyGt7RacePaused();
 bool RytyRaceStartSignal(); // GAME-006: a hook reads the race's state
@@ -1530,7 +1472,7 @@ bool NativeRenderer::FollowsRepeated(bool is_indexed, bool indirect) {
              last.generation != ReuseGeneration() || last.is_indexed != is_indexed ||
              (Common::BindlessOn() ? !RytyVr::Ab::Side('@') || last.bindings->cleared != last.bindings_cleared : !binder) || // PERF-GT7-992
              !s.cmd.Ring() || temporal.hud_batch_open || in_async || s.fb_held || s.fb_open ||
-             RytyVr::t_star_box.known || !late_bound_done.empty() || !binder_held.empty());
+             RytyVr::t_star_box.known);
 }
 
 // PERF-GT7-837 (SHADGT_VR_JOIN_AHEAD=0: off): the command thread saw that this draw is the one before for the other
@@ -2193,7 +2135,6 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
         RingHold(const RingHold&) = delete;
         RingHold& operator=(const RingHold&) = delete;
     } ring_hold{s.cmd.Ring()}; // PERF-SGT-516
-    binding_prepared = nullptr;
     PushBindings(*pipeline, vk::PipelineBindPoint::eGraphics, b);
     if (bindless && b.failed) { // no memory for a table: nothing was bound
         r.InstallDrawStages(pipeline, selected->stages, true);
@@ -2378,118 +2319,6 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     Ctx().setup_timed = Native::MemoCountsOn() && (++Ctx().setup_draws & 7) == 0;
     const bool after_plain = std::exchange(Ctx().last_draw.plain, false); // FEAT-SGT-095
     if (Ctx().setup_timed) Native::MemoCount(Native::MemoSetupTimed);
-    EnsureAheadArena(); // PERF-GTS-377
-    struct StreamUnwindGuard {
-        NativeRenderer& renderer;
-        const bool armed=ParallelRecordingRequested(); // PERF-GT7-715
-        int exceptions=armed ? std::uncaught_exceptions() : 0;
-        ~StreamUnwindGuard() noexcept {
-            if(armed && std::uncaught_exceptions()>exceptions) {
-                if(auto* runtime=FindParallelRuntime(&renderer);runtime && runtime->draw_stream)
-                    renderer.EndRendering();
-            }
-        }
-    } stream_unwind_guard{*this};
-    if (ParallelRecordingRequested() && !parallel_sidecar_init_failed.load(std::memory_order_relaxed) && RytyGtsInRace() && !r.instance.Intel().list && !FindParallelRuntime(this)) {
-        try {
-            auto sidecar=std::make_unique<ParallelRuntime>();
-            sidecar->ahead_context=FindAheadBlocking(this);
-            if(PreparedSampledProofRequested()) {
-                sidecar->prepared_proof_context=prepared_proof_contexts.FindBlocking(this);
-            }
-#if !defined(NDEBUG)
-            if(const char* path=std::getenv("SHADGT_PARALLEL_MODE_FILE");path && *path) {
-                const char* initial=std::getenv("SHADGT_PARALLEL_INITIAL_MODE");
-                const bool enabled=Native::Parallel::InitialMode(path,initial);
-                sidecar->applied_mode=Native::Parallel::AppliedMode(enabled);
-                sidecar->mode_controller=std::make_unique<Native::Parallel::ModeController>(std::filesystem::path(path),enabled);
-            }
-            if(const char* path=std::getenv("SHADGT_PARALLEL_VIEW_MODE_FILE");path && *path)
-                sidecar->view_mode_controller=std::make_unique<Native::Parallel::ModeController>(std::filesystem::path(path),sidecar->view_applied_mode.Enabled());
-#endif
-            // Worker count configurable via SHADGT_PARALLEL_WORKERS (default 2, range 1-8)
-            int worker_count = 2;
-            if (const char* env = std::getenv("SHADGT_PARALLEL_WORKERS")) {
-                worker_count = std::clamp(std::atoi(env), 1, 8);
-            }
-            // CPU affinity masks configurable via SHADGT_PARALLEL_AFFINITY (comma-separated hex masks, e.g., "0x400,0x1000" for CPUs 10,12)
-            using AffinityMask = Native::Parallel::AffinityMask;
-            std::vector<AffinityMask> worker_affinity_masks;
-            bool affinity_parse_failed = false;
-            if (const char* env = std::getenv("SHADGT_PARALLEL_AFFINITY")) {
-                std::string affinity_str(env);
-                // Check for trailing comma (trailing empty entry)
-                if (!affinity_str.empty() && affinity_str.back() == ',') {
-                    LOG_ERROR(Render_Vulkan, "SHADGT_PARALLEL_AFFINITY: trailing comma (empty entry); ignoring all affinity settings");
-                    affinity_parse_failed = true;
-                }
-                size_t start = 0;
-                while (start < affinity_str.size() && !affinity_parse_failed) {
-                    size_t end = affinity_str.find(',', start);
-                    if (end == std::string::npos) end = affinity_str.size();
-                    std::string mask_str = affinity_str.substr(start, end - start);
-                    // Trim whitespace
-                    size_t mask_start = mask_str.find_first_not_of(" \t");
-                    size_t mask_end = mask_str.find_last_not_of(" \t");
-                    if (mask_start == std::string::npos || mask_end == std::string::npos) {
-                        LOG_ERROR(Render_Vulkan, "SHADGT_PARALLEL_AFFINITY: empty mask entry at position {}", worker_affinity_masks.size());
-                        affinity_parse_failed = true;
-                        break;
-                    }
-                    mask_str = mask_str.substr(mask_start, mask_end - mask_start + 1);
-                    // Reject negative masks (e.g., "-1")
-                    if (!mask_str.empty() && mask_str[0] == '-') {
-                        LOG_ERROR(Render_Vulkan, "SHADGT_PARALLEL_AFFINITY: negative mask '{}' not allowed", mask_str);
-                        affinity_parse_failed = true;
-                        break;
-                    }
-                    char* endptr = nullptr;
-                    errno = 0;
-                    unsigned long long mask_val = std::strtoull(mask_str.c_str(), &endptr, 0);
-                    if (endptr != mask_str.c_str() + mask_str.size()) {
-                        LOG_ERROR(Render_Vulkan, "SHADGT_PARALLEL_AFFINITY: invalid mask '{}' (trailing characters)", mask_str);
-                        affinity_parse_failed = true;
-                        break;
-                    } else if (errno == ERANGE || mask_val == 0) {
-                        LOG_ERROR(Render_Vulkan, "SHADGT_PARALLEL_AFFINITY: invalid mask '{}' (out of range or zero)", mask_str);
-                        affinity_parse_failed = true;
-                        break;
-                    } else {
-                        worker_affinity_masks.push_back(static_cast<AffinityMask>(mask_val));
-                    }
-                    start = end + 1;
-                }
-            }
-            if (affinity_parse_failed) {
-                LOG_ERROR(Render_Vulkan, "SHADGT_PARALLEL_AFFINITY: parsing failed; ignoring all affinity settings");
-                worker_affinity_masks.clear();
-            } else if (!worker_affinity_masks.empty() && worker_affinity_masks.size() != static_cast<size_t>(worker_count)) {
-                LOG_WARNING(Render_Vulkan, "SHADGT_PARALLEL_AFFINITY mask count ({}) does not match worker count ({}); ignoring affinity",
-                    worker_affinity_masks.size(), worker_count);
-                worker_affinity_masks.clear();
-            }
-            // PERF-GTS-400: 256 nodes and 256 MB of packets in flight (64 and 64 MB). A pass and the
-            // recorder's list before it stay charged until the GPU ran them; with the lists longer
-            // (PERF-GTS-397) and the ring on (399) the 64 MB were full most of the time, and a
-            // third of the passes (10,824 of 33,035 in 10 s at Tokyo) were refused and recorded
-            // by the recorder itself.
-            sidecar->coordinator=std::make_unique<Native::Parallel::PassCoordinator>(*device,r.instance,*timeline,worker_count,32,256*1024*1024,256,worker_affinity_masks);
-            if(ParallelRingOn())sidecar->coordinator->acquire_replacement=[this]{return AcquireReplacementList();}; // PERF-GTS-399
-#if !defined(NDEBUG)
-            if(const char* path=std::getenv("SHADGT_PARALLEL_TRANSFER_MODE_FILE");path && *path)
-                sidecar->transfer_mode_controller=std::make_unique<Native::Parallel::ModeController>(std::filesystem::path(path),sidecar->transfer_applied_mode.Enabled());
-#endif
-            std::lock_guard sidecar_lock(parallel_sidecars_mutex);
-            auto [where,inserted]=parallel_sidecars.emplace(this,std::move(sidecar));
-            if(inserted && where->second->prepared_proof_context)where->second->prepared_proof_context->SetMode(where->second->applied_mode.Enabled());
-            if(inserted && where->second->ahead_context) {
-                std::scoped_lock ahead_lock{ahead_context_mutex};
-                if(!where->second->ahead_context->closing.load(std::memory_order_acquire))
-                    SetAheadMode(*where->second->ahead_context,where->second->applied_mode.Enabled());
-            }
-            parallel_sidecars_generation.fetch_add(1,std::memory_order_release);
-        } catch(const std::exception&) {parallel_sidecar_init_failed.store(true,std::memory_order_relaxed);LOG_WARNING(Render_Vulkan,"PARALLEL-RECORD: initialization failed, using serial recorder");}
-    }
     // DLSS-GT7-001: a draw into a display buffer may join the open batch of HUD draws (Begin).
     struct DisplayDraw {
         bool& flag;
@@ -2683,77 +2512,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // the tessellation helpers (as the old path's DrawIndirect does).
     bool quad_triangles = quad_list && !indirect && Common::PerfFeatureEnabled(28) &&
                           u64(regs.num_indices) / 4 * 6 * sizeof(u32) <= MaxQuadIndexBytes;
-    // OPT-010: the draw a game job thread prepared, if any (job threads prepare direct draws).
-    READ_ONCE(bool, prepare_once);
-    const bool prepare = prepare_once([&] { return PrepareEnabled(); });
-    PreparedDraw* prepared = nullptr;
-    if (prepare && !indirect && !r.FrameDumpCollecting() && PrepareScope()) { // NAT-161: direct draws only
-        prepared = TakePrepared(Rasterizer::t_draw_packet);
-        // FIX-GTS-492: a prepared draw kept under this packet's address but made for another
-        // draw (other programs, or the same ones with other user data: its own frame's tables)
-        // is never installed. A cold GT Sport race lost the GPU device on a tessellated pipeline
-        // taken that way for a plain draw. The draw goes the ordinary way.
-        if (prepared && PreparedLifetimeOn() && !PreparedIsForDraw(*prepared, regs)) {
-            prepared_mismatched.fetch_add(1, std::memory_order_relaxed);
-            static std::atomic<u32> logged{};
-            if (const u32 n = ++logged; n <= 8 || n % 10000 == 0) {
-                LOG_WARNING(Render_Vulkan,
-                            "FIX-GTS-492: a prepared draw at {} was made for another draw "
-                            "(other programs or other user data): dropped ({} times)",
-                            fmt::ptr(Rasterizer::t_draw_packet), n);
-            }
-            FreePrepared(prepared);
-            prepared = nullptr;
-        }
-        NATIVE_DIAGNOSTIC(stats.prepared_missing += prepared ? 0 : 1);
-        Native::OrderedTiming::NotePrepared(prepared ? Native::OrderedTiming::PreparedFound
-                                                     : Native::OrderedTiming::PreparedMissing);
-    }
     // DIAG-SGT-085: the draw's identity tag, for the tables' verify phase.
     u64 changed_tag = 0;
     if (Native::g_direct_tables_verify.load(std::memory_order_relaxed)) {
         if (const auto* selection = r.Rec().selected_pipeline) changed_tag = selection->seen_tag;
     }
-    // FEAT-SGT-083 (M2): the draw's identity tag, for its retained draw (plain direct draws).
-    READ_ONCE(bool, retained_on_once);
-    const bool retained_on = retained_on_once([&] { return RetainedDrawsOn(); });
-    u64 retained_tag = 0;
-    bool retained_verify = false;
-    if (retained_on && !prepared && !indirect && !quad_list && !world_hud && !use_game_taa && !binder &&
-        !r.FrameDumpCollecting()) {
-        const auto* selection = r.Rec().selected_pipeline;
-        retained_tag = selection && !selection->is_quad_list && !selection->indirect ? selection->seen_tag : 0;
-        READ_ONCE(bool, verify_env_once);
-        const bool verify_env = verify_env_once([] {
-            const char* env = std::getenv("SHADGT_RETAINED_VERIFY");
-            return env && env[0] == '1';
-        });
-        retained_verify = retained_tag && (verify_env || selection->retained_verify);
-        retained.counts[9] += retained_tag == 0;
-    }
-    if (!late_bound_done.empty()) { // PERF-GTS-398
-        for (PreparedDraw* done : late_bound_done) FreePrepared(done);
-        late_bound_done.clear();
-    }
-    if (!binder_held.empty()) {
-        ReleaseBinderHeld(); // FEAT-SGT-022
-    }
-    struct GiveBack {
-        NativeRenderer& n;
-        PreparedDraw* p;
-        ~GiveBack() {
-            n.binding_prepared = nullptr; // FEAT-SGT-022
-            n.binding_retained = nullptr; // FEAT-SGT-083
-            n.binding_retained_verify = false;
-            n.binding_retained_m3 = false;
-            if (p) {
-                n.FreePrepared(p);
-            }
-        }
-    } give_back{*this, prepared};
-    // OPT-012: when the command thread didn't select (it saw the prepared draw), the job
-    // thread's selection is installed and trusted.
-    bool trusted = false;
     std::shared_ptr<const void> own_owner;
     const std::shared_ptr<const void>* lent_owner = nullptr; // PERF-SGT-578
     // NAT-161: as the old path's DrawIndirect: the vertex shader reads the base vertex and
@@ -2773,14 +2536,6 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                    };
     const GraphicsPipeline* pipeline = [&]() -> const GraphicsPipeline* {
         PhaseClock clock{stats.phase_ns[0]};
-        if (prepared && !quad_list && r.Rec().selected_pipeline == nullptr && prepared->pipeline &&
-            PipelineOwnerMatches(prepared->pipeline, prepared->pipeline_keepalive)) {
-            if (const GraphicsPipeline* installed = InstallPrepared(*prepared)) {
-                own_owner = prepared->pipeline_keepalive;
-                trusted = true;
-                return installed;
-            }
-        }
         return r.AcquireGraphicsPipeline(params, !indirect && !quad_list, &own_owner, &lent_owner);
     }();
 #ifndef NDEBUG // PERF-SGT-025: a lock and a key search per draw in Pro mode, for log lines
@@ -3136,7 +2891,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
 #endif
     // FEAT-SGT-095: a draw that changes neither state nor pipeline does only what is its own.
     bool check_repeat = false, repeat_other_state = false;
-    if (after_plain && (!indirect || Native::RepeatDrawsOfAnyState()) && !world_hud && !quad_list && !use_game_taa && !prepared && !retained_tag) {
+    if (after_plain && (!indirect || Native::RepeatDrawsOfAnyState()) && !world_hud && !quad_list && !use_game_taa) {
         const Repeat repeat = RepeatDraw(regs, *pipeline, pipeline_owner, is_indexed, index_offset, indirect);
         if (repeat == Repeat::Done) {
             indirect_skip.skipped = nullptr; // NAT-161: drawn
@@ -3756,7 +3511,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             // WIDE-034: the narrowed viewport (WIDE-031) clipped everything outside the middle
             // (black sides); the cameras themselves are widened instead, where the shader reads
             // them: in guest memory (its constant buffers and what its user data points at) and
-            // in the flattened copy the bindings are made from (here, not the job thread's).
+            // in the flattened copy the bindings are made from (here, not the cache's).
             widen_3d = false;
             // WIDE-037: off. None of WIDE-023..036 changed what the menus' 3D views show (the
             // cameras the GPU draws with are not these copies); widening some of them only
@@ -3790,167 +3545,6 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
         }
     }
-    // FEAT-SGT-083 (M2): the retained draw for the tag and pipeline, else one made now;
-    // committed below as a prepared draw is (its checks, then the ordered part), instead of
-    // binding again.
-    PreparedDraw* retained_draw = nullptr;
-    bool retained_made = false;
-    bool retained_moved = false; // its buffers done again this draw
-    bool retained_m3_hit = false; // M3: bound through a retained draw made before
-    const bool retained_timed = RetainedDrawsOn();
-    const auto retained_bind_start =
-        retained_timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    u64 retained_generation = 0;
-    const u64 retained_key =
-        retained_tag ^ (reinterpret_cast<u64>(pipeline) * 0x9E3779B97F4A7C15ull);
-    // Not for draws into a display buffer (the HUD and composition paths), the composition
-    // FEAT-SGT-189 clamps (bound with the clamp in BindStagesStable), nor with the hull
-    // shader's LDS emulation (FIX-229).
-    const Shader::Info* const retained_fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    // M2 (SHADGT_RETAINED_M2=1, off): PreparedDraw's commit as the hit; it cost more than the
-    // bind it replaced (5.1 against 3.3 us a draw). M3 below is the retained draw.
-    READ_ONCE(bool, retained_m2_once);
-    const bool retained_m2 = retained_m2_once([] {
-        const char* env = std::getenv("SHADGT_RETAINED_M2");
-        return env && env[0] == '1';
-    });
-    if (retained_m2 && retained_tag && !prepared && !widen_flat && !temporal.display_draw_now &&
-        !(targets.colors[0] && IsDisplayAddress(targets.colors[0]->info.guest_address)) &&
-        !(retained_fs && retained_fs->pgm_hash == 0xdf75f23b) && pipeline->LdsEmulation() == 0) {
-        SweepRetained();
-        retained_generation = registry->Generation(); // read before the checks
-        if (const auto it = retained.by_tag.find(retained_key); it != retained.by_tag.end()) {
-            PreparedDraw* const kept = it->second;
-            if (kept->pipeline != pipeline) {
-                ++retained.counts[6];
-                DropRetained(kept);
-            } else if (kept->retained_border != u64(regs.ta_bc_base.Address())) {
-                ++retained.counts[7];
-                DropRetained(kept);
-            } else if (kept->retained_views != VideoCore::DirectMemory::ImportedViewEpoch()) {
-                ++retained.counts[24];
-                DropRetained(kept);
-            } else if (kept->retained_cut != PerFrameEnd()) {
-                ++retained.counts[25];
-                DropRetained(kept);
-            } else {
-                kept->bindings.images = kept->retained_images;
-                kept->bindings.push = kept->retained_push;
-                kept->bindings.key_layout = nullptr;
-                kept->kept_flat_same = false;
-                // Its buffers moved, the rest of its sharps as they were (GT7's per-frame
-                // constants): that part is worked out again, the pictures and samplers stand.
-                const auto kept_stages = pipeline->GetStages();
-                bool sharps_same = true;
-                for (u32 i = 0; i < kept_stages.size() && i < kept->stage_hashes.size(); ++i) {
-                    if ((kept_stages[i] ? StageHash(*kept_stages[i]) : 0) != kept->stage_hashes[i]) {
-                        sharps_same = false;
-                        break;
-                    }
-                }
-                bool usable = true;
-                if (!sharps_same) {
-                    bool shape_same = true;
-                    for (u32 i = 0; i < kept_stages.size() && i < kept->retained_shapes.size(); ++i) {
-                        if ((kept_stages[i] ? StageShapeHash(*kept_stages[i]) : 0) != kept->retained_shapes[i]) {
-                            shape_same = false;
-                            break;
-                        }
-                    }
-                    if (!shape_same) {
-                        ++retained.counts[34];
-                        usable = false;
-                    } else if (RebufferRetained(*kept, regs, *pipeline)) {
-                        ++retained.counts[32];
-                        retained_moved = true;
-                    } else {
-                        ++retained.counts[33];
-                        usable = false;
-                    }
-                }
-                if (!usable) {
-                    DropRetained(kept); // made again below (or backed off)
-                } else {
-                // Its flattened user data as kept: the commit then leaves them bound there.
-                if (kept->kept_flats != ~0u && !retained_moved) {
-                    const auto stages = pipeline->GetStages();
-                    size_t at = 0;
-                    bool same = true;
-                    for (const auto& upload : kept->uploads) {
-                        const Shader::Info* const stage =
-                            upload.flat_stage >= 0 && size_t(upload.flat_stage) < stages.size()
-                                ? stages[upload.flat_stage] : nullptr;
-                        const size_t n = stage ? stage->flattened_ud_buf.size() * sizeof(u32) : 0;
-                        if (!stage || n != upload.size || at + n > kept->kept_flat.size() ||
-                            std::memcmp(kept->kept_flat.data() + at, stage->flattened_ud_buf.data(), n) != 0) {
-                            same = false;
-                            break;
-                        }
-                        at += n;
-                    }
-                    kept->kept_flat_same = same && at == kept->kept_flat.size();
-                }
-                retained_draw = kept;
-                }
-            }
-        }
-        if (!retained_draw) {
-            const auto backing_off = retained.backoff.find(retained_key);
-            if (backing_off != retained.backoff.end() && frame < backing_off->second.second) {
-                ++retained.counts[26];
-            } else if ((retained_draw = MakeRetained(retained_key, regs, *pipeline, pipeline_owner,
-                                                     is_indexed, index_offset))) {
-                retained.by_tag[retained_key] = retained_draw;
-                retained_made = true;
-                ++retained.counts[1];
-            } else {
-                // Not keepable (mostly for good: what it binds): not tried again for a while,
-                // longer each time, so a refused draw costs one bind, not two, each frame.
-                auto& [streak, until] = retained.backoff[retained_key];
-                ++streak;
-                until = frame + (u64{60} << std::min<u32>(streak, 5));
-            }
-        }
-        prepared = retained_draw;
-    }
-    // OPT-010: the bindings the job thread worked out ahead, when they hold.
-    bool from_prepared = false;
-    bool buffer_freshness_certified = false;
-    u64 buffer_freshness_seq = 0;
-    // GFX-GT7-366: the game's TAA binds its constants here, not ahead, while the eyes are
-    // jittered: the jitter of this frame is written into them as they are bound.
-    const bool taa_jittered = [&] {
-        float x, y;
-        const Shader::Info* taa = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-        return taa && u32(taa->pgm_hash) == 0xcfa125dd && RytyVr::FrameJitter(x, y);
-    }();
-    if (prepared && !widen_flat && !taa_jittered) {
-        PhaseClock clock{stats.phase_ns[2]};
-        from_prepared = CommitPrepared(*prepared, *pipeline, regs, trusted);
-        if (from_prepared) {
-            buffer_freshness_seq = buffer_log.Seq();
-            buffer_freshness_certified = true;
-        }
-    }
-    bool prepared_vertices_valid=false;
-    if(from_prepared && prepared->has_vertices && !prepared->bindings.failed) {
-        PhaseClock clock{stats.phase_ns[5]};
-        prepared_vertices_valid=CommitPreparedVertices(*prepared,*pipeline,regs,is_indexed,index_offset,quad_triangles,trusted);
-        // MirrorBuffer may process CPU writes after CommitPrepared. A changed
-        // range invalidates both prepared bindings and vertices, not only vi.
-        if(prepared->unmap_gen!=unmap_generation.load(std::memory_order_acquire) ||
-           prepared->sampler_drops!=samplers_dropped.load(std::memory_order_acquire) || // FIX-GTS-503
-           !PreparedBuffersUntouched(*prepared,prepared->buffer_seq)) {
-            from_prepared=false;prepared_vertices_valid=false;buffer_freshness_certified=false;
-            Native::OrderedTiming::NotePrepared(Native::OrderedTiming::PreparedDropped);
-        } else {
-            buffer_freshness_seq=buffer_log.Seq();
-            buffer_freshness_certified=true;
-        }
-    }
-    if (from_prepared) {
-        Native::OrderedTiming::NotePrepared(Native::OrderedTiming::PreparedUsed);
-    }
     // GFX-GT7-366: the game's TAA (ps cfa125dd) un-jitters by its constants 20/21; with the eyes
     // jittered by RyGT (SHADGT_VR_JITTER) they are set to that jitter: c20 = -2 jx, c21 = 2 jy.
     if (float jx, jy; RytyVr::FrameJitter(jx, jy)) {
@@ -3973,41 +3567,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
         }
     }
-    if (retained_draw) { // FEAT-SGT-083
-        if (!from_prepared) {
-            ++retained.counts[4];
-            ++retained.counts[10 + std::min<u32>(commit_rejected, 7)];
-            // Turned down twice in a row: none made for a while (longer each time).
-            auto& [streak, until] = retained.backoff[retained_key];
-            ++streak;
-            until = streak >= 2 ? frame + (u64{30} << std::min<u32>(streak, 6)) : 0;
-            DropRetained(retained_draw);
-            prepared = nullptr;
-            retained_draw = nullptr;
-        } else {
-            if (retained_made || retained_moved) {
-                retained_draw->retained_images = retained_draw->bindings.images;
-                retained_draw->retained_push = retained_draw->bindings.push;
-            }
-            if (!retained_made) {
-                ++retained.counts[0];
-                if (retained_verify) {
-                    VerifyRetained(*retained_draw, regs, *pipeline, is_indexed, index_offset,
-                                   prepared_vertices_valid);
-                }
-                if (!retained.backoff.empty()) retained.backoff.erase(retained_key);
-            }
-            if (retained_draw->has_vertices && !prepared_vertices_valid) ++retained.counts[5];
-            // What the next commit checks from: the changes since these checks.
-            retained_draw->image_generation = retained_generation;
-            retained_draw->buffer_seq = buffer_freshness_seq;
-            retained_draw->retained_frame = frame;
-            binding_retained = retained_draw; // its kept tables (PushBindless)
-            binding_retained_verify = retained_verify;
-        }
-    }
-    DrawBindings& b = from_prepared ? prepared->bindings : NextBindings();
-    binding_prepared = from_prepared ? prepared : nullptr; // FEAT-SGT-022: its binds may go to the binder
+    DrawBindings& b = NextBindings();
     // GT7-UW: a HUD draw showing a small picture drawn with depth this frame (the race's maps).
     // DLSS-GT7-001: the same sign, without a HUD layer, tells the prototype a race is on.
     const auto note_race_hud = [&] {
@@ -4034,8 +3594,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
         }
     };
-    if (!from_prepared) {
-        StartBindings(*pipeline, regs, b, !retained_tag && !RytyUpscale::GuestOutputDlss()); // FEAT-SGT-094
+    {
+        StartBindings(*pipeline, regs, b, !RytyUpscale::GuestOutputDlss()); // FEAT-SGT-094
         // FEAT-SGT-189: GT7's final composition (0xdf75f23b) reads an unwritten full-screen
         // RGBA16F input described at the guest output's size (2560x1440) over memory the game
         // allocated for the scene (1280x720): it read other resources' data, a dark band across
@@ -4058,31 +3618,6 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
         }
         pipeline->NoteEyeWords(); // PERF-GT7-714
-        // FEAT-SGT-083 (M3): a draw seen again binds through its retained draw's own memos.
-        auto& ctx = Ctx();
-        if (retained_tag && !retained_m2) {
-            if (frame - ctx.retained_slots_swept >= 60) {
-                ctx.retained_slots_swept = frame;
-                for (auto it = ctx.retained_slots.begin(); it != ctx.retained_slots.end();) {
-                    if (frame - it->second->frame > 120) {
-                        ++retained.counts[41];
-                        it = ctx.retained_slots.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
-            auto& slots = ctx.retained_slots[retained_key];
-            if (slots) {
-                retained_m3_hit = true;
-                ++retained.counts[35];
-            } else {
-                slots = std::make_unique<RetainedSlots>();
-                ++retained.counts[36];
-            }
-            slots->frame = frame;
-            ctx.active_slots = slots.get();
-        }
         const u64 bind_start = Native::MemoCountsOn() ? __rdtsc() : 0; // FEAT-SGT-084
         BindStagesStable(pipeline->GetStages(), regs, false, b);
         if (bind_start) {
@@ -4093,78 +3628,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             NoteChangedSlots(b, pipeline->GetStages(),
                              changed_tag ^ (reinterpret_cast<u64>(pipeline) * 0x9E3779B97F4A7C15ull));
         }
-        ctx.active_slots = nullptr;
-        if (retained_m3_hit && retained_verify) {
-            // The same binds through the shared memos: what the retained draw's must match.
-            static thread_local DrawBindings full;
-            full.Clear();
-            full.push = UserData(regs);
-            BindStagesStable(pipeline->GetStages(), regs, false, full);
-            ++retained.counts[42];
-            const auto same_set = [](std::vector<const Native::ImageEntry*> x,
-                                     std::vector<const Native::ImageEntry*> y) {
-                std::ranges::sort(x);
-                std::ranges::sort(y);
-                return x == y;
-            };
-            bool same = full.failed == b.failed && full.images.size() == b.images.size() &&
-                        full.bindless_rows.size() == b.bindless_rows.size() &&
-                        same_set(full.sampled, b.sampled) && same_set(full.stored, b.stored);
-            for (size_t i = 0; same && i < b.images.size(); ++i) {
-                same = full.images[i].imageView == b.images[i].imageView &&
-                       full.images[i].sampler == b.images[i].sampler &&
-                       full.images[i].imageLayout == b.images[i].imageLayout;
-            }
-            for (size_t i = 0; same && i < b.bindless_rows.size(); ++i) {
-                // In place rows hold the range; bound ones are compared below.
-                same = full.bindless_rows[i][3] == b.bindless_rows[i][3] &&
-                       (b.bindless_rows[i][3] != 1 || full.bindless_rows[i] == b.bindless_rows[i]);
-            }
-            // Bound buffers: a view or region must be the same one at the same place (uploads
-            // and copies are made again by each bind, so another place there is expected:
-            // counted apart, logged with both sides).
-            if (same && full.buffers.size() == b.buffers.size()) {
-                for (size_t i = 0; i < b.buffers.size(); ++i) {
-                    const auto& x = full.buffers[i];
-                    const auto& y = b.buffers[i];
-                    if (x.buffer != y.buffer || x.offset != y.offset || x.range != y.range) {
-                        ++retained.counts[46];
-                        static std::atomic<u32> logged{};
-                        if (logged.fetch_add(1) < 12) {
-                            LOG_WARNING(Render_Vulkan, "FEAT-SGT-083 (M3): retained draw {:#x} buffer {} "
-                                        "bound at {:#x}+{:#x}/{:#x}, the shared memos' bind at "
-                                        "{:#x}+{:#x}/{:#x}", retained_key, i, u64(VkBuffer(y.buffer)),
-                                        y.offset, y.range, u64(VkBuffer(x.buffer)), x.offset, x.range);
-                        }
-                        break;
-                    }
-                }
-            }
-            same = same && full.push.buf_offsets == b.push.buf_offsets;
-            if (!same) {
-                ++retained.counts[43];
-                static std::atomic<u32> logged{};
-                if (logged.fetch_add(1) < 16) {
-                    LOG_WARNING(Render_Vulkan, "FEAT-SGT-083 (M3): retained draw {:#x} binds other than "
-                                "the shared memos: images {} / {}, rows {} / {}, sampled {} / {}",
-                                retained_key, b.images.size(), full.images.size(),
-                                b.bindless_rows.size(), full.bindless_rows.size(), b.sampled.size(),
-                                full.sampled.size());
-                }
-            }
-        }
         clamp = {};
     }
-    if (retained_tag && !retained_m2) SweepRetained(); // the report
-    binding_retained_m3 = retained_m3_hit; // (PushBindless's timer)
-    if (retained_timed && !retained_verify) { // FEAT-SGT-083: what a retained hit costs against a full bind
-        const u32 slot = retained_m3_hit || (from_prepared && retained_draw) ? 0 : 1;
-        retained.bind_ns[slot] += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                          std::chrono::steady_clock::now() - retained_bind_start)
-                                          .count());
-        ++retained.timed[slot];
-    }
-    WritebacksAfterSide(b); // includes worker-prepared bindings
+    WritebacksAfterSide(b);
     if (b.failed) {
         NATIVE_DIAGNOSTIC(++stats.skipped);
         return;
@@ -4180,14 +3646,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         vertex_record = nullptr;
     };
     // (PERF-SGT-581: an indirect draw's vertices and indices hang on the same registers; only its counts lie in the card's memory.)
-    const bool recordable = (!indirect || Native::RepeatDrawsOfAnyState()) && !quad_triangles && !pipeline->LdsEmulation() &&
-                            !ParallelRecordingRequested();
+    const bool recordable = (!indirect || Native::RepeatDrawsOfAnyState()) && !quad_triangles && !pipeline->LdsEmulation();
     {
         PhaseClock clock{stats.phase_ns[5]};
         SetupClock setup{Ctx().setup_timed, Native::MemoSetupVertexTicks};
-        if (from_prepared && prepared_vertices_valid) {
-            vi = prepared->vertex_index.get(); // OPT-011
-        } else if (recordable && (vertex_record = FindVertexRecord(*pipeline, regs, is_indexed,
+        if (recordable && (vertex_record = FindVertexRecord(*pipeline, regs, is_indexed,
                                                                    index_offset, vertex_index))) {
         } else {
             // PERF-SGT-463: emptied in place. Assigning a new state built and copied six
@@ -4632,7 +4095,6 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     Begin();
     if (depth_snapshot) {
-        // Earlier parallel nodes must be submitted before this pre-draw copy.
         Splice();
         Begin();
         DrawPrepareImages();
@@ -4676,7 +4138,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
     }
     if (depth_feedback.active || depth_feedback.read_only) feedback.push_back(targets.depth);
-    const bool has_feedback = Native::BlocksParallelFeedback(!feedback.empty(), bool(depth_snapshot));
+    const bool has_feedback = !feedback.empty() || bool(depth_snapshot);
     const auto depth_read_layout = vk::ImageLayout::eDepthStencilReadOnlyOptimal;
     // NEO-GTS-508: whether a layout change of the feedback pictures carries sample positions.
     const auto feedback_locations = [&](size_t i) {
@@ -4858,7 +4320,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
 #endif
     // PERF-GT7-869, 870
     bool covered = false; // nothing of what the target held is left after the draw
-    if ((LevelInPlace::On() || CornerInPlace::On()) && Common::IsGt7() && targets.state.num_color_attachments == 1 && targets.colors[0] && !indirect && !prepared &&
+    if ((LevelInPlace::On() || CornerInPlace::On()) && Common::IsGt7() && targets.state.num_color_attachments == 1 && targets.colors[0] && !indirect &&
         !world_hud && !s.hud && !in_async && !use_game_taa && !raw_scene_state && !kept_result_state && !hud_black_state && !hud_white_state &&
         !hud_batched && !hud_layer && !scale_composition && !native_fsr_composition && !scale_guest_display && feedback.empty() &&
         !depth_snapshot && b.stored.empty() && !b.writes_buffers && b.gpu_writes.empty() && !b.region_writeback && !b.failed) {
@@ -4940,7 +4402,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if (folds && pass_change) [[unlikely]] { // PERF-GT7-1160
             const bool special = world_hud || use_game_taa || raw_scene_state || kept_result_state || hud_black_state || hud_white_state || hud_batched || hud_layer ||
                                  scale_composition || native_fsr_composition || scale_guest_display || !feedback.empty() || depth_feedback.active ||
-                                 depth_feedback.read_only || depth_snapshot || covered || targets.level || FindParallelRuntime(this);
+                                 depth_feedback.read_only || depth_snapshot || covered || targets.level;
             // (What it draws into was read since the last barrier: never so in a pass that is open. If it is, the barrier below.)
             fold = !s.rendering                                                   ? PassFold::Fit::NoPass
                    : reads_written || reads_arguments || targets_read()           ? PassFold::Fit::Reads
@@ -5033,1080 +4495,14 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         RingHold(const RingHold&) = delete;
         RingHold& operator=(const RingHold&) = delete;
     } ring_hold{publish_once ? s.cmd.Ring() : nullptr}; // PERF-SGT-516: the ring this draw goes into
-    auto* parallel=FindParallelRuntime(this);
-    const auto partition_mode=parallel && parallel->applied_mode.Enabled()?1u:0u;
-    RecordPartitionEndGuard end_partition_guard{parallel?&parallel->record_partition[partition_mode][4]:nullptr};
-    RecordPartitionClock admission_partition{parallel?&parallel->record_partition[partition_mode][0]:nullptr};
-    // Narrow upper bound only; no draw eligibility is enabled. Unknown query,
-    // alias and lifetime constraints are not established by these counters.
-    if (ParallelEligibilityEnabled()) {
-        if (parallel_eligibility_owner != this) { parallel_eligibility_stats={}; parallel_eligibility_owner=this; }
-        auto& probe=parallel_eligibility_stats;
-        if (!s.rendering || !(s.render==targets.state)) probe.Flush();
-        ++probe.observed;
-        const auto& depth=targets.state.depth_stencil_attachment;
-        const bool in_race=RytyGtsInRace();
-        probe.race+=in_race; probe.nonindexed+=!quad_list && !is_indexed;
-        probe.single_color+=targets.state.num_color_attachments==1;
-        probe.no_clear+=targets.state.num_color_attachments==1 && !targets.state.color_attachments[0].is_clear;
-        probe.no_depth+=!depth.has_depth && !depth.has_stencil; probe.no_descriptors+=b.writes.empty();
-        probe.no_storage+=!b.writes_buffers && b.stored.empty(); probe.no_feedback+=!has_feedback;
-        const bool eligible=in_race && !r.FrameDumpActive() && !quad_list && !is_indexed &&
-            targets.state.num_color_attachments==1 && !targets.state.color_attachments[0].is_clear &&
-            !depth.has_depth && !depth.has_stencil && b.writes.empty() && !b.writes_buffers &&
-            b.stored.empty() && !has_feedback;
-        if (eligible) {++probe.eligible;++probe.current;} else probe.Flush();
-    }
-    // Experimental first subset: a complete, descriptor-free, vertexless color
-    // scope. Every eligibility uncertainty falls back to the existing recorder.
-    // Declared after GiveBack: an uncommitted draw flushes before prepared owners
-    // and the renderer mutex are released, including during exception unwinding.
-    struct PendingDrawGuard {
-        PendingDescriptorUpdates* pending;vk::Device device;bool committed{};
-        ~PendingDrawGuard() noexcept {if(pending && !committed)pending->Flush(device,PendingDescriptorUpdates::Abandoned);}
-    } pending_draw_guard{parallel?&parallel->descriptor_updates:nullptr,r.instance.GetDevice()};
-    static const bool natural_boundary_enabled=[] {const char* p=std::getenv("SHADGT_PARALLEL_NATURAL_BOUNDARY");return p && p[0]=='1' && !p[1];}();
-    bool preclosed_serial_scope=false;
-    bool serial_split_started=false;
-    bool serial_split_prebound=false;
-    const auto cancel_empty_split=[&]() noexcept {
-        if(!serial_split_started || !parallel || !parallel->active || !parallel->active->draws.empty())return;
-        NATIVE_DIAGNOSTIC(++parallel->pass_closure.empty_aborts[parallel->pass_closure.origin]);
-        parallel->descriptor_updates.Flush(r.instance.GetDevice(),PendingDescriptorUpdates::Abandoned);
-        if(!parallel->sync_pins.CancelEmpty(parallel->pin_slot))std::terminate();
-        parallel->pin_slot=Native::Parallel::SyncOwnerPins<>::Invalid;
-        parallel->scratch_draws.swap(parallel->active->draws);
-        parallel->active.reset();parallel->lease.reset();s.rendering=false;
-        s.dynamic.Invalidate();s.pipelines.Invalidate();s.vertex_state_known=false;
-    };
-    struct EmptySplitGuard {
-        const decltype(cancel_empty_split)& cancel;
-        ~EmptySplitGuard() noexcept {cancel();}
-    } empty_split_guard{cancel_empty_split};
-    if(parallel && !parallel->closing && parallel->applied_mode.Enabled() && natural_boundary_enabled) {
-        preclosed_serial_scope=Native::Parallel::CloseChangedSerialScope(true,bool(parallel->active),s.rendering,s.render,targets.state,[&]{EndRendering();});
-        if(preclosed_serial_scope)NATIVE_DIAGNOSTIC(++parallel->natural_preclosed);
-    }
-    bool parallel_draw=false;
-    bool parallel_index_safe=false;u64 parallel_index_bytes=0;
-    ParallelBindingCapture parallel_bindings{};
-    bool parallel_late_bind=false; // PERF-GTS-398
-    std::shared_ptr<const DescriptorSnapshot> parallel_push_writes;
-    std::size_t parallel_descriptor_bytes=0;
-    u32 parallel_required_sets=0;
-    PreparedDraw::CpuProof* worker_result=nullptr;
-    bool worker_identity=false;
-    // Producer totals cover every ordinary row, including descriptor-cache hits.
-    // Match each bounded group span before using them with the live structure proof.
-    // Like known_structure, this relies on published row metadata remaining immutable.
-    const auto set_count_proof=[&] {
-        if(!worker_identity || !worker_result->descriptor_structure || !worker_result->counts_valid ||
-           !b.groups_ready || worker_result->counts_push!=pipeline->PushSet())return;
-        for(size_t i=0;i<b.grouped_writes.size();++i)
-            if(worker_result->group_data[i]!=b.grouped_writes[i].data() || worker_result->group_sizes[i]!=b.grouped_writes[i].size())return;
-        parallel_bindings.counts_proven=true;
-        parallel_bindings.ordinary_writes=worker_result->ordinary_writes;
-        parallel_bindings.ordinary_buffers=worker_result->ordinary_buffers;
-        parallel_bindings.ordinary_images=worker_result->ordinary_images;
-    };
-    // NAT-161 indirect draws and GT7-UW HUD draws stay on the serial recorder.
-    if(parallel && !parallel->closing && parallel->applied_mode.Enabled() && !indirect && !hud_black_state && !scale_guest_display) {
-#if !defined(NDEBUG)
-        static const bool whole_enabled=[] {const char* p=std::getenv("SHADGT_PARALLEL_WHOLE_PREFLIGHT");return p && p[0]=='1' && p[1]=='\0';}();
-        const bool whole_sample=whole_enabled && ((++parallel->whole_seq & 127u)==0);
-        u64 whole_cpu_begin=0,whole_cpu_end=0;
-        const bool whole_cpu_started=whole_sample && DescriptorThreadCpu100ns(whole_cpu_begin);
-        const auto whole_begin=whole_sample?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-
-#else
-        constexpr bool whole_sample=false;
-#endif
-        WholePhaseTimer whole_phases{parallel->whole_phases,whole_sample};
-        NATIVE_DIAGNOSTIC(++parallel->considered);
-        const auto& fast_depth=targets.state.depth_stencil_attachment;
-        const bool extended=ParallelExtendedEnabled();
-        bool any_clear=targets.state.color_attachments[0].is_clear;
-        if(extended) {
-            any_clear=fast_depth.depth_clear || fast_depth.stencil_clear;
-            for(u32 i=0;i<targets.state.num_color_attachments && i<targets.state.color_attachments.size();++i)any_clear|=targets.state.color_attachments[i].is_clear;
-        }
-        const bool prohibited_clear=any_clear;
-        const bool fast_race=RytyGtsInRace(),fast_patch=EmulatorSettings.IsPatchShaders();
-        const bool fast_trace=r.FrameDumpActive() || SceneTrace::Id() || Native::GpuCheckpoints::Requested() ||
-            GpuMarkers::On(); // DIAG-SGT-473: marked draws take the serial path
-        const bool inline_safe=bool(parallel->active) && pipeline->LdsEmulation()==0 && fast_race && !fast_trace && !prohibited_clear && !has_feedback &&
-            !scale_composition && !native_fsr_composition;
-#if !defined(NDEBUG)
-        static const bool serial_audit=[] {const char* p=std::getenv("SHADGT_PARALLEL_SERIAL_AUDIT");return p && p[0]=='1' && p[1]=='\0';}();
-#else
-        constexpr bool serial_audit=false;
-#endif
-        // Split only a matching scope whose attachments need LOAD on continuation.
-        bool split_clear=fast_depth.depth_clear || fast_depth.stencil_clear;
-        for(u32 i=0;i<targets.state.num_color_attachments && i<targets.state.color_attachments.size();++i)
-            split_clear|=targets.state.color_attachments[i].is_clear;
-        const bool same_serial_scope=s.rendering && !parallel->active && s.render==targets.state;
-        const bool split_candidate=same_serial_scope && !split_clear;
-        const bool serial_scope_bypass=!serial_audit && s.rendering && !parallel->active && !split_candidate;
-        // Do not build a captured pass when even its prefix and pass nodes
-        // cannot fit. Recheck on later serial draws as retired nodes may free.
-        const bool no_pass_room=!parallel->active && !parallel->coordinator->HasRoomForPass();
-        bool fast_reject=pipeline->LdsEmulation()!=0 || no_pass_room || serial_scope_bypass || !fast_race || fast_patch || fast_trace || quad_list || quad_triangles ||
-            (!extended && is_indexed) || scale_composition || native_fsr_composition ||
-            (!extended && targets.state.num_color_attachments!=1) || targets.state.num_color_attachments>8 || prohibited_clear ||
-            (!extended && (fast_depth.has_depth || fast_depth.has_stencil || bool(vi->index_buffer))) ||
-            has_feedback || !prepared || !from_prepared ||
-            prepared->pipeline!=pipeline || !prepared->pipeline_keepalive ||
-            b.writes_buffers || !b.gpu_writes.empty() || !b.stored.empty();
-        // UI/stream preparation may retire mirrors after vertex commit. Do not
-        // inspect prepared owner pointers if any prepared range changed since.
-        // The recorder owns log writes. Reuse only a successful check from this
-        // Draw while its sequence is unchanged; otherwise scan the original ranges.
-        if(!fast_reject && (prepared->unmap_gen!=unmap_generation.load(std::memory_order_acquire) ||
-           prepared->sampler_drops!=samplers_dropped.load(std::memory_order_acquire) || // FIX-GTS-503
-           !(from_prepared && buffer_freshness_certified && buffer_log.Seq()==buffer_freshness_seq) &&
-           !PreparedBuffersUntouched(*prepared,prepared->buffer_seq))) fast_reject=true;
-        if(fast_reject) {
-            NATIVE_DIAGNOSTIC(++parallel->fast_rejected);if(no_pass_room)NATIVE_DIAGNOSTIC(++parallel->no_pass_room_rejected);if(extended && any_clear)NATIVE_DIAGNOSTIC(++parallel->extended_clear_rejected);if(serial_scope_bypass)NATIVE_DIAGNOSTIC(++parallel->serial_scope_bypassed);
-            if(ParallelGateDiagEnabled()) {
-                // Bit 25 means deeper stage/view/alias/descriptor checks were not examined.
-                u64 mask=u64{1}<<25;if(serial_scope_bypass)mask|=u64{1}<<26;const auto fail=[&](u32 bit,bool bad){if(bad)mask|=u64{1}<<bit;};
-                fail(27,no_pass_room);fail(0,!fast_race);fail(1,fast_patch);fail(2,fast_trace);fail(4,has_feedback);
-                fail(5,!extended && targets.state.num_color_attachments!=1);fail(6,prohibited_clear);
-                fail(7,!extended && (fast_depth.has_depth || fast_depth.has_stencil));fail(8,quad_list || quad_triangles || (!extended && is_indexed));
-                fail(9,scale_composition || native_fsr_composition);fail(12,!extended && bool(vi->index_buffer));
-                fail(13,!prepared || !from_prepared || prepared->pipeline!=pipeline || !prepared->pipeline_keepalive);
-                fail(23,b.writes_buffers || !b.gpu_writes.empty() || !b.stored.empty());parallel->gates.Add(mask,true);
-            }
-            parallel->FinishSerialEligibleRun();
-            if(parallel->active && !ContinueSmallParallelPass(targets.state,CloseFast,inline_safe)) {
-                EndRendering(CloseFast);PassBarrier();
-            }
-        } else {
-        whole_phases.Next(1);
-        worker_result = parallel && prepared && from_prepared && prepared->pipeline==pipeline ? &prepared->cpu_proof : nullptr;
-        worker_identity = worker_result && worker_result->prepared_identity==prepared &&
-            worker_result->pipeline_identity==pipeline && worker_result->pipeline_layout==pipeline->GetLayout() &&
-            worker_result->writes_data==b.writes.data() && worker_result->writes_size==b.writes.size() &&
-            worker_result->buffers_data==b.buffers.data() && worker_result->buffers_size==b.buffers.size() &&
-            worker_result->images_data==b.images.data() && worker_result->images_size==b.images.size();
-        const auto& db=targets.state.depth_stencil_attachment;
-        // These draw-local requirements are mandatory in cheap_eligible below.
-        // Avoid region/mirror scans for draws that can never be admitted.
-        const bool vertex_preflight= !quad_list && !quad_triangles && (extended || !is_indexed) &&
-            !scale_composition && !native_fsr_composition && (extended || targets.state.num_color_attachments==1) &&
-            !prohibited_clear && (extended || (!db.has_depth && !db.has_stencil && !vi->index_buffer)) &&
-            !has_feedback && prepared && from_prepared &&
-            prepared->pipeline==pipeline && prepared->pipeline_keepalive;
-        const bool vertex_requested=ParallelVertexEnabled();
-        const bool has_vertex_input=!vi->buffers.empty() || !vi->input_bindings.empty() || !vi->attributes.empty();
-        bool vertex_safe=!has_vertex_input && vi->offsets.empty() && vi->sizes.empty() && vi->strides.empty() && (extended || !vi->index_buffer);
-        bool vertex_shape_ok=false,vertex_binding_ok=true,vertex_pnext_ok=true,vertex_owner_missing=false;
-        bool native_vi_receipt_used=false,native_vi_attempted=false,native_upload_receipt_used=false,native_upload_attempted=false;size_t native_vertex_skipped=0;
-        const bool native_receipt_valid=trusted && from_prepared && prepared && worker_identity &&
-            prepared->proof_context && prepared->proof_context==parallel->prepared_proof_context &&
-            prepared->proof_context->Valid(prepared->proof_mode_state) &&
-            prepared->unmap_gen==unmap_generation.load(std::memory_order_acquire) &&
-            buffer_freshness_certified && buffer_log.Seq()==buffer_freshness_seq;
-        const bool known_shape=worker_identity && worker_result->vertex_identity==vi &&
-            worker_result->vertex_buffers_data==vi->buffers.data() && worker_result->vertex_buffers_size==vi->buffers.size() && worker_result->vertex_shape;
-        if(vertex_requested && has_vertex_input && vertex_preflight &&
-           prepared->has_vertices && prepared->vertex_index.get()==vi &&
-            (known_shape || (vi->buffers.size()<=32 && vi->input_bindings.size()<=32 && vi->attributes.size()<=32 &&
-           vi->buffers.size()==vi->offsets.size() && vi->buffers.size()==vi->sizes.size() &&
-           vi->buffers.size()==vi->strides.size() && !vi->buffers.empty() &&
-            vi->buffers.size()==vi->input_bindings.size() && vi->buffers.size()==vi->attributes.size()))) {
-            vertex_shape_ok=true;vertex_safe=true;
-            if (known_shape) {vertex_binding_ok=worker_result->vertex_bindings;vertex_pnext_ok=worker_result->vertex_pnext;NATIVE_DIAGNOSTIC(++parallel->producer_vertex_hits);}
-            else {
-                for(std::size_t i=0;i<vi->buffers.size();++i)
-                    if(vi->input_bindings[i].binding!=i || vi->attributes[i].binding!=i)vertex_binding_ok=false;
-                for(const auto& x:vi->input_bindings) if(x.pNext)vertex_pnext_ok=false;
-                for(const auto& x:vi->attributes) if(x.pNext)vertex_pnext_ok=false;
-            }
-            vertex_safe=vertex_binding_ok && vertex_pnext_ok;
-            const bool native_vertex=vertex_safe && known_shape && native_receipt_valid && prepared->native_vertex_receipt;
-            if(native_vertex) {native_vi_receipt_used=true;native_vertex_skipped=vi->buffers.size();}
-            if(!native_vertex) {
-            const Region* vertex_region_hint=nullptr;
-            const Mirror* vertex_mirror_hint=nullptr;
-            vk::Buffer vertex_handle_hint{};
-            // Direct vertex ranges are appended in binding order by PrepareVertices.
-            // This is only a scan hint; every candidate still gets a live proof.
-            std::size_t vertex_direct_hint=0;
-            for(std::size_t i=0;i<vi->buffers.size() && vertex_safe;++i) {
-                const auto handle=vi->buffers[i];const auto offset=vi->offsets[i],size=vi->sizes[i];
-                bool owned=false;
-                const auto matches=[&](const auto* value){
-                    if(!value || !value->buffer || !handle || !size)return false;
-                    if(vk::Buffer{Handle<VkBuffer_T>(value->buffer->NativeHandle())}!=handle)return false;
-                    const u64 capacity=value->buffer->Size();return offset<=capacity && size<=capacity-offset;
-                };
-                if(handle==vertex_handle_hint)
-                    owned=matches(vertex_region_hint) || matches(vertex_mirror_hint);
-                if(!owned) {
-                    vertex_region_hint=nullptr;vertex_mirror_hint=nullptr;vertex_handle_hint=vk::Buffer{};
-                    for(const auto& region:prepared->regions) if(matches(region.region)){owned=true;vertex_region_hint=region.region;break;}
-                    if(!owned)for(const auto* mirror:prepared->mirrors)if(matches(mirror)){owned=true;vertex_mirror_hint=mirror;break;}
-                    if(owned)vertex_handle_hint=handle;
-                }
-                if(!owned && handle && size && ParallelDirectVertexEnabled() && ParallelD2Enabled() &&
-                   prepared->in_place.size()<=32) {
-                    auto* direct=r.buffer_cache.GetDirectMemory();
-                    auto candidate=vertex_direct_hint;
-                    if(direct) for(std::size_t n=0;n<prepared->in_place.size();++n) {
-                        const auto& [address,bytes]=prepared->in_place[candidate];
-                        const auto next=candidate+1==prepared->in_place.size()?0:candidate+1;
-                        if(bytes!=size){candidate=next;continue;}
-                        NATIVE_DIAGNOSTIC(++parallel->vertex_direct_attempts);
-                        u32 parts=0;bool exact=false;
-                        const bool covered=direct->TryForEachPart(address,bytes,
-                            [&] {return VideoCore::ParallelDirectViewCoherent(direct,address,bytes);},
-                            [&](const VideoCore::Buffer& source,u64 source_offset,u64 part_offset,u64 length) {
-                                ++parts;exact=source.Handle()==handle && source_offset==offset && part_offset==0 && length==bytes;
-                            });
-                        if(covered && parts==1 && exact){
-                            owned=true;NATIVE_DIAGNOSTIC(++parallel->vertex_direct_matches);
-                            vertex_direct_hint=next;
-                            break;
-                        }
-                        candidate=next;
-                    }
-                }
-                if(!owned){vertex_owner_missing=true;vertex_safe=false;}
-            }
-            }
-        }
-        if(vertex_requested && has_vertex_input) {
-            if(vertex_preflight) {native_vi_attempted=true;NATIVE_DIAGNOSTIC(++parallel->native_vi_attempts);}
-            NATIVE_DIAGNOSTIC(++parallel->vertex_candidates);
-            if(vertex_preflight) {
-                NATIVE_DIAGNOSTIC(++parallel->vertex_preflight_draws);
-                if(!vertex_shape_ok)NATIVE_DIAGNOSTIC(++parallel->vertex_bad_structure);
-                else if(!vertex_binding_ok)NATIVE_DIAGNOSTIC(++parallel->vertex_bad_binding);
-                else if(!vertex_pnext_ok)NATIVE_DIAGNOSTIC(++parallel->vertex_bad_pnext);
-                else if(vertex_owner_missing)NATIVE_DIAGNOSTIC(++parallel->vertex_unknown_backing);
-                if(prepared && !prepared->in_place.empty())NATIVE_DIAGNOSTIC(++parallel->vertex_direct_ranges);
-            }
-            if(vertex_safe)NATIVE_DIAGNOSTIC(++parallel->vertex_backing_pass);
-        }
-        whole_phases.Next(2);
-        bool stages_safe=true,resource_key_known=true;
-        const auto& stage_summary=pipeline->GetParallelStageSummary();
-        // An older seed/shadow can retain unknown flags after the same canonical
-        // identity recovers them. Preserve the original live gate for that draw.
-        const bool draw_stages_known=stage_summary.known && std::ranges::all_of(pipeline->GetStages(),[](const auto* stage) {
-            return !stage || (stage->attribute_flags_known && stage->resource_usage_known);
-        });
-        if(draw_stages_known) {
-            stages_safe=stage_summary.safe &&
-                (!stage_summary.vertex_fetch || (vertex_requested && has_vertex_input && vertex_safe)) &&
-                (!stage_summary.uses_direct || ParallelD2Enabled());
-        } else for(const auto* stage:pipeline->GetStages()) if(stage) {
-            if(!stage->resource_usage_known) resource_key_known=false;
-            if(!stage->fmasks.empty() || !stage->attribute_flags_known || !stage->resource_usage_known || stage->translation_failed ||
-             (stage->sw_stage!=Shader::SwStage::Vertex && stage->sw_stage!=Shader::SwStage::Fragment) ||
-             (stage->has_fetch_shader && !(vertex_requested && has_vertex_input && vertex_safe && stage->sw_stage==Shader::SwStage::Vertex)) || stage->uses_patches || stage->uses_dma ||
-             (stage->uses_direct && !ParallelD2Enabled()) ||
-             stage->has_storage_images || stage->uses_shader_clock ||
-             std::ranges::any_of(stage->buffers,[](const auto& buffer){return buffer.is_written;})) stages_safe=false;
-        }
-        if(!resource_key_known) NATIVE_DIAGNOSTIC(++parallel->unknown_resource_key);
-        // Submission-window N protects only views actually tracked by the native
-        // registry; the epoch token itself is not an owning image reference.
-        whole_phases.Next(3);
-        bool native_attachment=true;
-        {
-            std::scoped_lock views_lock{views_mutex};
-            const auto tracked=[&](const Native::ImageEntry* entry,vk::ImageView handle) {
-                if(!entry || !handle)return false;
-                const auto found=views.find(entry);
-                return found!=views.end() && std::ranges::any_of(found->second,[&](const auto& view){return view.use==ViewUse::Attachment && *view.view==handle;});
-            };
-            for(u32 i=0;i<targets.state.num_color_attachments;++i) {
-                const auto handle=targets.state.color_attachments[i].image_view;
-                if(handle ? !tracked(targets.colors[i],handle) : bool(targets.colors[i]))native_attachment=false;
-            }
-            if(db.has_depth || db.has_stencil) {
-                if(!tracked(targets.depth,db.image_view))native_attachment=false;
-            } else if(extended && (targets.depth || db.image_view))native_attachment=false;
-            if(!extended && (!targets.colors[0] || !targets.state.color_attachments[0].image_view))native_attachment=false;
-        }
-        std::array<Native::Parallel::GuestImageRange,9> writable_ranges{};std::size_t writable_count=0;
-        if(extended) {
-            for(u32 i=0;i<targets.state.num_color_attachments;++i)if(const auto* e=targets.colors[i])
-                writable_ranges[writable_count++]={e->info.guest_address,e->info.guest_size};
-            if(targets.depth)writable_ranges[writable_count++]={targets.depth->info.guest_address,targets.depth->info.guest_size};
-        }
-        bool sampled_alias=extended && !Native::Parallel::WritableRangesDisjoint(writable_ranges,writable_count);
-        for(const auto* sampled:b.sampled) {
-            if(!sampled || !sampled->info.guest_size || (extended && !Native::Parallel::ValidGuestImageRange({sampled->info.guest_address,sampled->info.guest_size}))){sampled_alias=true;break;}
-            const auto overlaps=[&](const Native::ImageEntry* target) {
-                if(!target)return false;const u64 a=sampled->info.guest_address,as=sampled->info.guest_size;
-                const u64 t=target->info.guest_address,ts=target->info.guest_size;
-                return !ts || (a<=t ? t-a<as : a-t<ts);
-            };
-            for(const auto* target:targets.colors)if(overlaps(target)){sampled_alias=true;break;}
-            if(extended && overlaps(targets.depth))sampled_alias=true;
-            if(sampled_alias)break;
-        }
-        // Match the committed index packet to the exact prepared guest interval
-        // and a currently tracked backing. The worker retains handles only.
-        bool index_safe=!is_indexed && !vi->index_buffer;
-        u64 checked_index_bytes=0;
-        if(extended && is_indexed && prepared && prepared->has_vertices && prepared->vertex_index.get()==vi &&
-           prepared->indexed && prepared->index_offset==index_offset && vi->index_buffer && vi->index_count==regs.num_indices &&
-           (vi->index_type==vk::IndexType::eUint16 || vi->index_type==vk::IndexType::eUint32)) {
-            const u64 element=vi->index_type==vk::IndexType::eUint16?2:4;
-            const u64 base=regs.index_base_address.Address<VAddr>();
-            const u64 address=prepared->index_address;
-            if(Native::Parallel::PreparedIndexRange(base,index_offset,regs.num_indices,element,address,vi->index_offset,checked_index_bytes)) {
-                if(!native_vi_attempted){native_vi_attempted=true;NATIVE_DIAGNOSTIC(++parallel->native_vi_attempts);}
-                const auto matches=[&](const auto* value){
-                    if(!value || !value->buffer || vk::Buffer{Handle<VkBuffer_T>(value->buffer->NativeHandle())}!=vi->index_buffer)return false;
-                    return Native::Parallel::PreparedIndexBacking(address,checked_index_bytes,value->begin,value->end,vi->index_offset,value->buffer->Size());
-                };
-                if(native_receipt_valid && prepared->native_index_receipt) {index_safe=true;native_vi_receipt_used=true;}
-                else {
-                    for(const auto& use:prepared->regions)if(matches(use.region)){index_safe=true;break;}
-                    if(!index_safe)for(const auto* mirror:prepared->mirrors)if(matches(mirror)){index_safe=true;break;}
-                }
-                if(!index_safe && ParallelDirectVertexEnabled() && ParallelD2Enabled()) {
-                    auto* direct=r.buffer_cache.GetDirectMemory();
-                    if(direct && std::ranges::any_of(prepared->in_place,[&](const auto& part){return part.first==address && part.second==checked_index_bytes;})) {
-                        u32 parts=0;bool exact=false;
-                        const bool covered=direct->TryForEachPart(address,checked_index_bytes,
-                            [&]{return VideoCore::ParallelDirectViewCoherent(direct,address,checked_index_bytes);},
-                            [&](const VideoCore::Buffer& source,u64 source_offset,u64 part_offset,u64 length){++parts;exact=source.Handle()==vi->index_buffer && source_offset==vi->index_offset && !part_offset && length==checked_index_bytes;});
-                        index_safe=covered && parts==1 && exact;
-                    }
-                }
-            }
-        }
-        if(!b.buffers.empty())NATIVE_DIAGNOSTIC(++parallel->buffer_rejected);
-        if(sampled_alias)NATIVE_DIAGNOSTIC(++parallel->alias_rejected);
-        const bool cheap_eligible=native_attachment && !sampled_alias && !EmulatorSettings.IsPatchShaders() && RytyGtsInRace() &&
-            !r.FrameDumpActive() && !SceneTrace::Id() && !Native::GpuCheckpoints::Requested() && !GpuMarkers::On() &&
-            !quad_list && !quad_triangles && (extended || !is_indexed) && !scale_composition && !native_fsr_composition &&
-            (extended || targets.state.num_color_attachments==1) && !prohibited_clear &&
-            (extended || (!db.has_depth && !db.has_stencil)) && !has_feedback && vertex_safe && index_safe &&
-            prepared && from_prepared && prepared->pipeline==pipeline && prepared->pipeline_keepalive && stages_safe;
-        bool descriptor_safe=cheap_eligible && !b.writes_buffers && b.gpu_writes.empty() && b.stored.empty();
-        u32 descriptor_fail_reason=0;
-#if !defined(NDEBUG)
-        const bool sample_preflight=descriptor_safe && ((++parallel->preflight_seq & 127u)==0);
-        const bool phase_sample=sample_preflight && ParallelProofPhaseEnabled();
-        u64 preflight_cpu_begin=0,preflight_cpu_end=0;
-        const bool preflight_cpu_started=sample_preflight && DescriptorThreadCpu100ns(preflight_cpu_begin);
-        const auto preflight_begin=sample_preflight?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-
-#else
-        constexpr bool sample_preflight=false;
-        constexpr bool phase_sample=false;
-#endif
-        whole_phases.Next(4);
-        if(descriptor_safe && !b.writes.empty()) {
-            try {
-                constexpr std::size_t MaxSnapshotBytes=64*1024;
-                // Inspect ordinary writes in place; only the push group is copied.
-                const auto image_infos=std::span<const vk::DescriptorImageInfo>{b.images.data(),b.images.size()};
-                const auto buffer_infos=std::span<const vk::DescriptorBufferInfo>{b.buffers.data(),b.buffers.size()};
-                static const bool reuse_stage_proof=[] {const char* p=std::getenv("SHADGT_PARALLEL_DRAW_PROOF_REUSE");return p && p[0]=='1' && !p[1];}();
-                std::optional<Native::Parallel::PerDrawStageProof<Shader::Info,Shader::MaxStageTypes-1>> stage_proof;
-                if(reuse_stage_proof)stage_proof.emplace();
-                static const bool view_proof_enabled=[] {const char* p=std::getenv("SHADGT_PARALLEL_VIEW_PROOF_INDEX");return p && p[0]=='1' && !p[1];}();
-                static const bool wanted_view_filter=[] {const char* p=std::getenv("SHADGT_PARALLEL_WANTED_VIEW_FILTER");return p && p[0]=='1' && !p[1];}();
-#if !defined(NDEBUG)
-                static const bool view_sample_enabled=[] {const char* p=std::getenv("SHADGT_PARALLEL_VIEW_PROOF_SAMPLE");return p && p[0]=='1' && !p[1];}();
-#else
-                constexpr bool view_sample_enabled=false;
-#endif
-                const bool sample_view=view_sample_enabled && ((++parallel->view_sample.sequence & 127u)==0);
-                Native::Parallel::ViewProofStats local_view_stats{};const bool gate_view=ParallelGateDiagEnabled();
-                Native::Parallel::PerDrawViewProof<vk::ImageView> view_proof{sample_view?&local_view_stats:(gate_view?&parallel->view_proof_stats:nullptr),wanted_view_filter};
-                const auto note_view_cardinality=[&](std::size_t n) {if(sample_view)NATIVE_DIAGNOSTIC(++parallel->view_sample.cardinality[n==0?0:n==1?1:n==2?2:n<=4?3:n<=8?4:n<=16?5:n<=32?6:n<=64?7:n<=128?8:9]);};
-                const bool known_structure=worker_identity && worker_result->descriptor_structure;
-                const bool image_batch=known_structure && (worker_result->image_seal_mask[0] || worker_result->image_seal_mask[1]) &&
-                    worker_result->image_seal_owner==this && !has_feedback && prepared->proof_context &&
-                    prepared->proof_context==parallel->prepared_proof_context &&
-                    prepared->proof_context->Valid(prepared->proof_mode_state) &&
-                    sampler_cache_epoch.load(std::memory_order_acquire)==worker_result->image_seal_epoch;
-                if(!image_batch)NATIVE_DIAGNOSTIC(++parallel->image_batch_fallbacks);
-                size_t image_batch_infos=0;
-                const bool known_actions=known_structure && prepared->descriptor_actions.size()==b.writes.size();
-                const auto current_stages=pipeline->GetStages();
-                bool known_stage_schema=known_actions;
-                if(known_stage_schema)for(size_t si=0;si<worker_result->stages.size();++si) {
-                    const auto* stage=si<current_stages.size()?current_stages[si]:nullptr;
-                    const auto& schema=worker_result->stages[si];
-                    if((stage && !stage->identity) || (stage ? stage->identity : 0)!=schema.identity ||
-                       (stage ? stage->buffers.size() : 0)!=schema.count){known_stage_schema=false;break;}
-                }
-                bool buffer_prefix=false;
-                if(prepared && from_prepared) {
-                    NATIVE_DIAGNOSTIC(++parallel->buffer_prefix_attempts);
-                    if(prepared->buffer_prefix_sealed) {
-                        const auto prefix=b.buffers.size();
-                        buffer_prefix=trusted && known_structure && known_actions && known_stage_schema && prefix<=128 && prefix<=b.writes.size() &&
-                            prepared->proof_context && prepared->proof_context==parallel->prepared_proof_context &&
-                            prepared->proof_context->Valid(prepared->proof_mode_state) &&
-                            prepared->unmap_gen==unmap_generation.load(std::memory_order_acquire) &&
-                            buffer_freshness_certified && buffer_log.Seq()==buffer_freshness_seq &&
-                            (!prepared->buffer_prefix_clip || (ParallelReadonlyDescriptorEnabled() && !regs.clipper_control.user_clip_plane_enable));
-                        if(buffer_prefix && prepared->buffer_prefix_direct) {
-                            const auto* direct=r.buffer_cache.GetDirectMemory();
-                            buffer_prefix=direct==prepared->buffer_prefix_direct && direct && r.instance.GetDevice() &&
-                                direct->L1Address()==prepared->buffer_prefix_l1 && direct->ZeroPageAddress()==prepared->buffer_prefix_zero;
-                            if(buffer_prefix && !prepared->buffer_prefix_ranges.empty() &&
-                               !VideoCore::ParallelDirectViewsCoherent(direct,std::span{prepared->buffer_prefix_ranges.data(),prepared->buffer_prefix_ranges.size()})) {
-                                NATIVE_DIAGNOSTIC(++parallel->buffer_prefix_coherence_misses);buffer_prefix=false;
-                            }
-                        }
-                        // CommitPrepared is the sole writer of these buffer infos after
-                        // publication; a new list or Splice invalidates this receipt.
-                        if(buffer_prefix && !prepared->uploads.empty()) {
-                            native_upload_attempted=true;NATIVE_DIAGNOSTIC(++parallel->native_upload_attempts);
-                            native_upload_receipt_used=prepared->upload_receipt_incarnation &&
-                                prepared->upload_receipt_incarnation==s.upload_incarnation;
-                        }
-                        if(buffer_prefix)for(const auto& upload:prepared->uploads) {
-                            if(upload.info>=prefix) {buffer_prefix=false;break;}
-                            const auto& info=b.buffers[upload.info];
-                            if(info.range!=upload.size || !info.range || info.range==VK_WHOLE_SIZE ||
-                               (!native_upload_receipt_used && !std::ranges::any_of(s.chunks,[&](const auto& chunk) {
-                                   if(!chunk.buffer || !chunk.buffer->Mapped() ||
-                                      vk::Buffer{Handle<VkBuffer_T>(chunk.buffer->NativeHandle())}!=info.buffer)return false;
-                                   const u64 size=chunk.buffer->Size();return info.offset<=size && info.range<=size-info.offset;
-                               }) && !AheadRetained(*prepared,upload.info,info))) {buffer_prefix=false;break;} // FIX-GTS-393
-                        }
-                        if(!buffer_prefix)native_upload_receipt_used=false;
-                    }
-                    if(buffer_prefix)NATIVE_DIAGNOSTIC(++parallel->buffer_prefix_accepts);else NATIVE_DIAGNOSTIC(++parallel->buffer_prefix_fallbacks);
-                }
-                if(known_structure)NATIVE_DIAGNOSTIC(++parallel->producer_structure_hits);
-                if(known_actions)NATIVE_DIAGNOSTIC(++parallel->producer_action_hits);
-                if(known_stage_schema)NATIVE_DIAGNOSTIC(++parallel->producer_stage_schema_hits);
-                struct DrawTableCache {const std::byte* data{};std::size_t size{};const void* owner{};u64 l1{},zero{};};
-                std::array<DrawTableCache,Shader::MaxStageTypes-1> table_cache{};
-                whole_phases.Next(5);
-                std::size_t action_index=buffer_prefix?b.buffers.size():0, action_upload_lookups=0;
-                const auto low_mask=[](size_t n) {return n==64 ? ~u64{0} : (u64{1}<<n)-1;};
-                bool image_bitmap=image_batch && worker_result->image_seal_infos && worker_result->image_seal_infos<=SIZE_MAX &&
-                    b.writes.size()<=128 && action_index<=b.writes.size();
-                std::array<u64,2> pending{};
-                if(image_bitmap) {
-                    for(size_t word=0;word<2;++word) {
-                        const size_t base=word*64;
-                        const size_t before=action_index<=base?0:std::min<size_t>(64,action_index-base);
-                        const size_t used=b.writes.size()<=base?0:std::min<size_t>(64,b.writes.size()-base);
-                        if(worker_result->image_seal_mask[word] & low_mask(before))image_bitmap=false;
-                        pending[word]=~worker_result->image_seal_mask[word] & low_mask(used) & ~low_mask(before);
-                    }
-                }
-                if(image_bitmap) {
-                    image_batch_infos=worker_result->image_seal_infos;
-                    NATIVE_DIAGNOSTIC(++parallel->image_bitmap_draws);NATIVE_DIAGNOSTIC(parallel->image_bitmap_rows+=worker_result->image_seal_rows);
-                }
-                size_t linear_row=action_index, word=0;
-                const auto next_row=[&]() -> size_t {
-                    if(!image_bitmap)return linear_row<b.writes.size()?linear_row++:b.writes.size();
-                    while(word<2 && !pending[word])++word;
-                    if(word==2)return b.writes.size();
-                    const size_t row=word*64+std::countr_zero(pending[word]);
-                    pending[word]&=pending[word]-1;return row;
-                };
-                for(size_t row=next_row();row<b.writes.size();row=next_row()) {
-                    const auto& write=b.writes[row];action_index=row+1;
-                    if(!image_bitmap && image_batch && action_index<=128 && (worker_result->image_seal_mask[(action_index-1)/64] & (u64{1}<<((action_index-1)%64)))) {
-                        image_batch_infos+=write.descriptorCount;continue;
-                    }
-                    const auto* action=known_actions ? &prepared->descriptor_actions[action_index-1] : nullptr;
-                    if(!known_structure && (write.pNext || write.pTexelBufferView)){descriptor_fail_reason=1;descriptor_safe=false;break;}
-                    const bool buffer_type=action ? action->is_buffer :
-                        (write.descriptorType==vk::DescriptorType::eUniformBuffer || write.descriptorType==vk::DescriptorType::eStorageBuffer);
-                    if(buffer_type) {
-                        SampledProofTimer phase{parallel->proof_phases[0],phase_sample};
-                        if(!known_structure && (write.pImageInfo || !DescriptorSnapshot::BufferSliceValid(write.pBufferInfo,write.descriptorCount,buffer_infos))) {descriptor_fail_reason=2;descriptor_safe=false;break;}
-                        for(u32 j=0;j<write.descriptorCount;++j) {
-                            const auto* info=&write.pBufferInfo[j];
-                            const std::size_t index=action ? action->buffer_first+j : static_cast<std::size_t>(info-b.buffers.data());
-                            bool planned_stage_checked=false;const Shader::Info* planned_stage_value=nullptr;
-                            const auto planned_stage=[&]() -> const Shader::Info* {
-                                if(planned_stage_checked)return planned_stage_value;
-                                planned_stage_checked=true;
-                                if(!known_stage_schema || !action || write.descriptorCount!=1 ||
-                                   action->stage_index>=current_stages.size() || action->stage_index>=worker_result->stages.size())return nullptr;
-                                const auto* stage=current_stages[action->stage_index];
-                                if(stage && action->stage_local<stage->buffers.size()) {NATIVE_DIAGNOSTIC(++parallel->producer_stage_lookup_hits);planned_stage_value=stage;return stage;}
-                                return nullptr;
-                            };
-                            // This is the old final clip proof reached early only for a
-                            // validated current stage and the same live null/clip predicates.
-                            if(ParallelReadonlyDescriptorEnabled() && write.descriptorType==vk::DescriptorType::eStorageBuffer &&
-                               !info->buffer && info->offset==0 && info->range==VK_WHOLE_SIZE && !regs.clipper_control.user_clip_plane_enable) {
-                                const auto fast_clip=[&]() -> bool {
-                                    if(const auto* stage=planned_stage()) {
-                                        const auto& desc=stage->buffers[action->stage_local];
-                                        if(desc.buffer_type==Shader::BufferType::ClipPlanes && !desc.is_written) {
-                                            NATIVE_DIAGNOSTIC(++parallel->descriptor_clip_nulls);NATIVE_DIAGNOSTIC(++parallel->clip_fast_hits);return true;
-                                        }
-                                    }
-                                    return false;
-                                };
-                                if(TimedProofInvoke(parallel->proof_phases[8],phase_sample,fast_clip))continue;
-                            }
-                            const auto absent_slot=[&](const Shader::Info& stage,std::size_t local,std::span<const std::byte> bytes) -> bool {
-                                READ_ONCE(bool, enabled_once);
-                                const bool enabled = enabled_once([] {const char* p=std::getenv("SHADGT_PARALLEL_ABSENT_GUEST");return p && p[0]=='1' && !p[1];});
-                                if(!enabled || write.descriptorType!=vk::DescriptorType::eStorageBuffer || local>=stage.buffers.size() ||
-                                   stage.buffers.size()>(SIZE_MAX-16)/16 || bytes.size()!=16+stage.buffers.size()*16)return false;
-                                u32 words[4]{};std::memcpy(words,bytes.data()+16+local*16,sizeof(words));
-                                if(words[3]!=0)return false;
-                                NATIVE_DIAGNOSTIC(++parallel->absent_mode0_attempts);
-                                const auto& desc=stage.buffers[local];const auto sharp=desc.GetSharp(stage);
-                                // The linked Instance requires and enables nullDescriptor before
-                                // exposing its logical device; see vk_instance.cpp 394-400, 687.
-                                const bool null_enabled=bool(r.instance.GetDevice());
-                                const bool accepted=Native::Parallel::IsPreparedAbsentDirectSlot(bytes,stage.buffers.size(),local,
-                                    desc.IsDirectEligible(),null_enabled,!info->buffer,info->offset,info->range,sharp.base_address,sharp.GetSize());
-                                if(accepted)NATIVE_DIAGNOSTIC(++parallel->absent_mode0_accepted);else NATIVE_DIAGNOSTIC(++parallel->absent_mode0_rejected);
-                                return accepted;
-                            };
-                            const auto direct_slot=[&]() -> bool {
-                                if(info->buffer || info->offset!=0 || info->range!=VK_WHOLE_SIZE) return false;
-                                auto* direct=r.buffer_cache.GetDirectMemory();if(!direct)return false;
-                                const auto stages=pipeline->GetStages();
-                                if(const auto* stage=planned_stage()) {
-                                    const auto& schema=worker_result->stages[action->stage_index];
-                                    if(schema.table_local<stage->buffers.size() && schema.table_upload<prepared->uploads.size() &&
-                                       stage->buffers[schema.table_local].buffer_type==Shader::BufferType::DirectTable &&
-                                       index>=action->stage_local && index-action->stage_local<=SIZE_MAX-schema.table_local &&
-                                       prepared->uploads[schema.table_upload].info==index-action->stage_local+schema.table_local) {
-                                        const auto local=action->stage_local;
-                                        const auto n=stage->buffers.size();
-                                        if(!stage->uses_direct || !stage->buffers[local].IsDirectEligible() || n>(SIZE_MAX-16)/16)return false;
-                                        const auto expected=16+n*16;const auto& upload=prepared->uploads[schema.table_upload];
-                                        auto& cached=table_cache[action->stage_index];const u64 l1=direct->L1Address(),zero=direct->ZeroPageAddress();
-                                        const std::byte* data=cached.data;
-                                        if(data && cached.owner==direct && cached.size==expected && cached.l1==l1 && cached.zero==zero)NATIVE_DIAGNOSTIC(++parallel->direct_table_cache_hits);
-                                        else {
-                                            if(upload.flat_stage>=0 || upload.size!=expected || upload.offset>prepared->upload_bytes.size() ||
-                                               expected>prepared->upload_bytes.size()-upload.offset)return false;
-                                            data=reinterpret_cast<const std::byte*>(prepared->upload_bytes.data()+upload.offset);
-                                            u32 header[4]{};std::memcpy(header,data,sizeof(header));
-                                            if((u64(header[0])|(u64(header[1])<<32))!=l1 || (u64(header[2])|(u64(header[3])<<32))!=zero)return false;
-                                            cached={data,expected,direct,l1,zero};
-                                        }
-                                        const auto bytes=std::span<const std::byte>{reinterpret_cast<const std::byte*>(data),expected};
-                                        if(absent_slot(*stage,local,bytes))return true;
-                                        if(!Native::Parallel::IsPreparedDirectSlot(bytes,n,local,true,true,info->offset,info->range))return false;
-                                        u32 words[4]{};std::memcpy(words,data+16+local*16,sizeof(words));
-                                        return VideoCore::ParallelDirectViewCoherent(direct,u64(words[0])|(u64(words[1])<<32),words[2]);
-                                    }
-                                }
-                                if(reuse_stage_proof) {
-                                    const auto* hit=stage_proof->Find(stages,index);if(!hit)return false;
-                                    const auto local=index-hit->begin;const auto* stage=hit->stage;
-                                    if(!stage->uses_direct || !stage->buffers[local].IsDirectEligible())return false;
-                                    const auto bytes=stage_proof->Table(hit,prepared->uploads,prepared->upload_bytes,
-                                        direct->L1Address(),direct->ZeroPageAddress(),[](const auto& slot){return slot.buffer_type==Shader::BufferType::DirectTable;});
-                                    if(bytes.empty())return false;
-                                    if(absent_slot(*stage,local,bytes))return true;
-                                    if(!Native::Parallel::IsPreparedDirectSlot(bytes,hit->count,local,true,true,info->offset,info->range))return false;
-                                    u32 words[4]{};std::memcpy(words,bytes.data()+16+local*16,sizeof(words));
-                                    const u64 address=u64(words[0])|(u64(words[1])<<32);
-                                    return VideoCore::ParallelDirectViewCoherent(direct,address,words[2]);
-                                }
-                                const auto count=std::min<std::size_t>(stages.size(),Shader::MaxStageTypes-1);
-                                std::size_t base_index=0;
-                                for(std::size_t si=0;si<count;++si) {
-                                    const auto* stage=stages[si];if(!stage)continue;
-                                    const auto n=stage->buffers.size();
-                                    if(index<base_index || index-base_index>=n){base_index+=n;continue;}
-                                    const auto local=index-base_index;
-                                    if(!stage->uses_direct || !stage->buffers[local].IsDirectEligible())return false;
-                                    std::size_t table_index=n;
-                                    for(std::size_t j=0;j<n;++j)if(stage->buffers[j].buffer_type==Shader::BufferType::DirectTable){if(table_index!=n)return false;table_index=j;}
-                                    if(table_index==n || n>(SIZE_MAX-16)/16)return false;
-                                    const auto expected=16+n*16;const auto global_table=base_index+table_index;
-                                    const PreparedDraw::Upload* table_upload=nullptr;
-                                    for(const auto& upload:prepared->uploads)if(upload.info==global_table){if(table_upload)return false;table_upload=&upload;}
-                                    if(!table_upload || table_upload->flat_stage>=0 || table_upload->size!=expected ||
-                                       table_upload->offset>prepared->upload_bytes.size() || expected>prepared->upload_bytes.size()-table_upload->offset)return false;
-                                    const auto* data=prepared->upload_bytes.data()+table_upload->offset;
-                                    u32 header[4]{};std::memcpy(header,data,sizeof(header));
-                                    const u64 l1=u64(header[0])|(u64(header[1])<<32),zero=u64(header[2])|(u64(header[3])<<32);
-                                    if(l1!=direct->L1Address() || zero!=direct->ZeroPageAddress())return false;
-                                    const auto bytes=std::span<const std::byte>{reinterpret_cast<const std::byte*>(data),expected};
-                                    if(absent_slot(*stage,local,bytes))return true;
-                                    if(!Native::Parallel::IsPreparedDirectSlot(bytes,n,local,true,true,info->offset,info->range))return false;
-                                    u32 words[4]{};std::memcpy(words,data+16+local*16,sizeof(words));
-                                    const u64 address=u64(words[0])|(u64(words[1])<<32);
-                                    return VideoCore::ParallelDirectViewCoherent(direct,address,words[2]);
-                                }
-                                return false;
-                            };
-                            const bool recorded=TimedProofInvoke(parallel->proof_phases[4],phase_sample,[&] {
-                                if(action && action->upload_match!=2) {
-                                    ++action_upload_lookups;
-                                    return action->upload_match==1 && action->upload_size==info->range;
-                                }
-                                return std::ranges::any_of(prepared->uploads,[&](const auto& upload){return upload.info==index && upload.size==info->range;});
-                            });
-                            const auto retained_scan=[&] {return TimedProofInvoke(parallel->proof_phases[5],phase_sample,[&] {return std::ranges::any_of(s.chunks,[&](const auto& chunk){
-                                if(!chunk.buffer || !chunk.buffer->Mapped() ||
-                                   vk::Buffer{Handle<VkBuffer_T>(chunk.buffer->NativeHandle())}!=info->buffer ||
-                                   info->range==VK_WHOLE_SIZE || !info->range)return false;
-                                const u64 size=chunk.buffer->Size();return info->offset<=size && info->range<=size-info->offset;
-                            });});};
-                            // FIX-GTS-393: or bytes of the ahead arena (PERF-GTS-377).
-                            const bool retained=recorded && (retained_scan() || (prepared && AheadRetained(*prepared,index,*info)));
-                            const auto readonly_slot=[&]() -> bool {
-                                if(!ParallelReadonlyDescriptorEnabled() || write.descriptorType!=vk::DescriptorType::eStorageBuffer || !info->buffer || !info->range ||
-                                   info->range==VK_WHOLE_SIZE || prepared->buffer_ranges.size()>64 || prepared->regions.size()>64)return false;
-                                NATIVE_DIAGNOSTIC(++parallel->descriptor_readonly_attempts);
-                                const auto stages=pipeline->GetStages();const auto stage_count=std::min<std::size_t>(stages.size(),Shader::MaxStageTypes-1);
-                                const Shader::Info* matched=planned_stage();std::size_t local=matched?action->stage_local:0,start=0;
-                                if(!matched)for(std::size_t si=0;si<stage_count;++si){const auto* stage=stages[si];if(!stage)continue;const auto n=stage->buffers.size();
-                                    if(index>=start && index-start<n){matched=stage;local=index-start;break;}start+=n;}
-                                if(!matched){NATIVE_DIAGNOSTIC(++parallel->readonly_guard_failures[0]);return false;}
-                                const auto& desc=matched->buffers[local];
-                                if(desc.IsSpecial()) {
-                                    NATIVE_DIAGNOSTIC(++parallel->readonly_guard_failures[1]);
-                                    const auto kind=static_cast<std::size_t>(desc.buffer_type);
-                                    NATIVE_DIAGNOSTIC(++parallel->readonly_special_kinds[std::min(kind,parallel->readonly_special_kinds.size()-1)]);
-                                    return false;
-                                }
-                                if(desc.is_written){NATIVE_DIAGNOSTIC(++parallel->readonly_guard_failures[2]);return false;}
-                                const auto sharp=desc.GetSharp(*matched);const u64 base=sharp.base_address,sharp_size=sharp.GetSize();
-                                // ClampRangeSize returns the original size below 1 GiB without a map lookup.
-                                // Larger ranges remain on the serial path; do not add a recorder map lock.
-                                constexpr u64 Limit=u64{1}<<40,NoClampLimit=u64{1}<<30;
-                                if(!base){NATIVE_DIAGNOSTIC(++parallel->readonly_guard_failures[3]);return false;}
-                                if(!sharp_size){NATIVE_DIAGNOSTIC(++parallel->readonly_guard_failures[4]);return false;}
-                                if(sharp_size>=NoClampLimit){NATIVE_DIAGNOSTIC(++parallel->readonly_guard_failures[5]);return false;}
-                                if(base>=Limit || sharp_size>Limit-base){NATIVE_DIAGNOSTIC(++parallel->readonly_guard_failures[6]);return false;}
-                                const u64 bytes=sharp_size;
-                                const auto contains=[&](const auto& range) {
-                                    const auto [begin,end]=range;
-                                    return begin<=base && end>=base && bytes<=end-base;
-                                };
-                                bool range_hit=false;
-                                const bool contained=Native::Parallel::ReadonlyHintOrScan(prepared->buffer_ranges,
-                                    action ? action->range_hint : SIZE_MAX,contains,range_hit);
-                                if(range_hit)NATIVE_DIAGNOSTIC(++parallel->readonly_range_hint_hits);else NATIVE_DIAGNOSTIC(++parallel->readonly_range_hint_misses);
-                                if(!contained){NATIVE_DIAGNOSTIC(++parallel->descriptor_readonly_uncontained);return false;}
-                                const u64 alignment=r.instance.StorageMinAlignment();if(!alignment)return false;
-                                const auto normalized=[&](u64 source_offset,u64 count) {
-                                    const u64 aligned=Common::AlignDown(source_offset,alignment),adjust=source_offset-aligned;
-                                    return count<=UINT64_MAX-adjust && info->offset==aligned && info->range==count+adjust;
-                                };
-                                const auto matches_region=[&](const auto& use) {
-                                    if(use.address!=base || use.size!=bytes || !use.region || !use.region->buffer || base<use.region->begin)return false;
-                                    const auto& buffer=*use.region->buffer;const u64 source_offset=base-use.region->begin;
-                                    return vk::Buffer{Handle<VkBuffer_T>(buffer.NativeHandle())}==info->buffer &&
-                                       source_offset<=buffer.Size() && bytes<=buffer.Size()-source_offset && normalized(source_offset,bytes);
-                                };
-                                bool region_hit=false;
-                                const bool region_match=Native::Parallel::ReadonlyHintOrScan(prepared->regions,
-                                    action ? action->region_hint : SIZE_MAX,matches_region,region_hit);
-                                if(region_hit)NATIVE_DIAGNOSTIC(++parallel->readonly_region_hint_hits);else NATIVE_DIAGNOSTIC(++parallel->readonly_region_hint_misses);
-                                if(region_match){NATIVE_DIAGNOSTIC(++parallel->descriptor_readonly_regions);return true;}
-                                auto* direct=r.buffer_cache.GetDirectMemory();
-                                if(direct){u32 parts=0;bool exact=false;
-                                    const bool covered=direct->TryForEachPart(base,bytes,
-                                        [&]{return VideoCore::ParallelDirectViewCoherent(direct,base,bytes);},
-                                        [&](const VideoCore::Buffer& source,u64 source_offset,u64 part_offset,u64 length){
-                                            ++parts;exact=source.Handle()==info->buffer && part_offset==0 && length==bytes && normalized(source_offset,bytes);
-                                        });
-                                    if(covered && parts==1 && exact){NATIVE_DIAGNOSTIC(++parallel->descriptor_readonly_imports);return true;}
-                                }
-                                NATIVE_DIAGNOSTIC(++parallel->descriptor_readonly_unmatched);
-                                return false;
-                            };
-                            const auto disabled_clip_null=[&]() -> bool {
-                                if(!ParallelReadonlyDescriptorEnabled() || write.descriptorType!=vk::DescriptorType::eStorageBuffer ||
-                                   info->buffer || info->offset!=0 || info->range!=VK_WHOLE_SIZE ||
-                                   regs.clipper_control.user_clip_plane_enable!=0)return false;
-                                if(const auto* stage=planned_stage()) {
-                                    const auto& desc=stage->buffers[action->stage_local];
-                                    if(desc.buffer_type!=Shader::BufferType::ClipPlanes || desc.is_written)return false;
-                                    NATIVE_DIAGNOSTIC(++parallel->descriptor_clip_nulls);return true;
-                                }
-                                const auto stages=pipeline->GetStages();std::size_t start=0;
-                                for(std::size_t si=0;si<std::min<std::size_t>(stages.size(),Shader::MaxStageTypes-1);++si){
-                                    const auto* stage=stages[si];if(!stage)continue;const auto n=stage->buffers.size();
-                                    if(index>=start && index-start<n){const auto& desc=stage->buffers[index-start];
-                                        if(desc.buffer_type!=Shader::BufferType::ClipPlanes || desc.is_written)return false;
-                                        NATIVE_DIAGNOSTIC(++parallel->descriptor_clip_nulls);return true;
-                                    }start+=n;
-                                }
-                                return false;
-                            };
-                            if(!recorded || !retained){NATIVE_DIAGNOSTIC(++parallel->direct_slot_attempts);const bool direct_ok=TimedProofInvoke(parallel->proof_phases[6],phase_sample,direct_slot);if(!direct_ok && !TimedProofInvoke(parallel->proof_phases[7],phase_sample,readonly_slot) && !TimedProofInvoke(parallel->proof_phases[8],phase_sample,disabled_clip_null)){
-                                descriptor_fail_reason=3;
-                                if(sample_preflight && parallel->descriptor_samples<4) {
-                                    NATIVE_DIAGNOSTIC(++parallel->descriptor_samples);u32 stage_id=~u32{0},kind=~u32{0},mode=~u32{0};bool stage_direct=false,eligible=false;
-                                    std::size_t start=0;const auto stages=pipeline->GetStages();
-                                    for(std::size_t si=0;si<std::min<std::size_t>(stages.size(),Shader::MaxStageTypes-1);++si) {
-                                        const auto* stage=stages[si];if(!stage)continue;const auto n=stage->buffers.size();
-                                        if(index>=start && index-start<n) {
-                                            const auto local=index-start;stage_id=static_cast<u32>(si);const auto& desc=stage->buffers[local];
-                                            kind=static_cast<u32>(desc.buffer_type);stage_direct=stage->uses_direct;eligible=desc.IsDirectEligible();
-                                            for(std::size_t k=0;k<n;++k)if(stage->buffers[k].buffer_type==Shader::BufferType::DirectTable)
-                                                for(const auto& upload:prepared->uploads)if(upload.info==start+k && upload.flat_stage<0 &&
-                                                   upload.offset<=prepared->upload_bytes.size() && upload.size<=prepared->upload_bytes.size()-upload.offset &&
-                                                   n<=(SIZE_MAX-16)/16 && upload.size==16+n*16) {
-                                                    std::memcpy(&mode,prepared->upload_bytes.data()+upload.offset+16+local*16+12,4);
-                                                }
-                                            break;
-                                        }
-                                        start+=n;
-                                    }
-                                    LOG_INFO(Render_Vulkan,"PARALLEL-DESCRIPTOR-SAMPLE index={} type={} null={} offset={} range={} upload={} retained={} stage={} resource_kind={} stage_direct={} direct_eligible={} direct_mode={}",
-                                        index,u32(write.descriptorType),!info->buffer,info->offset,info->range,recorded,
-                                        recorded ? retained : retained_scan(),stage_id,kind,stage_direct,eligible,mode);
-                                }
-                                descriptor_safe=false;break;}else if(direct_ok)NATIVE_DIAGNOSTIC(++parallel->direct_slot_accepted);}
-                        }
-                        if(!descriptor_safe)break;
-                        continue;
-                    }
-                    if(!known_structure && (write.pBufferInfo || !DescriptorSnapshot::ImageSliceValid(write.pImageInfo,write.descriptorCount,image_infos) ||
-                       (write.descriptorType!=vk::DescriptorType::eSampledImage && write.descriptorType!=vk::DescriptorType::eSampler))) {descriptor_fail_reason=4;descriptor_safe=false;break;}
-                    for(u32 j=0;j<write.descriptorCount;++j) {
-                        const auto& info=write.pImageInfo[j];
-                        if(write.descriptorType==vk::DescriptorType::eSampler) {
-                            SampledProofTimer phase{parallel->proof_phases[1],phase_sample};
-                            if(!info.sampler || info.imageView) {descriptor_fail_reason=5;descriptor_safe=false;break;}
-                            bool known=false;
-                            static const bool sampler_cache_enabled=[] {const char* p=std::getenv("SHADGT_PARALLEL_SAMPLER_PROOF_CACHE");return p && p[0]=='1' && !p[1];}();
-                            if(sampler_cache_enabled) {
-                                const auto handle_key=reinterpret_cast<u64>(static_cast<VkSampler>(info.sampler));
-                                const bool diag=ParallelGateDiagEnabled();
-                                // FIX-GTS-503: what it vouched for may have been destroyed.
-                                if(const u64 drops=samplers_dropped.load(std::memory_order_acquire);drops!=parallel->sampler_proof_drops) {parallel->sampler_proof.Clear();parallel->sampler_proof_drops=drops;}
-                                known=parallel->sampler_proof.Contains(info.sampler,handle_key);
-                                if(known) {if(diag)NATIVE_DIAGNOSTIC(++parallel->sampler_proof_hits);}
-                                else {
-                                    if(diag)NATIVE_DIAGNOSTIC(++parallel->sampler_proof_misses);
-                                    std::scoped_lock sampler_lock{sampler_mutex};
-                                    for(const auto& [key,value]:samplers) {if(diag)NATIVE_DIAGNOSTIC(++parallel->sampler_scan_steps);if(value.sampler && value.sampler->Handle()==info.sampler) {known=true;break;}}
-                                    if(known){parallel->sampler_proof.Insert(info.sampler,handle_key);if(diag)NATIVE_DIAGNOSTIC(++parallel->sampler_scan_positives);}
-                                }
-                            } else {std::scoped_lock sampler_lock{sampler_mutex};
-                                for(const auto& [key,value]:samplers) if(value.sampler && value.sampler->Handle()==info.sampler) {known=true;break;}}
-                            if(!known){descriptor_fail_reason=6;descriptor_safe=false;break;}
-                        } else {
-                            SampledProofTimer phase{parallel->proof_phases[2],phase_sample};
-                            if(!info.imageView || info.sampler || info.imageLayout!=vk::ImageLayout::eGeneral) {
-                                if(ParallelGateDiagEnabled()) {
-                                    if(!info.imageView)NATIVE_DIAGNOSTIC(++parallel->sampled_null_view);
-                                    if(info.sampler)NATIVE_DIAGNOSTIC(++parallel->sampled_nonnull_sampler);
-                                    if(info.imageLayout!=vk::ImageLayout::eGeneral)NATIVE_DIAGNOSTIC(++parallel->sampled_nongeneral);
-                                    if(!info.imageView && !info.sampler && info.imageLayout==vk::ImageLayout::eGeneral)NATIVE_DIAGNOSTIC(++parallel->sampled_canonical_null);
-                                }
-                                static const bool absent_sampled_enabled=[] {const char* p=std::getenv("SHADGT_PARALLEL_ABSENT_SAMPLED_IMAGE");return p && p[0]=='1' && !p[1];}();
-                                bool absent_sampled=false;
-                                const bool canonical_attempt=absent_sampled_enabled && !info.imageView && !info.sampler && info.imageLayout==vk::ImageLayout::eGeneral;
-                                if(canonical_attempt && ParallelGateDiagEnabled())NATIVE_DIAGNOSTIC(++parallel->absent_sampled_attempts);
-                                if(absent_sampled_enabled && !info.imageView && !info.sampler &&
-                                   info.imageLayout==vk::ImageLayout::eGeneral && r.instance.GetDevice() &&
-                                   b.write_sets.size()==b.writes.size()) {
-                                    const auto index=static_cast<std::size_t>(&write-b.writes.data());
-                                    const auto stages=pipeline->GetStages();
-                                    absent_sampled=Native::Parallel::AbsentSampledImage<Shader::Info>(
-                                        {stages.data(),stages.size()},b.write_sets[index],write.dstBinding,
-                                        write.dstArrayElement,write.descriptorCount,
-                                        [](const Shader::Info& stage) {return Shader::Backend::StageSet(u32(stage.sw_stage));},
-                                        [](const Shader::Info& stage) -> u64 {
-                                            const auto start=Shader::Backend::StageStart(u32(stage.sw_stage));
-                                            if(stage.buffers.size()>u64(UINT32_MAX)-start.unified)return UINT64_MAX;
-                                            // Only the texture base is needed; avoid planning unused later bindings.
-                                            return u64(start.unified)+stage.buffers.size();
-                                        });
-                                }
-                                if(absent_sampled) {if(ParallelGateDiagEnabled())NATIVE_DIAGNOSTIC(++parallel->absent_sampled_accepted);continue;}
-                                if(canonical_attempt && ParallelGateDiagEnabled())NATIVE_DIAGNOSTIC(++parallel->absent_sampled_rejected);
-                                descriptor_fail_reason=7;descriptor_safe=false;break;
-                            }
-                            const auto full_scan=[&](vk::ImageView wanted) {
-                                std::scoped_lock views_lock{views_mutex};
-                                for(const auto* entry:b.sampled) {const auto it=views.find(entry);if(sample_view)note_view_cardinality(it==views.end()?0:it->second.size());if(it==views.end())continue;
-                                    if(std::ranges::any_of(it->second,[&](const auto& view){return (view.use==ViewUse::Sampled || view.use==ViewUse::CubeSampled) && *view.view==wanted;}))return true;}
-                                return false;
-                            };
-                            // FIX-GTS-395: the depth stand-in (FIX-GT7-133) is no picture of the registry,
-                            // so no entry of b.sampled owns its view and every draw that binds it for an
-                            // empty shadow map was refused here (404,241 of 476,119 draws considered in
-                            // 10 s at Tokyo, as many as images were bound empty). It is the renderer's own
-                            // 1x1 image, cleared once when made and never written again, kept as long as
-                            // the renderer: a worker may bind it as it is.
-                            const VkImageView raw_view=static_cast<VkImageView>(info.imageView);
-                            bool known=raw_view==depth_stand_in_handles[0].load(std::memory_order_acquire) ||
-                                       raw_view==depth_stand_in_handles[1].load(std::memory_order_acquire);
-                            if(!known && PreparedSampledProofRequested() && from_prepared && prepared && prepared->pipeline==pipeline &&
-                               prepared->proof_context && prepared->proof_context->Valid(prepared->proof_mode_state)) {
-                                NATIVE_DIAGNOSTIC(++parallel->prepared_view_attempts);
-                                const auto slot=static_cast<std::size_t>(&info-b.images.data());
-                                known=Native::Parallel::MatchSampledViewProof(prepared->sampled_view_proofs,slot,info.imageView,
-                                    sampler_cache_epoch.load(std::memory_order_acquire),b.sampled);
-                                if(known)NATIVE_DIAGNOSTIC(++parallel->prepared_view_accepted);else NATIVE_DIAGNOSTIC(++parallel->prepared_view_fallbacks);
-                            }
-                            if(!known && view_proof_enabled) {
-                                const auto hash=[](vk::ImageView h) noexcept {u64 key=reinterpret_cast<u64>(static_cast<VkImageView>(h));key^=key>>33;key*=0xff51afd7ed558ccdULL;key^=key>>33;return key;};
-                                const auto walk=[&](std::size_t& cursor,vk::ImageView wanted,auto&& add) {
-                                    std::scoped_lock views_lock{views_mutex};
-                                    if(parallel->view_applied_mode.Enabled()) return Native::Parallel::BatchViewWalk(cursor,b.sampled.size(),wanted,
-                                        [&](std::size_t i,auto&& visit) {
-                                            const auto it=views.find(b.sampled[i]);
-                                            if(sample_view)note_view_cardinality(it==views.end()?0:it->second.size());
-                                            if(it!=views.end())for(const auto& view:it->second) {
-                                                const bool sampled=view.use==ViewUse::Sampled || view.use==ViewUse::CubeSampled;
-                                                if(!visit(sampled,sampled?*view.view:vk::ImageView{}))return false;
-                                            }
-                                            return true;
-                                        },add);
-                                    while(cursor<b.sampled.size()) {
-                                        const auto it=views.find(b.sampled[cursor]);if(sample_view)note_view_cardinality(it==views.end()?0:it->second.size());bool found=false;
-                                        if(it!=views.end())for(const auto& view:it->second) {
-                                            if(view.use!=ViewUse::Sampled && view.use!=ViewUse::CubeSampled)continue;
-                                            const auto handle=*view.view;found|=handle==wanted;
-                                            if(!add(handle))return false;
-                                        }
-                                        ++cursor;if(found)return true;
-                                    }
-                                    return false;
-                                };
-                                const auto build_wanted=[&](auto&& add) {
-                                    // b.images is owned and stable through this draw; do not inspect
-                                    // future write pointers before their normal validation.
-                                    if(b.images.size()>512)return false;
-                                    for(const auto& image:b.images)if(image.imageView && !image.sampler && image.imageLayout==vk::ImageLayout::eGeneral)
-                                        if(!add(image.imageView))return false;
-                                    return true;
-                                };
-                                known=view_proof.Query(info.imageView,hash,full_scan,walk,build_wanted);
-                            } else if(!known) known=full_scan(info.imageView);
-                            if(!known){descriptor_fail_reason=8;descriptor_safe=false;break;}
-                        }
-                    }
-                    if(!descriptor_safe)break;
-                }
-                if(descriptor_safe && (image_batch_infos || buffer_prefix || native_vi_receipt_used)) {
-                    const bool context_valid=prepared->proof_context->Valid(prepared->proof_mode_state);
-                    const bool image_valid=!image_batch_infos || sampler_cache_epoch.load(std::memory_order_acquire)==worker_result->image_seal_epoch;
-                    const bool buffer_valid=(!buffer_prefix && !native_vi_receipt_used) ||
-                        (prepared->unmap_gen==unmap_generation.load(std::memory_order_acquire) &&
-                         buffer_freshness_certified && buffer_log.Seq()==buffer_freshness_seq &&
-                         (!native_upload_receipt_used || (prepared->upload_receipt_incarnation &&
-                          prepared->upload_receipt_incarnation==s.upload_incarnation)));
-                    if(!context_valid || !image_valid || !buffer_valid) {
-                        descriptor_fail_reason=10;descriptor_safe=false;
-                        if(image_batch_infos && (!context_valid || !image_valid))NATIVE_DIAGNOSTIC(++parallel->image_batch_invalidations);
-                        if(buffer_prefix && (!context_valid || !buffer_valid))NATIVE_DIAGNOSTIC(++parallel->buffer_prefix_invalidations);
-                    } else if(image_batch_infos) {NATIVE_DIAGNOSTIC(++parallel->image_batch_draws);NATIVE_DIAGNOSTIC(parallel->image_batch_infos+=image_batch_infos);}
-                }
-                NATIVE_DIAGNOSTIC(parallel->producer_upload_lookup_hits+=action_upload_lookups);
-                if(sample_view) {
-                    auto& v=parallel->view_sample;++v.draws;if(local_view_stats.queries)++v.queried_draws;
-                    v.image_infos+=b.images.size();v.sampled_entries+=b.sampled.size();
-                    const auto add=[](auto& to,const auto& from) {to.queries+=from.queries;to.first_hits+=from.first_hits;to.index_hits+=from.index_hits;to.walks+=from.walks;to.fallbacks+=from.fallbacks;to.overflows+=from.overflows;to.wanted_builds+=from.wanted_builds;to.wanted_overflows+=from.wanted_overflows;to.filtered_views+=from.filtered_views;};
-                    add(v.proof,local_view_stats);if(gate_view)add(parallel->view_proof_stats,local_view_stats);
-                }
-                if(stage_proof && ParallelGateDiagEnabled()){NATIVE_DIAGNOSTIC(parallel->proof_table_builds+=stage_proof->Builds());NATIVE_DIAGNOSTIC(parallel->proof_table_hits+=stage_proof->Hits());}
-                whole_phases.Next(6);
-                if(descriptor_safe) {
-                    if(!b.groups_ready)b.PrepareWriteGroups();
-                    const u32 push=pipeline->PushSet();
-                    if(push<b.grouped_writes.size() && !b.grouped_writes[push].empty()) {
-                        SampledProofTimer phase{parallel->proof_phases[3],phase_sample};
-                        const auto snapshot_matches=[&] {
-                            if(!worker_identity || !known_structure || has_feedback || !worker_result->push_snapshot || worker_result->push_index!=push ||
-                               worker_result->push_data!=b.grouped_writes[push].data() || worker_result->push_size!=b.grouped_writes[push].size()) return false;
-                            // Producer group rows and image values remain immutable after publication; feedback is excluded above.
-                            return true;
-                        };
-                        bool reused_snapshot=false;
-                        if(snapshot_matches() && worker_result->push_snapshot.use_count()==1 &&
-                           worker_result->push_buffer_first<=b.buffers.size() &&
-                           worker_result->push_buffer_count<=b.buffers.size()-worker_result->push_buffer_first) {
-                            auto owned=std::static_pointer_cast<DescriptorSnapshot>(std::move(worker_result->push_snapshot));
-                            const auto current=std::span<const vk::DescriptorBufferInfo>{b.buffers.data(),b.buffers.size()}.subspan(worker_result->push_buffer_first,worker_result->push_buffer_count);
-                            if(owned->PatchBufferBindings(current)) {
-                                parallel_push_writes=std::move(owned);NATIVE_DIAGNOSTIC(++parallel->producer_snapshot_hits);
-                                parallel_descriptor_bytes=parallel_push_writes->OwnedBytes()+128;reused_snapshot=true;
-                            }
-                        }
-                        if(!reused_snapshot) {
-                            auto snap=DescriptorSnapshot::Make(b.grouped_writes[push],
-                                std::span<const vk::DescriptorBufferInfo>{b.buffers.data(),b.buffers.size()},
-                                std::span<const vk::DescriptorImageInfo>{b.images.data(),b.images.size()},MaxSnapshotBytes);
-                            if(!snap){descriptor_fail_reason=9;descriptor_safe=false;}
-                            else {parallel_descriptor_bytes=snap->OwnedBytes()+128;parallel_push_writes=std::make_shared<const DescriptorSnapshot>(std::move(*snap));}
-                        }
-                    }
-                }
-            } catch(const std::bad_alloc&) {descriptor_fail_reason=9;descriptor_safe=false;parallel_push_writes.reset();}
-        }
-        if(descriptor_safe && b.writes.empty() && native_vi_receipt_used &&
-           (!prepared->proof_context->Valid(prepared->proof_mode_state) ||
-            prepared->unmap_gen!=unmap_generation.load(std::memory_order_acquire) ||
-            !buffer_freshness_certified || buffer_log.Seq()!=buffer_freshness_seq)) {
-            descriptor_fail_reason=10;descriptor_safe=false;
-        }
-        whole_phases.Next(7);
-#if !defined(NDEBUG)
-        if(sample_preflight) {
-            NATIVE_DIAGNOSTIC(++parallel->preflight_samples);
-            NATIVE_DIAGNOSTIC(parallel->preflight_wall_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-preflight_begin).count());
-            if(preflight_cpu_started && DescriptorThreadCpu100ns(preflight_cpu_end) && preflight_cpu_end>=preflight_cpu_begin) {
-                NATIVE_DIAGNOSTIC(++parallel->preflight_cpu_samples);NATIVE_DIAGNOSTIC(parallel->preflight_cpu_100ns+=preflight_cpu_end-preflight_cpu_begin);
-            }
-        }
-
-#endif
-        if(native_vi_attempted) {
-            if(descriptor_safe && native_vi_receipt_used) {NATIVE_DIAGNOSTIC(++parallel->native_vi_accepts);NATIVE_DIAGNOSTIC(parallel->native_vi_skipped+=native_vertex_skipped);}
-            else NATIVE_DIAGNOSTIC(++parallel->native_vi_fallbacks);
-        }
-        if(native_upload_attempted) {
-            if(descriptor_safe && native_upload_receipt_used) {NATIVE_DIAGNOSTIC(++parallel->native_upload_accepts);NATIVE_DIAGNOSTIC(parallel->native_upload_skipped+=prepared->uploads.size());}
-            else NATIVE_DIAGNOSTIC(++parallel->native_upload_fallbacks);
-        }
-        if(cheap_eligible && !descriptor_safe){NATIVE_DIAGNOSTIC(++parallel->descriptor_rejected);NATIVE_DIAGNOSTIC(++parallel->descriptor_fail_reasons[descriptor_fail_reason]);}
-        if(ParallelGateDiagEnabled()) {
-            u64 mask=0;const auto fail=[&](u32 bit,bool bad){if(bad)mask|=u64{1}<<bit;};
-            fail(0,!RytyGtsInRace());fail(1,EmulatorSettings.IsPatchShaders());
-            fail(2,r.FrameDumpActive() || SceneTrace::Id() || Native::GpuCheckpoints::Requested() || GpuMarkers::On());
-            fail(3,!native_attachment);fail(4,sampled_alias || has_feedback);
-            fail(5,!extended && targets.state.num_color_attachments!=1);fail(6,prohibited_clear);
-            fail(7,!extended && (db.has_depth || db.has_stencil));fail(8,quad_list || quad_triangles || (!extended && is_indexed));
-            fail(9,scale_composition || native_fsr_composition);fail(10,vertex_preflight && !vertex_safe && !vi->buffers.empty());
-            fail(11,vertex_preflight && !vertex_safe && (!vi->input_bindings.empty() || !vi->attributes.empty()));fail(12,!index_safe);
-            fail(13,!prepared || !from_prepared || prepared->pipeline!=pipeline || !prepared->pipeline_keepalive);
-            for(const auto* stage:pipeline->GetStages()) if(stage) {
-                fail(14,(stage->sw_stage!=Shader::SwStage::Vertex && stage->sw_stage!=Shader::SwStage::Fragment) || stage->uses_patches);
-                fail(15,!stage->attribute_flags_known);fail(16,!stage->resource_usage_known);fail(17,stage->translation_failed);
-                fail(18,stage->has_fetch_shader && !(vertex_requested && has_vertex_input && (!vertex_preflight || vertex_safe) && stage->sw_stage==Shader::SwStage::Vertex));fail(19,stage->uses_dma || (stage->uses_direct && !ParallelD2Enabled()));
-                fail(20,!stage->fmasks.empty() || stage->has_storage_images);fail(21,stage->uses_shader_clock);
-                fail(22,std::ranges::any_of(stage->buffers,[](const auto& buffer){return buffer.is_written;}));
-            }
-            const bool stable=(mask==0)==cheap_eligible;
-            fail(23,cheap_eligible && (b.writes_buffers || !b.gpu_writes.empty() || !b.stored.empty()));
-            fail(24,cheap_eligible && !descriptor_safe && !b.writes_buffers && b.gpu_writes.empty() && b.stored.empty());
-            parallel->gates.Add(mask,stable);
-        }
-        // A streaming reservation covers each descriptor snapshot before its
-        // immutable slot becomes visible to the recording worker.
-        // WIDE-008/031/060: the 32:9 draws set their own viewports and scissors around the
-        // draw (record_wide_draw), which a worker's captured draw does not replay.
-        const bool wide_draw=hud_spread || widen_3d || widen_flat || RytyGtsPhotoMode();
-        const bool eligible=!wide_draw && !pipeline->UsesShaderObjects() && descriptor_safe && parallel_descriptor_bytes<=
-            Native::Parallel::PassCoordinator::StreamDescriptorBytesPerDraw;
-        if(eligible) {NATIVE_DIAGNOSTIC(++parallel->eligible);
-            if(parallel->active)NATIVE_DIAGNOSTIC(++parallel->eligible_in_active_scope);
-            else if(s.rendering)NATIVE_DIAGNOSTIC(++parallel->eligible_in_serial_scope);
-            else NATIVE_DIAGNOSTIC(++parallel->eligible_at_boundary);
-        }
-        if(eligible && same_serial_scope)
-            parallel->NoteSerialEligible();
-        else parallel->FinishSerialEligibleRun();
-        // Bound stable storage for incremental publication. Every draw still
-        // passes the existing admission proof before worker visibility.
-        u32 close_reason=0;
-        if(parallel->active && ((!eligible && (close_reason|=CloseIneligible,true)) ||
-           (!s.rendering && (close_reason|=CloseNotRendering,true)) ||
-           (!(s.render==targets.state) && (close_reason|=CloseTarget,true)) ||
-           (parallel->active->draws.size()>=Native::Parallel::PassCoordinator::StreamDrawLimit && (close_reason|=CloseFull,true)))) {
-            if(close_reason!=CloseIneligible || !ContinueSmallParallelPass(targets.state,close_reason,inline_safe)) {
-                EndRendering(close_reason);PassBarrier(); // continuation uses LOAD, with an attachment dependency
-            }
-        }
-        const bool split_now=split_candidate && s.rendering && !parallel->active && s.render==targets.state;
-        if(eligible && !parallel->active && (!s.rendering || split_now)) {
-            // Allocate every packet container before changing logical rendering.
-            try {
-                if(split_now)NATIVE_DIAGNOSTIC(++parallel->serial_split_attempts);
-                parallel->sync_pins.Collect(r.scheduler.GetWorkSemaphore()->KnownGpuTick(),
-                    [&](auto& callback) noexcept {return Native::Rhi::TryEnqueueCompleted(*device,callback);});
-                const auto slot=parallel->sync_pins.Reserve();
-                if(slot!=Native::Parallel::SyncOwnerPins<>::Invalid) {
-                    parallel->pin_slot=slot;
-                    struct ReservedPinGuard {
-                        ParallelRuntime* parallel;
-                        bool committed=false;
-                        ~ReservedPinGuard() noexcept {
-                            if(!committed) {
-                                if(!parallel->sync_pins.CancelEmpty(parallel->pin_slot))std::terminate();
-                                parallel->pin_slot=Native::Parallel::SyncOwnerPins<>::Invalid;
-                            }
-                        }
-                    } reserved_pin{parallel};
-                    parallel->scratch_draws.reserve(Native::Parallel::PassCoordinator::StreamDrawLimit);
-                    const u64 epoch=r.scheduler.CurrentTick();
-                    auto lease=std::make_shared<const u64>(epoch);
-                    Native::Parallel::Pass pass{};pass.target=targets.state;pass.resource_lease=lease;pass.extended_verified=extended;
-                    bool prebind_ok=true;
-                    if(split_now) {
-                        const auto* prebind_list=s.list;
-                        const auto prebind_cmd=s.cmd.Direct();
-                        parallel_bindings.write_structure_proven=true;
-                        set_count_proof();
-                        {ScopedParallelBindingCapture capture{parallel_bindings};PushBindings(*pipeline,vk::PipelineBindPoint::eGraphics,b);}
-                        if(!b.writes.empty())for(u32 i=0;i<b.grouped_writes.size();++i) {
-                            if(i==pipeline->PushSet() || b.grouped_writes[i].empty())continue;
-                            parallel_required_sets|=u32{1}<<i;
-                            if(!parallel_bindings.sets[i])prebind_ok=false;
-                        }
-                        prebind_ok=prebind_ok && s.rendering && !parallel->active && s.render==targets.state &&
-                            s.list==prebind_list && s.cmd.Direct()==prebind_cmd && r.scheduler.CurrentTick()==epoch;
-                        if(!prebind_ok)parallel->descriptor_updates.Flush(r.instance.GetDevice(),PendingDescriptorUpdates::Abandoned);
-                    }
-                    if(prebind_ok) {
-                        static_assert(std::is_nothrow_move_constructible_v<Native::Parallel::Pass>);
-                        pass.draws.swap(parallel->scratch_draws);
-                        auto active=std::make_shared<Native::Parallel::Pass>(std::move(pass));
-                        if(split_now) {EndRendering();PassBarrier();serial_split_started=true;NATIVE_DIAGNOSTIC(++parallel->serial_split_success);serial_split_prebound=true;}
-                        parallel->epoch=epoch;parallel->lease=std::move(lease);parallel->active=std::move(active);
-                        parallel->stream_attempted=false;
-                        parallel->active_list=s.list;parallel->active_cmd=s.cmd.Direct();
-                        NATIVE_DIAGNOSTIC(parallel->pass_closure.origin=split_now?0:preclosed_serial_scope?1:2);
-                        reserved_pin.committed=true;
-                        s.rendering=true;s.render=targets.state;NATIVE_DIAGNOSTIC(++stats.passes);NATIVE_DIAGNOSTIC(++parallel->passes);
-                    }
-                } else NATIVE_DIAGNOSTIC(++parallel->owner_slot_pressure);
-            } catch(const std::bad_alloc&) {
-                if(parallel->pin_slot!=Native::Parallel::SyncOwnerPins<>::Invalid)parallel->sync_pins.CancelEmpty(parallel->pin_slot);
-                parallel->pin_slot=Native::Parallel::SyncOwnerPins<>::Invalid;parallel->active.reset();parallel->lease.reset();
-            }
-        }
-        parallel_draw=parallel->active && s.rendering && s.render==targets.state && eligible;
-        if(parallel_draw){parallel_index_safe=index_safe;parallel_index_bytes=checked_index_bytes;}
-        }
-#if !defined(NDEBUG)
-        whole_phases.Stop();
-        whole_phases.phases=nullptr;
-        if(whole_sample) {
-            const u64 elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-whole_begin).count();
-            NATIVE_DIAGNOSTIC(++parallel->whole_samples);NATIVE_DIAGNOSTIC(parallel->whole_wall_ns+=elapsed);parallel->whole_max_ns=std::max(parallel->whole_max_ns,elapsed);
-            if(whole_cpu_started && DescriptorThreadCpu100ns(whole_cpu_end) && whole_cpu_end>=whole_cpu_begin){
-                NATIVE_DIAGNOSTIC(++parallel->whole_cpu_samples);NATIVE_DIAGNOSTIC(parallel->whole_cpu_100ns+=whole_cpu_end-whole_cpu_begin);
-            }
-        }
-#endif
-
-    }
     // Wait for an existing non-rendering boundary: never restart a clear pass for diagnostics.
-    if(preclosed_serial_scope && !parallel_draw)NATIVE_DIAGNOSTIC(++parallel->natural_serial_fallback);
-    if(SceneTrace::Id() && !SceneTrace::state.attempted && !s.rendering && !preclosed_serial_scope) {
+    if(SceneTrace::Id() && !SceneTrace::state.attempted && !s.rendering) {
         const auto families=r.instance.GetPhysicalDevice().getQueueFamilyProperties();
         const u32 family=r.instance.GetGraphicsQueueFamilyIndex();
         SceneTrace::Prepare(r.instance.GetDevice(),s.cmd,
             family<families.size()?families[family].timestampValidBits:0,
             r.instance.GetPhysicalDevice().getProperties().limits.timestampPeriod);
     }
-    admission_partition.Finish();
     // Deferred readers own their pipeline and copy descriptor metadata; GPU objects
     // remain alive under the stream's existing graphics retirement policy.
     const auto lds_proposed_size = pipeline->LdsEmulation() ? TessLdsScratchLayout(regs.num_indices,
@@ -6299,14 +4695,14 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         const bool goes_on = fold_pass != 0 && s.rendering && s.pass_serial == fold_pass; // PERF-GT7-1160
         if (fold_pass != 0 && !goes_on) [[unlikely]] PassBarrier(); // something ended the pass meanwhile: the draw gets its own, as before
         [[maybe_unused]] const u64 pass_before = s.pass_serial;
-        if(!parallel_draw && !goes_on) BeginRendering(hud_black_state ? *hud_black_state : targets.state); // GT7-UW
+        if (!goes_on) BeginRendering(hud_black_state ? *hud_black_state : targets.state); // GT7-UW
         if (folds) [[unlikely]] {
             if (goes_on) {
                 [[maybe_unused]] const bool cleared = PassFold::ForgetClears(s.render);
 #ifdef RYGT_VR_DEV
                 if (cleared) g_fold_counts.WentOnCleared(s.serial, s.pass_serial);
 #endif
-            } else if (hud_black_state || parallel_draw) {
+            } else if (hud_black_state) {
                 s.open_pass = {};
             } else {
                 s.open_pass = {.list = s.serial, .pass = s.pass_serial, .depth = targets.depth, .colors = targets.colors, .samples = pipeline->RasterSamples()};
@@ -6499,7 +4895,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                                   : s32(std::lround(s.dynamic.viewports[0].x)));
             }
         }
-        if(!parallel_draw) s.dynamic.Commit(r.instance, CmdBuf{s.cmd});
+        s.dynamic.Commit(r.instance, CmdBuf{s.cmd});
         Rasterizer::t_dynamic_state = saved;
     }
     {
@@ -6507,82 +4903,20 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         SetupClock setup{Ctx().setup_timed, Native::MemoSetupVertexTicks};
         if (vertex_record) {
             BindVertexRecord(*vertex_record, vertex_index); // FEAT-SGT-090
-        } else if(!parallel_draw) RecordVertexIndex(*vi);
+        } else {
+            RecordVertexIndex(*vi);
+        }
     }
     const u32 index_count = vi->index_count;
     const CmdBuf cmdbuf{s.cmd};
     retired_pipeline_owners.Hold(pipeline_owner);
     {
         PhaseClock part{stats.record_ns[4]};
-        if (!parallel_draw) BindGraphics(s, *pipeline, pipeline_owner);
+        BindGraphics(s, *pipeline, pipeline_owner);
     }
     {
         PhaseClock part{stats.record_ns[5]};
-        if(parallel_draw) {
-            std::shared_ptr<AheadLease> ahead;std::function<void()> ahead_release;
-            std::size_t ahead_slot=parallel->ahead_flights.size();
-            if(!serial_split_prebound && from_prepared && prepared && AheadRequested()) {
-                ahead=std::static_pointer_cast<AheadLease>(prepared->ahead_descriptor_lease.load(std::memory_order_acquire));
-                if(ahead && ahead->context && ahead->lease && ahead->context->mode.load(std::memory_order_acquire)) {
-                    for(std::size_t n=0;n<parallel->ahead_flights.size();++n) {
-                        const auto i=(parallel->ahead_cursor+n)%parallel->ahead_flights.size();
-                        if(!parallel->ahead_flights[i].release){ahead_slot=i;parallel->ahead_cursor=(i+1)%parallel->ahead_flights.size();break;}
-                    }
-                    if(ahead_slot<parallel->ahead_flights.size()) {
-                        try {ahead_release=[owner=ahead]{};parallel_bindings.ahead=ahead.get();}
-                        catch(...) {ahead_slot=parallel->ahead_flights.size();}
-                    }
-                    else ahead->context->capacity.fetch_add(1,std::memory_order_relaxed);
-                }
-            }
-            // Retain before PushBindings: an exception after caching an ahead set must
-            // not allow its pool to reset while that cache entry is still reachable.
-            if(ahead && ahead_slot<parallel->ahead_flights.size()) {
-                parallel->ahead_flights[ahead_slot].lease=ahead;parallel->ahead_flights[ahead_slot].release=std::move(ahead_release);parallel->ahead_flights[ahead_slot].tick=0;++parallel->ahead_live;
-            }
-            if(!serial_split_prebound) {
-                // PERF-GTS-398: the worker looks the sets up when it records the draw.
-                parallel_late_bind=from_prepared && prepared && prepared->pipeline==pipeline &&
-                    CanBindLate(*pipeline,b);
-                if(parallel_late_bind) {
-                    LongSetsUpkeep();
-                } else {
-                parallel_bindings.write_structure_proven=true; // descriptor_safe validated every source row
-                set_count_proof();
-                {ScopedParallelBindingCapture capture{parallel_bindings};PushBindings(*pipeline,vk::PipelineBindPoint::eGraphics,b);}
-                }
-            }
-            if(parallel_bindings.ahead_used) {
-                ASSERT_MSG(ahead && ahead_slot<parallel->ahead_flights.size(),"ahead descriptor lease missing");
-                ahead->used=true;ahead->context->used.fetch_add(1,std::memory_order_relaxed);
-            } else if(ahead && ahead_slot<parallel->ahead_flights.size()) {
-                // No ahead set reached the cache or command stream.
-                auto& flight=parallel->ahead_flights[ahead_slot];flight.lease.reset();flight.release={};--parallel->ahead_live;
-            }
-            static_assert(Shader::Backend::MaxDescriptorSets<=32);
-            bool missing=false;
-            if(!b.writes.empty()) for(u32 i=0;i<b.grouped_writes.size();++i) {
-                if(i==pipeline->PushSet() || b.grouped_writes[i].empty())continue;
-                parallel_required_sets|=u32{1}<<i;
-                if(!parallel_late_bind && !parallel_bindings.sets[i])missing=true;
-            }
-            if(missing) {
-                // A fresh secondary cannot inherit a serial command buffer's old
-                // descriptor bindings. Never enqueue an incomplete packet.
-                if(parallel->active->draws.empty()) {
-                    NATIVE_DIAGNOSTIC(++parallel->pass_closure.empty_aborts[parallel->pass_closure.origin]);
-                    parallel->descriptor_updates.Flush(r.instance.GetDevice(),PendingDescriptorUpdates::Abandoned);
-                    ASSERT_MSG(parallel->sync_pins.CancelEmpty(parallel->pin_slot),"parallel empty owner slot not empty");
-                    parallel->pin_slot=Native::Parallel::SyncOwnerPins<>::Invalid;
-                    parallel->scratch_draws.swap(parallel->active->draws);
-                    parallel->active.reset();parallel->lease.reset();s.rendering=false;
-                    s.dynamic.Invalidate();s.pipelines.Invalidate();s.vertex_state_known=false;
-                } else {EndRendering(CloseMissingSets);PassBarrier();}
-                if(preclosed_serial_scope)NATIVE_DIAGNOSTIC(++parallel->natural_binding_skip);
-                NATIVE_DIAGNOSTIC(++parallel->missing_sets);NATIVE_DIAGNOSTIC(++stats.skipped);
-                return;
-            }
-        } else {
+        {
             const u64 push_start = Native::MemoCountsOn() ? __rdtsc() : 0; // FEAT-SGT-085
             PushBindings(*pipeline, vk::PipelineBindPoint::eGraphics, b);
             if (push_start) Native::MemoCount(Native::MemoPushTicks, __rdtsc() - push_start);
@@ -6624,66 +4958,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             for(size_t cb=0;cb<targets.colors.size();++cb)if(const auto* e=targets.colors[cb])r.FrameDumpEvent(fmt::format("scene-target id={} attachment={} address={:#x} size={}x{} format={} samples={} levels={} layers={} mask={} clear={}",SceneTrace::Id(),cb,e->info.guest_address,e->info.size.width,e->info.size.height,u32(e->info.pixel_format),e->info.num_samples,e->info.resources.levels,e->info.resources.layers,regs.color_target_mask.GetMask(cb),targets.state.color_attachments[cb].is_clear));
             for(size_t vi=0;vi<d.viewports.size();++vi){const auto& v=d.viewports[vi];r.FrameDumpEvent(fmt::format("scene-viewport id={} slot={} xy={}/{} size={}/{} depth={}/{}",SceneTrace::Id(),vi,v.x,v.y,v.width,v.height,v.minDepth,v.maxDepth));}
         }
-        if(parallel_draw) {
-            auto& draws=parallel->active->draws;
-            draws.emplace_back();
-            struct UnfinishedDrawGuard {
-                std::vector<Native::Parallel::Draw>& draws;
-                bool committed=false;
-                ~UnfinishedDrawGuard() {if(!committed)draws.pop_back();}
-            } unfinished_draw_guard{draws};
-            auto& captured=draws.back();
-            captured.pipeline=pipeline->Handle();captured.layout=pipeline->GetLayout();
-            captured.pipeline_owner=prepared->pipeline_keepalive;captured.dynamic=s.dynamic;captured.push=b.push;
-            captured.sets=parallel_bindings.sets;captured.required_sets_mask=parallel_required_sets;
-            captured.dynamic_counts=parallel_bindings.dynamic_counts;captured.dynamic_offsets=parallel_bindings.dynamic_offsets; // FIX-GTS-394
-            if(parallel_late_bind) {
-                // PERF-GTS-398: the packet points at the prepared draw, which is kept until the
-                // list's passes have been recorded (Splice).
-                prepared->late_dead_seq=long_sets.dead_count;
-                prepared->late_retire_tick=r.scheduler.CurrentTick()+1;
-                captured.late_bind=&NativeRenderer::BindLateThunk;captured.late_owner=this;captured.late_prepared=prepared;
-                late_bound_prepared.push_back(prepared);give_back.p=nullptr;
-            }
-            captured.immutable_upload_buffers_verified=true;captured.push_writes=std::move(parallel_push_writes);
-            captured.push_set=pipeline->PushSet()<captured.sets.size()?pipeline->PushSet():static_cast<u32>(captured.sets.size());
-            captured.descriptor_bytes=parallel_descriptor_bytes;
-            captured.vertex_attribute_count=static_cast<u32>(vi->attributes.size());
-            captured.vertex_binding_count=static_cast<u32>(vi->input_bindings.size());
-            captured.vertex_buffer_count=static_cast<u32>(vi->buffers.size());
-            captured.vertex_backing_verified=true;
-            captured.vertex_attributes.assign(vi->attributes.begin(),vi->attributes.end());
-            captured.vertex_bindings.assign(vi->input_bindings.begin(),vi->input_bindings.end());
-            captured.vertex_buffers.assign(vi->buffers.begin(),vi->buffers.end());
-            captured.vertex_offsets.assign(vi->offsets.begin(),vi->offsets.end());
-            captured.vertex_sizes.assign(vi->sizes.begin(),vi->sizes.end());
-            captured.vertex_strides.assign(vi->strides.begin(),vi->strides.end());
-            captured.vertices=regs.num_indices;captured.instances=instances;
-            captured.first_vertex=vertex_offset;captured.first_instance=instance_offset;
-            if(is_indexed) {captured.indexed=true;captured.index_backing_verified=parallel_index_safe;
-                captured.index_buffer=vi->index_buffer;captured.index_offset=vi->index_offset;captured.index_size=parallel_index_bytes;
-                captured.index_type=vi->index_type;captured.vertex_offset=s32(vertex_offset);}
-            ASSERT_MSG(parallel->sync_pins.Pin(parallel->pin_slot,captured.pipeline_owner),"parallel pipeline owner pin failed");
-            if(ParallelGateDiagEnabled()) {const auto n=captured.vertex_buffer_count;
-                NATIVE_DIAGNOSTIC(++parallel->captured_vertex_counts[n==0?0:n==1?1:n<4?2:n<8?3:n<16?4:n<32?5:6]);NATIVE_DIAGNOSTIC(parallel->captured_vertex_sum+=n);}
-            unfinished_draw_guard.committed=true;pending_draw_guard.committed=true;NATIVE_DIAGNOSTIC(++parallel->draws);
-            if(serial_split_started)NATIVE_DIAGNOSTIC(++parallel->serial_split_first_draws);
-            if(preclosed_serial_scope)NATIVE_DIAGNOSTIC(++parallel->natural_captured);
-            // Use one worker invocation and command list for the whole scope.
-            // Publish from the first fully admitted draw. Later packets share
-            // this worker/list and retain the ordered prefix until pass closure.
-            if(parallel->draw_stream || !parallel->stream_attempted) {
-                parallel->descriptor_updates.Flush(r.instance.GetDevice(),PendingDescriptorUpdates::EndPass);
-                if(parallel->draw_stream) {
-                    ASSERT_MSG(parallel->coordinator->PublishStream(parallel->draw_stream,draws.size()),
-                               "parallel draw publication failed");
-                } else {
-                    parallel->stream_attempted=true;
-                    parallel->draw_stream=parallel->coordinator->BeginStream(parallel->epoch,parallel->active,
-                        s.list,parallel->lease);
-                }
-            }
-        } else {
+        {
         SceneTrace::GpuBegin(s.cmd);
         if (Native::GpuCheckpoints::Requested()) {
             const auto vs_hash = vs_info.pgm_hash, fs_hash = fs ? fs->pgm_hash : 0;
@@ -7404,7 +5679,6 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             seg->width = s.render.width, seg->height = s.render.height, seg->layers = s.render.num_layers;
         }
     }
-    RecordPartitionClock tail_partition{parallel?&parallel->record_partition[partition_mode][1]:nullptr};
     if (only_reads_depth && s.rendering && s.cmd.Ring() && s.lds_readers.empty() && feedback_merges()) {
         s.fb_restore = feedback_barriers(depth_read_layout, vk::ImageLayout::eGeneral);
         s.fb_open = true; // PERF-GT7-426
@@ -7683,12 +5957,12 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         const bool plain =
             versions && versions->Known() && s.list && s.rendering && s.kept_pass.registers != 0 &&
             s.kept_pass.pass == s.pass_serial && s.kept_pass.list == s.serial && !clears && (!indirect || Native::RepeatDrawsOfAnyState()) &&
-            !world_hud && !quad_list && !use_game_taa && !prepared && !retained_tag && !retained_draw &&
+            !world_hud && !quad_list && !use_game_taa &&
             !hud_black_state && !hud_white_state && !hud_batched && !hud_layer && !raw_scene_state &&
             !kept_result_state && !jitter_shift && feedback.empty() && !depth_snapshot &&
             !scale_composition && !native_fsr_composition && !scale_guest_display && !widen_flat &&
             !widen_3d && !hud_spread && !own_rule && !every_barrier && !b.failed && b.stored.empty() && b.gpu_writes.empty() &&
-            !b.writes_buffers && !b.region_writeback && !parallel && s.lds_readers.empty() && !s.fb_held &&
+            !b.writes_buffers && !b.region_writeback && s.lds_readers.empty() && !s.fb_held &&
             pipeline->LdsEmulation() == 0 && !pipeline->UsesSampleTable() &&
             !pipeline->UsesSample0Offsets() && pipeline->RasterSamples() != 2 &&
             UiHires::Get().scale == 0.0f && !Gt7TemporalRequested() && !Gt7WideNow() && !RytyWideViews() &&
@@ -7719,11 +5993,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
         }
     }
-    tail_partition.Finish();
     if (g_repeat_check.waiting) CheckRepeat(b, arguments ? &*arguments : nullptr, pipeline->GetStages());
     // PERF-GT7-384: what the next draw needs to be recorded from this one.
-    if (plain_draw && r.Rec().job != ~u64{0} && !quad_list && !quad_triangles && !from_prepared &&
-        !prepared && feedback.empty() && !depth_snapshot && !scale_composition && !native_fsr_composition &&
+    if (plain_draw && r.Rec().job != ~u64{0} && !quad_list && !quad_triangles &&
+        feedback.empty() && !depth_snapshot && !scale_composition && !native_fsr_composition &&
         !use_game_taa && !hud_layer && !hud_black_state && !hud_white_state && !hud_batched && !lds_safe_draw &&
         !pipeline->LdsEmulation() && (!regs.stage_enable.hs_en || Rasterizer::RepeatsHulls()) && b.stored.empty() && !b.writes_buffers &&
         b.gpu_writes.empty() && !b.region_writeback && !b.failed && !in_async && !world_hud &&
@@ -7754,8 +6027,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         repeated.numbers_at = kept_numbers_at;
         if (repeated.numbers) s.cmd.Ring()->ExpectMore();
     }
-    {RecordPartitionClock chunk_partition{parallel?&parallel->record_partition[partition_mode][2]:nullptr};ChunkFlushCheck();}
-    {RecordPartitionClock report_partition{parallel?&parallel->record_partition[partition_mode][3]:nullptr};Report();}
+    ChunkFlushCheck();
+    Report();
 }
 
 std::optional<NativeRenderer::IndirectBuffers> NativeRenderer::ResolveIndirect(

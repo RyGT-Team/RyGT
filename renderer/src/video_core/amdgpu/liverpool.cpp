@@ -73,7 +73,6 @@
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #ifdef RYTY_GPU
-#include "ryty_gpu/native/shadow.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
 #endif
 
@@ -1552,21 +1551,8 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     // PERF-047: the pipeline is selected now, on this thread, from these registers; the
     // recorder checks the selection against the memory it sees before using it.
     Vulkan::Rasterizer::SelectedPipelinePtr selected; // PERF-GT7-125
-    bool prepared_draw = false;
-#ifdef RYTY_GPU
-    // OPT-012: a draw a game job thread prepared is selected there (the recorder installs
-    // that selection).
-    if (!compute && direct_draw && decode_draw_packet &&
-        regs.primitive_type != PrimitiveType::QuadList &&
-        Vulkan::NativeRenderer::PreparedOn()) { // DIAG-GT7-003: off in A/B windows
-        if (auto* native = rasterizer->Native()) {
-            prepared_draw = native->HasPrepared(decode_draw_packet);
-        }
-    }
-    decode_draw_packet = nullptr;
-#endif
     const u64 draw_tag = std::exchange(decode_draw_tag, 0); // FEAT-SGT-080
-    if (direct_draw && rasterizer->SelectsPipelinesAhead() && !prepared_draw) {
+    if (direct_draw && rasterizer->SelectsPipelinesAhead()) {
         seen_regs.frame = u32(frames_decoded);
         // (PERF-GT7-384 and PERF-GT7-396's selections take part only where SelectSeenAhead does not: RepeatsDraws.)
         selected = compute       ? rasterizer->SelectComputePipelineAhead()
@@ -1597,12 +1583,6 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                                                                      : rasterizer->SelectPipelineAhead(&params, repeats, pipeline_state);
         indirect_selected = selected != nullptr;
     }
-#ifdef RYTY_GPU
-    if (!compute && !indirect_selected && Native::ShadowComparing()) {
-        // NAT-030: the pipeline the draw's job looked up on its thread, against this selection.
-        Native::ShadowCheckPipeline(selected ? selected->pipeline : nullptr, selected != nullptr);
-    }
-#endif
     // PERF-SGT-299: the pipeline selected ahead is built; read-ahead would only find it again.
     const bool built_ahead = selected && !selected->is_compute && selected->pipeline != nullptr;
     // PERF-062: the upload epoch this draw is decoded in; its pages are hashed now, on this
@@ -1685,7 +1665,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                                                  : DrawPipe::JobKind::Barrier;
 #ifndef NDEBUG
     if (trace_id) GeometryTrace::Record("queue", trace_id, decode_epoch,
-        bool(staged || selected), prepared_draw, bool(capture));
+        bool(staged || selected), false, bool(capture));
     if (trace_id) GeometryTrace::Record("queue_flags", trace_id,
         u64(kind == DrawPipe::JobKind::Neutral), compute, direct_draw, bool(staged));
 #endif
@@ -2903,40 +2883,9 @@ static void PrefetchUserData(u32 first, const u32* values, u32 count) {
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
                                            std::span<const u32> original_dcb) {
     FIBER_ENTER(dcb_task_name);
-#ifdef RYTY_GPU
-    // FIX-GTS-492: GT Sport takes a frame's command memory back at its end-of-pipe interrupt;
-    // the prepared draws kept under packets of this memory end then (see EventWriteEop).
-    if (Vulkan::NativeRenderer::PreparedLifetimeOn()) {
-        // No interrupt for a very long time: the list stays bounded. Retiring early only costs
-        // the prepared draws of what is not recorded yet.
-        if (decoded_command_ranges.size() >= 16384) {
-            if (auto* native = rasterizer ? rasterizer->Native() : nullptr) {
-                std::vector<Native::CommandRange> ranges;
-                ranges.reserve(decoded_command_ranges.size());
-                for (const auto& [begin, end] : decoded_command_ranges) {
-                    ranges.push_back({begin, end});
-                }
-                native->RetirePreparedDraws(ranges);
-            }
-            decoded_command_ranges.clear();
-        }
-        for (const auto buffer : {dcb, original_dcb}) {
-            if (!buffer.empty()) {
-                decoded_command_ranges.emplace_back(
-                    reinterpret_cast<u64>(buffer.data()),
-                    reinterpret_cast<u64>(buffer.data() + buffer.size()));
-            }
-        }
-    }
-#endif
     if (!original_dcb.empty()) {
         RecordCmdBuffer(original_dcb.data(), original_dcb.size_bytes(), false);
         decoding_submit.fetch_add(1, std::memory_order_relaxed); // DIAG-061
-#ifdef RYTY_GPU
-        if (Native::ShadowEnabled()) {
-            Native::ShadowSubmitBase(regs); // NAT-003: the state render jobs start from
-        }
-#endif
     }
     if (early_fences_pending && std::chrono::steady_clock::now() >= early_fences_at) {
         early_fences_mode = std::exchange(early_fences_pending, 0); // EXP-120
@@ -3303,17 +3252,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
-#ifdef RYTY_GPU
-                if (Native::ShadowComparing()) {
-                    Native::ShadowCheckDraw(header, regs); // NAT-003
-                }
-#endif
                 if (!rasterizer) {
                     break;
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 staged_index_offset = 0; // MT-005
-                decode_draw_packet = cmd_address; // OPT-012
                 decode_draw_tag = seen_select ? PM4CmdNop::DrawTagOf(lookahead_dcb) : 0; // FEAT-SGT-080
                 const bool world_hud = PM4CmdNop::FollowsWorldSpaceDraw(lookahead_dcb);
                 if (!world_hud) join_index_offset = 0; // PERF-GT7-837
@@ -3322,10 +3265,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         rasterizer->ScopeMarker("gfx:{}:DrawIndex2",
                                                 fmt::make_format_args(cmd_address),
                                                 [&] {
-                                                    // NAT-032: shadow checks key by it
-                                                    Vulkan::Rasterizer::t_draw_packet = cmd_address;
                                                     Recording()->Draw(true, 0, world_hud);
-                                                    Vulkan::Rasterizer::t_draw_packet = nullptr;
                                                 });
                     },
                     false, true);
@@ -3343,18 +3283,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
-#ifdef RYTY_GPU
-                if (Native::ShadowComparing()) {
-                    Native::ShadowCheckDraw(header, regs); // NAT-003
-                }
-#endif
                 if (!rasterizer) {
                     break;
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 const u32 index_offset = draw_index_off->index_offset;
                 staged_index_offset = index_offset; // MT-005
-                decode_draw_packet = cmd_address; // OPT-012
                 decode_draw_tag = seen_select ? PM4CmdNop::DrawTagOf(lookahead_dcb) : 0; // FEAT-SGT-080
                 const bool world_hud = PM4CmdNop::FollowsWorldSpaceDraw(lookahead_dcb);
                 if (!world_hud) join_index_offset = index_offset; // PERF-GT7-837
@@ -3363,10 +3297,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         rasterizer->ScopeMarker("gfx:{}:DrawIndexOffset2",
                                                 fmt::make_format_args(cmd_address),
                                                 [&] {
-                                                    // NAT-032: shadow checks key by it
-                                                    Vulkan::Rasterizer::t_draw_packet = cmd_address;
                                                     Recording()->Draw(true, index_offset, world_hud);
-                                                    Vulkan::Rasterizer::t_draw_packet = nullptr;
                                                 });
                     },
                     false, true);
@@ -3381,16 +3312,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
-#ifdef RYTY_GPU
-                if (Native::ShadowComparing()) {
-                    Native::ShadowCheckDraw(header, regs); // NAT-003
-                }
-#endif
                 if (!rasterizer) {
                     break;
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
-                decode_draw_packet = cmd_address; // OPT-012
                 decode_draw_tag = seen_select ? PM4CmdNop::DrawTagOf(lookahead_dcb) : 0; // FEAT-SGT-080
                 const bool world_hud = PM4CmdNop::FollowsWorldSpaceDraw(lookahead_dcb);
                 RecordJob(
@@ -3398,10 +3323,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         rasterizer->ScopeMarker("gfx:{}:DrawIndexAuto",
                                                 fmt::make_format_args(cmd_address),
                                                 [&] {
-                                                    // NAT-032: shadow checks key by it
-                                                    Vulkan::Rasterizer::t_draw_packet = cmd_address;
                                                     Recording()->Draw(false, 0, world_hud);
-                                                    Vulkan::Rasterizer::t_draw_packet = nullptr;
                                                 });
                     },
                     false, true);
@@ -3768,27 +3690,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::EventWriteEop: {
                 const auto event = *reinterpret_cast<const PM4CmdEventWriteEop*>(header);
                 const u64 eop_submit = decoding_submit.load(std::memory_order_relaxed);
-                // FIX-GTS-492: when this event raises the interrupt, the game takes back the
-                // command memory decoded so far (whole buffers, the rest of this one included):
-                // the prepared draws in it are dropped where the event is signaled, before its
-                // label is written (a game may poll it) and before the interrupt.
-                std::function<void()> retire_prepared = [] {};
-#ifdef RYTY_GPU
-                if (auto* native = rasterizer ? rasterizer->Native() : nullptr;
-                    native && !decoded_command_ranges.empty() &&
-                    event.int_sel.Value() != InterruptSelect::None) {
-                    auto ranges = std::make_shared<std::vector<Native::CommandRange>>();
-                    ranges->reserve(decoded_command_ranges.size());
-                    for (const auto& [begin, end] : decoded_command_ranges) {
-                        ranges->push_back({begin, end});
-                    }
-                    decoded_command_ranges.clear();
-                    retire_prepared = [native, ranges] { native->RetirePreparedDraws(*ranges); };
-                }
-#endif
                 if (draw_pipe && rasterizer && (EarlyFencesActive() || EarlyFenceAllowed())) {
                     // EXP-063: signaled now; the recorder only submits at this point.
-                    retire_prepared();
                     event.SignalFence(
                         [](void* address, u64 data, u32 num_bytes) {
                             Core::Memory::Instance()->TryWriteBacking(address, &data, num_bytes);
@@ -3807,7 +3710,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 // PERF-GT7-395: a stereo frame's end already when all of it is decoded. The game has its next
                 // frame built and only waited to submit it. Nothing of this frame is given back before the GPU
-                // is done with it (PERF-GT7-316); prepared draws stay until the recorder has used them.
+                // is done with it (PERF-GT7-316).
                 const bool at_decode = EndsEarlyAtDecode(
                     draw_pipe.get(), rasterizer, event.int_sel.Value(), eop_submit, [event, eop_submit] {
                         event.SignalFence(
@@ -3822,7 +3725,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 RecordLabelWrite(
                     reinterpret_cast<VAddr>(event.Address<u32>()),
                     FenceValueBytes(event.data_sel.Value(), event.DataDWord(), event.DataQWord()),
-                    [this, event, eop_submit, retire_prepared, at_decode] {
+                    [this, event, eop_submit, at_decode] {
                         const auto* event_eop = &event;
                         // FEAT-GT7-300: a stereo frame's end is signaled here, the recorder being
                         // done with it; the game waits for the GPU before it builds another.
@@ -3832,13 +3735,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         if (early) {
                             Vulkan::Gt7LateFrames::EndRecorded(*rasterizer);
                         }
-                        if (at_decode) {
-                            retire_prepared();
-                        } else if (early) {
+                        if (early && !at_decode) {
                             std::scoped_lock lock{g_early_end_mutex};
                             g_early_end_submit = eop_submit;
-                            g_early_end = [event, eop_submit, retire_prepared] {
-                                retire_prepared();
+                            g_early_end = [event, eop_submit] {
                                 event.SignalFence(
                                     [](void* address, u64 data, u32 num_bytes) {
                                         WriteDeferredFence(address, &data, num_bytes);
@@ -3854,13 +3754,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                             rasterizer &&
                             rasterizer->DeferFenceSignal(
                                 reinterpret_cast<VAddr>(event_eop->Address<u32>()),
-                                [event, eop_submit, retire_prepared, early] {
+                                [event, eop_submit, early] {
                                     if (early) {
                                         SignalEarlyEnd(eop_submit);
                                         Vulkan::Gt7LateFrames::EndOnGpu();
                                         return;
                                     }
-                                    retire_prepared();
                                     event.SignalFence(
                                         [](void* address, u64 data, u32 num_bytes) {
                                             WriteDeferredFence(address, &data, num_bytes);
@@ -3885,7 +3784,6 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                             if (rasterizer) {
                                 rasterizer->OnFence(Vulkan::Rasterizer::DrainSource::GfxEop);
                             }
-                            retire_prepared();
                             event_eop->SignalFence(
                                 [](void* address, u64 data, u32 num_bytes) {
                                     auto* memory = Core::Memory::Instance();

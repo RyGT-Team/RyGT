@@ -919,15 +919,6 @@ void NativeRenderer::ChunkFlushCheck() {
     if (feed_min == 0 || Ctx().stream.commands < feed_min || (Ctx().stream.commands & 15) != 0) {
         return;
     }
-    // PERF-GTS-397: not while a parallel pass is open. With parallel recording the GPU is
-    // often idle, so this ran every 16 draws: each time the open pass was closed (they
-    // averaged 19 draws of the 64 one holds), the recorder waited for the pass workers
-    // (0.6 s in 10 s at Tokyo), ended its list, submitted and began a new one, without the
-    // command ring: 12,000 to 23,000 lists and 31,000 passes in 10 s. The list is still run
-    // at SpliceAfter commands, and here once the pass has ended.
-    if (const auto* parallel = FindParallelRuntime(this); parallel && parallel->active) {
-        return;
-    }
     const u64 tick = r.scheduler.CurrentTick();
     static const u64 ahead = [] { // one list on the card and one behind it
         const char* env = std::getenv("SHADGT_FEED_GPU_AHEAD");
@@ -1145,45 +1136,6 @@ std::tuple<vk::Buffer, u64, u8*> NativeRenderer::Allocate(u64 size, u64 align, b
     if(backing_proven) *backing_proven=bool(s.chunk_handle) && s.chunk_mapped && size &&
         offset<=s.chunk_size && size<=s.chunk_size-offset;
     return {s.chunk_handle, offset, s.chunk_mapped + offset};
-}
-
-vk::DescriptorBufferInfo NativeRenderer::UploadFlatData(u32 stage, const u8* source, u32 size, bool* backing_proven) {
-    Native::SlowCallTrace<5> trace{t_timed, "upload-flat-data",
-        {"compare", "allocate", "copy-upload", "copy-reference", "finish"}};
-    trace.Next(0, reinterpret_cast<u64>(source), size);
-    const bool reuse_enabled = FlatUploadReuseEnabled() && !in_async;
-    auto& memo = UploadMemoFor(this);
-    const std::span<const u8> bytes{source, size};
-    FlatUploadMemo::Lookup lookup;
-    if (reuse_enabled) {
-        lookup = memo.Find(stage, bytes, [this](const void* data, size_t length) {
-            NATIVE_DIAGNOSTIC(stats.flat_upload_bytes_hashed += length);
-            return Native::Parallel::AdaptiveXXH3(data, length);
-        });
-        if (lookup.binding) {
-            if(backing_proven)*backing_proven=lookup.backing_proven;
-            NATIVE_DIAGNOSTIC(++stats.flat_upload_hits);
-            NATIVE_DIAGNOSTIC(stats.flat_upload_bytes_saved += size);
-            return *lookup.binding;
-        }
-    }
-    // This is also the uploaded count in the existing report: include bypasses.
-    NATIVE_DIAGNOSTIC(++stats.flat_upload_misses);
-    trace.Next(1);
-    bool allocated_backing=false;
-    const auto [buffer, offset, data] = Allocate(size, r.instance.StorageMinAlignment(), backing_proven?&allocated_backing:nullptr);
-    if(backing_proven)*backing_proven=allocated_backing;
-    trace.Next(2);
-    std::memcpy(data, source, size);
-    NATIVE_DIAGNOSTIC(stats.flat_upload_bytes_uploaded += size);
-    const vk::DescriptorBufferInfo binding{buffer, offset, size};
-    trace.Next(3);
-    if (reuse_enabled) {
-        memo.Store(lookup, stage, bytes, binding, allocated_backing);
-        if (lookup.slot < 128) NATIVE_DIAGNOSTIC(stats.flat_upload_reference_bytes += size);
-    }
-    trace.Next(4);
-    return binding;
 }
 
 vk::DescriptorPool NativeRenderer::TakeDescriptorPool() {

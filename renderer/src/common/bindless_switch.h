@@ -16,16 +16,13 @@
 namespace Common {
 
 /// What was asked for: SHADGT_BINDLESS, and while it is unset the game's default (PERF-GTS-533, PERF-GT7-318). That
-/// needs the native renderer, which alone binds these shaders, and gives way to GT Sport's parallel
-/// recorder, which records from prepared draws and their descriptor sets.
+/// needs the native renderer, which alone binds these shaders.
 inline bool BindlessAsked() {
     if (const char* v = std::getenv("SHADGT_BINDLESS"); v && *v) {
         return v[0] == '1';
     }
 #ifdef RYTY_GPU
-    const char* parallel = std::getenv("SHADGT_PARALLEL_RECORDING");
-    return VideoCore::CurrentTitleDefaults().bindless && Vulkan::NativeModeRequested() &&
-           !(parallel && parallel[0] == '1');
+    return VideoCore::CurrentTitleDefaults().bindless && Vulkan::NativeModeRequested();
 #else
     return false;
 #endif

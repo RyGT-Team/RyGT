@@ -39,7 +39,7 @@ From FEAT-GTS-275 on, an environment switch is named after where it takes effect
 
 | Prefix | Read by | Example |
 |---|---|---|
-| `SHADGT_` | only the renderer (`renderer/src/`, `renderer/ryty_gpu/`) | `SHADGT_PARALLEL_WORKERS` |
+| `SHADGT_` | only the renderer (`renderer/src/`, `renderer/ryty_gpu/`) | `SHADGT_RECORDERS` |
 | `RYGT_` | only the runtime (RyGTS: `core/`, `app/`, `plugins/`) | `RYGT_LOG_DIRECTORY` |
 | `SHARED_` | both the renderer and the runtime | `SHARED_DIAG` |
 

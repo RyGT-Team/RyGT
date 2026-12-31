@@ -118,12 +118,6 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         }
     }
 
-#ifdef RYTY_GPU
-    if (t_draw_packet != nullptr && Native::ShadowEnabled()) {
-        // NAT-032: the sharps this draw reads here, against what its job read on its thread.
-        Native::ShadowCheckSharps(t_draw_packet, SharpsHash(pipeline->GetStages()));
-    }
-#endif
     ctx->set_write_index = 0;
     ctx->set_writes.clear();
     ctx->set_write_sets.clear(); // SHD-002

@@ -8,8 +8,8 @@ constexpr bool NativeRingWindow(bool enabled, bool diagnostics, bool compare, st
     return enabled && (!diagnostics || !compare || window % 2 != 0);
 }
 
-constexpr bool NativeBeginAheadAllowed(bool reuse, bool intel, bool parallel, bool worker,
+constexpr bool NativeBeginAheadAllowed(bool reuse, bool intel, bool worker,
                                        bool has_list, bool ring_available) {
-    return reuse && !intel && !parallel && !worker && !has_list && !ring_available;
+    return reuse && !intel && !worker && !has_list && !ring_available;
 }
 }

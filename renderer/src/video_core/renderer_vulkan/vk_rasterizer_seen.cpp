@@ -623,10 +623,6 @@ struct Rasterizer::SeenTable {
     bool phase_on{true};
     bool verify_phase{}; ///< SHADGT_SEEN_AB: the fifth phase of each cycle verifies
     u32 phase_index{};
-    /// FEAT-SGT-083 (SHADGT_RETAINED_AB=1 with SHADGT_SEEN_AB): the phases turn the recorder's
-    /// retained draws on and off (and check them in the fifth) while seen-select stays on.
-    bool retained_phase{true};
-    bool retained_verify{};
     /// FEAT-SGT-094: the last pixel stage selected here, and its number.
     struct {
         const Shader::Info* info{};
@@ -706,14 +702,6 @@ struct Rasterizer::SeenTable {
         for (auto line = from & ~std::uintptr_t{63}; line < from + bytes; line += 64) Common::FetchWrite(reinterpret_cast<const void*>(line));
     }
 };
-
-static bool RetainedAb() {
-    static const bool on = [] {
-        const char* v = std::getenv("SHADGT_RETAINED_AB");
-        return v && v[0] == '1';
-    }();
-    return on;
-}
 
 /// FEAT-SGT-084 (SHADGT_RANGE_AB=1 with SHADGT_SEEN_AB): the phases turn the memos' checks by
 /// range on and off (on in the fifth too) while seen-select stays on.
@@ -1084,8 +1072,7 @@ void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
                 SetsAb() ? (Native::g_picture_sets_verify.load() ? "sets verify"
                             : Native::PictureSetsOn() ? "sets on" : "sets off") :
                 SetupAb() ? SetupName() :
-                RetainedAb() ? (t.retained_verify ? "retained verify" : t.retained_phase ? "retained on" : "retained off")
-                             : t.verify_phase ? "verify" : t.phase_on ? "on" : "off",
+                t.verify_phase ? "verify" : t.phase_on ? "on" : "off",
                 frames ? seconds * 1000.0 / frames : 0.0, frames, s.draws * per_frame,
                 s.hits * per_frame, s.hits ? s.hit_ticks / ticks_per_us / s.hits : 0.0,
                 misses ? s.miss_ticks / ticks_per_us / misses : 0.0,
@@ -1119,11 +1106,6 @@ void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
             t.verify_phase = false;
         } else if (LeanAb()) { // PERF-SGT-472
             SetLeanPhase(in_cycle);
-            t.phase_on = true;
-            t.verify_phase = false;
-        } else if (RetainedAb()) { // FEAT-SGT-083
-            t.retained_phase = t.phase_on;
-            t.retained_verify = t.verify_phase;
             t.phase_on = true;
             t.verify_phase = false;
         } else if (RangeAb()) { // FEAT-SGT-084
@@ -1225,16 +1207,15 @@ Rasterizer::SeenTable& Rasterizer::MadeSeenTable() {
         if (std::getenv("SHADGT_SEEN_AB")) {
             // FEAT-SGT-083: seen-select stays on
             seen_table->phase_on =
-                RetainedAb() || RangeAb() || TablesAb() || SlotsAb() || SetsAb() || SetupAb() ||
+                RangeAb() || TablesAb() || SlotsAb() || SetsAb() || SetupAb() ||
                 AreasAb() || LeanAb();
-            seen_table->retained_phase = !RetainedAb();
             if (AreasAb()) AreasPhase(0);
             else if (LeanAb()) SetLeanPhase(0);
             else if (RangeAb()) Native::g_range_memos.store(false, std::memory_order_relaxed); // phase 0: off
-            else if (TablesAb() && !RetainedAb()) Native::g_direct_tables.store(false, std::memory_order_relaxed);
-            else if (SlotsAb() && !RetainedAb()) Native::g_keep_slots.store(false, std::memory_order_relaxed);
-            else if (SetsAb() && !RetainedAb()) Native::g_picture_sets.store(false, std::memory_order_relaxed);
-            else if (SetupAb() && !RetainedAb()) SetupPhase(0);
+            else if (TablesAb()) Native::g_direct_tables.store(false, std::memory_order_relaxed);
+            else if (SlotsAb()) Native::g_keep_slots.store(false, std::memory_order_relaxed);
+            else if (SetsAb()) Native::g_picture_sets.store(false, std::memory_order_relaxed);
+            else if (SetupAb()) SetupPhase(0);
         }
     }
     return *seen_table;
@@ -1649,8 +1630,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
         selected.keepalive[0] = rec.keepalive;
         selected.keepalive[1].reset();
         selected.keepalive[2].reset();
-        selected.seen_tag = t.retained_phase ? tag : 0; // FEAT-SGT-083
-        selected.retained_verify = t.retained_verify;
+        selected.seen_tag = tag;
         rec.last_use = __rdtsc();
         rec.pipeline->NoteRetentionUse(t.coarse_now);
         ++t.hits_unscanned;
@@ -1718,7 +1698,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
                 }
             }
             RecycleSelectedPipeline(std::move(snapshot));
-            if (full) full->seen_tag = t.retained_phase ? tag : 0; // FEAT-SGT-083
+            if (full) full->seen_tag = tag;
             return full;
         }
         return snapshot;
@@ -1843,7 +1823,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
         ++t.stats.not_recorded;
         ++t.stats.refused[refused];
     }
-    if (full) full->seen_tag = t.retained_phase ? tag : 0; // FEAT-SGT-083
+    if (full) full->seen_tag = tag;
     if (stats_on) t.stats.miss_ticks += __rdtsc() - start;
     return full;
 }

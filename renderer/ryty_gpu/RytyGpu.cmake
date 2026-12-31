@@ -215,11 +215,8 @@ ryty_add_library(ryty_gpu libSceVideoOut
         # NAT-001/002: hook points in GT Sport's code for the native renderer (experimental).
         ryty_gpu/native/entry_hook.cpp
         ryty_gpu/native/gts_hooks.cpp
-        ryty_gpu/native/job_walker.cpp
-        ryty_gpu/native/parallel_pass_recording.cpp
-        ryty_gpu/native/parallel_pass_coordinator.cpp
+        ryty_gpu/native/readable_memory.cpp
         ryty_gpu/native/native_xxh512.c
-        ryty_gpu/native/shadow.cpp
         # NAT-010/011: the native renderer's backend interface and its Vulkan backend.
         ryty_gpu/native/rhi/rhi_vulkan.cpp
         ryty_gpu/native/rhi/rhi_selftest.cpp
@@ -251,7 +248,6 @@ ryty_add_library(ryty_gpu libSceVideoOut
         src/video_core/renderer_vulkan/vk_rasterizer_native_smooth_mirror.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_raised.cpp
         src/video_core/renderer_vulkan/smooth_mirror.cpp
-        src/video_core/renderer_vulkan/vk_rasterizer_native_prepared.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_dispatch.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_memory.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_eviction.cpp

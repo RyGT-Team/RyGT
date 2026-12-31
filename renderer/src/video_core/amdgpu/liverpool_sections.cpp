@@ -360,7 +360,6 @@ void Liverpool::RecordWithSections(Common::UniqueFunction<void>&& draw, bool com
 #endif
     join_index_offset.reset();
     staged_index_offset.reset();
-    decode_draw_packet = nullptr;
     s.keep.Before(draw_pipe->PushedJobs() + s.pushed, s.lead, [&] {
         return JobsWithinReach();
     });
@@ -971,7 +970,6 @@ void Liverpool::StartSections() { // at the first draw: the renderer is made by 
         if (!Common::BindlessOn()) return "there is no bindless";
         if (draw_pipe->HasStage()) return "the buffer stage is on";
         if (early_fences_mode || early_fences_pending) return "early fences are on";
-        if (Vulkan::NativeRenderer::PreparedOn()) return "prepared draws are on";
         if (Vulkan::Rasterizer::RepeatsDraws()) return "repeated draws are on";
         if (!StateVersionsOn() || !KeepPassOn()) return "SHADGT_STATE_VERSIONS or SHADGT_KEEP_PASS is off";
         if (!Common::PerfFeatureEnabled(62) || !Common::PerfFeatureEnabled(65)) return "PERF-047 or PERF-050 is off";

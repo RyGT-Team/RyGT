@@ -98,7 +98,8 @@ game thread (render job)                     submit (PGL 0x1c56610 / sceGnmSubmi
    guest address and layout, shared by all job threads; uploads untiled on the GPU with
    shadGT's tiling shaders; downloads re-tiled. Self test (RytyNativeImageSelfTest): exact round
    trips for Thin1DThin, Thin2DThin and Display2DThin with mips.
-4. **N3 Shadow mode** (done, NAT-003..009, five check races on 2026-10-19). job_walker.cpp's
+4. **N3 Shadow mode** (done, NAT-003..009, five check races on 2026-10-19; taken out with
+   PERF-SGT-593, see N4). job_walker.cpp's
    JobCursor walks each job's own commands on its thread, up to each fork (handing the state
    at that point to the child) and to the job's end; the frame's root context is walked the
    same way. shadow.cpp compares, at every draw, the registers the renderer reads with the
@@ -148,6 +149,12 @@ game thread (render job)                     submit (PGL 0x1c56610 / sceGnmSubmi
    - NAT-032: the V#/T#/S# each draw reads, hashed on the job thread and again by the recorder
      as it binds the draw (keyed by the draw packet), to see whether the game rewrites resource
      descriptors between a job's end and the GPU's turn.
+   What became of it (PERF-SGT-593, 2026-12-30): the job threads, and later workers of their own,
+   prepared draws for GT Sport (`SHADGT_NATIVE_PREPARE`), and a first recorder with several threads
+   took those (`SHADGT_PARALLEL_*`). The recorder turned bindless off, the prepared draws were on
+   by themselves only without it, and `SHADGT_RECORDERS` (PERF-SGT-516) shares passes out without them. So the job walk, the shadow
+   mode, the prepared draws and that recorder were taken out. The read-only lookup of NAT-030 and
+   NAT-031 stays: the recorder finds built pipelines with it (PERF-415).
 6. **N5 Speed**: lock-free pipeline lookups for repeated draws, pipelines built ahead from the
    shader pack.
 7. **N6 DX12**: the backend interface on D3D12, SPIR-V to DXIL, and pipelines built natively

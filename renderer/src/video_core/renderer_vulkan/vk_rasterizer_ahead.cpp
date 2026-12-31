@@ -912,7 +912,6 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     const bool same_key = std::exchange(last_selection.key, key) == key;
     const GraphicsPipeline* const pipeline_before = same_key ? last_selection.pipeline : nullptr;
     selected.seen_tag = 0; // FEAT-SGT-083
-    selected.retained_verify = false;
     selected.vertices.number = 0; // PERF-SGT-491
     std::unique_lock lk{pipeline_cache.LookupMutex()};
     refreshed = {};
@@ -1071,64 +1070,6 @@ void Rasterizer::CopyComputeStage(std::array<SelectedStage, Shader::MaxStageType
 #endif
 }
 
-const GraphicsPipeline* Rasterizer::LookupJobPipeline(std::shared_ptr<const void>& keepalive,
-                                                      const char** miss) {
-    keepalive.reset();
-    const auto& regs = liverpool->DrawRegs();
-    bool depth_copy;
-    bool stencil_copy;
-    if (ClassifyDraw(regs, depth_copy, stencil_copy) != DrawFilter::Draw) {
-        if (miss) {
-            *miss = "special draw";
-        }
-        return nullptr;
-    }
-    // A quad list's pipeline here is the triangle-list one (PERF-068: the command thread selects
-    // both and the recorder picks); its tessellated twin is looked up the same way when needed.
-    std::shared_lock lk{pipeline_cache.LookupMutex()}; // NAT-031: job threads at once
-    const auto* pipeline = pipeline_cache.LookupBuiltPipeline({});
-    keepalive = pipeline_cache.KeepAlive(pipeline);
-    if (!pipeline && miss) {
-        *miss = pipeline_cache.LookupMiss();
-    }
-    return pipeline;
-}
-
-u64 Rasterizer::SharpsHash(std::span<const Shader::Info* const> stages) {
-    static thread_local std::vector<u32> words;
-    words.clear();
-    const auto add = [](const auto& sharp) {
-        const auto* data = reinterpret_cast<const u32*>(&sharp);
-        words.insert(words.end(), data, data + sizeof(sharp) / sizeof(u32));
-    };
-    for (u32 stage = 0; stage < stages.size(); ++stage) {
-        const Shader::Info* info = stages[stage];
-        if (!info) {
-            continue;
-        }
-        words.push_back(stage);
-        for (const auto& desc : info->buffers) {
-            if (!desc.IsSpecial()) {
-                add(desc.GetSharp(*info));
-            }
-        }
-        for (const auto& desc : info->images) {
-            add(desc.GetSharp(*info));
-        }
-        for (const auto& desc : info->samplers) {
-            add(desc.GetSharp(*info));
-        }
-        for (const auto& desc : info->fmasks) {
-            add(desc.GetSharp(*info));
-        }
-    }
-    return XXH3_64bits(words.data(), words.size() * sizeof(u32));
-}
-
-u64 Rasterizer::JobSharpsHash() {
-    return SharpsHash(PipelineCache::JobInfos());
-}
-
 Rasterizer::SelectedPipelinePtr Rasterizer::SelectComputePipelineAhead() {
     // PERF-055: as SelectPipelineAhead, for a direct dispatch. -DisablePerf 66 looks every
     // compute pipeline up on the recorder, under the lookup lock, as before.
@@ -1149,7 +1090,6 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectComputePipelineAhead() {
     selected.indirect = false;
     selected.is_compute = true;
     selected.seen_tag = 0; // FEAT-SGT-083
-    selected.retained_verify = false;
     std::scoped_lock lk{pipeline_cache.LookupMutex()};
     selected.compute = pipeline_cache.ComputePipelineAhead(); // PERF-SGT-535
     if (pipeline_cache.TakeComputeDeferred()) {

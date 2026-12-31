@@ -82,17 +82,6 @@ struct GraphicsPipelineKey {
 
 class GraphicsPipeline : public Pipeline {
 public:
-    struct ParallelStageSummary {
-        bool known{true};
-        bool safe{true};
-        bool vertex_fetch{};
-        bool uses_direct{};
-    };
-
-    const ParallelStageSummary& GetParallelStageSummary() const noexcept {
-        return parallel_stage_summary;
-    }
-
     /// PERF-SGT-516: what the command thread asks before it puts a draw into a section.
     struct SectionFacts {
         u32 mrt_mask{};
@@ -219,7 +208,7 @@ public:
         GetVertexInputs(attributes, bindings, divisors, guest_buffers, step_rate_0, step_rate_1,
                         GetStage(Shader::SwStage::Vertex), raw);
     }
-    /// OPT-011: the same with the vertex stage's info given (a game job thread's copy).
+    /// OPT-011: the same with the vertex stage's info given.
     /// FEAT-SGT-090: from the V#s ReadRawVertexSharps read (raw), not read again.
     template <typename Attribute, typename Binding>
     void GetVertexInputs(VertexInputs<Attribute>& attributes, VertexInputs<Binding>& bindings,
@@ -300,9 +289,6 @@ public:
     bool OwnSmoothing() const {
         return smoothing == 2;
     }
-    bool HasEyeWords() const {
-        return std::ranges::any_of(eye_words, [](u16 words) { return words != 0; });
-    }
     /// The variants of a shader share their info and differ in how far apart the eyes' words are: noted at each draw.
     void NoteEyeWords() const {
         const auto stages = GetStages();
@@ -380,7 +366,6 @@ private:
     bool group_vertex_sharps{};
     bool single_vertex_sharp{}; ///< FEAT-SGT-090: one attribute, its V# in memory
     u32 serial{};               ///< FEAT-SGT-090
-    ParallelStageSummary parallel_stage_summary;
     SectionFacts section_facts;
 };
 
