@@ -41,6 +41,7 @@
 #include "video_core/buffer_cache/defer_import_releases.h"
 #include "video_core/buffer_cache/import_cleanup_worker.h"
 #include "video_core/buffer_cache/imported_view_lease.h"
+#include "ryty_gpu/native/freed_memory.h"
 #include "video_core/buffer_cache/imported_part_plan.h"
 #include "video_core/renderer_vulkan/buffer_families.h"
 #include "ryty_gpu/native/slow_call_trace.h"
@@ -88,6 +89,13 @@ MapAliasFn MapAlias() {
 #else
     return nullptr;
 #endif
+}
+
+/// DIAG-SGT-586: a view of game memory the GPU should be done with goes now, or a while later. It costs no memory of its own.
+template <class Free>
+void FreeView(Free&& free) {
+    if (Native::FreedMemory::Holds(Native::FreedMemory::GameMemory)) Native::FreedMemory::Later(Native::FreedMemory::GameMemory, 0, std::forward<Free>(free));
+    else free();
 }
 
 UnmapAliasFn UnmapAlias() {
@@ -874,10 +882,12 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
         lease = std::make_shared<ImportedViewLease>(
             [device, unmap_alias, memory, alias, owned = wrapper,
              keep = dmabuf_keep]() mutable {
-                owned.reset();
-                keep.clear();
-                VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(device, memory, nullptr);
-                unmap_alias(alias);
+                FreeView([device, unmap_alias, memory, alias, owned = std::move(owned), keep = std::move(keep)]() mutable {
+                    owned.reset();
+                    keep.clear();
+                    VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(device, memory, nullptr);
+                    unmap_alias(alias);
+                });
             });
         // PERF-SGT-257: with fragment reads in place by descriptor (thousands of span binds a
         // second), the smaller alias is kept, beside the new one, until the unmap that meets
@@ -1206,10 +1216,12 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
         lease = std::make_shared<ImportedViewLease>(
             [vk_device, unmap_alias, memory, alias, owned = wrapper,
              keep = dmabuf_keep]() mutable {
-                owned.reset();
-                keep.clear();
-                VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(vk_device, memory, nullptr);
-                unmap_alias(alias);
+                FreeView([vk_device, unmap_alias, memory, alias, owned = std::move(owned), keep = std::move(keep)]() mutable {
+                    owned.reset();
+                    keep.clear();
+                    VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(vk_device, memory, nullptr);
+                    unmap_alias(alias);
+                });
             });
         const auto [it, inserted] = views.emplace(
             base, View{base, end, alias, memory, buffer, device_address, lease, wrapper});
