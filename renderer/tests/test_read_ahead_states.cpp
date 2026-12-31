@@ -17,6 +17,7 @@
 #include "video_core/amdgpu/keep_close.h"
 #include "video_core/amdgpu/read_ahead_states.h"
 #include "video_core/amdgpu/regs_delta.h"
+#include "video_core/amdgpu/regs_versions.h"
 #include "video_core/amdgpu/state_blocks.h"
 
 using AmdGpu::ReadAheadStates;
@@ -96,6 +97,52 @@ TEST(KeepClose, HoldsWithARealRecorder) {
     const auto counts = keep.Take();
     EXPECT_TRUE(most < 128 || counts.gave_up != 0) << most; // (given up: the recorder's thread was not on a core)
     EXPECT_GT(counts.waits + counts.gave_up, 10u);
+}
+
+TEST(TurnPairs, ComparesEachTurnWithTheOneBeforeIt) {
+    using namespace std::chrono_literals;
+    AmdGpu::TurnPairs pairs{16};
+    AmdGpu::TurnPairs::Clock::time_point at{1h};
+    // Eight turns; the lap gets heavier by 1 ms a turn, arm 1 is 3 ms quicker, by turns 1 ms more or less.
+    for (u64 frame = 0; frame <= 128; ++frame) {
+        pairs.Begin(frame, at);
+        const u64 turn = frame / 16;
+        const s64 us = 20000 + s64(turn) * 1000 - (turn % 2 == 0 ? 0 : 4000 + (turn % 4 == 1 ? 1000 : -1000));
+        at += std::chrono::microseconds{frame % 16 < 3 ? 40000 : us}; // the first three do not count
+    }
+    const auto all = pairs.Take()[1];
+    EXPECT_EQ(all.pairs, 4u);
+    EXPECT_NEAR(all.difference, -3.0, 1e-6);
+    EXPECT_NEAR(all.error, std::sqrt(4.0 / 3 / 4), 1e-6); // -4, -2, -4, -2
+    EXPECT_EQ(pairs.Take()[1].pairs, 0u);
+    // A hitch leaves out its pair, and so does a turn that was not seen whole.
+    for (u64 frame = 129; frame <= 256; ++frame) {
+        pairs.Begin(frame, at);
+        at += frame == 184 ? 200ms : 20ms;
+    }
+    const auto rest = pairs.Take();
+    EXPECT_EQ(rest[1].pairs, 3u);
+    EXPECT_NEAR(rest[1].difference, 0.0, 1e-6);
+    EXPECT_EQ(rest[0].hitches, 0u);
+    EXPECT_EQ(rest[1].hitches, 1u);
+}
+
+TEST(TurnPairs, ComparesSeveralArmsWithTheFirstOfTheirRound) {
+    using namespace std::chrono_literals;
+    AmdGpu::TurnPairs pairs{16, 3};
+    AmdGpu::TurnPairs::Clock::time_point at{1h};
+    for (u64 frame = 0; frame <= 16 * 9; ++frame) { // three rounds: 15 ms, 14.4 and 14.2; a hitch in the last turn of arm 0
+        pairs.Begin(frame, at);
+        const u64 turn = frame / 16;
+        static constexpr std::array<s64, 3> us{15000, 14400, 14200};
+        at += frame == 100 ? 90ms : std::chrono::microseconds{us[turn % 3]};
+    }
+    const auto all = pairs.Take();
+    EXPECT_EQ(all[1].pairs, 2u);
+    EXPECT_NEAR(all[1].difference, -0.6, 1e-6);
+    EXPECT_EQ(all[2].pairs, 2u);
+    EXPECT_NEAR(all[2].difference, -0.8, 1e-6);
+    EXPECT_EQ(all[0].hitches, 1u);
 }
 
 TEST(FrameTurns, CountsTheFramesOfEachArmPastTheFirstThree) {
@@ -399,4 +446,29 @@ TEST(ReadAheadStates, DrawPacketRegistersDoNotMakeANewState) {
     EXPECT_TRUE(ReadAheadStates::AffectsPipeline(0xA29F, 1));
     regs[0xA29F] = 1;
     EXPECT_TRUE(states.Offer(regs));
+}
+
+TEST(RegVersions, CopyChangedFindsEachRegister) {
+    // FEAT-SGT-536: with and without AVX2 the same registers count, and all of the block is copied.
+    using Masks = AmdGpu::RegGroupMasks;
+    std::array<u32, Masks::BlockDwords> was{}, now{};
+    for (u32 i = 0; i < Masks::BlockDwords; ++i) was[i] = now[i] = i * 0x01000193u;
+    Masks::Block masks{};
+    for (u32 i = 0; i < Masks::BlockDwords; ++i) masks[i % masks.size()] |= 1u << i;
+    auto to = was;
+    EXPECT_EQ(AmdGpu::CopyChanged(now.data(), to.data(), masks), 0u);
+    for (u32 i = 0; i < Masks::BlockDwords; ++i) {
+        for (const u32 bit : {0x1u, 0x80000000u}) {
+            auto from = now;
+            from[i] ^= bit;
+            to = was;
+            EXPECT_EQ(AmdGpu::CopyChanged(from.data(), to.data(), masks), 1u << (i % masks.size())) << i;
+            EXPECT_EQ(to, from) << i;
+        }
+    }
+    auto from = now;
+    from[0] ^= 1, from[31] ^= 1;
+    to = was;
+    EXPECT_EQ(AmdGpu::CopyChanged(from.data(), to.data(), masks), 1u | 1u << (31 % masks.size()));
+    EXPECT_EQ(to, from);
 }

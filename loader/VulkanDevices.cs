@@ -78,6 +78,19 @@ namespace RyGT
             return false;
         }
 
+        /// FEAT-GT7-1311: the same for an NVIDIA card. With Automatic it is taken where there is one.
+        internal static bool PlaysOnNvidia(IList<VulkanDevice> devices, string uuid, int index)
+        {
+            Func<VulkanDevice, bool> nvidia = device => device.Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                                        device.Name.IndexOf("GeForce", StringComparison.OrdinalIgnoreCase) >= 0;
+            foreach (var device in devices)
+            {
+                if (uuid.Length == 0 && index < 0) { if (nvidia(device)) return true; }
+                else if (uuid.Length != 0 ? string.Equals(device.Uuid, uuid, StringComparison.OrdinalIgnoreCase) : device.Index == index) return nvidia(device);
+            }
+            return false;
+        }
+
         public static List<VulkanDevice> Enumerate()
         {
             IntPtr instance = IntPtr.Zero, application = IntPtr.Zero, devices = IntPtr.Zero;

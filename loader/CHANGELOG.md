@@ -9,6 +9,10 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-GT7-1311: the Display page's list "Renderer" has Native (Multithreaded), which draws the long parts of a picture with
+  three processor threads instead of one (`SHADGT_RECORDERS=3`); GT7 has this list now, too. NVIDIA cards only, not in a
+  headset, in GT Sport in races and experimental: no gain there so far. One thread stays the default in both games; the
+  lists advise against several with a processor of 6 cores or fewer.
 * FEAT-RT-185: the launcher names GT7 and GT Sport files (`gt*.vol`) that are missing or empty: on the
   Game page, in Set up's log, and with a question at Play. Without some of them GT7 starts, but races stay on the
   loading screen forever (#218, #455). For GT7 1.71 and 1.73 and GT Sport 1.69 files with the wrong size are named too, and

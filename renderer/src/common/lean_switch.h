@@ -21,7 +21,7 @@ inline std::atomic<LeanPhase> g_lean_phase{LeanPhase::AsSet};
 inline std::atomic<bool> g_lean{true}; ///< set by NativeRenderer::SetLean only
 
 inline bool LeanOn() {
-    static constinit Common::ReadOnce<bool> env_once;
+    READ_ONCE(bool, env_once);
     const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_LEAN");
         return v && *v ? v[0] != '0' : !VrAsked();

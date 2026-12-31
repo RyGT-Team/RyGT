@@ -90,7 +90,7 @@ public:
 private:
     void Run(std::stop_token stop);
     void WaitFor(u64 value);
-    void TellStuck(const char* who, u64 value, u64 seconds);
+    void TellStuck(const char* who, u64 value, u64 seconds, bool refresh = true);
 
     struct Op {
         Common::UniqueFunction<void> fn;

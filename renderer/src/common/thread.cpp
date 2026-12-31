@@ -471,7 +471,7 @@ void MoveThreadToBackground(std::thread& thread) {
 // 12 threads the rest is 3 cores, after 2 compile cores and the owner's: GT7 ran at ~30 fps against
 // ~50 without an owner (rygt7 issue 41, Ryzen 5 7500F and 5500X3D).
 void UpdateCoreOwner(u32 slot, bool wanted) {
-    static constinit Common::ReadOnce<u32> mask_once;
+    READ_ONCE(u32, mask_once);
     const u32 mask = mask_once([] {
         const char* env = std::getenv("SHADGT_CORE_OWNERS");
         return env && *env ? u32(std::strtoul(env, nullptr, 0)) : u32{0};

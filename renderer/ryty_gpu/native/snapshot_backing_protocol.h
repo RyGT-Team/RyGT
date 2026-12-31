@@ -110,7 +110,7 @@ static_assert(std::atomic<UnsafeCallback>::is_always_lock_free);
 // functional hooks share the runtime's bitmap, including writes made before
 // the first snapshot is admitted. No C++ object crosses the DLL boundary.
 inline bool Requested() {
-    static constinit Common::ReadOnce<bool> requested_once;
+    READ_ONCE(bool, requested_once);
     const bool requested = requested_once([] {
         const char* value = std::getenv("SHADGT_NATIVE_SNAPSHOT_LEASE");
         return value && value[0] == '1' && value[1] == '\0';

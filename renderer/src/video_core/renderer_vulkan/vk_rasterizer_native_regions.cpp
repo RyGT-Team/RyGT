@@ -1,4 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's regions, mirrors and region writebacks, moved from vk_rasterizer_native.cpp.
+#include "common/read_once.h"
+#include "ryty_gpu/ryty_replay_record.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "video_core/renderer_vulkan/card_writes.h"
@@ -6,6 +8,13 @@
 
 namespace Vulkan {
 
+/// DIAG-SGT-522 (RYTY_REPLAY_EVENTS=1): where the recorder makes and drops its own copies of the game's memory.
+static void ReplayEvent([[maybe_unused]] const char* what, [[maybe_unused]] VAddr begin, [[maybe_unused]] VAddr end, [[maybe_unused]] u64 taken = 0) {
+#if defined(RYGT_REPLAY) && !defined(RYGT_REPLAY_TRAIN)
+    static const bool on = std::getenv("RYTY_REPLAY_EVENTS") != nullptr;
+    if (on) std::fprintf(stderr, "[event] %s %llx to %llx, %llu taken in\n", what, (unsigned long long)begin, (unsigned long long)end, (unsigned long long)taken);
+#endif
+}
 bool RytyRaceRunning(); // GAME-006, ryty_game_patch.cpp
 
 
@@ -83,6 +92,8 @@ struct RefreshScratch {
     std::vector<VAddr> pages;
     std::vector<RefreshPagePlan> plans; ///< at least as many
     std::vector<size_t> download_pages;
+    std::vector<vk::BufferCopy> joined; ///< PERF-SGT-526: copies out of `joined_from`, not recorded yet
+    vk::Buffer joined_from{};
 
     void Clear() {
         const size_t used = std::min(pages.size(), plans.size());
@@ -90,6 +101,7 @@ struct RefreshScratch {
         if (plans.size() > 1024) std::vector<RefreshPagePlan>{}.swap(plans); // (a large one gives it back)
         pages.clear();
         download_pages.clear();
+        joined.clear();
     }
 };
 } // namespace
@@ -246,6 +258,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         return !(env && env[0] == '0');
     }();
     RytyVr::Events::Note(in_async ? "region made by compute" : "region made", begin, end - begin);
+    ReplayEvent(in_async ? "region made by compute" : "region made", begin, end, merged.size());
     if (!merged.empty()) RytyVr::Events::Note(in_async ? "  by compute, with others taken in" : "  with others taken in", begin, merged.size());
     std::vector<Native::RegionInitRange> covered;
     covered.reserve(merged.size());
@@ -307,6 +320,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         region.gpu_pages->merge(*old.gpu_pages);
         region.dirty_sorted = false;
     }
+    KeepRoomInHeld(region); // PERF-SGT-516
     s.buffers_written = true;
     // CPU writes to it from now on are copied in before its next use.
     WatchPages(begin, end - begin);
@@ -424,7 +438,8 @@ void NativeRenderer::SortRegionWrites() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::SortRegionWrites}; // DIAG-SGT-023
     if (region_being_made.second != 0) return; // FIX-GT7-794: they wait until it is in the map
     // PERF-SGT-469
-    if (!has_pending_region_writes.load(std::memory_order_acquire) ||
+    // PERF-SGT-516: in a section the main recorder files them afterwards
+    if (!(has_pending_region_writes.load(std::memory_order_acquire) & !Ctx().section) ||
         !has_pending_region_writes.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
@@ -676,7 +691,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
         return std::nullopt;
     }
     if (mirror) {
-        if (!RefreshMirror(*mirror)) {
+        if (!DrawRefreshMirror(*mirror)) { // (PERF-SGT-516)
             g_mirror_miss = 2;
             return std::nullopt;
         }
@@ -1197,6 +1212,7 @@ void NativeRenderer::MakePendingMirrors() {
                                       .filled = r.scheduler.CurrentTick(),
                                       .asked = std::make_unique<std::atomic<u64>[]>(((end - begin) >> 18) + 1)}); // PERF-GT7-880
         RytyVr::Events::Note("mirror made", begin, end);
+        ReplayEvent(in_async ? "mirror made by compute" : "mirror made", begin, end, taken);
         RytyVr::Events::Note("  taken in", begin, taken);
         RebuildMirrorIndex(); // PERF-SGT-046
         copied = true;
@@ -1248,6 +1264,7 @@ void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason)
         buffer_log.Note(it->second.begin, it->second.end, true); // OPT-010
         retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
         RytyVr::Events::Note("mirror dropped", it->second.begin, it->second.end);
+        ReplayEvent("mirror dropped", it->second.begin, it->second.end);
         std::unique_lock map_lock{buffer_map_mutex};
         NoteOwnedMapChange(); // PERF-GT7-133
         it = mirrors.erase(it); // freed once the GPU is done with it
@@ -1781,11 +1798,12 @@ void NativeRenderer::CompleteCpuWriteback(CpuWritebackBatch& batch) {
 // to be copied in again from guest memory, the same bytes, at the region's next use. Now the picture is only kept in
 // mind until that use (Region::held_downloads): it is copied again just into pages the CPU wrote as well.
 NativeRenderer::HeldMode NativeRenderer::HeldDownloads() {
-    static const HeldMode mode = [] {
+    READ_ONCE(HeldMode, mode_once);
+    const HeldMode mode = mode_once([] {
         const char* env = std::getenv("SHADGT_HELD_DOWNLOADS");
         if (!env || !*env) return HeldMode::On; // Kyoto Driving Park: 96 % of the copied pages, 0.4 ms of the card a picture; 1.8 million compared, none differ
         return env[0] == 'c' ? HeldMode::Compare : env[0] == '1' ? HeldMode::On : env[0] == 'n' ? HeldMode::Off : HeldMode::Count;
-    }();
+    });
     return mode;
 }
 
@@ -2319,6 +2337,17 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
                                .dstOffset = from - region.begin + part.range_offset,
                                .size = part.size});
     };
+    // PERF-SGT-526 (SHADGT_JOIN_REGION_COPIES=0: each by itself, as before): the pieces the CPU changed go into one command. None lies
+    // over another, a page's pieces are apart and its downloads come behind the barrier below, so their order says nothing.
+    static const bool join_copies = [] {
+        const char* env = std::getenv("SHADGT_JOIN_REGION_COPIES");
+        return !(env && env[0] == '0');
+    }();
+    const auto record_joined = [&] {
+        if (scratch.joined.empty()) return;
+        s.cmd.copyBuffer(scratch.joined_from, dst, scratch.joined);
+        scratch.joined.clear();
+    };
     const u8* now = nullptr; // the page's bytes (PERF-GTS-390: not the upload memory)
     const auto copy_snapshot = [&](size_t index, VAddr from, u64 bytes) {
         if (refresh[index].download_only) {
@@ -2332,6 +2361,12 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         CullWatch::Over(from, bytes, now + offset, CullWatch::g_why); // DIAG-GT7-457
 #endif
         if (lean) std::memcpy(refresh[index].mapped + offset, now + offset, bytes);
+        if (join_copies) {
+            if (scratch.joined_from != refresh[index].upload || scratch.joined.size() >= 512) record_joined();
+            scratch.joined_from = refresh[index].upload;
+            scratch.joined.push_back({.srcOffset = refresh[index].upload_offset + offset, .dstOffset = from - region.begin, .size = bytes});
+            return;
+        }
         s.cmd.copyBuffer(refresh[index].upload, dst,
                          vk::BufferCopy{.srcOffset = refresh[index].upload_offset + offset,
                                         .dstOffset = from - region.begin,
@@ -2499,6 +2534,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         NATIVE_DIAGNOSTIC(++stats.region_partial_pages);
         NATIVE_DIAGNOSTIC(stats.region_partial_bytes += changed);
     }
+    record_joined();
     if (!download_pages.empty()) {
         const vk::MemoryBarrier2 after_cpu_copy{
             .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,

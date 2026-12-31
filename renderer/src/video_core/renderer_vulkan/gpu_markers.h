@@ -42,6 +42,13 @@ inline bool On() noexcept {
     return g_on;
 }
 
+/// PERF-SGT-516 (SHADGT_GPU_MARKERS=3): dispatches and copies are marked; draws are recorded as without the switch, also by
+/// several recorders. True whenever On is.
+extern bool g_work_on;
+inline bool WorkOn() noexcept {
+    return g_work_on;
+}
+
 /// PERF-GT7-332: this thread records for the card's compute queue.
 inline thread_local bool t_async = false;
 /// Says what the compute queue and the graphics wait for, with the report.
@@ -120,13 +127,13 @@ DrawInputs& Inputs();
 /// Clears this thread's notes: at the start of each draw and dispatch (one that never reached
 /// Begin leaves nothing for the next).
 inline void ResetInputs() {
-    if (On()) Inputs() = DrawInputs{};
+    if (WorkOn()) Inputs() = DrawInputs{};
 }
 
 /// Notes one range the work reads.
 inline void NoteRange(char kind, u64 base, u64 size, u32 stride, u8 stage, u8 bound,
                       bool flag = false) {
-    if (!On()) return;
+    if (!WorkOn()) return;
     DrawInputs& in = Inputs();
     if (in.count == DrawInputs::MaxRanges) {
         if (in.dropped != 0xff) ++in.dropped;

@@ -1,6 +1,9 @@
 #include "prx/libkernel/Semaphore/include/Semaphore.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <mutex>
 
 #include <stdexcept>
 #include <string>
@@ -9,6 +12,35 @@
 KernelSemaPrivate::KernelSemaPrivate(std::int32_t initCount, std::int32_t maxCount, std::string name, bool isFifo)
  : name(std::move(name)), tokenCount(initCount), maxCount(maxCount), isFifo(isFifo), initCount(initCount) {
 }
+
+namespace {
+
+// PERF-RT-186: GT7's job threads sleep on one semaphore. Each signal woke all of them, and each one that took a token or had
+// gone away without sleeping at all did so again: 97,500 wake-ups a second in a race, 907 a picture, and after 62 % of them the
+// thread ran for less than 5 us, only to find that another one was faster. A signal wakes as many as it has tokens for now.
+// RYGT_SEMA_WAKE_ALL=1: all of them, as before.
+bool WakesAll() {
+ static const bool all = [] {
+  const char* env = std::getenv("RYGT_SEMA_WAKE_ALL");
+  return env != nullptr && env[0] == '1';
+ }();
+ return all;
+}
+
+// With the lock held, after `added` tokens came in. Nobody sleeps while a token is there for them, so the woken ones and
+// those who come past take all that is there: whoever is woken in vain found it taken, and sleeps again. A waiter that needs
+// several may be woken for too few of them while another could go on, so then all of them look for themselves.
+void WakeWaiters(KernelSema sem, int added) {
+ if (sem->largeWaiters != 0 || WakesAll()) {
+  sem->condition.NotifyAll();
+  return;
+ }
+ for (int left = std::min(added, sem->waiterCount); left > 0; --left) {
+  sem->condition.NotifyOne();
+ }
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -27,7 +59,7 @@ int APS5_VABI sceKernelPollSema(KernelSema sem, int need) {
   APS5_INVALID_ARG_EX;
  }
 
- std::lock_guard<std::mutex> lock(sem->mutex);
+ std::lock_guard lock(sem->mutex);
  if (sem->tokenCount < need) {
   return SCE_KERNEL_ERROR_EBUSY;
  }
@@ -40,12 +72,12 @@ int APS5_VABI sceKernelSignalSema(KernelSema sem, int count) {
   APS5_INVALID_ARG_EX;
  }
 
- std::lock_guard<std::mutex> lock(sem->mutex);
+ std::lock_guard lock(sem->mutex);
  if (sem->tokenCount + count > sem->maxCount) {
   return SCE_KERNEL_ERROR_EINVAL;
  }
  sem->tokenCount += count;
- sem->condition.NotifyAll();
+ WakeWaiters(sem, count);
  return KERNEL_SEMA_OK;
 }
 
@@ -54,15 +86,19 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time) 
   APS5_INVALID_ARG_EX;
  }
 
- std::unique_lock<std::mutex> lock(sem->mutex);
+ std::unique_lock lock(sem->mutex);
  ++sem->waiterCount;
+ sem->largeWaiters += need > 1;
  struct WaiterGuard {
   KernelSemaPrivate* sem;
+  int need;
   ~WaiterGuard() {
    --sem->waiterCount;
-   sem->condition.NotifyAll();
+   sem->largeWaiters -= need > 1;
+   // sceKernelDeleteSema waits until the last one has left.
+   if ((sem->deleted && sem->waiterCount == 0) || WakesAll()) sem->condition.NotifyAll();
   }
- } waiterGuard{sem};
+ } waiterGuard{sem, need};
  const auto generation = sem->cancelGeneration;
 
  const auto waitStart = std::chrono::steady_clock::now();
@@ -101,7 +137,7 @@ int APS5_VABI sceKernelCancelSema(KernelSema sem, int count, int* threads) {
  if (sem == nullptr) {
   APS5_INVALID_ARG_EX;
  }
- std::lock_guard<std::mutex> lock(sem->mutex);
+ std::lock_guard lock(sem->mutex);
  if (count > sem->maxCount) {
   return SCE_KERNEL_ERROR_EINVAL;
  }
@@ -118,7 +154,7 @@ int APS5_VABI sceKernelDeleteSema(KernelSema sem) {
   APS5_INVALID_ARG_EX;
  }
 
- std::unique_lock<std::mutex> lock(sem->mutex);
+ std::unique_lock lock(sem->mutex);
  sem->deleted = true;
  sem->condition.NotifyAll();
  sem->condition.Wait(lock, [&] { return sem->waiterCount == 0; });

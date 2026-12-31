@@ -247,22 +247,25 @@ bool PipelineCache::AlsoFits(const GraphicsPipelineKey& found, const GraphicsPip
     }
     for (u32 sw = 0; sw < MaxShaderStages; ++sw) {
         if (found.stage_hashes[sw] == other.stage_hashes[sw]) continue;
-        const Shader::Info* const matched = S().infos[sw];
-        if (!matched) return false;
-        const auto it = program_cache.find(matched->pgm_hash);
-        if (it == program_cache.end()) return false;
-        const auto& modules = it->second->modules;
-        size_t perm = 0;
-        while (perm < modules.size() && HashCombine(u64{matched->pgm_hash}, u64{perm}) != other.stage_hashes[sw]) ++perm;
-        if (perm == modules.size() || !modules[perm].info) return false;
-        auto& info = MatchInfo(*modules[perm].info); // (this thread's copy)
-        info.pgm_base = matched->pgm_base;
-        info.user_data = matched->user_data;
-        info.RefreshFlatBuf();
-        const auto spec = TryMatchingSpecialization(info, S().runtime_infos[sw], profile, Shader::Backend::StageStart(sw));
-        if (!spec || !(modules[perm].spec == *spec)) return false;
+        if (!VariantFits(S().infos[sw], sw, other.stage_hashes[sw])) return false;
     }
     return true;
+}
+
+bool PipelineCache::VariantFits(const Shader::Info* matched, u32 sw, u64 variant) {
+    if (!matched) return false;
+    const auto it = program_cache.find(matched->pgm_hash);
+    if (it == program_cache.end()) return false;
+    const auto& modules = it->second->modules;
+    size_t perm = 0;
+    while (perm < modules.size() && HashCombine(u64{matched->pgm_hash}, u64{perm}) != variant) ++perm;
+    if (perm == modules.size() || !modules[perm].info) return false;
+    auto& info = MatchInfo(*modules[perm].info); // (this thread's copy)
+    info.pgm_base = matched->pgm_base;
+    info.user_data = matched->user_data;
+    info.RefreshFlatBuf();
+    const auto spec = TryMatchingSpecialization(info, S().runtime_infos[sw], profile, Shader::Backend::StageStart(sw));
+    return spec && modules[perm].spec == *spec;
 }
 
 static bool MatchesLastSpecialization(const Shader::StageSpecialization& stored,
@@ -1067,6 +1070,7 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
             } else if (std::holds_alternative<ComputePipelineKey>(key)) {
                 auto& compute_key = std::get<ComputePipelineKey>(key);
                 compute_pipelines.erase(compute_key);
+                selection_epoch.fetch_add(1, std::memory_order_release); // PERF-SGT-535
                 pending_computes.erase(compute_key); // PERF-GTS-493
             }
         }

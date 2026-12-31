@@ -63,7 +63,7 @@ bool Make(VmaAllocator allocator, vk::Device device, Image& image, u32 side, VkF
                                  .samples = VK_SAMPLE_COUNT_1_BIT,
                                  .tiling = VK_IMAGE_TILING_OPTIMAL,
                                  .usage = VK_IMAGE_USAGE_STORAGE_BIT | more};
-    const VmaAllocationCreateInfo own{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    const VmaAllocationCreateInfo own{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, .priority = Vulkan::TargetMemoryPriority};
     if (vmaCreateImage(allocator, &info, &own, &image.image, &image.memory, nullptr) != VK_SUCCESS) {
         image = {};
         return false;

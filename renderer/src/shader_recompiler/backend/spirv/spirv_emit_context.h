@@ -17,6 +17,10 @@
 #include "shader_recompiler/ir/value.h"
 #include "shader_recompiler/profile.h"
 
+namespace Shader::IR {
+struct Program;
+}
+
 namespace Shader::Backend::SPIRV {
 
 using Sirit::Id;
@@ -196,6 +200,7 @@ public:
     /// Dword dword of the flattened user data, an offset known here.
     Id EmitFlatbufferLoadAt(u32 dword) {
         if (Sirit::ValidId(flat_constants) && dword < info.srt_info.flattened_bufsize_dw) {
+            if (const Id word = WideFlatWord(dword); Sirit::ValidId(word)) return word; // PERF-SGT-546
             // PERF-SGT-478: by address, unchecked: the binder uploads all flattened_bufsize_dw.
             return OpLoad(U32[1],
                           OpAccessChain(physical_pointer_type_u32, flat_constants, u32_zero_value,
@@ -346,6 +351,7 @@ public:
         F32,
         U64,
         F64,
+        U32x4, ///< PERF-SGT-546
         NumAlias,
     };
 
@@ -453,6 +459,24 @@ public:
     std::vector<Id> direct_table_words; ///< entry-point IDs; helpers are emitted before these
     Id direct_translate{};
     Id flat_constants{}; ///< PERF-SGT-478: main's pointer to the flattened user data, once there
+    // PERF-SGT-546 (wide_constants.cpp)
+    Id flat_constants_wide{}; ///< the same place in rows of four words
+    /// Before anything is written out: which of the program's reads of constants belong together.
+    void PlanWideConstants(const IR::Program& program);
+    void BeginWideBlock(const IR::Block* block);
+    Id WideFlatWord(u32 word);                  ///< invalid: read it alone
+    Id WideBufferWord(const IR::Inst* inst);    ///< invalid: read it alone
+    Id BufferReadWide(u32 handle, Id index);
+    struct WideRun {
+        u32 handle;
+        const IR::Inst* base; ///< null: the place is `first` alone
+        u32 first;
+        Id result;
+    };
+    std::vector<WideRun> wide_runs;
+    std::unordered_map<const IR::Inst*, std::pair<u32, u32>> wide_members;         ///< the run, the word of it
+    std::unordered_map<const IR::Block*, std::vector<u32>> wide_flat_rows;
+    std::unordered_map<u32, Id> wide_flat; ///< of the block being written out: by row, once read
     bool IsDirectBuffer(u32 handle) const;
     Id EmitDirectLoad(u32 handle, Id byte_offset, u32 bytes, Id result_type,
                       Id physical_pointer_type, const std::function<Id()>& fallback);

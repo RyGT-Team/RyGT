@@ -349,11 +349,10 @@ u8* NativeRenderer::PlaceUpload(DrawBindings& b, u64 size, u64 alignment, Planne
     return data;
 }
 
-bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu::Regs& regs,
-                                        Shader::Backend::Bindings& binding, DrawBindings& b) {
+bool NativeRenderer::AreasAllowed(u32 parts) const {
 #if defined(NDEBUG)
     // What only the full bind reports on or takes from its environment.
-    static constinit Common::ReadOnce<bool> allowed_once;
+    READ_ONCE(bool, allowed_once);
     const bool allowed = allowed_once([] {
         if (Common::DiagnosticsBuilt || BindSplitDiagOn() || GridVramMode() != 0) return false;
         // PERF-GT7-303: the plans read the game's per-frame memory where it lies, not the frame's copy; and in VR
@@ -369,13 +368,64 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
 #else
     static constexpr bool allowed = false; // debug builds watch every bind
 #endif
-    if (!allowed || stage.eye_words != 0) return false; // PERF-GT7-1155: (such a shader's words have to lie there twice)
+    return allowed && (parts & Common::BufferPlans) && !Ctx().active_slots && !widen_flat && !Native::OrderedTiming::Enabled() &&
+           !r.FrameDumpCollecting() && !SceneTrace::Id() && !GpuMarkers::On() && !InPlaceSampled() && SnapshotBelow() == 0;
+}
+
+// PERF-SGT-580: a draw without a vertex record (some 700 of GT7's 3,200 a picture: most have a buffer in the memory the game
+// writes anew for each picture, at a new address) had each of its vertex buffers and its indices looked up in full, 4 % of all
+// draw time. The areas of the planned binds know where they lie: the region, the mirror, or the view of guest memory. A range
+// in a view is offered as a mirror once a picture, which the full look-up does; listed memory gets none and is read in place.
+std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::QuickRange(VAddr base, u64 size, bool& listed, bool mirrors) {
+    constexpr u32 Needed = Common::BufferViews | Common::BufferOwners;
     const u32 parts = Common::BufferParts();
-    if (!(parts & Common::BufferPlans) || !b.TablesOnly() || Ctx().active_slots || widen_flat ||
-        Native::OrderedTiming::Enabled() || r.FrameDumpCollecting() || SceneTrace::Id() ||
-        GpuMarkers::On() || InPlaceSampled() || SnapshotBelow() != 0) {
-        return false;
+    if (size == 0 || size >= LargeRead || (parts & Needed) != Needed || !AreasAllowed(parts)) return std::nullopt;
+    RecordContext& c = Ctx();
+    if (!c.buffer_areas) c.buffer_areas = std::make_unique<BufferAreas>();
+    BufferAreas& areas = *c.buffer_areas;
+    if (has_pending_region_writes.load(std::memory_order_acquire)) SortRegionWrites();
+    const u64 stamp = AreaStamp();
+    u16& index = areas.index[BufferAreas::Place(BufferArea::Sized, base)];
+    BufferArea* area = &areas.areas[index];
+    if (!area->Holds(BufferArea::Sized, base, size, stamp) && !(area = MakeArea(areas, BufferArea::Sized, base, size, stamp, index))) {
+        return std::nullopt;
     }
+    Mirror* mirror = nullptr;
+    switch (area->way) {
+    case BufferArea::InMirror:
+        if (!mirrors) return std::nullopt;
+        mirror = area->mirror;
+        if (!mirror->dirty_pages.empty() || !MirrorOutsideCpuStacks(mirror->begin, mirror->end)) return std::nullopt;
+        mirror->Ask(base, size); // PERF-GT7-880
+        NoteMirrorUse(*mirror);
+        c.last_bound = Bound::Mirror;
+        break;
+    case BufferArea::InRegion:
+        if (!area->region->dirty_pages.empty() || area->region->HeldOver(base, size)) return std::nullopt;
+        c.last_bound = Bound::Region;
+        break;
+    case BufferArea::InView:
+        if (ListedInPlace(base, size)) {
+            listed = true;
+        } else if (mirrors && !areas.Offered(base, size, frame)) {
+            return std::nullopt;
+        }
+        c.last_bound = Bound::InPlace;
+        break;
+    default:
+        return std::nullopt;
+    }
+    c.last_mirror = mirror; // OPT-004
+    c.memo_kind = MemoKind::None;
+    NoteGraphicsUse(base, size);
+    return std::pair{vk::Buffer{Handle<VkBuffer_T>(area->handle)}, area->start + (base - area->begin)};
+}
+
+bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu::Regs& regs,
+                                        Shader::Backend::Bindings& binding, DrawBindings& b) {
+    const u32 parts = Common::BufferParts();
+    // PERF-GT7-1155: (a shader with words for the right eye has them there twice)
+    if (stage.eye_words != 0 || !b.TablesOnly() || !AreasAllowed(parts)) return false;
     if (stage.buffers.empty()) return true;
     auto& owned = Ctx().buffer_areas;
     if (!owned) owned = std::make_unique<BufferAreas>();
@@ -389,7 +439,7 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
     const bool verify = Common::g_buffer_verify.load(std::memory_order_relaxed);
     const u32* const flat = stage.flattened_ud_buf.data();
     const u64 flat_bytes = stage.flattened_ud_buf.size() * sizeof(u32);
-    const u64 alignment = r.instance.StorageMinAlignment();
+    const u64 alignment = std::max<u64>(r.instance.StorageMinAlignment(), 16); // (PERF-SGT-546)
     const u64 small_bytes = SmallBufferCopyBytes();
     const bool has_direct = plan.direct && r.buffer_cache.GetDirectMemory();
     const u32 table_set = Shader::Backend::StageSet(u32(stage.sw_stage));
@@ -416,6 +466,9 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
         }
     }
 
+    // PERF-SGT-582: the stamps of this stage's areas, asked once (each is six counts of three threads) and again behind a full
+    // bind, which may move them. (0: not asked. Moved by another thread meanwhile: as if this draw had come a moment earlier.)
+    std::array<u64, 2> stamps{};
     for (u32 i = 0; i < plan.count; ++i) {
         const u32 how = plan.parts[i].how;
         PlannedBuffer out;
@@ -492,6 +545,9 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
                            : BufferArea::OpenOther;
             } else {
                 kind = size <= small_bytes ? BufferArea::Small : BufferArea::Sized;
+                if (kind == BufferArea::Small && GpuWroteLately(frame, base, size)) {
+                    kind = BufferArea::Sized; // PERF-SGT-580: not copied, so bound as a larger one (644 a picture went the full way)
+                }
             }
             // A part of the feature that is off.
             if (open ? kind != BufferArea::OpenDirect && !(parts & Common::BufferViews)
@@ -501,7 +557,8 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
                 areas.Count(Native::MemoAreaOldPart);
                 return false;
             }
-            stamp = AreaStamp(open);
+            stamp = stamps[open];
+            if (stamp == 0) stamps[open] = stamp = AreaStamp(open);
             u16& index = areas.index[BufferAreas::Place(kind, base)];
             BufferArea* area = &areas.areas[index];
             if (!area->Holds(kind, base, size, stamp)) {
@@ -533,7 +590,7 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
                 // PERF-SGT-462, as GuestBuffer copies it. A range that can't be read as a whole goes
                 // the other way, where what can't be is zeros.
                 const void* const source = reinterpret_cast<const void*>(base);
-                if (GpuWroteLately(frame, base, size) || Native::ReadablePrefix(source, size) != size) {
+                if (Native::ReadablePrefix(source, size) != size) {
                     areas.Count(Native::MemoAreaOldWrote);
                     return false;
                 }
@@ -589,10 +646,7 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
                 }
                 // Each such range is offered as a mirror once a frame (MirrorBuffer), which the full
                 // bind does.
-                if (const u64 mixed = (base ^ (size << 40)) * 0x9E3779B97F4A7C15ull;
-                    std::exchange(areas.offered[mixed >> 54],
-                                  u32(mixed) ^ u32(frame) * 0x9E3779B1u) !=
-                    (u32(mixed) ^ u32(frame) * 0x9E3779B1u)) {
+                if (!areas.Offered(base, size, frame) && !ListedInPlace(base, size)) { // (PERF-SGT-580: listed memory gets no mirror)
                     areas.Count(Native::MemoAreaOldOffer);
                     return false;
                 }
@@ -635,6 +689,7 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
             const size_t places = b.buffer_places.size(), infos = b.buffers.size();
             const VAddr records_before = b.diag_records;
             BindBuffers(stage, regs, false, binding, b, i, i + 1);
+            stamps = {};
             const bool learn = !answered && kind >= BufferArea::OpenView && kind != BufferArea::NoKind;
             if (!answered && !learn) continue;
             const u32 offset = at < b.push.buf_offsets.size() ? b.push.buf_offsets[at] : 0u;
@@ -665,6 +720,9 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
         // PERF-SGT-525: told to the compute lanes as by the full bind. These were not (1,025 of 1,028 that meet a place the jobs write to), and
         // a job could write there while the card still drew from it. (A copy is the draw's own.)
         if (out.mode != 0 && base != 0 && !out.copy) NoteGraphicsUse(base, out.size);
+#ifdef RYGT_REPLAY // DIAG-SGT-522: these read as the full binds do. One call and no branch, so that a speed profile made in the replay fits the game's build.
+        ReplayNotePlanned(out.mode, base, out.size, kind, stage.pgm_hash, frame);
+#endif
         // Written down as BindBuffers and TableBuffer do (a row that binds nothing is zeros already).
         b.table_next[table_set] = entry + 4;
         if (at < b.push.buf_offsets.size()) b.push.buf_offsets[at] = 0;

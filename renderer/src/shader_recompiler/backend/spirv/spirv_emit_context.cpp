@@ -1543,6 +1543,16 @@ void EmitContext::DefineFlatConstants(u32 entry) {
     flat_constants = OpConvertUToPtr(TypePointer(spv::StorageClass::PhysicalStorageBuffer, block),
                                      DirectTableAddress(entry));
     Name(flat_constants, "flat_constants");
+    if (wide_flat_rows.empty()) return;
+    const Id rows = TypeArray(U32[4], ConstU32(16384U)); // PERF-SGT-546
+    Decorate(rows, spv::Decoration::ArrayStride, 16U);
+    const Id wide_block = TypeStruct(rows);
+    Decorate(wide_block, spv::Decoration::Block);
+    MemberName(wide_block, 0, "constants");
+    MemberDecorate(wide_block, 0, spv::Decoration::Offset, 0U);
+    MemberDecorate(wide_block, 0, spv::Decoration::NonWritable);
+    flat_constants_wide = OpConvertUToPtr(TypePointer(spv::StorageClass::PhysicalStorageBuffer, wide_block), DirectTableAddress(entry));
+    Name(flat_constants_wide, "flat_constants_wide");
 }
 
 Id EmitContext::DirectTableWord(u32 index) {
@@ -2016,6 +2026,9 @@ std::pair<Id, Id> EmitContext::BindlessBufferVariable(PointerType alias, bool wr
         break;
     case PointerType::U64:
         shift = 3, data_type = U64;
+        break;
+    case PointerType::U32x4: // PERF-SGT-546
+        shift = 4, data_type = U32[4];
         break;
     default:
         UNREACHABLE_MSG("FEAT-SGT-082: buffer alias {}", u32(alias));

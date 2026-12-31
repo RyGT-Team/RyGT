@@ -97,6 +97,11 @@ struct InfoPersistent {
         : hw_stage{hw_stage_}, sw_stage{sw_stage_}, pgm_hash{pgm_hash_} {}
 };
 
+#ifdef RYGT_REPLAY
+/// DIAG-SGT-522: told where a program's descriptors and constants were read from, word by word (0: nowhere).
+inline void (*g_replay_tables)(const u64* sources, size_t count) = nullptr;
+#endif
+
 struct Info : InfoPersistent {
     // Parsed while translating; guest fetch code may be reused before async results are harvested.
     std::shared_ptr<const Gcn::FetchShaderData> translated_fetch_shader;
@@ -358,6 +363,9 @@ struct Info : InfoPersistent {
                 }
             }
         }
+#ifdef RYGT_REPLAY
+        if (g_replay_tables) g_replay_tables(flattened_ud_src.data(), flattened_ud_src.size()); // DIAG-SGT-522
+#endif
         if (log) {
             log->Append(Common::FlatBufReadTag, flattened_ud_buf.data(),
                         flattened_ud_buf.size() * sizeof(u32));

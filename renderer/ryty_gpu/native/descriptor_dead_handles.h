@@ -32,14 +32,24 @@ void Note(Handle handle) {
     pending.store(true, std::memory_order_release);
 }
 
-/// The recorder: the handles noted since the last call. False when there are none.
+/// How often some were taken. Answers kept by handle value (sizes, addresses) are of one number.
+inline std::atomic<std::uint64_t> taken{0};
+
+/// A recorder: the handles noted since the last call. False when there are none.
+/// PERF-SGT-516: `taken` moves before `pending` goes, so another recorder that sees nothing pending sees that, too, and does
+/// not take a dead buffer's address for a new one of the same handle value.
 inline bool Take(std::vector<std::uint64_t>& out) {
-    if (!pending.load(std::memory_order_acquire) || !pending.exchange(false, std::memory_order_acq_rel)) {
+    if (!pending.load(std::memory_order_acquire)) {
         return false;
     }
-    out.clear();
     std::scoped_lock lock{mutex};
+    if (!pending.load(std::memory_order_relaxed)) {
+        return false; // another one was quicker
+    }
+    out.clear();
     out.swap(handles);
+    taken.fetch_add(1, std::memory_order_release);
+    pending.store(false, std::memory_order_release);
     return true;
 }
 } // namespace Native::DeadHandles

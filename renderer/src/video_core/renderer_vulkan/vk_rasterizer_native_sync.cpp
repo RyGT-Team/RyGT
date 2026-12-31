@@ -224,7 +224,7 @@ void NativeRenderer::WrittenRange(const Native::ImageEntry* entry, const DrawnRa
 }
 
 bool NativeRenderer::SubVersionsOn() {
-    static constinit Common::ReadOnce<bool> on_once;
+    READ_ONCE(bool, on_once);
     const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_SUB_VERSIONS"); // FIX-208 off: =0
         return !(env && env[0] == '0');
@@ -251,6 +251,7 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
     if (!entry) {
         return;
     }
+    SectionNoteWritten(); // PERF-SGT-516
     ++image_epoch; // FEAT-SGT-089
     auto* written = const_cast<Native::ImageEntry*>(entry);
 #if !defined(NDEBUG)
@@ -362,7 +363,7 @@ bool NativeRenderer::WholeSourcesOn() {
     // Off unless SHADGT_NATIVE_WHOLE_SOURCES=1: it did not change the black-cockpit rate it was
     // written for (64% of frames with and without), and a whole's version counted as its parts'
     // could pick its older mip 0 over a fresher plain target of the same memory.
-    static constinit Common::ReadOnce<bool> on_once;
+    READ_ONCE(bool, on_once);
     const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_WHOLE_SOURCES");
         return env && env[0] == '1';
@@ -551,7 +552,7 @@ void NativeRenderer::DrawLevelInPlace(Targets& targets, const DrawBindings& b, u
     auto* const part = const_cast<Native::ImageEntry*>(targets.colors[0]);
     const auto& info = part->info;
     // (FEAT-SGT-511: a smooth pass draws into its own picture. As one number with the levels, so the function keeps its profile.)
-    if (part->from_cpu || info.resources.levels + (u32(targets.state.smooth) << 8) != 1) return;
+    if (part->from_cpu || info.resources.levels + (u32(targets.state.smooth) << 8) + level_rule != 1) return; // (level_rule: PERF-SGT-516)
     // The pictures made of this target, and among them the one it is a level of.
     boost::container::small_vector<std::pair<Native::ImageEntry*, Native::SourcePlace>, 8> made;
     {
@@ -737,9 +738,9 @@ bool NativeRenderer::DrawCornerInPlace(Targets& targets, const DrawBindings& b, 
     const u32 width = targets.state.width, height = targets.state.height;
     // Only the glow's pictures: of this format nothing goes back to guest memory (QueueWriteback). Larger targets of the two programs
     // are looked at too, as smaller pictures drawn later may lie in their corner.
-    // (FEAT-SGT-511: a smooth pass counts as an address too high, so the function keeps its profile.)
+    // (FEAT-SGT-511: a smooth pass counts as an address too high, so the function keeps its profile; PERF-SGT-516: so does a section.)
     if (part->from_cpu || info.pixel_format != vk::Format::eB10G11R11UfloatPack32 || targets.color_formats[0] != info.pixel_format ||
-        (info.guest_address | u64(targets.state.smooth) << 40) >= 0xe000000000ULL || width == 0 || height == 0) {
+        (info.guest_address | (u64(targets.state.smooth) << 40) | (u64(level_rule) << 40)) >= 0xe000000000ULL || width == 0 || height == 0) {
         return false;
     }
     const bool all = width == info.size.width && height == info.size.height;
@@ -989,7 +990,7 @@ void NativeRenderer::RefreshSources(Native::ImageEntry& texture) {
         !(Common::DiagnosticsBuilt && Rasterizer::Traced(texture.info.guest_address, texture.info.guest_size))) {
         return;
     }
-    CheckAndRefreshSources(texture);
+    DrawRefreshSources(texture); // (PERF-SGT-516)
 }
 
 void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
@@ -1210,7 +1211,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
     }
     const Native::ImageEntry* const self = &texture;
     // The texture's own upload goes first (PERF-109: it too).
-    PrepareImages(std::span<const Native::ImageEntry* const>{&self, 1});
+    DrawPrepareImages(std::span<const Native::ImageEntry* const>{&self, 1});
     boost::container::small_vector<const Native::ImageEntry*, 16> from;
     for (const auto& pick : picks) from.push_back(pick.source);
     BarrierForFill(s, &texture, from); // the sources' pictures are written
@@ -1457,7 +1458,7 @@ void NativeRenderer::CarryShadowTiles(Native::ImageEntry& depth, Native::ImageEn
     Stream& s = Begin();
     ApplyRewrite(depth);
     const std::array<const Native::ImageEntry*, 2> both{&depth, &color};
-    PrepareImages(std::span<const Native::ImageEntry* const>{both});
+    DrawPrepareImages(std::span<const Native::ImageEntry* const>{both});
     GlobalBarrier(); // the tiles are written
     const vk::Buffer buffer{Handle<VkBuffer_T>(staging->NativeHandle())};
     s.cmd.copyImageToBuffer(vk::Image{Handle<VkImage_T>(color.image->NativeHandle())}, vk::ImageLayout::eGeneral, buffer, from);
@@ -1496,7 +1497,7 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
     // from memory (which never holds what the GPU wrote), stayed zero, so one map in two put the
     // whole scene in shadow: the flickering dark band at Alsace. Vulkan copies no colour image
     // into a depth one, so the picture goes through a buffer.
-    static constinit Common::ReadOnce<bool> on_once;
+    READ_ONCE(bool, on_once);
     const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_DEPTH_TWINS");
         return !(env && env[0] == '0');
@@ -1505,7 +1506,7 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
     if (!on || entry.from_cpu || !entry.image || info.num_samples != 1 ||
         info.props.has_stencil ||
         (!info.props.is_depth && !LiverpoolToVK::IsFormatDepthCompatible(info.pixel_format)) ||
-        !entry.possible_depth_twin.load(std::memory_order_acquire)) {
+        !DrawTwinDue(entry)) { // (PERF-SGT-516)
         return;
     }
     // PERF-GT7-765: the lookup took the shard's shared lock and walked its map for each bound target: 2.6 % of the
@@ -1594,7 +1595,7 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
     ApplyRewrite(entry);
     // Their own uploads first (a new target starts with what memory holds, NAT-127).
     const std::array<const Native::ImageEntry*, 2> both{&entry, twin};
-    PrepareImages(std::span<const Native::ImageEntry* const>{both});
+    DrawPrepareImages(std::span<const Native::ImageEntry* const>{both});
     GlobalBarrier(); // the twin's picture is written
     const vk::Buffer buffer{Handle<VkBuffer_T>(staging->NativeHandle())};
     s.cmd.copyImageToBuffer(vk::Image{Handle<VkImage_T>(twin->image->NativeHandle())},
@@ -1621,7 +1622,7 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
 }
 
 bool NativeRenderer::PartSyncOn() {
-    static constinit Common::ReadOnce<bool> on_once;
+    READ_ONCE(bool, on_once);
     const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_PART_SYNC"); // FIX-210 off: =0
         return !(env && env[0] == '0');
@@ -1643,7 +1644,8 @@ void NativeRenderer::SyncPartFromWholes(Native::ImageEntry& part, const DrawnRan
                std::max<u32>(e.info.resources.layers, 1) <= 64 &&
                e.info.type != AmdGpu::ImageType::Color3D;
     };
-    if (!PartSyncOn() || !SubVersionsOn() || part.from_cpu || range.mips == 0 ||
+    // PERF-SGT-516: in a section it is done already, and nothing wrote the wholes since
+    if (!PartSyncOn() || !SubVersionsOn() || part.from_cpu || (range.mips == 0) | (Ctx().section != nullptr) ||
         !eligible(part)) {
         return;
     }
@@ -1971,13 +1973,12 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, b
         }
         return entry.info.guest_address >= 0xf000000000ULL ? 16_MB : kCarThumbnailWriteback;
     };
-    static const bool extra_cpu_writebacks = [] {
+    READ_ONCE(bool, extra_cpu_writebacks_once);
+    const bool extra_cpu_writebacks = extra_cpu_writebacks_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_CPU");
         return !(env && env[0] == '0');
-    }();
-    for (const auto* entry : b.sampled) {
-        s.read.Add(entry, s.hud); // NAT-140
-    }
+    });
+    NotePicturesRead(s, b.sampled); // NAT-140
     if (targets && WritesAlreadyNoted(*targets)) { // FEAT-SGT-089
         Native::MemoCount(Native::MemoNoteKept);
         if (Native::g_setup_verify.load(std::memory_order_relaxed)) {

@@ -9,6 +9,7 @@
 // frame's jobs; render targets start empty and are GPU-only.
 
 #pragma once
+#include "common/recorders_switch.h"
 #include "common/read_once.h"
 #include "common/vr_switch.h"
 #include "ryty_gpu/native/layer_hash.h"
@@ -74,6 +75,9 @@ struct MadeImage {
 };
 using ImageFactory =
     std::function<MadeImage(const VideoCore::ImageInfo& info, bool render_target)>;
+/// FIX-SGT-517: takes back what the factory made when another thread had made the same picture meanwhile. Called with locks of
+/// the registry held.
+using ImageUnused = std::function<void(MadeImage&& made)>;
 
 /// NAT-104: where a render target's picture goes in a texture made of it: the texture's mip and
 /// layer and the size copied (a crop copies the texture's size from the target's corner).
@@ -305,8 +309,9 @@ public:
 
     /// NAT-100: images are made by `factory` instead of from the RHI description (native mode
     /// makes them as the texture cache does: its formats and usage).
-    void SetImageFactory(ImageFactory factory) {
+    void SetImageFactory(ImageFactory factory, ImageUnused unused = {}) {
         image_factory = std::move(factory);
+        image_unused = std::move(unused);
     }
     /// NAT-100: how much of a guest range is mapped (uploads copy only that much).
     void SetBackingValidator(std::function<bool(VAddr, u64)> validate) {
@@ -323,6 +328,7 @@ public:
         u64 offset = 0;
         u8 kind = 0; ///< FIX-153 (diagnosis): see ImageEntry::upload_kind
         bool guest_writes_tracked = false;
+        bool behind = false; ///< PERF-SGT-516: the CPU wrote there and the source does not have it yet
         std::vector<std::unique_ptr<Rhi::Buffer>> keep; ///< alive until the GPU used them
     };
     void SetUploadSource(std::function<UploadSource(const ImageEntry&, Rhi::CommandList&)> source) {
@@ -362,6 +368,9 @@ public:
     /// OPT-010: `create` false: none when there is none yet (game job threads look ahead).
     ImageEntry* Find(const VideoCore::ImageInfo& info, bool render_target, u64 frame,
                      bool create = true, bool exact_format = false);
+    /// FIX-SGT-517: as Find, for recorders that may want the same new picture at once: one makes it, the others wait for it
+    /// and take it.
+    ImageEntry* FindOrMake(const VideoCore::ImageInfo& info, bool render_target, u64 frame);
 
     /// OPT-010: whether no picture was made or dropped over any of the ranges since generation
     /// `since` (false when the log of changes no longer reaches back that far).
@@ -404,6 +413,10 @@ public:
     }
 
     /// NAT-100: whether uploads are queued (RecordUploads has work).
+    /// PERF-SGT-516: after a section: what was uploaded from regions that did not know the CPU's last writes.
+    void UploadBehindAgain();
+    /// PERF-SGT-516: set, RecordUploads on this thread leaves the queue to the recorders that filled it.
+    static inline thread_local bool only_bound = false;
     bool HasPendingUploads() {
         return upload_work.Any(upload_mutex, pending_uploads);
     }
@@ -583,6 +596,7 @@ private:
     struct Shard {
         std::shared_mutex mutex;
         std::unordered_multimap<VAddr, std::unique_ptr<ImageEntry>> images; // by guest address
+        std::mutex making; ///< FIX-SGT-517: held while a picture of this shard is made; taken before every other lock here
     };
     static constexpr u32 NumShards = 64;
     Shard& ShardOf(VAddr address) {
@@ -621,6 +635,8 @@ private:
 
     Rhi::Device& device;
     ImageFactory image_factory;
+    ImageUnused image_unused;
+    ImageEntry* MadeByAnother(ImageEntry& unused, ImageEntry& theirs) noexcept;
     std::function<bool(VAddr, u64)> backing_validator;
     std::function<u64(VAddr, u64)> memory_clamp;
     std::function<void(ImageEntry&)> upload_hook;
@@ -657,6 +673,9 @@ private:
     }
     PendingImageWork upload_work;
     std::vector<ImageEntry*> pending_uploads;
+    std::vector<ImageEntry*>& QueueToTake() noexcept;
+    std::vector<ImageEntry*> uploaded_behind; ///< upload_mutex: due again once the writes are filed (UploadBehindAgain)
+    void NoteBehind(ImageEntry& entry, bool behind);
     /// FIX-SGT-140: uploads left out when device memory ran out, due again from the next frame
     /// on (upload_mutex, like pending_uploads).
     std::vector<ImageEntry*> retry_uploads;
@@ -871,7 +890,7 @@ inline std::atomic<bool> g_range_verify{false}; ///< SHADGT_RANGE_AB's fifth pha
 inline std::array<std::atomic<u64>, MemoCounters> g_memo_counts{};
 
 inline bool MemoCountsOn() {
-    static constinit Common::ReadOnce<bool> on_once;
+    READ_ONCE(bool, on_once);
     const bool on = on_once([] {
         const char* v = std::getenv("SHADGT_MEMO_COUNTS");
         return (v && v[0] == '1') || std::getenv("SHADGT_SEEN_AB") != nullptr;
@@ -880,7 +899,7 @@ inline bool MemoCountsOn() {
 }
 
 inline bool RangeMemosOn() {
-    static constinit Common::ReadOnce<bool> env_once;
+    READ_ONCE(bool, env_once);
     const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_RANGE_MEMOS");
         return v && *v ? v[0] != '0' : !Common::VrAsked();
@@ -893,7 +912,7 @@ inline bool RangeMemosOn() {
 inline std::atomic<bool> g_direct_tables{true};
 inline std::atomic<bool> g_direct_tables_verify{false}; ///< the fifth phase: both ways, compared
 inline bool DirectTablesOn() {
-    static constinit Common::ReadOnce<bool> env_once;
+    READ_ONCE(bool, env_once);
     const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_DIRECT_TABLES");
         return !(v && v[0] == '0');
@@ -905,7 +924,7 @@ inline bool DirectTablesOn() {
 /// until any does (SHADGT_KEEP_SLOTS=0: as before; SHADGT_SLOTS_AB=1 with SHADGT_SEEN_AB: by phase).
 inline std::atomic<bool> g_keep_slots{true};
 inline bool KeepSlotsOn() {
-    static constinit Common::ReadOnce<bool> env_once;
+    READ_ONCE(bool, env_once);
     const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_KEEP_SLOTS");
         return !(v && v[0] == '0');
@@ -919,7 +938,7 @@ inline bool KeepSlotsOn() {
 inline std::atomic<bool> g_picture_sets{true};
 inline std::atomic<bool> g_picture_sets_verify{false}; ///< the fifth phase: both ways, compared
 inline bool PictureSetsOn() {
-    static constinit Common::ReadOnce<bool> env_once;
+    READ_ONCE(bool, env_once);
     const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_PICTURE_SETS");
         return !(v && v[0] == '0');
@@ -939,7 +958,7 @@ inline std::atomic<bool> g_setup_verify{[] {
 /// does only what is its own. Off by default: measured in GT7 on 2026-12-22 the two saved 0.46 ms of a
 /// 19.7 ms frame (paused), about 1% in the heavy parts of a moving replay.
 inline bool KeepPixelOn() {
-    static constinit Common::ReadOnce<bool> on_once;
+    READ_ONCE(bool, on_once);
     const bool on = on_once([] {
         const char* v = std::getenv("SHADGT_KEEP_PIXEL");
         return v && v[0] == '1';
@@ -947,12 +966,28 @@ inline bool KeepPixelOn() {
     return on;
 }
 inline bool RepeatDrawsOn() {
-    static constinit Common::ReadOnce<bool> on_once;
+    READ_ONCE(bool, on_once);
     const bool on = on_once([] {
         const char* v = std::getenv("SHADGT_REPEAT_DRAWS");
-        return v && v[0] == '1';
+        return v && *v ? v[0] >= '1' && v[0] <= '3' : Common::RecordersAsked() > 1 && !Common::recorders_refused.load();
     });
     return on;
+}
+/// PERF-SGT-579 (SHADGT_REPEAT_DRAWS=2, the default with several recorders): in a shared pass also draws with another pipeline or state than the last one's.
+inline bool RepeatDrawsOfAnyState() {
+    READ_ONCE(bool, on_once);
+    return on_once([] {
+        const char* v = std::getenv("SHADGT_REPEAT_DRAWS");
+        return v && *v ? v[0] == '2' || v[0] == '3' : Common::RecordersAsked() > 1 && !Common::recorders_refused.load();
+    });
+}
+/// PERF-SGT-583 (SHADGT_REPEAT_DRAWS=3): outside of shared passes too, where the pass has a depth picture.
+inline bool RepeatDrawsEverywhere() {
+    READ_ONCE(bool, on_once);
+    return on_once([] {
+        const char* v = std::getenv("SHADGT_REPEAT_DRAWS");
+        return v && v[0] == '3';
+    });
 }
 /// SHADGT_KEEP_CHECK=<n>: every n-th of either is done in full instead and compared (0: none).
 inline u32 KeepCheckEvery() {
@@ -965,7 +1000,7 @@ inline u32 KeepCheckEvery() {
 /// SHADGT_KEEP_AB=1: both off and on in turns of 16 frames, compared (NativeRenderer::BufferAreasFrame);
 /// not with SHADGT_SEEN_AB, whose phases compare other things.
 inline bool KeepTurnsOn() {
-    static constinit Common::ReadOnce<bool> on_once;
+    READ_ONCE(bool, on_once);
     const bool on = on_once([] {
         const char* v = std::getenv("SHADGT_KEEP_AB");
         return v && v[0] == '1' && !std::getenv("SHADGT_SEEN_AB");
@@ -978,7 +1013,7 @@ inline std::atomic<bool> g_keep_draws{true};
 /// SHADGT_SETUP_AB: by phase).
 inline std::atomic<bool> g_vertex_records{true};
 inline bool VertexRecordsOn() {
-    static constinit Common::ReadOnce<bool> env_once;
+    READ_ONCE(bool, env_once);
     const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_VERTEX_RECORDS");
         return !(v && v[0] == '0'); // PERF-GT7-907: with a headset too
@@ -987,7 +1022,7 @@ inline bool VertexRecordsOn() {
 }
 /// PERF-GT7-907: SHADGT_VERTEX_RECORDS=c compares each record with the lookup, and counts.
 inline bool VertexRecordsChecked() {
-    static constinit Common::ReadOnce<bool> env_once;
+    READ_ONCE(bool, env_once);
     return env_once([] {
         const char* v = std::getenv("SHADGT_VERTEX_RECORDS");
         return v && v[0] == 'c';

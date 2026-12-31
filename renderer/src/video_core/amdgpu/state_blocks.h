@@ -141,7 +141,15 @@ private:
             _mm256_store_si256(reinterpret_cast<__m256i*>(words.data() + i),
                                _mm256_and_si256(mask, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(regs + i))));
         }
-#else // FEAT-SGT-536: a build for processors without AVX2
+#elif defined(__SSE2__) // FEAT-SGT-536: a build for processors without AVX2
+        const __m128i bits = _mm_setr_epi32(1, 2, 4, 8);
+        for (u32 i = 0; i < BlockDwords; i += 4) {
+            const __m128i chosen = _mm_and_si128(_mm_set1_epi32(static_cast<int>(counted >> i)), bits);
+            const __m128i mask = _mm_cmpeq_epi32(chosen, bits);
+            _mm_store_si128(reinterpret_cast<__m128i*>(words.data() + i),
+                            _mm_and_si128(mask, _mm_loadu_si128(reinterpret_cast<const __m128i*>(regs + i))));
+        }
+#else
         for (u32 i = 0; i < BlockDwords; ++i) words[i] = (counted >> i & 1u) != 0 ? regs[i] : 0;
 #endif
         if (block == StagesBlock) {

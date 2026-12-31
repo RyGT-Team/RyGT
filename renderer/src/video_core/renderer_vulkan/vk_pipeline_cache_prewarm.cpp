@@ -145,7 +145,7 @@ static u64 SwitchesHash() {
         "TESS_LDS_SPREAD",
         "TESS_OPTIMIZE", // PERF-GT7-750
         "UNNORMALIZED_MIP",
-        "VERTEX_IN_PLACE", "VERTEX_ORDER",
+        "VERTEX_IN_PLACE", "VERTEX_ORDER", "WIDE_CONSTANTS", "WIDE_CONSTANTS_LEAST",
         "VR_FOCUS", "VR_PLACES", // GFX-GT7-371 patches the pixel shaders
         "VR_INTERFACE_AA", // FEAT-GT7-730
         "VR_MIRROR_AA", // GFX-GT7-799

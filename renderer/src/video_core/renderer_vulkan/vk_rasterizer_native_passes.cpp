@@ -13,6 +13,9 @@
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_ab.h"
 #include "common/read_once.h"
+#ifdef RYGT_REPLAY
+#include "ryty_gpu/ryty_replay_record.h"
+#endif
 #include "video_core/renderer_vulkan/pass_ends.h"
 #include "video_core/renderer_vulkan/pass_fold.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
@@ -129,10 +132,11 @@ void NativeRenderer::AcquireList(Stream& s) {
 }
 
 void NativeRenderer::BeginAhead() {
-    static const bool reuse = [] {
+    READ_ONCE(bool, reuse_once);
+    const bool reuse = reuse_once([] {
         const char* value = std::getenv("SHADGT_NATIVE_REUSE");
         return !(value && value[0] == '0');
-    }();
+    });
     const bool intel = r.instance.Intel().list, parallel = ParallelRecordingRequested();
     const bool worker = Scheduler::ThreadRing() != nullptr;
     if (!reuse || intel || parallel || worker) return;
@@ -153,8 +157,8 @@ CmdBuf NativeRenderer::CmdOf(Native::Rhi::CommandList& list) const {
 
 NativeRenderer::Stream& NativeRenderer::Begin() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Begin}; // DIAG-SGT-023
-    if (in_async) {
-        return BeginAsync(); // FEAT-GT7-300
+    if (in_async | (Ctx().section != nullptr)) {
+        return BeginAside(); // FEAT-GT7-300, PERF-SGT-516
     }
     // DLSS-GT7-001: work other than a HUD draw of the open batch runs after the batch.
     if (temporal.hud_batch_open && !temporal.display_draw_now) {
@@ -198,6 +202,19 @@ NativeRenderer::Stream& NativeRenderer::Begin() {
     s.run_queue = ~0u; // PERF-SGT-245
     s.run_texels.Clear(); // PERF-GT7-057
     GpuTimeBegin(s); // DIAG-GT7-001: the first segment is the wait for earlier GPU work
+#if defined(RYGT_REPLAY) && !defined(RYGT_REPLAY_TRAIN) // DIAG-SGT-522: more for the card
+    if (static const u64 more = u64(ReplayTest::SlowBy(ReplayTest::Stage::Card) * 1024) * 1024; more != 0) {
+        static const auto scratch = device->CreateBuffer({.size = more, .usage = Native::Rhi::BufferUsageTransferDst, .memory = Native::Rhi::MemoryKind::DeviceLocal, .name = "replay slow"});
+        if (scratch) {
+            s.cmd.fillBuffer(vk::Buffer{Handle<VkBuffer_T>(scratch->NativeHandle())}, 0, more, 0);
+            const vk::MemoryBarrier2 done{.srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
+                                          .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                          .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                                          .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
+            s.cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &done});
+        }
+    }
+#endif
     ++s.serial;        // OPT-015
     ForgetBindings(s); // OPT-014
     s.full_barrier_mark = ~u64{0}; // PERF-SGT-447: a list's first full barrier is always recorded
@@ -418,10 +435,10 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shad
 }
 
 bool NativeRenderer::GpuTimeOn() {
-    static constinit Common::ReadOnce<bool> on_once;
+    READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-#ifdef RYGT_VR_DEV
-        const char* env = std::getenv("SHADGT_DIAG_GPU_TIME"); // the VR test build too
+#if defined(RYGT_VR_DEV) || defined(RYGT_REPLAY)
+        const char* env = std::getenv("SHADGT_DIAG_GPU_TIME"); // the VR test build too, and the replay
 #else
         const char* env = Common::DiagEnv("SHADGT_DIAG_GPU_TIME");
 #endif
@@ -523,9 +540,23 @@ void NativeRenderer::GpuTimeCollect() {
         if (result == vk::Result::eNotReady) {
             break; // the GPU has not run it yet (later lists come after it)
         }
+#if defined(RYGT_REPLAY) && !defined(RYGT_REPLAY_TRAIN) // DIAG-SGT-522: how long the card has worked
+        if (result == vk::Result::eSuccess && t.used >= 2) {
+            auto& its = ReplayRecord::g_card_time[t.compute ? 1 : 0];
+            const u64 from = stamps[0], to = stamps[t.used - 1];
+            std::scoped_lock lock{ReplayRecord::g_card_time_mutex};
+            if (its.first == 0) its.first = from, its.last = from;
+            if (from > its.last) its.gaps.push_back(float(double(from - its.last) * period_ms));
+            its.busy_ms += double(to - std::max(from, std::min(its.last, to))) * period_ms;
+            its.last = std::max(its.last, to), its.window_ms = double(its.last - its.first) * period_ms, ++its.lists;
+        }
+#endif
         if (result == vk::Result::eSuccess && t.compute) { // DIAG-GT7-819
             static u64 from = 0;
             if (t.frame >= from + 600) from = t.frame;
+#ifdef RYGT_REPLAY
+            if (ReplayQuiet()) from = t.frame; // DIAG-SGT-522: the pictures of a flight
+#endif
             for (u32 i = 0; t.frame >= 100 && t.frame < from + 3 && i + 1 < t.used && i < t.segments.size(); ++i) {
                 const GpuSegment& g = t.segments[i];
                 std::fprintf(stderr, "[ga] f%llu %.4f %.4f | %u>%u | %u cs %llx x%llu |%s\n", (unsigned long long)t.frame,
@@ -558,7 +589,11 @@ void NativeRenderer::GpuTimeCollect() {
                             t.frame, double(stamps[0]) * period_ms, double(stamps[t.used - 1]) * period_ms,
                             t.cpu_s * 1000.0, t.cpu_end_s * 1000.0, gap_ms, cpu_gap_ms, draws, dispatches, width);
             }
-            if (t.frame >= gpu_time_first_frame + 3 && t.frame < gpu_time_first_frame + 5) { // DIAG-GT7-749
+            bool list_it = t.frame >= gpu_time_first_frame + 3 && t.frame < gpu_time_first_frame + 5;
+#ifdef RYGT_REPLAY
+            list_it = ReplayQuiet(); // DIAG-SGT-522: the pictures of a flight
+#endif
+            if (list_it) { // DIAG-GT7-749
                 static const bool on = std::getenv("SHADGT_DIAG_GPU_FRAME") != nullptr;
                 for (u32 i = 0; on && i + 1 < t.used && i < t.segments.size(); ++i) {
                     const GpuSegment& g = t.segments[i];
@@ -675,7 +710,7 @@ void NativeRenderer::GpuTimeCollect() {
 }
 
 bool NativeRenderer::LdsBatchOn() {
-    static constinit Common::ReadOnce<bool> on_once;
+    READ_ONCE(bool, on_once);
     const bool on = on_once([] { const char* p = std::getenv("SHADGT_NATIVE_LDS_BATCH");
                                 return !(p && p[0] == '0'); });
     return on;
@@ -965,6 +1000,9 @@ void NativeRenderer::EndRendering(u32 reason, [[maybe_unused]] std::source_locat
 #endif
         Ctx().stream.cmd.endRendering();
         Ctx().stream.rendering = false;
+#if defined(RYGT_REPLAY) && !defined(RYGT_REPLAY_TRAIN)
+        ReplayPassEnded(); // DIAG-SGT-522
+#endif
     }
     HoldOpenFeedback(Ctx().stream); // PERF-GT7-426
     // FIX-GT7-447: not into the compute queue's list (PERF-GT7-318): the graphics list, which counted, would never copy
@@ -1183,7 +1221,7 @@ bool NativeRenderer::OcclusionPredicationOn() {
     // FIX-SGT-314: SHADGT_OCCLUSION_PREDICATION=0 draws every predicated draw, as before.
     // FIX-SGT-357: off by default on AMD GPUs, where it lost the GPU in GT7 races (RyGT #273,
     // RX 9060 XT); =1 turns it on there.
-    static constinit Common::ReadOnce<bool> on_once;
+    READ_ONCE(bool, on_once);
     const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_OCCLUSION_PREDICATION");
         if (env && *env) {
@@ -1435,6 +1473,9 @@ void NativeRenderer::BeginRendering(const RenderState& state) {
                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
     };
     AttachSmoothMirror(state, colors[0], depth, stencil); // FEAT-SGT-511
+#ifdef RYGT_REPLAY
+    ReplayRecord::Flight::CountPass(state.width, state.height); // DIAG-SGT-522
+#endif
     const auto rates = RytyVr::PassRates(state.width, state.height, state.num_layers, db.has_depth && !state.full_detail, state.full_detail == 2); // FEAT-GT7-300
     s.cmd.beginRendering(vk::RenderingInfo{
         .pNext = rates ? &*rates : nullptr,
@@ -1619,10 +1660,11 @@ void NativeRenderer::GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> 
 // recorded since the last full one: compute and copies wait for compute and copies. What was noted as written
 // stays noted, so the next draw asks for a full barrier, whose first scope takes in all of them.
 bool NativeRenderer::ComputeBarrier(Stream& s, bool recorded) {
-    static const bool on = [] {
+    READ_ONCE(bool, on_once);
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_COMPUTE_BARRIERS");
         return env && env[0] == '1';
-    }();
+    });
     if (!on || recorded || s.commands == 0 || s.run_commands != s.commands ||
         s.run_serial != s.resource_recording_serial || s.rendering || s.fb_held || !writebacks.empty() ||
         !s.attach_dirty.entries.empty()) {

@@ -914,6 +914,8 @@ set(COMMON src/common/logging/classes.cpp
            src/common/lean_mutex.h
            src/common/perf_monitor.cpp
            src/common/perf_monitor.h
+           src/common/object_views.cpp
+           src/common/object_views.h
            src/common/renderer_cores.h
            src/common/thread.cpp
            src/common/thread.h
@@ -1074,6 +1076,7 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                       src/shader_recompiler/backend/spirv/emit_spirv_bitwise_conversion.cpp
                       src/shader_recompiler/backend/spirv/emit_spirv_composite.cpp
                       src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+                      src/shader_recompiler/backend/spirv/wide_constants.cpp
                       src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp
                       src/shader_recompiler/backend/spirv/emit_spirv_discard_frag.cpp
                       src/shader_recompiler/backend/spirv/emit_spirv_discard_frag.h
@@ -1184,7 +1187,9 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/amdgpu/draw_pipe.cpp
                src/video_core/amdgpu/draw_pipe.h
                src/video_core/amdgpu/guest_dispatch.h
+               src/video_core/amdgpu/draw_section.h
                src/video_core/amdgpu/liverpool.cpp
+               src/video_core/amdgpu/liverpool_sections.cpp
                src/video_core/amdgpu/liverpool.h
                src/video_core/amdgpu/pixel_format.cpp
                src/video_core/amdgpu/pixel_format.h

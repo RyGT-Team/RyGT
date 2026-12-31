@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "ryty_gpu/ryty_replay_record.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -21,6 +22,7 @@
 #include "common/scope_exit.h"
 #include "common/sampling_profiler.h"
 #include "common/thread.h"
+#include "common/thread_waits.h"
 #include "imgui/renderer/texture_manager.h"
 #include "ryty_gpu/ryty_vr_ab.h"
 #include "ryty_gpu/ryty_vr_stats.h"
@@ -240,12 +242,14 @@ void CommandRing::WaitForSpace(size_t needed) {
     ++full_waits;
 #endif
     PublishHeld(); // PERF-SGT-463: the command thread frees space only past what it can see
+    const Common::WaitTime waited{Common::thread_waits.recorder_ring};
     while (head_local + needed - tail.load(std::memory_order_acquire) > Capacity) {
         std::this_thread::yield();
     }
 }
 
 void CommandRing::WaitForWork(u64 seen, const std::stop_token& stoken) {
+    const Common::WaitTime waited{Common::thread_waits.commands_dry};
     // The recorder hands over commands steadily while it works; spin briefly before sleeping.
     // PERF-125: SHADGT_CMD_SPIN pauses (default 2048). The spin was most of this thread's
     // CPU time (replay itself ~23% busy).
@@ -566,7 +570,7 @@ void Scheduler::PopPendingOperations() {
     // PERF-045: called before every draw; reading the timeline semaphore is a driver call, so
     // only when an operation waits for the GPU. Submits and Scheduler::IsFree refresh it too.
     // -DisablePerf 57 reads it every time.
-    static constinit Common::ReadOnce<bool> skip_idle_refresh_once;
+    READ_ONCE(bool, skip_idle_refresh_once);
     const bool skip_idle_refresh = skip_idle_refresh_once([&] { return Common::PerfFeatureEnabled(57); });
     // PERF-SGT-469
     if (skip_idle_refresh && !has_pending_ops.load(std::memory_order_acquire)) {
@@ -823,6 +827,9 @@ vk::Result Scheduler::SubmitBeforeHeld(const vk::SubmitInfo2& submit, u64 wait) 
         held.pop_front();
     }
     std::scoped_lock queue_lock{submit_mutex};
+#ifdef RYGT_REPLAY
+    ReplayTest::Slow(ReplayTest::Stage::Vulkan); // DIAG-SGT-522
+#endif
     return instance.GetGraphicsQueue().submit2(submit);
 }
 

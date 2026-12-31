@@ -14,8 +14,10 @@ namespace Common {
 /// every draw. A function's `static const bool on = [] {...}();` costs six memory reads each time
 /// (its guard, the module's thread-local index, the thread block, the module's slot, the thread's
 /// epoch, the value); this is one read. Use it as
-///     static constinit Common::ReadOnce<bool> on_once;
+///     READ_ONCE(bool, on_once);
 ///     return on_once([] { ... });
+/// PERF-SGT-577: READ_ONCE puts them all at one place of the module. A draw asks about 70 of them, and each lay
+/// among its own file's variables: two dozen cache lines, now three or four.
 /// The reader has no lock: threads that ask at the same moment for the first time each read, and must
 /// all get the same value (an environment variable, a setting). A line it logs may then come twice.
 template <typename T>
@@ -84,3 +86,10 @@ private:
 };
 
 } // namespace Common
+
+#ifdef _MSC_VER
+#pragma section(".data$once", read, write)
+#define READ_ONCE(type, name) __declspec(allocate(".data$once")) static constinit ::Common::ReadOnce<type> name
+#else
+#define READ_ONCE(type, name) static constinit ::Common::ReadOnce<type> name
+#endif

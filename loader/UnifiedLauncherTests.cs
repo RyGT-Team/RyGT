@@ -657,8 +657,35 @@ namespace RyGT
                     playOn(again).SelectedIndex = 0;
                 }
                 Check(saved().Contains("env=1|SHADGT_VR=0"), "Play on: back to the monitor");
+                // FEAT-GT7-1311: the list of renderers, the same way
+                Func<LoaderForm, System.Windows.Forms.ComboBox> rendererOf = f => (System.Windows.Forms.ComboBox)onDisplay(f, "RendererThreads").Single();
+                Check(rendererOf(form).Items.Count == 2 && rendererOf(form).Items[1].ToString().StartsWith("Native (Multithreaded)") &&
+                      rendererOf(form).SelectedIndex == 0 && rendererOf(form).Items[0].ToString() == "Native (default)" && !saved().Contains("SHADGT_RECORDERS"), "Renderer: Native is the default, and Native (Multithreaded) is there");
+                rendererOf(form).SelectedIndex = 1;
+                Check(saved().Contains("env=1|SHADGT_RECORDERS=3"), "Renderer: Multithreaded is saved");
+                using (var again = new LoaderForm(GameKind.GT7, gt7))
+                {
+                    Check(rendererOf(again).SelectedIndex == 1, "Renderer: read again");
+                    rendererOf(again).SelectedIndex = 0;
+                }
+                Check(!saved().Contains("SHADGT_RECORDERS"), "Renderer: back to Native, nothing is left of it");
                 using (var sport = new LoaderForm(GameKind.GTSport, gts))
-                    Check(onDisplay(sport, "PlayOn").Length == 0, "Play on: not for GT Sport");
+                    Check(onDisplay(sport, "PlayOn").Length == 0 && onDisplay(sport, "RendererThreads").Length == 0, "Play on and GT7's renderers: not for GT Sport");
+                Func<LoaderForm, System.Windows.Forms.ComboBox> sportRenderer = f => (System.Windows.Forms.ComboBox)onDisplay(f, "SportRenderer").Single();
+                Func<string> sportSaved = () => string.Concat(Directory.GetFiles(gts, "*.RyGT.ini").Select(File.ReadAllText));
+                using (var sport = new LoaderForm(GameKind.GTSport, gts))
+                {
+                    Check(sportRenderer(sport).Items.Count == 3 && sportRenderer(sport).SelectedIndex == 1 && !sportSaved().Contains("SHADGT_RECORDERS"), "GT Sport's renderer: the native one, one thread");
+                    Check(onDisplay(sport, "SportRendererHint").Single().Text.Contains("experimental"), "GT Sport's renderer: Multithreaded is called experimental");
+                    sportRenderer(sport).SelectedIndex = 2;
+                    Check(sportSaved().Contains("env=1|SHADGT_RECORDERS=3"), "GT Sport's renderer: Multithreaded is saved");
+                }
+                using (var sport = new LoaderForm(GameKind.GTSport, gts))
+                {
+                    Check(sportRenderer(sport).SelectedIndex == 2, "GT Sport's renderer: read again");
+                    sportRenderer(sport).SelectedIndex = 0; sportRenderer(sport).SelectedIndex = 1;
+                    Check(!sportSaved().Contains("SHADGT_RECORDERS"), "GT Sport's renderer: back to one thread, nothing is left of it");
+                }
                 string renderer = Path.Combine(gt7, SwitchWalker.RendererFile), kept = renderer + ".kept";
                 Directory.CreateDirectory(Path.GetDirectoryName(renderer));
                 if (File.Exists(renderer)) File.Move(renderer, kept);
@@ -1906,6 +1933,18 @@ namespace RyGT
                 hit(System.Windows.Forms.Keys.Left); hit(System.Windows.Forms.Keys.Left);
                 Check(slide.SelectedIndex == 0, "A two-way switch: the left arrow");
             }
+            // FEAT-GT7-1311: what the renderer list makes of the saved variables
+            Func<string, bool, EnvVar> threads = (value, on) => new EnvVar { Enabled = on, Name = RendererThreads.Name, Value = value };
+            Check(!RendererThreads.Chosen(new EnvVar[0]) && !RendererThreads.Chosen(new[] { threads("3", false), threads("", true) }), "Renderer: nothing chosen is one thread");
+            Check(!RendererThreads.Chosen(new[] { threads("1", true) }) && !RendererThreads.Chosen(new[] { threads("many", true) }), "Renderer: one thread");
+            Check(RendererThreads.Chosen(new[] { threads("3", true) }) && RendererThreads.Chosen(new[] { threads("2", true) }) && RendererThreads.Chosen(new[] { threads("3,1", true) }),
+                  "Renderer: several, also as the Advanced page can have them");
+            Check(!RendererThreads.Chosen(new[] { threads("3", true), threads("1", true) }), "Renderer: the last one counts, as for the game");
+            Check(RendererThreads.Advice.Contains("6 cores or fewer"), "Renderer: several threads are advised against with 6 cores or fewer");
+            var cards = new List<VulkanDevice> { new VulkanDevice { Index = 0, Name = "AMD Radeon(TM) 610M", Uuid = "aa" }, new VulkanDevice { Index = 1, Name = "NVIDIA GeForce RTX 4070 Laptop GPU", Uuid = "bb" } };
+            Check(VulkanDevices.PlaysOnNvidia(cards, "", -1) && VulkanDevices.PlaysOnNvidia(cards, "BB", 0) && VulkanDevices.PlaysOnNvidia(cards, "", 1) &&
+                  !VulkanDevices.PlaysOnNvidia(cards, "aa", 1) && !VulkanDevices.PlaysOnNvidia(cards, "", 0) && !VulkanDevices.PlaysOnNvidia(cards, "cc", -1) &&
+                  !VulkanDevices.PlaysOnNvidia(cards.GetRange(0, 1), "", -1), "Renderer: which card the game plays on");
             // FEAT-GT7-1282
             var where = new List<EnvVar>();
             Check(!VrDetail.ReadVr(where), "Play on: the monitor without the variable");

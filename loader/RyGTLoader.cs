@@ -4792,7 +4792,8 @@ namespace RyGT
 
             var hardware = Section(page, "Hardware");
             AddVulkanDeviceSetting(hardware);
-            if (gts) AddRendererSetting(hardware);
+            if (gts) AddRendererSetting(page, hardware);
+            else AddRendererThreads(page, hardware); // FEAT-GT7-1311
             AddMemorySetting(hardware);
             if (!gts) AddVideoMemorySetting(hardware);
             var options = Section(page, "Display options");

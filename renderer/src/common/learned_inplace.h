@@ -31,9 +31,9 @@ struct LearnedInplaceState {
     std::atomic<u64> version{0};    // bumped after each change
 };
 
+inline LearnedInplaceState g_learned_inplace; // (PERF-SGT-577: not a function's own: every buffer of a draw asks)
 inline LearnedInplaceState& LearnedInplace() {
-    static LearnedInplaceState state;
-    return state;
+    return g_learned_inplace;
 }
 
 /// Learns [begin, end) unless a learned range holds it already. Returns whether it was added.

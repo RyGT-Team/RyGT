@@ -95,6 +95,10 @@ void PipelineCache::TrimUnusedPipelines() {
     MEMORYSTATUSEX ram{};
     ram.dwLength = sizeof(ram);
     if (GlobalMemoryStatusEx(&ram)) {
+#ifdef RYGT_REPLAY // DIAG-SGT-522: RYTY_REPLAY_COMMIT_MB=<n>: as if so much commit were left
+        static const char* const left = std::getenv("RYTY_REPLAY_COMMIT_MB");
+        if (left) ram.ullAvailPageFile = std::strtoull(left, nullptr, 10) << 20;
+#endif
         ram_available = ram.ullAvailPhys;
         commit_available = ram.ullAvailPageFile; // commit left, despite the name
         ram_pressure = SystemRamUnderPressure(ram.ullAvailPhys, ram.ullTotalPhys);
@@ -164,9 +168,14 @@ void PipelineCache::TrimUnusedPipelines() {
     // 1,500 of them gave back 165 MB, and 646 were built again within two minutes, their draws skipped meanwhile. What the race
     // has used stays then; under video memory pressure the 120 s hold as before, without the time the race is paused.
     static PausedRace race; // (this function's thread only)
-    const auto in_race_cutoff = race.Cutoff(now, idle, RytyGtsInRace(), RytyRaceRunning() || !RytyRaceStartSignal());
+    bool in_race = RytyGtsInRace();
+#ifdef RYGT_REPLAY // DIAG-SGT-522: the game's race state is not there in a replay: RYTY_REPLAY_RACE=0 or 1
+    static const char* const as_in_race = std::getenv("RYTY_REPLAY_RACE");
+    if (as_in_race) in_race = as_in_race[0] == '1';
+#endif
+    const auto in_race_cutoff = race.Cutoff(now, idle, in_race, RytyRaceRunning() || !RytyRaceStartSignal());
     auto cutoff = now - (system_pressure ? std::min(idle, idle_ram) : idle);
-    if (spares_race && RytyGtsInRace()) cutoff = vram_pressure ? in_race_cutoff : race.SinceRace(in_race_cutoff);
+    if (spares_race && in_race) cutoff = vram_pressure ? in_race_cutoff : race.SinceRace(in_race_cutoff);
     if (tour_step != 0) { // FEAT-SGT-392
         cutoff = std::max(cutoff, steady_clock::time_point{steady_clock::duration{tour_step}} - seconds{2});
     }
@@ -336,6 +345,9 @@ void PipelineCache::TrimUnusedPipelines() {
         }
     }
     if (!under_pressure) return; // RetireUnclaimedPrewarm logs its own progress
+#ifdef RYGT_REPLAY
+    std::fprintf(stderr, "[replay] retired %zu unused pipelines\n", count); // DIAG-SGT-522
+#endif
     // FIX-SGT-275: commit left and the destruction backlog (deferred until the GPU is done, then
     // the cleanup worker), so a run shows whether destroying keeps up with retiring.
     LOG_INFO(Render_Vulkan, "Pipeline memory pressure: {} MiB used / {} MiB budget, "

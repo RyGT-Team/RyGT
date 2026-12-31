@@ -133,6 +133,9 @@ private:
 
 /// Puts the hooks into GT7's submit loop (updates 1.71 and 1.73), if the race rate's are in. Before the game runs.
 void Install(u8* exe_base);
+#ifdef RYGT_REPLAY
+void ReplayNext(bool ahead); ///< DIAG-SGT-522, ryty_replay.cpp
+#endif
 
 // The command processor's questions at a frame's end, for the headset (ryty_vr.h) and the monitor alike.
 

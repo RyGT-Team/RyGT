@@ -819,6 +819,10 @@ void NativeRenderer::OnCpuWrite(VAddr address, u64 size, u64 exact) {
             }
         }
     }
+    cpu_writes_under_way.fetch_add(1); // PERF-SGT-516: from here on other threads write to the page without a fault
+#ifdef RYGT_REPLAY
+    ReplayNoteGame(begin, end); // DIAG-SGT-522
+#endif
     {
         std::scoped_lock watch_lock{fill_watch_mutex};
         UnwatchPages(begin, end);
@@ -836,6 +840,7 @@ void NativeRenderer::OnCpuWrite(VAddr address, u64 size, u64 exact) {
     }
     has_pending_region_writes.store(true, std::memory_order_release);
     FaultAhead(begin, end);
+    cpu_writes_under_way.fetch_sub(1, std::memory_order_release);
 }
 
 void NativeRenderer::NoteFaultPages(VAddr begin, VAddr end) {

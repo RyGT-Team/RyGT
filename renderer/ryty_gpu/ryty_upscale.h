@@ -32,7 +32,7 @@ bool UpscaleRequested(); // ryty_dlssg.h: GPU.dlss_enabled and Streamline's DLSS
 namespace Vulkan::RytyUpscale {
 
 inline bool GuestOutputDlss() {
-    static constinit Common::ReadOnce<bool> on_once;
+    READ_ONCE(bool, on_once);
     const bool on = on_once([] {
         const char* value = std::getenv("RYGT_DLSS_GUEST_OUTPUT");
         return value && std::string_view(value) == "1";
@@ -167,7 +167,7 @@ struct TemporalInputs {
 /// asks for it whatever the settings (the test launchers). Seen on an RTX 4070 only.
 inline bool TemporalWanted() {
     if (GuestOutputDlss()) return false; // Full-size guest output reconstructs before the HUD.
-    static constinit Common::ReadOnce<bool> on_once;
+    READ_ONCE(bool, on_once);
     const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_DLSS_TEMPORAL");
         if (env && (env[0] == '0' || env[0] == '1')) {
@@ -181,7 +181,7 @@ inline bool TemporalWanted() {
 
 /// The test keys listed above and their line in the FPS counter: SHADGT_DLSS_TEMPORAL_KEY=1.
 inline bool TemporalKeys() {
-    static constinit Common::ReadOnce<bool> on_once;
+    READ_ONCE(bool, on_once);
     const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_KEY");
         return env && env[0] == '1';
@@ -198,7 +198,7 @@ inline bool TemporalKeys() {
 /// called while drawing, after the game's parameters are read (sceKernelIsNeoMode keeps its
 /// first answer).
 inline bool TemporalRequested() {
-    static constinit Common::ReadOnce<bool> on_once;
+    READ_ONCE(bool, on_once);
     const bool on = on_once([] {
         // GT7 only: GT Sport's temporal reconstruction is its own, in the frame (GtsDlssPass,
         // RytyDlss::TemporalRequested).

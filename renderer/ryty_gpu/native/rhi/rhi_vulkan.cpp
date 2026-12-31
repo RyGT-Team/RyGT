@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <map>
+#include <string>
 #include <string_view>
 #include <chrono>
 #include <cstdlib>
@@ -30,6 +32,7 @@
 #include "common/logging/log.h"
 #include "ryty_gpu/native/rhi/rhi_vulkan.h"
 #include "ryty_gpu/native/rhi/completed_resource_worker.h"
+#include "ryty_gpu/native/rhi/copy_regions.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/buffer_families.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
@@ -463,9 +466,9 @@ public:
     }
     const u64* NativeHandleSlot() const override {
         static_assert(sizeof(vk::CommandBuffer) == sizeof(u64));
-        return ring ? reinterpret_cast<const u64*>(&cmd) : nullptr;
+        return ring ? reinterpret_cast<const u64*>(at) : nullptr;
     }
-    Vulkan::CmdBuf C() const { return ring ? Vulkan::CmdBuf{ring, &cmd} : Vulkan::CmdBuf{cmd}; }
+    Vulkan::CmdBuf C() const { return ring ? Vulkan::CmdBuf{ring, at} : Vulkan::CmdBuf{cmd}; }
     void BeginHere();
 
     /// Whether the GPU is done with the list (its retire fence reached the value).
@@ -485,6 +488,7 @@ public:
     vk::DescriptorPool descriptor_pool{}; // descriptor sets of layouts too big to push
     /// PERF-GT7-018: the ring a deferred list's commands go into (AcquireDeferredCommandList).
     Vulkan::CommandRing* ring = nullptr;
+    const vk::CommandBuffer* at = &cmd; ///< its own, or that of the list it was lent for (PERF-SGT-516)
     const VulkanPipeline* graphics = nullptr;
     const VulkanPipeline* compute = nullptr;
     vk::PipelineBindPoint last_bind = vk::PipelineBindPoint::eGraphics;
@@ -565,6 +569,7 @@ public:
     std::unique_ptr<Fence> ImportFence(u64 native_handle) override;
     CommandList* AcquireCommandList(CommandListLevel level) override;
     CommandList* AcquireDeferredCommandList(void* command_ring, bool compute) override;
+    std::unique_ptr<CommandList> LendCommandList(const CommandList* of, void* command_ring) override;
     std::unique_ptr<CommandList> WrapCommandBuffer(u64 native_cmdbuf) override;
     void ReleaseUnsubmitted(CommandList* list) override;
     void MarkExecuted(CommandList* list, FenceValue retire) override;
@@ -1397,6 +1402,54 @@ std::unique_ptr<Buffer> VulkanDevice::ImportHostMemory(void* memory, u64 size, u
                                           address, static_cast<u8*>(memory));
 }
 
+#ifdef RYGT_REPLAY
+/// DIAG-SGT-522 (RYTY_REPLAY_POISON=all, or <width>x<height>,..): new pictures begin bright green. What is read before anything has written it
+/// is seen each time then, not only where old bytes happen to lie there.
+namespace {
+std::mutex g_poison_mutex;
+std::map<VkImage, std::string> g_poisonable; ///< colour, plain or packed floats: its size and format
+bool Poisons(const std::string& size) {
+    static const std::string wanted = [] { const char* const env = std::getenv("RYTY_REPLAY_POISON"); return std::string{env ? env : ""}; }();
+    return wanted == "all" || (!wanted.empty() && ("," + wanted + ",").find("," + size + ",") != std::string::npos);
+}
+void NotePoisonable(VkImage image, const VkImageCreateInfo& info) {
+    if (info.samples != VK_SAMPLE_COUNT_1_BIT || (info.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0 || (info.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0) return;
+    const std::string kind = vk::to_string(vk::Format(info.format));
+    if (kind.find("float") == kind.npos && kind.find("norm") == kind.npos) {
+        if (kind.find("Sfloat") == kind.npos && kind.find("Ufloat") == kind.npos && kind.find("Unorm") == kind.npos) return;
+    }
+    if (kind.find("Block") != kind.npos) return;
+    const std::string size = std::to_string(info.extent.width) + "x" + std::to_string(info.extent.height);
+    std::scoped_lock lock{g_poison_mutex};
+    if (Poisons(size)) g_poisonable[image] = size + " " + kind;
+    else g_poisonable.erase(image);
+}
+void Poison(Vulkan::CmdBuf cmd, const std::vector<std::pair<vk::Image, vk::ImageAspectFlags>>& images) {
+    std::vector<vk::Image> its;
+    {
+        std::scoped_lock lock{g_poison_mutex};
+        for (const auto& [image, aspect] : images) {
+            const auto at = g_poisonable.find(VkImage(image));
+            if (at == g_poisonable.end()) continue;
+            its.push_back(image);
+            static std::map<std::string, u32> told;
+            if (told[at->second]++ == 0) std::fprintf(stderr, "[poison] %s\n", at->second.c_str());
+            g_poisonable.erase(at);
+        }
+    }
+    if (its.empty()) return;
+    const vk::ClearColorValue green{std::array<float, 4>{0.0f, 200.0f, 0.0f, 1.0f}};
+    const vk::ImageSubresourceRange all{vk::ImageAspectFlagBits::eColor, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+    for (const vk::Image image : its) cmd.clearColorImage(image, vk::ImageLayout::eGeneral, green, all);
+    const vk::MemoryBarrier2 done{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                                  .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                                  .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                                  .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
+    cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &done});
+}
+} // namespace
+#endif
+
 void VulkanDevice::InitImageLayout(vk::Image image, vk::ImageAspectFlags aspect) {
     std::scoped_lock lock{init_mutex};
     pending_init.emplace_back(image, aspect);
@@ -1432,6 +1485,9 @@ void VulkanDevice::RecordImageInit(Vulkan::CmdBuf cmd,
             .pImageMemoryBarriers = barriers.data(),
         });
     }
+#ifdef RYGT_REPLAY
+    Poison(cmd, images);
+#endif
     images.clear();
 }
 
@@ -1575,6 +1631,9 @@ std::unique_ptr<Image> VulkanDevice::CreateImageFrom(const VkImageCreateInfo& im
 
     TraceResourceChurn("allocate", "image", reinterpret_cast<u64>(image), allocation_info.size,
                        allocation_start, desc.name);
+#endif
+#ifdef RYGT_REPLAY
+    NotePoisonable(image, image_ci);
 #endif
     InitImageLayout(image, AspectOf(static_cast<vk::Format>(image_ci.format)));
     Vulkan::RytyVr::FocusNoteImage(image, image_ci);
@@ -2061,6 +2120,15 @@ CommandList* VulkanDevice::AcquireDeferredCommandList(void* command_ring, bool c
 std::unique_ptr<CommandList> VulkanDevice::WrapCommandBuffer(u64 native_cmdbuf) {
     vk::CommandBuffer cmdbuf{reinterpret_cast<VkCommandBuffer>(native_cmdbuf)};
     return std::make_unique<VulkanCommandList>(*this, nullptr, cmdbuf, CommandListLevel::Primary);
+}
+
+std::unique_ptr<CommandList> VulkanDevice::LendCommandList(const CommandList* of, void* command_ring) {
+    const auto* const from = static_cast<const VulkanCommandList*>(of);
+    if (!from || !from->ring) return nullptr;
+    auto lent = std::make_unique<VulkanCommandList>(*this, nullptr, vk::CommandBuffer{}, CommandListLevel::Secondary);
+    lent->ring = static_cast<Vulkan::CommandRing*>(command_ring);
+    lent->at = from->at;
+    return lent;
 }
 
 void VulkanDevice::ReleaseUnsubmitted(CommandList* list) {
@@ -2648,6 +2716,21 @@ void VulkanCommandList::CopyBufferToImage(const Buffer* src, const Image* dst,
         }
     }
 #endif
+    if (const BufferImageCopy* const outside = RegionOutside(dst->Desc(), regions)) {
+        // FIX-SGT-517: must be 0. The picture keeps what it had; the copy would end the game.
+        static std::atomic<u32> refused{};
+        if (const u32 n = refused.fetch_add(1, std::memory_order_relaxed); n < 16 || n % 1024 == 0) {
+            const ImageDesc& image = dst->Desc();
+            LOG_ERROR(Render_Vulkan,
+                      "FIX-SGT-517: upload left out, it does not fit its picture ({} so far): image {:#x} {}x{}x{} mips {} "
+                      "layers {} format {}; region mip {} layers {}+{} at {},{},{} size {}x{}x{}, {} regions",
+                      n + 1, dst->NativeHandle(), image.width, image.height, image.depth, image.mips, image.layers,
+                      static_cast<u32>(image.format), outside->mip, outside->base_layer, outside->layers, outside->offset[0],
+                      outside->offset[1], outside->offset[2], outside->extent[0], outside->extent[1], outside->extent[2],
+                      regions.size());
+        }
+        return;
+    }
     const auto out = ToVkRegions(regions);
     C().copyBufferToImage(static_cast<const VulkanBuffer*>(src)->buffer,
                           static_cast<const VulkanImage*>(dst)->image, vk::ImageLayout::eGeneral,

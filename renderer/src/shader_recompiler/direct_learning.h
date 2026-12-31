@@ -24,6 +24,7 @@
 #include <mutex>
 #include <span>
 #include <tsl/robin_map.h>
+#include "common/read_once.h"
 #include "common/fast_hash.h"
 #include <string>
 #include <unordered_map>
@@ -172,10 +173,11 @@ inline bool IsTessStage(SwStage sw_stage) {
 /// it): two thirds of the samples at those reads waited for instructions. The heaviest hull shader's
 /// draws took 29% less GPU time without it (RTX 4070 Laptop, a test of its own).
 inline bool TessInPlace() {
-    static const bool on = [] {
+    READ_ONCE(bool, on_once);
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_TESS_IN_PLACE");
         return !(env && env[0] == '0') && Common::BindlessOn();
-    }();
+    });
     return on;
 }
 

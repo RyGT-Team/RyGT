@@ -116,7 +116,8 @@ static DirectLoadDesc DescribeReadConstBuffer(EmitContext& ctx, u32 handle, Id i
     return desc;
 }
 
-Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
+Id EmitReadConstBuffer(EmitContext& ctx, IR::Inst* inst, u32 handle, Id index) {
+    if (const Id word = ctx.WideBufferWord(inst); Sirit::ValidId(word)) return word; // PERF-SGT-546
     if (ctx.IsDirectBuffer(handle)) {
         return FinishDirectLoad(ctx, DescribeReadConstBuffer(ctx, handle, index));
     }

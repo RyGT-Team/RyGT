@@ -15,7 +15,7 @@ namespace Common {
 /// repeated and joined draws, remembered choices, pictures changed under a draw as it is bound), which were
 /// written for and measured with descriptor sets. Each switch given by hand still counts.
 inline bool VrAsked() {
-    static constinit ReadOnce<bool> asked_once;
+    READ_ONCE(bool, asked_once);
     return asked_once([] {
         const char* const env = std::getenv("SHADGT_VR");
         return env && env[0] == '1';

@@ -60,6 +60,9 @@ public:
     /// Imports the views covering [address, address + size) not imported yet. True when every
     /// page of the range is now mapped for the GPU.
     bool EnsureImported(VAddr address, u64 size);
+#ifdef RYGT_REPLAY
+    bool ReplayIsImported(VAddr address, u64 size) { return imported_coverage.Covers(address, size); } // DIAG-SGT-522
+#endif
     /// PERF-SGT-457: moves on whenever an imported view is made or dropped.
     static u64 ImportedViewEpoch();
     /// FIX-SGT-254 (RyGT #148): true once the driver has refused host-memory imports for good

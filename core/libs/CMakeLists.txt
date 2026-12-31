@@ -197,6 +197,13 @@ if(BUILD_TESTING)
         target_include_directories(address_mutex_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         add_test(NAME address_mutex COMMAND address_mutex_tests)
         set_tests_properties(address_mutex PROPERTIES TIMEOUT 60)
+        # PERF-RT-186: the game's semaphores (no token lost, only those woken who can go on).
+        add_test_executable(kernel_semaphore_tests tests/KernelSemaphore.cpp
+                            prx/libkernel/Semaphore/src/Semaphore.cpp prx/libkernel/Time/TimedWait.cpp
+                            prx/libkernel/Pthread/src/AddressMutex.cpp)
+        target_include_directories(kernel_semaphore_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        add_test(NAME kernel_semaphore COMMAND kernel_semaphore_tests)
+        set_tests_properties(kernel_semaphore PROPERTIES TIMEOUT 60)
     endif()
 endif()
 

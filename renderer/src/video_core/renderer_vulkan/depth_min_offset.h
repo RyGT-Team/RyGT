@@ -19,6 +19,7 @@
 //
 // SHADGT_DEPTH_MIN_OFFSET=0 turns it off, =1 turns it on with any driver (A/B tests).
 
+#include "common/read_once.h"
 #include <cstdlib>
 
 #include "video_core/amdgpu/regs.h"
@@ -32,10 +33,11 @@ constexpr float DepthMinOffsetLimit = 1e-3f;
 /// the draw's depth range stays as it is. `driver_default`: the driver needs it (AMD Windows).
 /// The vertex shader's runtime info and the viewport both take it from here, so they agree.
 inline float DepthMinOffset(const AmdGpu::Regs& regs, bool driver_default) {
-    static const int forced = [] {
+    READ_ONCE(int, forced_once);
+    const int forced = forced_once([] {
         const char* env = std::getenv("SHADGT_DEPTH_MIN_OFFSET");
         return env && *env ? (env[0] == '1' ? 1 : 0) : -1;
-    }();
+    });
     if (forced == 0 || (forced < 0 && !driver_default)) {
         return 0.f;
     }

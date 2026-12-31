@@ -555,7 +555,13 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
         {"native-invalidate", "import-invalidate", "buffer-invalidate", "gpu-command-sync", "mapped-ranges"}};
     trace.Next(0, addr, size);
     tsharp_epoch.fetch_add(1, std::memory_order_release); // FIX-046
-    g_guest_unmaps.fetch_add(1, std::memory_order_release); // FIX-GTS-361
+    g_guest_unmaps.fetch_add(1, std::memory_order_seq_cst); // FIX-GTS-361
+    // PERF-SGT-534: any unmap (GT7 makes two a second in a race, up to nine) had all seen draws selected in full once more.
+    static const bool any_counts = [] {
+        const char* const v = std::getenv("SHADGT_SEEN_CODE_UNMAPS");
+        return v && v[0] == '0';
+    }();
+    if (any_counts || g_code_pages.Touches(addr, size)) g_code_unmaps.fetch_add(1, std::memory_order_seq_cst);
 #ifdef RYTY_GPU
     if (native) {
         native->OnUnmap(addr, size); // NAT-100

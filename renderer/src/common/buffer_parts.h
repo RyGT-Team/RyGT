@@ -26,7 +26,7 @@ inline std::atomic<bool> g_buffer_pairs{false};
 inline std::atomic<bool> g_buffer_pair_off{false};
 
 inline std::uint32_t BufferParts() {
-    static constinit Common::ReadOnce<std::uint32_t> env_once;
+    READ_ONCE(std::uint32_t, env_once);
     const std::uint32_t env = env_once([] {
         const auto off = [](const char* name) {
             const char* v = std::getenv(name);

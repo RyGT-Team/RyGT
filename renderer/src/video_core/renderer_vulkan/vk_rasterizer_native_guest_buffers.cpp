@@ -11,10 +11,11 @@ bool RytyGtsMenuSnapshotsAllowed();
 /// PERF-GT7-052 (SHADGT_POLL_FRAME_TEXTURES=0: watched as before): a texture of 256 KB or less in a
 /// listed in-place range (GT7's per-frame memory) is checked each frame, not write-watched.
 bool NativeRenderer::PolledFrameTexture(VAddr address, u64 size) {
-    static const bool enabled = [] {
+    READ_ONCE(bool, enabled_once);
+    const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_POLL_FRAME_TEXTURES");
         return !(env && env[0] == '0');
-    }();
+    });
     if (!enabled || size > 256_KB) {
         return false;
     }
@@ -31,10 +32,11 @@ constexpr u64 MaxRegionWriteback = 4_MB;
 
 /// FIX-GT7-927 (SHADGT_PERFRAME_LOOK_AGAIN=0: as before)
 static bool PerFrameLooksAgain() {
-    static const bool on = [] {
+    READ_ONCE(bool, on_once);
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_PERFRAME_LOOK_AGAIN");
         return !(env && env[0] == '0');
-    }();
+    });
     return on;
 }
 
@@ -43,7 +45,8 @@ void NativeRenderer::NotePerFrameRange(VAddr address, u64 size) {
     // its end shows how far it goes now.
     const auto [begin, listed_end] = PerFrameListed();
     const VAddr end = PerFrameEnd();
-    const VAddr range_end = address + size;
+    // (PERF-SGT-516: in a section nothing is past it. It must not move under the others' answers; see DrawBufferLookup.)
+    const VAddr range_end = (address + size) & ~section_end;
     if (begin == 0 || address < begin || range_end <= end) {
         return;
     }
@@ -148,7 +151,7 @@ void NativeRenderer::NotePerFrameRegion(const Region& region) {
 
 void NativeRenderer::DropDuePerFrameRegions() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::PerFrameDrops}; // DIAG-SGT-023
-    if (!per_frame_drop_due) {
+    if (!DropsDue()) { // (PERF-SGT-516: after a section)
         return;
     }
     per_frame_drop_due = false;
@@ -206,14 +209,15 @@ bool NativeRenderer::WritebackRaceDiag() {
 }
 
 u64 NativeRenderer::SnapshotBelow() {
-    static const u64 below = [] {
+    READ_ONCE(u32, below_once);
+    const u64 below = below_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_SNAPSHOT_BELOW");
         // FIX-SGT-161: 64 KiB, was 1 MiB. GT Sport's car menus bind read-only buffers of
         // 0.2-0.6 MiB (the car's data) hundreds of times a frame; each bind was copied again:
         // 217-255 MB a frame over PCIe (~3 GB/s) and the CPU copying it, menus at ~35 fps.
         // Above 64 KiB they use their video-memory mirror: 29 MB copied, 60 fps, no glitches.
-        return env && *env ? std::strtoull(env, nullptr, 0) : u64{64_KB};
-    }();
+        return env && *env ? std::min<u64>(std::strtoull(env, nullptr, 0), ~u32{0}) : u64{64_KB};
+    });
     // Race/replay buffers can depend on GPU writes not visible to a CPU snapshot.
     // The native session guard also covers attract replays using cached menu scripts.
     return RytyGtsMenuSnapshotsAllowed() ? below : 0;
@@ -227,10 +231,11 @@ u64 NativeRenderer::SnapshotBelow() {
 namespace {
 thread_local bool g_inplace_diag_snapshot = false;
 bool InPlaceDiagOn() {
-    static const bool on = [] {
+    READ_ONCE(bool, on_once);
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_DIAG_INPLACE_BYTES");
         return env && env[0] == '1';
-    }();
+    });
     return on;
 }
 } // namespace
@@ -374,6 +379,14 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     if (size == 0) {
         return std::nullopt;
     }
+#ifdef RYGT_REPLAY
+    ReplayNoteRead(address, size, write, g_bind_hash, frame); // DIAG-SGT-522
+#endif
+#if defined(RYGT_REPLAY) && !defined(RYGT_REPLAY_TRAIN)
+    SCOPE_EXIT {
+        ReplayNoteSource(address, size, u32(Ctx().last_bound), g_bind_hash);
+    };
+#endif
     NoteGraphicsUse(address, size); // PERF-GT7-318
     if (write) {
         SnapshotLease::MarkUnsafe(address, size, 16);
@@ -479,10 +492,11 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     // PERF-GT7-047 (Will Scarlett): unrelated region/mirror changes do not
     // invalidate owned-range memos. In-place reads still take the full lookup.
     if (memo.Matches(address, size, flags) && memo.generation != buffer_generation) {
-        static const bool revalidate = [] {
+        READ_ONCE(bool, revalidate_once);
+        const bool revalidate = revalidate_once([] {
             const char* env = std::getenv("SHADGT_NATIVE_BUFFER_REVALIDATE");
             return !(env && env[0] == '0');
-        }();
+        });
         const std::pair<VAddr, VAddr> range{address, address + size};
         // FIX-GTS-520: never for a range in the listed in-place ranges or GT7's per-frame memory.
         // There the same addresses are bound in place for some work and through a region for
@@ -517,7 +531,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
                 NATIVE_DIAGNOSTIC(++stats.region_binds);
             } else if (memo_m) {
                 NATIVE_DIAGNOSTIC(++stats.mirror_binds);
-                memo_m->used_frame = frame;
+                NoteMirrorUse(*memo_m); // PERF-SGT-516
             }
             Ctx().last_bound = memo.BoundAs();
             if (RytyVr::InPlaceWatch::g_on && Ctx().last_bound == Bound::InPlace) RytyVr::InPlaceWatch::Note(address, size, 2); // DIAG-GT7-762
@@ -548,7 +562,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     g_mirror_miss = 0;
     if (write && RytyVr::InPlaceWatch::g_on) RytyVr::InPlaceWatch::Written(address, size); // DIAG-GT7-762
     if (RytyVr::InPlaceWatch::g_on) RytyVr::InPlaceWatch::g_bound = {g_bind_hash, address, size, GpuWroteLately(frame, address, size)};
-    const auto result = GuestBufferLookup(address, size, write, mirror, copy_small);
+    const auto result = DrawBufferLookup(address, size, write, mirror, copy_small); // (PERF-SGT-516)
     if (result && BindSplitDiagOn() && Ctx().last_bound != Bound::Mirror &&
         !(Ctx().last_bound == Bound::InPlace && g_inplace_diag_snapshot)) { // DIAG-SGT-003
         NoteBindSplit(address, size,
@@ -599,10 +613,11 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
 // Release ThinLTO+PGO under nsys, chase cam, 2 s A/B: the recorder 14.58 -> 13.49 ms a frame
 // (-7.5%), GuestBuffer's share of it 17.8% -> 10.8%, memo hits 44-65% -> 92-95%.
 bool NativeRenderer::BufferOrderOn() {
-    static const bool on = [] {
+    READ_ONCE(bool, on_once);
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_BUFFER_ORDER");
         return !(env && env[0] == '0');
-    }();
+    });
     return on;
 }
 
@@ -657,6 +672,9 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
                                                                             bool write,
                                                                             bool mirror,
                                                                             bool copy_small) {
+#if defined(RYGT_REPLAY) && !defined(RYGT_REPLAY_TRAIN)
+    if (ReplayForeign(address, size, write, g_bind_hash)) return std::nullopt; // DIAG-SGT-522
+#endif
     if (write) {
         SnapshotLease::MarkUnsafe(address, size, 16); // GuestBuffer has noted the write (PERF-GT7-721)
     }
@@ -683,7 +701,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
     // longer updated. Scenery, the ground or the shadows went missing for single frames, every few
     // frames, until a restart (DIAG-SGT-003). GT7's moving per-frame memory keeps FIX-GT7-122's
     // handling; GT Sport lists no ranges.
-    static constinit Common::ReadOnce<bool> listed_only_once;
+    READ_ONCE(bool, listed_only_once);
     const bool listed_only = listed_only_once([] {
         const char* env = std::getenv("SHADGT_LISTED_IN_PLACE");
         return !(env && env[0] == '0');
@@ -718,7 +736,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
     if (Region* region = RegionOver(address, size)) {
         NotePerFrameRegion(*region); // FIX-GT7-122: dropped before the next work binds
         if (address < region->begin || address + size > region->end) {
-            region = MakeRegion(address, size, write);
+            region = DrawMakeRegion(address, size, write); // (PERF-SGT-516)
             if (!region && RegionOver(address, size)) {
                 // The failed merge left GPU-authoritative bytes in an overlapping region.
                 // A direct guest-memory fallback would observe or overwrite stale data.
@@ -726,7 +744,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
             }
         }
         if (region) {
-            RefreshRegionAfterSide(*region, address, size);
+            DrawRefreshAfterSide(*region, address, size); // (PERF-SGT-516)
             NATIVE_DIAGNOSTIC(++stats.region_binds);
             Ctx().memo_kind = MemoKind::Region; // OPT-003
             Ctx().memo_region = region;
@@ -771,7 +789,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
         return SnapshotRange(address, size);
     }
     if (mirror && !write) {
-        if (const auto mirrored = MirrorBuffer(address, size)) {
+        if (const auto mirrored = DrawMirrorBuffer(address, size)) { // (PERF-SGT-516)
             Ctx().last_bound = Bound::Mirror; // NAT-150
             return mirrored;
         }
@@ -802,7 +820,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
         }
     }
     if (!write) {
-        if (const auto gathered = GatherOnGpu(address, size)) {
+        if (const auto gathered = DrawGather(address, size)) { // (PERF-SGT-516)
             return gathered;
         }
     }

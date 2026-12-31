@@ -87,6 +87,9 @@
 #include "ryty_gpu/gt7_preset_options.h"
 #include "ryty_gpu/gt7_race_clock.h" // FEAT-GT7-317
 #include "ryty_gpu/gt7_race_rate.h"
+#ifdef RYGT_REPLAY
+#include "ryty_gpu/ryty_replay_record.h"
+#endif
 #include "ryty_gpu/ryty_gt7_hdr_status.h"
 
 namespace Vulkan {
@@ -7898,7 +7901,7 @@ bool RytyTallScreen() {
 // WIDE-002/004: the game's 3D views widened to the screen's shape (their 16:9 constants patched).
 // GPU.wide_views=false or SHADGT_WIDE_VIEWS=0 leaves them at 16:9.
 bool RytyWideViews() {
-    static constinit Common::ReadOnce<bool> views_once;
+    READ_ONCE(bool, views_once);
     const bool views = views_once([] {
         if (!RytyWideScene()) return false;
         if (const char* env = std::getenv("SHADGT_WIDE_VIEWS")) return env[0] == '1';
@@ -11798,6 +11801,11 @@ static void InstallGt7RetryWaits(u8* module) {
 bool Gt7RaceRate::Installed() {
     return RaceRateFrames::g_installed;
 }
+#ifdef RYGT_REPLAY
+double Gt7RaceRate::Raced() { // DIAG-SGT-522
+    return RaceRateFrames::g_raced;
+}
+#endif
 u32 Gt7RaceRate::Refreshes() {
     return RaceRateFrames::g_refresh_rate.load(std::memory_order_acquire);
 }
@@ -11948,6 +11956,12 @@ bool RytyGt7ReplayReady() {
 void RytyGt7SetPlayerCar(s32 code) {
     g_gt7_player_car = code;
 }
+
+#ifdef RYGT_REPLAY
+void RytyReplaySetSignals(bool in_race, bool running, bool on_track, bool idle_demo) { // DIAG-SGT-522
+    g_in_race = in_race, g_race_running = running, g_gt7_race_on_track = on_track, g_idle_demo = idle_demo;
+}
+#endif
 
 bool RytyRaceRunning() {
     return g_race_running.load(std::memory_order_relaxed);

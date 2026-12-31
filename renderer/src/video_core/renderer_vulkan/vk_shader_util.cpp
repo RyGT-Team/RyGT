@@ -14,6 +14,9 @@
 
 #include <xxhash.h>
 
+#ifdef RYGT_REPLAY
+#include "ryty_gpu/ryty_replay_boxes.h"
+#endif
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/ryty_config.h"
@@ -312,6 +315,75 @@ bool LoopLimits(std::span<const u32> code, std::vector<u32>& out) {
     out[3] = bound;
     return true;
 }
+
+#ifdef RYGT_REPLAY
+/// DIAG-SGT-522, RYTY_REPLAY_LOOPS=<turns>: no loop of a shader goes round for ever on data a recording does not hold. Every loop's
+/// header counts, and where a loop is left or goes on by a condition, it is left once the invocation has made that many turns in all.
+/// No branch is added: what is defined where stays right.
+bool EveryLoopEnds(std::span<const u32> code, std::vector<u32>& out) {
+    static const u32 turns = [] {
+        const char* const env = std::getenv("RYTY_REPLAY_LOOPS");
+        return env ? u32(std::strtoul(env, nullptr, 10)) : 0;
+    }();
+    if (turns == 0 || code.size() < 5) return false;
+    enum : u32 { EntryPoint = 15, TypeBool = 20, TypeInt = 21, TypePointer = 32, Constant = 43, Function = 54, Variable = 59, Load = 61, Store = 62, IAdd = 128,
+                 LogicalOr = 166, LogicalAnd = 167, UGreaterThanEqual = 174, ULessThan = 176, LoopMerge = 246, Label = 248, BranchConditional = 250 };
+    constexpr u32 Private = 6;
+    u32 boolean = 0, number = 0, label = 0;
+    std::vector<u32> headers, merges;
+    size_t functions = 0;
+    for (size_t at = 5; at < code.size();) {
+        const u32 words = code[at] >> 16, op = code[at] & 0xffff;
+        if (words == 0 || at + words > code.size()) return false;
+        if (op == TypeBool) boolean = code[at + 1];
+        if (op == TypeInt && code[at + 2] == 32 && code[at + 3] == 0) number = code[at + 1];
+        if (op == Function && functions == 0) functions = at;
+        if (op == Label) label = code[at + 1];
+        if (op == LoopMerge) headers.push_back(label), merges.push_back(code[at + 1]);
+        at += words;
+    }
+    if (headers.empty() || boolean == 0 || number == 0 || functions == 0) return false;
+    const auto among = [](const std::vector<u32>& list, u32 id) { return std::ranges::find(list, id) != list.end(); };
+    u32 bound = code[3];
+    const u32 pointer = bound++, zero = bound++, one = bound++, most = bound++, counter = bound++;
+    out.assign(code.begin(), code.begin() + 5);
+    out.reserve(code.size() + 32 + headers.size() * 48);
+    for (size_t at = 5; at < code.size();) {
+        const u32 words = code[at] >> 16, op = code[at] & 0xffff;
+        if (at == functions) {
+            out.insert(out.end(), {4u << 16 | TypePointer, pointer, Private, number, 4u << 16 | Constant, number, zero, 0u, 4u << 16 | Constant, number, one, 1u,
+                                   4u << 16 | Constant, number, most, turns, 5u << 16 | Variable, pointer, counter, Private, zero});
+        }
+        if (op == LoopMerge) {
+            const u32 before = bound++, now = bound++;
+            out.insert(out.end(), {4u << 16 | Load, number, before, counter, 5u << 16 | IAdd, number, now, before, one, 3u << 16 | Store, counter, now});
+        }
+        if (op == BranchConditional) {
+            const u32 yes = code[at + 2], no = code[at + 3];
+            const bool leaves = among(merges, yes) && !among(merges, no), returns = !leaves && (among(headers, yes) || among(merges, no));
+            const bool goes_back_on_no = !leaves && !returns && among(headers, no);
+            if (leaves || returns || goes_back_on_no) {
+                const u32 count = bound++, over = bound++, condition = bound++;
+                const bool ends_on_yes = leaves || goes_back_on_no;
+                out.insert(out.end(), {4u << 16 | Load, number, count, counter, 5u << 16 | u32(ends_on_yes ? UGreaterThanEqual : ULessThan), boolean, over, count, most,
+                                       5u << 16 | u32(ends_on_yes ? LogicalOr : LogicalAnd), boolean, condition, code[at + 1], over});
+                out.insert(out.end(), code.begin() + at, code.begin() + at + words);
+                out[out.size() - words + 1] = condition;
+                at += words;
+                continue;
+            }
+        }
+        out.insert(out.end(), code.begin() + at, code.begin() + at + words);
+        if (op == EntryPoint && code[1] >= 0x10400) { // from 1.4 on every variable of the module is named there
+            out[out.size() - words] = (words + 1) << 16 | EntryPoint;
+            out.push_back(counter);
+        }
+        at += words;
+    }
+    out[3] = bound;
+    return true;
+}
+#endif
 } // namespace
 
 vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool keep_code) {
@@ -337,6 +409,10 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool k
         static std::atomic<u32> told{};
         if (const u32 n = ++told; n <= 8 || n % 500 == 0) LOG_WARNING(Render_Vulkan, "FIX-GT7-774: {} shaders with a limit for a loop", n);
     }
+#ifdef RYGT_REPLAY
+    std::vector<u32> ending;
+    if (EveryLoopEnds(code, ending)) code = ending;
+#endif
 #ifdef RYTY_GPU
     // FIX-GT7-951: a game's shader that fits the bindless heap still has to after each of these changes; else it stays as it was.
     const bool on_heap = Common::BindlessOn() && FitsHeap(code);
@@ -391,6 +467,10 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool k
     std::vector<u32> probed; // DIAG-GT7-782
     if (RytyVr::Probe::Patch(code, probed) && fits(probed, "probe")) code = probed;
 #endif
+#endif
+#ifdef RYGT_REPLAY
+    std::vector<u32> positions; // DIAG-SGT-522
+    if (ReplayBoxes::Patch(code, positions)) code = positions;
 #endif
     const vk::ShaderModuleCreateInfo shader_info = {
         .codeSize = code.size() * sizeof(u32),

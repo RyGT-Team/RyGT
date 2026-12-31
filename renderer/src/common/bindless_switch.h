@@ -55,7 +55,7 @@ inline void RefuseBindless() {
 /// FEAT-SGT-082 diagnosis (SHADGT_BINDLESS_DUMP=1; off by default): every bindless module is
 /// written once to shadgt-bindless-dump\ next to the game, for spirv-val.
 inline bool BindlessDumpOn() {
-    static constinit Common::ReadOnce<bool> on_once;
+    READ_ONCE(bool, on_once);
     const bool on = on_once([] {
         const char* v = std::getenv("SHADGT_BINDLESS_DUMP");
         return v && v[0] == '1';

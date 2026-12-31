@@ -346,6 +346,25 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
             return nullptr;
         }
     }
+#ifdef RYGT_REPLAY
+    // DIAG-SGT-522: RYTY_REPLAY_NO_PIPELINE=<hex,...>: draws with these are left out, as the game leaves them out while they are built.
+    static const std::vector<u64> not_built = [] {
+        std::vector<u64> list;
+        const char* const env = std::getenv("RYTY_REPLAY_NO_PIPELINE");
+        for (const char* at = env ? env : ""; *at;) {
+            char* end = nullptr;
+            list.push_back(std::strtoull(at, &end, 16));
+            if (end == at) break;
+            at = *end == ',' ? end + 1 : "";
+        }
+        return list;
+    }();
+    if (!not_built.empty() && std::ranges::contains(not_built, u64{std::hash<GraphicsPipelineKey>{}(S().graphics_key)})) {
+        static std::atomic<u64> count{};
+        if (const u64 n = ++count; std::has_single_bit(n)) std::fprintf(stderr, "[replay] %llu draws left out for their pipeline\n", (unsigned long long)n);
+        return nullptr;
+    }
+#endif
     const auto [it, is_new] = graphics_pipelines.try_emplace(S().graphics_key);
     if (is_new) {
         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(S().graphics_key);
@@ -353,6 +372,41 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
         // Do not repeat new-key diagnostics (or megabytes of logs) for those polls.
         if (!pending_builds.contains(S().graphics_key)) {
             LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
+#ifdef RYGT_REPLAY
+            { // DIAG-SGT-522: and what it is made of, so that one a flight alone builds can be held against the careful run's
+                const auto& k = S().graphics_key;
+                const auto part = [](const auto& field) { return u32(XXH3_64bits(&field, sizeof(field)) & 0xffff); };
+                std::string programs;
+                for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
+                    if (S().infos[stage]) programs += fmt::format(" {}:{:x}/{:04x}", stage, S().infos[stage]->pgm_hash, k.stage_hashes[stage] & 0xffff);
+                }
+                std::fprintf(stderr, "[replay] builds graphics pipeline %llx;%s; vtx %04x cb %04x blend %04x mask %04x shmask %04x samples %u mrt %x z %u prim %u clamp %u clip %u\n", (unsigned long long)pipeline_hash,
+                             programs.c_str(), part(k.vertex_buffer_formats), part(k.color_buffers), part(k.blend_controls), part(k.write_masks), part(k.cb_shader_mask), u32(k.num_samples), u32(k.mrt_mask), u32(k.z_format),
+                             u32(k.prim_type), u32(k.depth_clamp_enable), u32(k.depth_clip_enable));
+                for (u32 stage = 0; stage < MaxShaderStages; ++stage) { // by what each program's variant differs from its others
+                    if (!S().infos[stage]) continue;
+                    const auto program = program_cache.find(S().infos[stage]->pgm_hash);
+                    if (program == program_cache.end()) continue;
+                    const auto& variants = program->second->modules;
+                    const auto its = std::ranges::find_if(variants, [&](const auto& one) { return one.module == S().modules[stage]; });
+                    if (its == variants.end() || variants.size() < 2) continue;
+                    std::string differs;
+                    for (u32 told = 0; const auto& one : variants) {
+                        if (&one == &*its || !one.info || ++told > 5) continue;
+                        u32 index = 0;
+                        const char* const reason = one.spec.FirstDifference(its->spec, index);
+                        differs += fmt::format(" from {}: {}[{}]", &one - variants.data(), reason ? reason : "none", index);
+                        if (reason && std::string_view{reason}.find("buffer") != std::string_view::npos && index < its->spec.buffers.size() && index < one.spec.buffers.size()) {
+                            const auto& x = one.spec.buffers[index];
+                            const auto& y = its->spec.buffers[index];
+                            differs += fmt::format(" (stride {}/{} fmt {}/{} swizzle {}/{} index stride {}/{} element {}/{} tid {}/{} coherent {}/{})", u32(x.stride), u32(y.stride), u32(x.data_format), u32(y.data_format), u32(x.swizzle_enable),
+                                                   u32(y.swizzle_enable), u32(x.index_stride), u32(y.index_stride), u32(x.element_size), u32(y.element_size), u32(x.add_tid_enable), u32(y.add_tid_enable), u32(x.coherent), u32(y.coherent));
+                        }
+                    }
+                    std::fprintf(stderr, "[replay]   %llx is variant %u of %zu;%s\n", (unsigned long long)S().infos[stage]->pgm_hash, u32(&*its - variants.data()), variants.size(), differs.c_str());
+                }
+            }
+#endif
 #ifndef NDEBUG
             // DIAG-050: the parts of new keys of tessellated pipelines (GT Sport's race summary built
             // hundreds of keys for the same few programs).
@@ -482,6 +536,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                 // PERF-038: built in the background before the draw needed it; no miss.
                 pending_builds.erase(pending);
                 stored->pipeline->SetStageInfos(S().infos);
+                stored->pipeline->NoteSectionFacts();
                 sdata = stored->sdata;
                 it.value() = std::move(stored->pipeline);
 #ifndef NDEBUG
@@ -699,6 +754,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                         why.empty() ? " ready within the quick wait" : why);
 #endif
             build->pipeline->SetStageInfos(S().infos);
+            build->pipeline->NoteSectionFacts();
             sdata = build->sdata;
             it.value() = std::move(build->pipeline);
         }
@@ -828,6 +884,9 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
         const auto pipeline_hash = std::hash<ComputePipelineKey>{}(compute_key);
         if (pending == pending_computes.end()) {
             LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
+#ifdef RYGT_REPLAY
+            std::fprintf(stderr, "[replay] compute pipeline %llx is program %llx\n", (unsigned long long)pipeline_hash, (unsigned long long)S().infos[0]->pgm_hash); // DIAG-SGT-522
+#endif
         }
 
         ComputePipeline::SerializationSupport sdata{};
@@ -980,6 +1039,138 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
     if (is_new) retention_now = std::chrono::steady_clock::now();
     pipeline_last_use[it->second.get()] = retention_now;
     return it->second.get();
+}
+
+// PERF-SGT-535. A race frame of GT7 has some 790 jobs of the compute queues, 450 of them of two culling programs. Each went through
+// the tables of programs, fixes, translations and pipelines (0.5 us, 0.35 ms a frame of the command thread) and got the answer of the
+// job before. What that goes by is compared here: the code, the registers but the user data, and what of the user data a
+// translation is chosen by, packed as the full look-up packs it (PERF-GT7-058).
+static u32 JobShadersMode() {
+    static const u32 mode = [] {
+        const char* const fast = std::getenv("SHADGT_SPEC_FAST"); // it rests on the packed comparison
+        if (fast && *fast && *fast != '1') return 0u;
+        const char* const env = std::getenv("SHADGT_JOB_SHADERS");
+        return env && *env ? std::min(u32(*env - '0'), 2u) : 1u;
+    }();
+    return mode;
+}
+
+JobShaders<PipelineCache::JobShader>::Key PipelineCache::JobShaderKey(u64 program) const noexcept {
+    const auto& cs = liverpool->DrawCsRegs(); // what BuildRuntimeInfo reads of them
+    JobShaders<JobShader>::Key key{program, SelectionEpoch(), {u32(cs.num_thread_x.full) | u32(cs.num_thread_y.full) << 16, cs.num_thread_z.full}};
+    static_assert(sizeof(cs.settings) == 2 * sizeof(u32));
+    std::memcpy(&key.settings[2], &cs.settings, sizeof(cs.settings));
+    return key;
+}
+
+JobShaders<PipelineCache::JobShader>::Entry* PipelineCache::JobShaderAsBefore() {
+    const auto params = AmdGpu::GetParams(liverpool->DrawCsRegs());
+    static thread_local Shader::Gcn::FetchShaderData fetch; // (a compute program has none)
+    try { // as GetProgram: what lies in the user data may be nonsense, the full way tells of it
+        Common::RecoverableScope recoverable;
+        return job_shaders.Find(JobShaderKey(params.hash), [&](JobShaders<JobShader>::Entry& entry) {
+            Shader::Info& info = *entry.found.info; // each translation has its own
+            info.pgm_base = params.Base();
+            info.user_data = params.user_data;
+            info.RefreshFlatBuf();
+            job_inputs.clear();
+            Shader::StageSpecialization::PackInputs(info, job_inputs, fetch);
+            return job_inputs == entry.inputs;
+        });
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    } catch (const Common::RecoverableFailure&) {
+        return nullptr;
+    }
+}
+
+void PipelineCache::NoteJobShader(const ComputePipeline& pipeline, const std::shared_ptr<const void>& keepalive) {
+    auto* const info = const_cast<Shader::Info*>(S().infos[0]); // the cache's own
+    // Only the info the pipeline was made from: that one stays as long as the pipeline does.
+    if (!info || S().key_uses_legacy || pipeline.CanonicalStages()[u32(Shader::SwStage::Compute)] != info ||
+        !Shader::StageSpecialization::Packable(*info)) {
+        return;
+    }
+    static thread_local Shader::Gcn::FetchShaderData fetch;
+    job_inputs.clear();
+    Shader::StageSpecialization::PackInputs(*info, job_inputs, fetch);
+    job_shaders.For(JobShaderKey(info->pgm_hash), job_inputs).found = {info, S().modules[0], &pipeline, keepalive, compute_key, retention_now};
+}
+
+std::shared_ptr<const void> PipelineCache::TakeJobKeepAlive() {
+    return std::move(job_keepalive);
+}
+
+const ComputePipeline* PipelineCache::ComputePipelineAhead() {
+    const u32 mode = JobShadersMode();
+#if defined(RYGT_REPLAY) && !defined(RYGT_REPLAY_TRAIN)
+    static const bool tell = std::getenv("RYTY_REPLAY_SEEN") != nullptr; // DIAG-SGT-522
+    struct Told {
+        PipelineCache& cache;
+        u64 from = __rdtsc();
+        bool known = false;
+        ~Told() {
+            static u64 jobs = 0, taken = 0, last = 0;
+            static std::array<u64, 2> ticks{};
+            if (!tell || !NativeRenderer::ReplayQuiet()) return;
+            ++jobs, taken += known, ticks[known] += __rdtsc() - from;
+            if (!known) { // which ones
+                static std::map<u64, u32> missed;
+                ++missed[AmdGpu::GetParams(cache.liverpool->DrawCsRegs()).hash];
+                if (jobs % 8192 > 8000 && jobs / 8192 != last) {
+                    last = jobs / 8192;
+                    std::string text;
+                    for (const auto& [program, times] : missed) text += fmt::format(" {:x} {}", program, times);
+                    std::fprintf(stderr, "[jobs] not known:%s\n", text.c_str());
+                }
+            }
+            if (jobs % 8192 != 0) return;
+            const auto us = [](u64 t, u64 n) { return n ? double(t) / 1000 / n : 0.0; };
+            std::fprintf(stderr, "[jobs] %llu, %llu known; thousand ticks: %.3f a known one, %.3f another, %.3f on average\n", (unsigned long long)jobs, (unsigned long long)taken,
+                         us(ticks[1], taken), us(ticks[0], jobs - taken), us(ticks[0] + ticks[1], jobs));
+        }
+    } told{*this};
+#endif
+    const bool remembers = mode == 1;
+    if (remembers) {
+        if (auto* const entry = JobShaderAsBefore()) {
+            auto& found = entry->found;
+            fallback_miss = compute_deferred = false;
+            S().legacy_failed = S().key_uses_legacy = false;
+            S().infos[0] = found.info;
+            S().modules[0] = found.module;
+            compute_key = found.key;
+            if (found.noted != retention_now) pipeline_last_use[found.pipeline] = found.noted = retention_now;
+            job_keepalive = found.keepalive;
+#if defined(RYGT_REPLAY) && !defined(RYGT_REPLAY_TRAIN)
+            told.known = true;
+#endif
+            return found.pipeline;
+        }
+    }
+    const JobShaders<JobShader>::Entry* const same = mode == 2 ? JobShaderAsBefore() : nullptr;
+    const JobShader before = same ? same->found : JobShader{};
+    const ComputePipeline* const pipeline = GetComputePipeline(true);
+    job_keepalive = KeepAlive(pipeline);
+    if (mode == 2) {
+        static u64 jobs = 0, known = 0, fits = 0, other = 0;
+        ++jobs, known += before.pipeline != nullptr;
+        if (before.pipeline && (before.pipeline != pipeline || before.info != S().infos[0] || before.module != S().modules[0] || !(before.key == compute_key))) {
+            // A job can fit several variants (AlsoFits), and the full way takes the one it found last. Is this one of them?
+            if (VariantFits(S().infos[0], u32(Shader::SwStage::Compute), before.key.value)) {
+                ++fits;
+            } else if (other++ < 20) {
+                std::fprintf(stderr, "PERF-SGT-535: a job of program %llx would have got pipeline %llx, in full it is %llx\n",
+                             (unsigned long long)before.info->pgm_hash, (unsigned long long)before.pipeline->KeyHash(), pipeline ? (unsigned long long)pipeline->KeyHash() : 0ull);
+            }
+        }
+        if (jobs % 16384 == 0) {
+            std::fprintf(stderr, "PERF-SGT-535: %llu jobs, %llu known, %llu of them by another variant that fits too, %llu by one that does not (must be 0)\n",
+                         (unsigned long long)jobs, (unsigned long long)known, (unsigned long long)fits, (unsigned long long)other);
+        }
+    }
+    if (mode != 0 && pipeline) NoteJobShader(*pipeline, job_keepalive);
+    return pipeline;
 }
 
 } // namespace Vulkan

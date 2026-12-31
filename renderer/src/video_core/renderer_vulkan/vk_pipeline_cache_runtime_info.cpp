@@ -290,7 +290,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
         info.hw.fs.addr_flags = regs.ps_input_addr;
         info.hw.fs.num_inputs = regs.num_interp;
         // FIX-419-GTS (follows FIX-GT7-061): the launcher's opt-in, off when unset.
-        static constinit Common::ReadOnce<bool> direct_barycentric_requested_once;
+        READ_ONCE(bool, direct_barycentric_requested_once);
         const bool direct_barycentric_requested = direct_barycentric_requested_once([&] { return SingleSampleBarycentricRequested(); });
         // shadgt7 FIX-217: only for the fragment shaders 217d4011 is about (a V_INTERP_MOV reading
         // a vertex's own value, P10 or P20); every other shader keeps the hardware interpolation

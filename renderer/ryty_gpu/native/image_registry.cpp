@@ -291,6 +291,48 @@ bool FreeSupersededOn() {
 }
 } // namespace
 
+#ifdef RYGT_REPLAY
+// DIAG-SGT-522: RYTY_REPLAY_WATCH=<hex address>: what happens to the pictures that begin there, by picture of the game.
+[[gnu::noinline]] static void ReplayWatch(const char* what, const VideoCore::ImageInfo& info, const ImageEntry* entry, u64 frame) {
+    static const VAddr watched = [] {
+        const char* env = std::getenv("RYTY_REPLAY_WATCH");
+        return env ? VAddr(std::strtoull(env, nullptr, 16)) : VAddr{0};
+    }();
+    if (watched == 0 || info.guest_address != watched) return;
+    std::fprintf(stderr, "[watch] %llu %s %ux%u levels %u format %u: %p %s, used %llu, written %llu%s%s\n", (unsigned long long)frame, what,
+                 info.size.width, info.size.height, info.resources.levels, u32(info.pixel_format), (const void*)entry,
+                 !entry ? "none" : entry->from_cpu ? "texture" : "target", (unsigned long long)(entry ? entry->last_use.load() : 0),
+                 (unsigned long long)(entry ? entry->write_version.load() : 0), entry && entry->reused.load() ? ", reused" : "",
+                 entry && entry->drawn_in_place ? ", in place" : "");
+    const auto layout = [](const VideoCore::ImageInfo& of) {
+        return fmt::format("tile mode {} array mode {} bank swizzle {:#x} alt {} pitch {} bits {} layers {} size {:#x} first level {:#x}+{:#x} pitch {}", u32(of.tile_mode), u32(of.array_mode),
+                           u32(of.bank_swizzle), int(of.alt_tile), of.pitch, of.num_bits, of.resources.layers, of.guest_size, of.mips_layout[0].offset, of.mips_layout[0].size,
+                           of.mips_layout[0].pitch);
+    };
+    std::fprintf(stderr, "[watch]    asked: %s\n", layout(info).c_str());
+    if (entry) std::fprintf(stderr, "[watch]    has:   %s\n", layout(entry->info).c_str());
+}
+#define RYTY_WATCH(...) ReplayWatch(__VA_ARGS__)
+#else
+#define RYTY_WATCH(...) ((void)0)
+#endif
+
+ImageEntry* ImageRegistry::FindOrMake(const VideoCore::ImageInfo& info, bool render_target, u64 frame) {
+    if (ImageEntry* const found = Find(info, render_target, frame, false)) return found;
+    std::scoped_lock lock{ShardOf(info.guest_address).making};
+    return Find(info, render_target, frame); // another recorder may have made it while this one waited
+}
+
+// FIX-SGT-517: two threads made the same picture at once, neither through FindOrMake. Freed as any other image, the one that came second left behind what
+// the factory remembers of it by its handle; the driver gave the handle to another image, which was then used again as one of
+// the first one's shape, and an upload wrote past its end.
+[[gnu::noinline]] ImageEntry* ImageRegistry::MadeByAnother(ImageEntry& unused, ImageEntry& theirs) noexcept {
+    if (image_unused && unused.image) {
+        image_unused({std::move(unused.image), unused.backend_usage, unused.backend_features});
+    }
+    return &theirs;
+}
+
 #ifdef RYGT_VR_DEV
 namespace {
 /// DIAG-GT7-931: pictures made again soon after they were dropped (SHADGT_DIAG_REMADE=1): which, how often, why they went.
@@ -449,6 +491,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
                     if (exact) MarkReused(*exact);
                 }
                 largest->last_use.store(frame, std::memory_order_relaxed);
+                RYTY_WATCH("found largest target for a draw", info, largest, frame);
                 return largest;
             }
         }
@@ -458,6 +501,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
             ++stats.hits;
 #endif
             exact->last_use.store(frame, std::memory_order_relaxed);
+            RYTY_WATCH(render_target ? "found target for a draw" : "found target for a read", info, exact, frame);
             return exact;
         }
         if (!render_target && (info.props.is_depth || Vulkan::LiverpoolToVK::IsFormatDepthCompatible(
@@ -693,7 +737,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
 #ifndef NDEBUG
                 ++stats.hits;
 #endif
-                return it->second.get();
+                return MadeByAnother(*entry, *it->second);
             }
         }
         result = entry.get();
@@ -758,6 +802,9 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
             }
             result->possible_depth_twin.store(possible, std::memory_order_relaxed);
         }
+        // FIX-SGT-519: due before another recorder can find it. It would copy in the pictures the texture is made of, and the
+        // upload from memory would come after that and stay.
+        result->needs_upload.store(!render_target, std::memory_order_relaxed);
         shard.images.emplace(info.guest_address, std::move(entry));
         IndexEntry(*result);
         const std::pair<VAddr, VAddr> range{info.guest_address,
@@ -765,6 +812,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
         NoteChanges({&range, 1}, 1); // OPT-002, OPT-010
     }
     fill_lock.unlock();
+    RYTY_WATCH(render_target ? "made target" : "made texture", info, result, frame);
 #ifndef NDEBUG
     if (!render_target && Vulkan::LiverpoolToVK::IsFormatDepthCompatible(info.pixel_format)) {
         // DIAG-199 (diagnosis): a depth-like texture (R32/R16) made over a depth target's memory
@@ -843,9 +891,8 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
 #ifndef NDEBUG
         ++stats.created_textures;
 #endif
+        QueueUpload(result); // FIX-SGT-519: before the links, for the same reason
         LinkTexture(*result);
-        result->needs_upload.store(true, std::memory_order_relaxed);
-        QueueUpload(result);
     }
     return result;
 }
@@ -1406,6 +1453,7 @@ void ImageRegistry::LinkTexture(ImageEntry& texture) {
                 return;
             }
             const auto place = PlaceOf(entry->info, texture.info);
+            RYTY_WATCH(place.mip >= 0 ? "  linked: the new texture is made of" : "  not linked: of the new texture", entry->info, entry, 0);
 #ifndef NDEBUG
             if (WatchedTexture(begin, end)) {
                 LOG_WARNING(Render_Vulkan, "FIX-157 watch: new texture {:#x} {}x{} layers {} "
@@ -1697,6 +1745,7 @@ u32 ImageRegistry::RetireTaken(std::vector<std::unique_ptr<ImageEntry>>& taken,
     std::unordered_set<const ImageEntry*> gone;
     for (const auto& entry : taken) {
         gone.insert(entry.get());
+        RYTY_WATCH("freed", entry->info, entry.get(), superseded_frame.load());
     }
     {
         std::unique_lock lock{granule_mutex};
@@ -1715,6 +1764,7 @@ u32 ImageRegistry::RetireTaken(std::vector<std::unique_ptr<ImageEntry>>& taken,
         std::erase_if(pending_uploads, [&](ImageEntry* entry) { return gone.contains(entry); });
         upload_work.Publish(!pending_uploads.empty());
         std::erase_if(retry_uploads, [&](ImageEntry* entry) { return gone.contains(entry); }); // FIX-SGT-140
+        std::erase_if(uploaded_behind, [&](ImageEntry* entry) { return gone.contains(entry); });
     }
     if (!taken.empty()) {
         std::vector<std::pair<VAddr, VAddr>> ranges;
@@ -1900,6 +1950,7 @@ void ImageRegistry::MarkReused(ImageEntry& entry) {
     if (entry.reused.exchange(true, std::memory_order_relaxed)) {
         return;
     }
+    RYTY_WATCH("reused", entry.info, &entry, superseded_frame.load());
     // What Find returned for the range may change (OPT-002 memos look again).
     const std::pair<VAddr, VAddr> range{entry.info.guest_address,
                                         entry.info.guest_address +
@@ -1947,7 +1998,7 @@ bool ImageRegistry::MemoryUnchanged(const ImageEntry& entry) {
 }
 
 static bool LayerSamplesEnabled() {
-    static constinit Common::ReadOnce<bool> enabled_once;
+    READ_ONCE(bool, enabled_once);
     const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_LAYER_SAMPLES");
         return !(env && env[0] == '0');
@@ -1956,7 +2007,7 @@ static bool LayerSamplesEnabled() {
 }
 
 static bool LayerWholeHashEnabled() {
-    static constinit Common::ReadOnce<bool> enabled_once;
+    READ_ONCE(bool, enabled_once);
     const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_LAYER_HASH");
         return !(env && env[0] == '0');
@@ -2004,7 +2055,7 @@ private:
 };
 
 bool LayerHashAsyncEnabled() {
-    static constinit Common::ReadOnce<bool> enabled_once;
+    READ_ONCE(bool, enabled_once);
     const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_LAYER_HASH_ASYNC");
         return !(env && env[0] == '0');
@@ -2024,10 +2075,11 @@ bool ImageRegistry::LayersRewritten(ImageEntry& entry, u64 frame) {
         !memory_clamp) return false;
     // PERF-GTS-452: a change the background check found since the last look.
     // PERF-GT7-722 (SHADGT_LAYER_LOOK=0: off): it is almost never set, and this runs for every such texture bound.
-    static const bool look_first = [] {
+    READ_ONCE(bool, look_first_once);
+    const bool look_first = look_first_once([] {
         const char* const env = std::getenv("SHADGT_LAYER_LOOK");
         return !(env && env[0] == '0');
-    }();
+    });
     if ((!look_first || shared.changed.load(std::memory_order_acquire)) &&
         shared.changed.exchange(false, std::memory_order_acq_rel)) {
         MarkStale(entry, Stale::CpuWrite);
@@ -2462,8 +2514,9 @@ Rhi::Buffer* ImageRegistry::AcquireUploadGatherScratch(Rhi::CommandList& list, u
 // memory that held other data (compressed texture blocks, descriptor tables), and the driver
 // then lit up in a random colour with a glare over the whole picture, in most launches. Such
 // textures upload as zeros. SHADGT_NATIVE_SANITIZE_TINY=0: as memory holds them.
+// FIX-GT7-338: nor does light have negative values. Leftovers with none from 2048 up lit the driver yellow, with blue below 0.
 static bool ImplausibleTinyFloatTexture(const ImageEntry& entry) {
-    static constinit Common::ReadOnce<bool> enabled_once;
+    READ_ONCE(bool, enabled_once);
     const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_SANITIZE_TINY");
         return !(env && env[0] == '0');
@@ -2500,6 +2553,7 @@ static bool ImplausibleTinyFloatTexture(const ImageEntry& entry) {
                                        reinterpret_cast<const void*>(info.guest_address), bytes)) {
         return false;
     }
+    const bool light = halves == 4 && info.size.width == 4 && info.size.height == 4 && Common::IsGt7();
     const u64 pitch = std::max<u64>(info.pitch, info.size.width);
     for (u32 y = 0; y < info.size.height; ++y) {
         for (u32 x = 0; x < info.size.width; ++x) {
@@ -2509,8 +2563,9 @@ static bool ImplausibleTinyFloatTexture(const ImageEntry& entry) {
                 return false;
             }
             for (u32 h = 0; h < halves; ++h) {
-                const u32 exponent = (memory[index * halves + h] >> 10) & 0x1f;
-                if (exponent >= 26) { // |x| >= 2048, infinity or NaN
+                const u16 value = memory[index * halves + h];
+                const u32 exponent = (value >> 10) & 0x1f;
+                if (exponent >= 26 || (light && value > 0x8000)) { // |x| >= 2048, infinity or NaN; or below 0
                     return true;
                 }
             }
@@ -2563,6 +2618,34 @@ static void ForgetUploadedHash(ImageEntry& entry) {
     }
 }
 
+[[gnu::noinline]] void ImageRegistry::NoteBehind(ImageEntry& entry, bool behind) {
+    if (!behind) return;
+    entry.content_hash = 0; // it is of the bytes in memory, not of those uploaded
+    std::scoped_lock lock{upload_mutex};
+    uploaded_behind.push_back(&entry);
+}
+
+void ImageRegistry::UploadBehindAgain() {
+    std::scoped_lock lock{upload_mutex};
+    if (uploaded_behind.empty()) return;
+    static u64 count = 0;
+    count += uploaded_behind.size();
+    if (std::has_single_bit(count)) {
+        LOG_WARNING(Render_Vulkan, "PERF-SGT-516: textures uploaded again after a shared pass, for writes that came during it: {} so far", count);
+    }
+    for (ImageEntry* const entry : uploaded_behind) entry->needs_upload.store(true, std::memory_order_release);
+    pending_uploads.insert(pending_uploads.end(), uploaded_behind.begin(), uploaded_behind.end());
+    uploaded_behind.clear();
+    upload_work.Publish(true);
+}
+
+// PERF-SGT-516 (upload_mutex held). A picture queues its first layout before its upload.
+[[gnu::noinline]] std::vector<ImageEntry*>& ImageRegistry::QueueToTake() noexcept {
+    static thread_local std::vector<ImageEntry*> none;
+    none.clear();
+    return only_bound ? none : pending_uploads;
+}
+
 u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* const> bound,
                                  bool trace_slow_calls) {
     SampleGuestHashCalls hash_sampling{trace_slow_calls};
@@ -2573,9 +2656,12 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
     std::vector<ImageEntry*> pending;
     {
         std::scoped_lock lock{upload_mutex};
-        pending.swap(pending_uploads);
-        upload_work.Publish(false);
+        pending.swap(QueueToTake());
+        upload_work.Publish(!pending_uploads.empty());
     }
+    // PERF-SGT-516: other recorders may have made one of these since the layouts were recorded. With nothing taken the layouts
+    // are left too: this list may run after the one that uploads them (only_bound).
+    if (!pending.empty()) device.RecordPendingImageInit(list);
     {
         // FIX-SGT-140: uploads left out in an earlier frame are due again.
         std::scoped_lock lock{upload_mutex};
@@ -2835,6 +2921,7 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
             bytes = source.get();
             bytes_offset = 0;
         }
+        NoteBehind(*entry, gpu_source.behind);
         const Rhi::Buffer* linear = bytes;
         u64 linear_offset = bytes_offset;
         if (info.props.is_tiled || info.props.is_bgr_packed_float) {

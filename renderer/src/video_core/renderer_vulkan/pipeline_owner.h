@@ -7,6 +7,7 @@
 #include <vector>
 #include <unordered_set>
 #include <utility>
+#include "common/read_once.h"
 #include "common/fast_hash.h"
 
 namespace Vulkan {
@@ -23,10 +24,11 @@ public:
         if (!owner) return;
         if (last == owner.get()) return;
         // PERF-GT7-721 (SHADGT_OWNER_TABLE=0: off): the set made a node for every pipeline of every list.
-        static const bool table = [] {
+        READ_ONCE(bool, table_once);
+        const bool table = table_once([] {
             const char* const env = std::getenv("SHADGT_OWNER_TABLE");
             return !(env && env[0] == '0');
-        }();
+        });
         if (table) {
             if ((active.size() + 1) * 2 > held.size()) GrowTable();
             Held& place = held[PlaceOf(owner.get())];

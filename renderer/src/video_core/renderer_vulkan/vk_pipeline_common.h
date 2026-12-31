@@ -26,7 +26,7 @@ namespace Vulkan {
 /// FEAT-SGT-022 step 2: how many recorder threads keep their own draw stages in a pipeline, and
 /// the slot this thread installs and reads them in. 0 on the one recorder today and on every
 /// thread that records nothing (those read what slot 0 holds, as they read `stages` before).
-inline constexpr u32 MaxRecorders = 2;
+inline constexpr u32 MaxRecorders = 4;
 inline constinit thread_local u32 t_recorder_slot = 0;
 
 /// FIX-GT7-101: a pipeline (or library) the driver failed to create is created again after a
@@ -64,9 +64,13 @@ public:
     virtual ~Pipeline();
 
     void NoteRetentionUse(std::chrono::steady_clock::time_point now) const {
-        retention_use.store(now.time_since_epoch().count(), std::memory_order_relaxed);
+        // (PERF-SGT-553: the line is the recorders' as well; `now` stays the same for 64 draws.)
+        if (const auto count = now.time_since_epoch().count(); retention_use.load(std::memory_order_relaxed) != count) retention_use.store(count, std::memory_order_relaxed);
     }
 
+    const void* RetentionUseAt() const noexcept { ///< for a prefetch
+        return &retention_use;
+    }
     std::chrono::steady_clock::time_point LastRetentionUse() const {
         return std::chrono::steady_clock::time_point{std::chrono::steady_clock::duration{
             retention_use.load(std::memory_order_relaxed)}};

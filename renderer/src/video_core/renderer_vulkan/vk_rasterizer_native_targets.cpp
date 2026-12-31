@@ -409,7 +409,7 @@ bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPip
 
 bool NativeRenderer::PassIsKept(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline) {
 #if defined(NDEBUG)
-    static constinit Common::ReadOnce<bool> allowed_once;
+    READ_ONCE(bool, allowed_once);
     const bool allowed = allowed_once([&] { return !Common::DiagnosticsBuilt && !ParallelRecordingRequested(); });
 #else
     static constexpr bool allowed = false; // debug builds watch every target
@@ -531,7 +531,7 @@ void NativeRenderer::KeepPass(const Targets& targets, bool whole) {
 bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,
                                     Targets& out) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Targets}; // DIAG-SGT-023
-    static constinit Common::ReadOnce<bool> reuse_once;
+    READ_ONCE(bool, reuse_once);
     const bool reuse = reuse_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_REUSE");
         return !(env && env[0] == '0');
@@ -569,7 +569,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
         if (found) return true;
         Ctx().pass_kept = false;
     }
-    if (memo && TargetsFromMemo(regs, pipeline, out)) return true;
+    if (memo && DrawTargetsFromMemo(regs, pipeline, out)) return true; // (PERF-SGT-516)
     const u64 generation = registry->Generation() + unmap_generation.load(std::memory_order_relaxed);
     bool htile_meta = false;
     const auto& key = pipeline.GetGraphicsKey();
@@ -598,14 +598,14 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
             auto backing = desc.info;
             backing.size.height = backing_height;
             backing.UpdateSize();
-            entry = registry->Find(backing, true, frame);
+            entry = registry->FindOrMake(backing, true, frame);
             if (entry && entry->made_frame == frame) {
                 // Retire any shorter target created before the first full-height draw.
                 registry->Find(desc.info, true, frame, false);
             }
         }
         if (!entry) {
-            entry = registry->Find(desc.info, true, frame);
+            entry = registry->FindOrMake(desc.info, true, frame);
         }
         if (!entry) {
             NATIVE_DIAGNOSTIC(++stats.null_images);
@@ -663,7 +663,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
                                                       regs.depth_control, htile,
                                                       r.liverpool->DrawDbExtent()};
         htile_meta = desc.info.meta_info.htile_addr != 0;
-        Native::ImageEntry* entry = registry->Find(desc.info, true, frame);
+        Native::ImageEntry* entry = registry->FindOrMake(desc.info, true, frame);
         const vk::ImageView view =
             entry ? View(*entry, desc.view_info, ViewUse::Attachment) : vk::ImageView{};
         if (view) {
@@ -799,10 +799,11 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
 void NativeRenderer::BindStagesStable(std::span<const Shader::Info* const> stages,
                                       const AmdGpu::Regs& regs, bool compute, DrawBindings& b) {
     DropDuePerFrameRegions(); // FIX-GT7-122: before this work binds anything
-    static const bool enabled = [] {
+    READ_ONCE(bool, enabled_once);
+    const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_STABLE_BINDINGS");
         return !env || env[0] != '0';
-    }();
+    });
     if (!enabled) {
         BindStages(stages, regs, compute, b);
         return;

@@ -17,19 +17,37 @@
 
 namespace Common {
 
+namespace Detail {
+inline constinit thread_local char t_here = 0;
+}
+/// The same for as long as the thread lives, and no other thread's: cheaper than its id.
+inline const void* ThisThread() noexcept {
+    return &Detail::t_here;
+}
+
 /// PERF-056: blocks allocated on one thread and freed on another (the draw pipe's jobs, made on
 /// the command thread and run on the recorder) are kept in per-size free lists instead of going
 /// back to the system heap, whose cross-thread frees are slow. Thread-safe; sizes above the
 /// largest class use the heap directly.
 class RecyclingPool {
 public:
-    static constexpr std::array<size_t, 6> ClassSizes{64, 128, 256, 512, 1024, 2048};
+    static constexpr std::array<size_t, 8> ClassSizes{64, 128, 256, 512, 1024, 2048, 4096, 8192};
     static constexpr size_t MaxKept = 4096; // per class
+
+    /// PERF-SGT-555: from now on this thread keeps some freed blocks to itself, for its own next ones, and takes no lock for them. For
+    /// a thread that makes and frees many: GT7's command thread took one six times a draw, for what it had given back a moment ago.
+    static void KeepOwn() {
+        static thread_local OwnBlocks mine;
+        t_own = &mine;
+    }
 
     static void* Allocate(size_t size) {
         const size_t index = ClassOf(size);
         if (index == ClassSizes.size()) {
             return ::operator new(size);
+        }
+        if (OwnBlocks* const own = t_own; own && own->count[index] != 0) {
+            return own->blocks[index][--own->count[index]];
         }
         auto& list = Instance().lists[index];
         {
@@ -50,6 +68,10 @@ public:
         const size_t index = ClassOf(size);
         if (index == ClassSizes.size()) {
             ::operator delete(block);
+            return;
+        }
+        if (OwnBlocks* const own = t_own; own && own->count[index] != OwnKept) {
+            own->blocks[index][own->count[index]++] = block;
             return;
         }
         auto& list = Instance().lists[index];
@@ -73,6 +95,18 @@ public:
     }
 
 private:
+    static constexpr size_t OwnKept = 64;
+    struct OwnBlocks {
+        std::array<std::array<void*, OwnKept>, ClassSizes.size()> blocks;
+        std::array<size_t, ClassSizes.size()> count{};
+        ~OwnBlocks() {
+            t_own = nullptr;
+            for (size_t index = 0; index < ClassSizes.size(); ++index) {
+                while (count[index] != 0) Free(blocks[index][--count[index]], ClassSizes[index]);
+            }
+        }
+    };
+    static inline constinit thread_local OwnBlocks* t_own = nullptr;
     struct SpinLock {
         std::atomic_flag flag = ATOMIC_FLAG_INIT;
     };
@@ -119,7 +153,18 @@ namespace Common {
 template <typename T, size_t MaxKept = 256>
 class Recycler {
 public:
+    /// PERF-SGT-555: this thread is the one that takes. What it gives back itself it finds again without a lock.
+    void Own() {
+        own.reserve(MaxOwn);
+        owner.store(ThisThread(), std::memory_order_relaxed);
+    }
+
     T Take() {
+        if (IsOwn() && !own.empty()) {
+            T item = std::move(own.back());
+            own.pop_back();
+            return item;
+        }
         Lock();
         if (items.empty()) {
             Unlock();
@@ -132,6 +177,10 @@ public:
     }
 
     void Give(T&& item) {
+        if (IsOwn() && own.size() < MaxOwn) {
+            own.push_back(std::move(item));
+            return;
+        }
         Lock();
         if (items.size() < MaxKept) {
             items.push_back(std::move(item));
@@ -140,6 +189,13 @@ public:
     }
 
 private:
+    static constexpr size_t MaxOwn = MaxKept / 4;
+    bool IsOwn() const noexcept {
+        return owner.load(std::memory_order_relaxed) == ThisThread();
+    }
+    std::atomic<const void*> owner{};
+    std::vector<T> own; ///< the owner's alone
+
     void Lock() {
         while (flag.test_and_set(std::memory_order_acquire)) {
             while (flag.test(std::memory_order_relaxed)) {
@@ -153,7 +209,7 @@ private:
         flag.clear(std::memory_order_release);
     }
 
-    std::atomic_flag flag = ATOMIC_FLAG_INIT;
+    alignas(64) std::atomic_flag flag = ATOMIC_FLAG_INIT;
     std::vector<T> items;
 };
 

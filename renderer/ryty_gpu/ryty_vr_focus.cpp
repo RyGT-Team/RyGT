@@ -676,7 +676,7 @@ void CopyUnlaid(VkCommandBuffer cmd, bool sharp, VkImage from) { // between pass
                                      .samples = VK_SAMPLE_COUNT_1_BIT,
                                      .tiling = VK_IMAGE_TILING_OPTIMAL,
                                      .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
-        const VmaAllocationCreateInfo own{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        const VmaAllocationCreateInfo own{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, .priority = Vulkan::TargetMemoryPriority};
         if (vmaCreateImage(g_allocator, &info, &own, &to.image, &to.memory, nullptr) != VK_SUCCESS) {
             to.image = {};
             g_fill.failed = true;

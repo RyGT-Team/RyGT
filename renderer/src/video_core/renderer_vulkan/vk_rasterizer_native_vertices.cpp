@@ -55,6 +55,28 @@ bool NativeRenderer::MirrorKind(char kind) {
     return only == '\0' || only == kind;
 }
 
+std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::VertexRange(VAddr base, u64 size, bool& listed) {
+    const auto quick = QuickRange(base, size, listed);
+    if (quick && Native::VertexRecordsChecked()) [[unlikely]] {
+        const Bound bound = Ctx().last_bound;
+        Mirror* const mirror = Ctx().last_mirror;
+        const auto full = GuestBuffer(base, size, false, true);
+        static std::atomic<u64> compared{}, differed{};
+        if (full != quick || Ctx().last_bound != bound) {
+            if (differed.fetch_add(1) < 20) {
+                std::fprintf(stderr, "[vertices] PERF-SGT-580: %llx+%llx quick %llx+%llx as %u, in full %llx+%llx as %u\n", (unsigned long long)base, (unsigned long long)size,
+                             (unsigned long long)u64(VkBuffer(quick->first)), (unsigned long long)quick->second, u32(bound), (unsigned long long)(full ? u64(VkBuffer(full->first)) : 0),
+                             (unsigned long long)(full ? full->second : 0), u32(Ctx().last_bound));
+            }
+        }
+        if (compared.fetch_add(1) % 65536 == 65535) {
+            std::fprintf(stderr, "[vertices] PERF-SGT-580: %llu ranges compared with the full look-up, %llu DIFFERED\n", (unsigned long long)compared.load(), (unsigned long long)differed.load());
+        }
+        Ctx().last_bound = bound, Ctx().last_mirror = mirror;
+    }
+    return quick;
+}
+
 void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
                                           const AmdGpu::Regs& regs, VertexIndexState& v,
                                           const AmdGpu::Buffer* raw) {
@@ -67,12 +89,14 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
     // nothing to copy in, is bound from it without a lookup (what the lookup would return).
     Mirror* near = nullptr;
     u64 near_generation = 0;
+    bool listed = false; // PERF-SGT-580
     const bool sampled = InPlaceSampled();
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
-    static const bool probing = [] {
+    READ_ONCE(bool, probing_once);
+    const bool probing = probing_once([] {
         const char* env = Common::DiagEnv("SHADGT_PROBE_AT");
         return env && *env; // DIAG-170
-    }();
+    });
     probe_vertices.clear();
 #endif
     for (u32 index = 0; index < guest_buffers.size(); ++index) {
@@ -89,10 +113,11 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
         }
 #endif
         // FIX-178 (diagnosis, SHADGT_NATIVE_VERTEX_NEAR=0): every attribute looked up.
-        static const bool near_on = [] {
+        READ_ONCE(bool, near_on_once);
+        const bool near_on = near_on_once([] {
             const char* env = std::getenv("SHADGT_NATIVE_VERTEX_NEAR");
             return !(env && env[0] == '0');
-        }();
+        });
         const bool near_allowed = near && near_generation == buffer_generation &&
                                   MirrorOutsideCpuStacks(near->begin, near->end);
         [[maybe_unused]] bool via_near = false; // DIAG-170
@@ -107,6 +132,10 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
                               u64{base - near->begin}};
             NATIVE_DIAGNOSTIC(++stats.mirror_binds);
             NATIVE_DIAGNOSTIC(++stats.vertex_near);
+        } else if (base != 0 && sharp_size > 0 && !sampled && MirrorKind('v') && (found = VertexRange(base, sharp_size, listed))) {
+            size = sharp_size;
+            near = Ctx().last_mirror;
+            near_generation = buffer_generation;
         } else if (base != 0 && sharp_size > 0 && r.memory->MappedAreaEnd(base, base + 1) != 0) {
             size = r.memory->ClampRangeSize(base, sharp_size);
             found = GuestBuffer(base, size, false, MirrorKind('v')); // FIX-177
@@ -205,6 +234,7 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
         }
 #endif
     }
+    if (listed) NoVertexRecord();
 }
 
 void NativeRenderer::CheckVertexReach(const GraphicsPipeline& pipeline, const AmdGpu::Regs& regs,
@@ -521,8 +551,10 @@ bool NativeRenderer::ResolveIndices(const AmdGpu::Regs& regs, bool is_indexed, u
     }
     const VAddr address =
         regs.index_base_address.Address<VAddr>() + u64(index_offset) * index_size;
-    const auto found =
-        GuestBuffer(address, u64(regs.num_indices) * index_size, false, MirrorKind('i')); // FIX-177
+    bool listed = false;
+    auto found = MirrorKind('i') ? VertexRange(address, u64(regs.num_indices) * index_size, listed) : std::nullopt; // PERF-SGT-580
+    if (!found) found = GuestBuffer(address, u64(regs.num_indices) * index_size, false, MirrorKind('i')); // FIX-177
+    if (listed) NoVertexRecord();
     if (!found) {
         return false;
     }
@@ -617,6 +649,10 @@ bool NativeRenderer::OwnsSource(VertexSource& source) {
     return mirror && is(*mirror);
 }
 
+void NativeRenderer::NoVertexRecord() {
+    if (const auto& records = Ctx().vertex_records) records->key_known = false;
+}
+
 const AmdGpu::Buffer* NativeRenderer::RawVertexSharps() {
     const auto& records = Ctx().vertex_records;
     return records && records->key_known ? records->sharps : nullptr;
@@ -645,7 +681,7 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
     const GraphicsPipeline& pipeline, const AmdGpu::Regs& regs, bool is_indexed, u32 index_offset,
     VertexIndexState& v) {
 #if defined(NDEBUG)
-    static constinit Common::ReadOnce<bool> allowed_once;
+    READ_ONCE(bool, allowed_once);
     const bool allowed = allowed_once([&] {
         return !Common::DiagnosticsBuilt && MirrorKind('v') && MirrorKind('i') &&
                                 r.instance.IsVertexInputDynamicState();

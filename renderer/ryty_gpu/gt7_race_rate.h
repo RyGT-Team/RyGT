@@ -16,6 +16,10 @@ namespace Gt7RaceRate {
 /// SHADGT_RACE_RATE is set and the hooks are in the game's code.
 bool Installed();
 
+#ifdef RYGT_REPLAY
+double Raced(); ///< s: the race's steps in all
+#endif
+
 /// The most refreshes a second the game gets while a race is on the track. 0: those of the settings.
 u32 Refreshes();
 

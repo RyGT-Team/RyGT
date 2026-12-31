@@ -530,7 +530,7 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindBuffer(VAddr addr
     // time in the map walk alone), almost always for one of a few dozen views. The thread's
     // own memo of the views it found is checked before the lock: it is this thread's alone,
     // and a view only goes when imported_view_epoch moves on.
-    static constinit Common::ReadOnce<bool> recent_on_once;
+    READ_ONCE(bool, recent_on_once);
     const bool recent_on = recent_on_once([] {
         const char* env = std::getenv("SHADGT_DIRECT_FIND_RECENT");
         return !(env && env[0] == '0');

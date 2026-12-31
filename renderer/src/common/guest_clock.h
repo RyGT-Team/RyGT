@@ -142,6 +142,10 @@ enum class HoldSite : u8 {
     Count
 };
 
+/// PERF-SGT-516: of this thread: called when a CompilePause begins, whether it holds the clocks or not. The command thread is
+/// about to wait for a compile and ends what others wait for it to end.
+void SetBeforeCompile(void (*call)(void* with) noexcept, void* with) noexcept;
+
 /// Holds the guest clocks for its lifetime when created on the GPU command thread.
 class CompilePause {
 public:

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <thread>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -1889,6 +1890,16 @@ bool Instance::CreateDevice() {
         address_report_features.pNext = const_cast<void*>(create_info.pNext);
         create_info.pNext = &address_report_features;
     }
+#ifdef RYGT_REPLAY
+    vk::PhysicalDeviceTransformFeedbackFeaturesEXT positions_out{.transformFeedback = true}; // DIAG-SGT-522 (RYTY_REPLAY_BOXES)
+    if (std::getenv("RYTY_REPLAY_BOXES") && add_extension(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME)) {
+        auto& create_info = device_chain.get<vk::DeviceCreateInfo>();
+        create_info.enabledExtensionCount = static_cast<u32>(enabled_extensions.size());
+        create_info.ppEnabledExtensionNames = enabled_extensions.data();
+        positions_out.pNext = const_cast<void*>(create_info.pNext);
+        create_info.pNext = &positions_out;
+    }
+#endif
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
     if (device_result != vk::Result::eSuccess) {
         // ryGT: on some NVIDIA driver and setup combinations the driver rejects the device once
@@ -2518,7 +2529,7 @@ void Instance::WriteDeviceFault() const {
                 LOG_CRITICAL(Render_Vulkan, "DIAG-206: address {:#x} (precision {:#x}): {}",
                              address.reportedAddress, address.addressPrecision,
                              type < std::size(types) ? types[type] : "?");
-                if (GpuMarkers::On()) {
+                if (GpuMarkers::WorkOn()) {
                     GpuMarkers::ReportAddress(address.reportedAddress); // DIAG-GT7-300
                 }
             }
@@ -2553,8 +2564,9 @@ void Instance::WriteDeviceFault() const {
         });
     LOG_CRITICAL(Render_Vulkan, "DIAG-GT7-460: the largest draws the card was not done with, above; {} could be read, {} not (all 0 or "
                                 "0xffffffff: the reset cleared them)", read, CardWrites::g_not_read);
-    for (u64 back = 0; back < 24 && back < CardWrites::g_draw_count; ++back) {
-        const auto& draw = CardWrites::g_draws[(CardWrites::g_draw_count - 1 - back) % CardWrites::g_draws.size()];
+    for (const auto& ring : CardWrites::g_rings) // (PERF-SGT-516: each recorder's)
+    for (u64 back = 0; back < 24 && back < ring.count; ++back) {
+        const auto& draw = ring.draws[(ring.count - 1 - back) % ring.draws.size()];
         LOG_CRITICAL(Render_Vulkan, "DIAG-GT7-458:   draw -{}: frame {}, vs {:#x}, arguments {:#x}", back, draw.frame,
                      draw.vertex_program, draw.arguments);
     }

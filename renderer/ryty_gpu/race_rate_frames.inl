@@ -290,6 +290,11 @@ u64 PS4_SYSV_ABI WaitHook(s32 refreshes, u64 since) {
     const auto refresh = g_refresh.load(std::memory_order_acquire);
     const auto begun = std::max(refresh, done);
     if (!own) {
+#ifdef RYGT_REPLAY
+        if (const double fixed = Vulkan::ReplayRecord::PictureTime(); fixed != 0) { // DIAG-SGT-522: however long it takes to record it
+            g_pace.Picture(fixed, 0.001, true);
+        } else
+#endif
         g_pace.Picture(Between(g_begun, begun), g_work, done <= refresh);
         // In the pause menu the game has its own 60 updates: what is held there goes on with each.
         const u32 rate = g_pace.StandsStill() ? NormalRate : wanted;

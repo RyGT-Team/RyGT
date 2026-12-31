@@ -1,4 +1,6 @@
 // REFACTOR-SGT-308: Rasterizer's draws, dispatches, flushes and submission, moved from vk_rasterizer.cpp.
+#include "ryty_gpu/ryty_replay_record.h"
+#include "common/read_once.h"
 #include "common/recorder_mutex.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
 
@@ -154,7 +156,18 @@ bool Rasterizer::JoinNext(u32 index_offset) { // PERF-GT7-837
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset, bool world_hud) {
     RENDERER_TRACE;
-    if (auto& draws = Common::GetWorkCounters().draws; Common::RecorderMutex::On()) {
+#ifdef RYGT_REPLAY
+    ReplayTest::Slow(ReplayTest::Stage::Recorder); // DIAG-SGT-522
+#ifndef RYGT_REPLAY_TRAIN
+    const auto& at_hand = liverpool->DrawRegs();
+    const auto& first_colour = at_hand.color_buffers[0];
+    const bool to_colour = first_colour && (at_hand.color_target_mask.raw & 0xf) != 0;
+    const ReplayRecord::Flight::DrawTime draw_time{to_colour ? first_colour.Address() : 0, at_hand.depth_buffer.DepthValid() ? at_hand.depth_buffer.DepthAddress() : 0,
+                                                    to_colour ? first_colour.Pitch() << 16 | first_colour.Height() : at_hand.depth_buffer.Pitch() << 16 | at_hand.depth_buffer.Height(),
+                                                    to_colour ? first_colour.NumSamples() : at_hand.depth_buffer.NumSamples()};
+#endif
+#endif
+    if (auto& draws = *draw_counter; Common::RecorderMutex::On()) { // (PERF-SGT-516)
         // PERF-GT7-722: one thread draws at a time; a locked count would wait for the last draw's stores.
         draws.store(draws.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     } else {
@@ -172,10 +185,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, bool world_hud) {
     }
     // EXP-119 (SHADGT_CEIL_SKIPDRAW=1 after SHADGT_CEIL_AFTER seconds, measurement only, nothing
     // is drawn): the frame rate with draws costing nothing on the recorder.
-    static const bool ceil_skip = [] {
+    READ_ONCE(bool, ceil_skip_once);
+    const bool ceil_skip = ceil_skip_once([] {
         const char* env = std::getenv("SHADGT_CEIL_SKIPDRAW");
         return env && env[0] == '1';
-    }();
+    });
     if (ceil_skip) {
         static const auto after = [] {
             const char* env = std::getenv("SHADGT_CEIL_AFTER");
@@ -693,7 +707,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
                               u16 instance_sgpr_offset) {
     RENDERER_TRACE;
-    ++Common::GetWorkCounters().draws;
+    ++*draw_counter; // (PERF-SGT-516)
 #ifdef RYTY_GPU
     if (native) {
         // NAT-161: GT Sport has no indirect draws; GT7 draws its GPU-driven vegetation and

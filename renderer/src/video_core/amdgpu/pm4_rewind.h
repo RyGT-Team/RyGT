@@ -3,6 +3,9 @@
 
 #pragma once
 
+#ifdef RYGT_REPLAY_TRAIN
+#include "ryty_gpu/ryty_replay_record.h"
+#endif
 #include <atomic>
 #include <cstring>
 #include <span>
@@ -22,6 +25,10 @@ inline bool RefreshRewindTailIfReady(std::span<u32> snapshot, std::span<const u3
     if ((payload.load(std::memory_order_acquire) & 0x80000000u) == 0) {
         return false;
     }
+#ifdef RYGT_REPLAY_TRAIN
+    // DIAG-SGT-522: noted in here, as a call behind the wait gives ProcessGraphics a block more and the speed profile of the replay would not fit it.
+    ::Vulkan::ReplayRecord::Rewind(0, live.data() + rewind_offset, live.size() - rewind_offset, false);
+#endif
     if (snapshot.data() != live.data()) {
         std::memcpy(snapshot.data() + rewind_offset, live.data() + rewind_offset,
                     (live.size() - rewind_offset) * sizeof(u32));

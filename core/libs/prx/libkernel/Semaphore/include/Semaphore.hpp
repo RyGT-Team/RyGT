@@ -3,7 +3,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <mutex>
 #include <string>
 
 #include "SceTypes.hpp"
@@ -16,7 +15,7 @@ constexpr int KERNEL_SEMA_OK = 0;
 struct KernelSemaPrivate {
     KernelSemaPrivate(std::int32_t initCount, std::int32_t maxCount, std::string name, bool isFifo);
 
-    std::mutex mutex;
+    RytyThreads::AddressMutex mutex;
     TimedWait::Condition condition;
     std::string name;
     std::int32_t tokenCount;
@@ -24,6 +23,7 @@ struct KernelSemaPrivate {
     bool isFifo;
     bool deleted = false;
     std::int32_t waiterCount = 0;
+    std::int32_t largeWaiters = 0; // those of them that need more than one token
     std::int32_t initCount = 0;
     std::uint64_t cancelGeneration = 0;
 };

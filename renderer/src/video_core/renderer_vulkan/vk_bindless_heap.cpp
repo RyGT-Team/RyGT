@@ -148,16 +148,20 @@ BindlessHeap::BindlessHeap(vk::Device device_) : device{device_} {
 }
 
 BindlessHeap* BindlessHeap::Get(vk::Device device) {
+    static constinit std::atomic<BindlessHeap*> made{}; // lives as long as the device (the process)
+    if (BindlessHeap* const heap = made.load(std::memory_order_acquire)) [[likely]] {
+        return heap; // PERF-SGT-577: several times a draw; call_once asked the system each time
+    }
     if (!Common::BindlessOn()) {
         return nullptr;
     }
     static std::once_flag once;
-    static BindlessHeap* heap = nullptr; // lives as long as the device (the process)
     std::call_once(once, [&] {
-        heap = new BindlessHeap(device);
+        auto* const heap = new BindlessHeap(device);
         Native::DeadHandles::enabled.store(true, std::memory_order_release);
+        made.store(heap, std::memory_order_release);
     });
-    return heap;
+    return made.load(std::memory_order_acquire);
 }
 
 vk::PipelineLayout BindlessHeap::GraphicsLayout(const vk::PipelineLayoutCreateInfo& info) {

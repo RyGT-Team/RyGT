@@ -10,6 +10,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 #include <fmt/format.h>
 #include "common/logging/log.h"
@@ -20,6 +21,7 @@
 namespace Vulkan::GpuMarkers {
 
 bool g_on = false;
+bool g_work_on = false;
 
 namespace {
 
@@ -41,6 +43,22 @@ struct Entry {
 };
 
 std::unique_ptr<Entry[]> g_entries;
+
+// PERF-SGT-516: the last 32768 passes, marked where the driver is called (the marks above are numbered where a command is
+// recorded, which is another order). Four words each after the others: begun, draws the card is through with, ended.
+constexpr u32 PassCount = 1u << 15;
+constexpr u32 PassProgress = 32; // draws between two marks inside a pass
+struct Pass {
+    std::atomic<u32> id{};
+    u32 width{}, height{}, layers{}, colors{};
+    std::array<u64, 3> views{}; // colour 0, colour 1, depth
+    u64 command{};
+    std::atomic<u32> draws{};
+    s64 ms{};
+};
+std::unique_ptr<Pass[]> g_passes;
+std::atomic<u32> g_pass_sequence{};
+std::atomic<u32> g_draws_outside{}, g_passes_inside{}, g_work_inside{};
 
 // DIAG-SGT-474: the inputs of the last 16384 (the stuck work is among the last ~1000 recorded).
 constexpr u32 InputSlotCount = 1u << 14;
@@ -254,6 +272,172 @@ void LogMemoryNow(const DrawInputs& in) {
 
 } // namespace
 
+namespace {
+
+struct OpenPass {
+    bool open = false;
+    u32 id = 0, draws = 0;
+};
+
+// What this thread has open in a command buffer. A map's nodes stay where they are.
+OpenPass& PassOf(VkCommandBuffer cmd) {
+    static thread_local std::unordered_map<VkCommandBuffer, OpenPass> passes;
+    static thread_local VkCommandBuffer last = nullptr;
+    static thread_local OpenPass* found = nullptr;
+    if (cmd != last || !found) {
+        found = &passes[cmd];
+        last = cmd;
+    }
+    return *found;
+}
+
+void WritePassWord(VkCommandBuffer cmd, vk::PipelineStageFlagBits stage, u32 id, u32 word, u32 value) {
+    vk::CommandBuffer{cmd}.writeBufferMarkerAMD(
+        stage, g_buffer, (vk::DeviceSize{SlotCount} * 2 + vk::DeviceSize{id % PassCount} * 4 + word) * sizeof(u32), value);
+}
+
+void Complain(std::atomic<u32>& count, const char* what, VkCommandBuffer cmd) {
+    if (count.fetch_add(1, std::memory_order_relaxed) < 8) {
+        LOG_CRITICAL(Render_Vulkan, "PERF-SGT-516: {} (command buffer {:#x}, last pass #{})", what,
+                     reinterpret_cast<u64>(cmd), PassOf(cmd).id);
+    }
+}
+
+PFN_vkCmdBeginRendering g_begin_rendering{};
+PFN_vkCmdEndRendering g_end_rendering{};
+
+VKAPI_ATTR void VKAPI_CALL MarkedBeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info) {
+    OpenPass& at = PassOf(cmd);
+    if (at.open) Complain(g_passes_inside, "a pass begins inside another", cmd);
+    u32 id = g_pass_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (id == 0) id = g_pass_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+    at = {true, id, 0};
+    Pass& pass = g_passes[id % PassCount];
+    pass.id.store(0, std::memory_order_release);
+    pass.width = info->renderArea.extent.width;
+    pass.height = info->renderArea.extent.height;
+    pass.layers = info->layerCount;
+    pass.colors = info->colorAttachmentCount;
+    const auto view = [&](u32 i) {
+        return i < info->colorAttachmentCount ? reinterpret_cast<u64>(info->pColorAttachments[i].imageView) : 0;
+    };
+    pass.views = {view(0), view(1),
+                  info->pDepthAttachment ? reinterpret_cast<u64>(info->pDepthAttachment->imageView) : 0};
+    pass.command = reinterpret_cast<u64>(cmd);
+    pass.draws.store(0, std::memory_order_relaxed);
+    pass.ms = NowMs();
+    pass.id.store(id, std::memory_order_release);
+    WritePassWord(cmd, vk::PipelineStageFlagBits::eTopOfPipe, id, 0, id);
+    WritePassWord(cmd, vk::PipelineStageFlagBits::eTopOfPipe, id, 1, 0);
+    g_begin_rendering(cmd, info);
+}
+
+VKAPI_ATTR void VKAPI_CALL MarkedEndRendering(VkCommandBuffer cmd) {
+    OpenPass& at = PassOf(cmd);
+    g_end_rendering(cmd);
+    if (!at.open) {
+        Complain(g_draws_outside, "a pass ends and none is open", cmd);
+        return;
+    }
+    at.open = false;
+    WritePassWord(cmd, vk::PipelineStageFlagBits::eBottomOfPipe, at.id, 2, at.id);
+}
+
+void CountDraw(VkCommandBuffer cmd) {
+    OpenPass& at = PassOf(cmd);
+    if (!at.open) {
+        Complain(g_draws_outside, "a draw with no pass open", cmd);
+        return;
+    }
+    g_passes[at.id % PassCount].draws.store(++at.draws, std::memory_order_relaxed);
+    if (at.draws % PassProgress == 0) {
+        WritePassWord(cmd, vk::PipelineStageFlagBits::eBottomOfPipe, at.id, 1, at.draws);
+    }
+}
+
+// One hook for each command that draws, or that may not stand inside a pass.
+template <auto Member, bool Draws, typename = std::remove_reference_t<decltype(VULKAN_HPP_DEFAULT_DISPATCHER.*Member)>>
+struct Hook;
+template <auto Member, bool Draws, typename... Args>
+struct Hook<Member, Draws, void(VKAPI_PTR*)(VkCommandBuffer, Args...)> {
+    static inline void(VKAPI_PTR* real)(VkCommandBuffer, Args...) = nullptr;
+    static VKAPI_ATTR void VKAPI_CALL Call(VkCommandBuffer cmd, Args... args) {
+        real(cmd, args...);
+        if constexpr (Draws) {
+            CountDraw(cmd);
+        } else if (PassOf(cmd).open) {
+            Complain(g_work_inside, "a copy or compute job inside a pass", cmd);
+        }
+    }
+    static void Set() {
+        auto& entry = VULKAN_HPP_DEFAULT_DISPATCHER.*Member;
+        if (entry) real = std::exchange(entry, &Call);
+    }
+};
+
+// Every pass, whoever records it: the driver's entries are replaced, so nothing on the draws' way knows of it.
+void HookPasses() {
+    using D = std::remove_cvref_t<decltype(VULKAN_HPP_DEFAULT_DISPATCHER)>;
+    auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
+    if (!d.vkCmdBeginRendering || !d.vkCmdEndRendering) {
+        LOG_ERROR(Render_Vulkan, "PERF-SGT-516: passes are not marked: the driver's entries are missing");
+        return;
+    }
+    g_begin_rendering = std::exchange(d.vkCmdBeginRendering, &MarkedBeginRendering);
+    g_end_rendering = std::exchange(d.vkCmdEndRendering, &MarkedEndRendering);
+    Hook<&D::vkCmdDraw, true>::Set();
+    Hook<&D::vkCmdDrawIndexed, true>::Set();
+    Hook<&D::vkCmdDrawIndirect, true>::Set();
+    Hook<&D::vkCmdDrawIndexedIndirect, true>::Set();
+    Hook<&D::vkCmdDrawIndirectCount, true>::Set();
+    Hook<&D::vkCmdDrawIndexedIndirectCount, true>::Set();
+    Hook<&D::vkCmdDispatch, false>::Set();
+    Hook<&D::vkCmdDispatchIndirect, false>::Set();
+    Hook<&D::vkCmdCopyBuffer, false>::Set();
+    Hook<&D::vkCmdCopyBufferToImage, false>::Set();
+    Hook<&D::vkCmdCopyImageToBuffer, false>::Set();
+    Hook<&D::vkCmdCopyImage, false>::Set();
+    Hook<&D::vkCmdFillBuffer, false>::Set();
+    Hook<&D::vkCmdUpdateBuffer, false>::Set();
+    LOG_WARNING(Render_Vulkan, "PERF-SGT-516: passes are marked too, with their draws in steps of {}", PassProgress);
+}
+
+void ReportPasses() {
+    const u32 newest = g_pass_sequence.load(std::memory_order_acquire);
+    LOG_CRITICAL(Render_Vulkan,
+                 "PERF-SGT-516: {} passes so far; wrong ones: {} draws or ends outside a pass, {} passes inside another, "
+                 "{} copies or jobs inside a pass (all must be 0)",
+                 newest, g_draws_outside.load(), g_passes_inside.load(), g_work_inside.load());
+    const auto tell = [](const char* what, u32 id) {
+        const Pass& pass = g_passes[id % PassCount];
+        if (pass.id.load(std::memory_order_acquire) != id) return;
+        const volatile u32* const words = g_markers + SlotCount * 2 + id % PassCount * 4;
+        LOG_CRITICAL(Render_Vulkan,
+                     "PERF-SGT-516:   {}: pass #{} {}x{} layers {}, {} colours, views {:#x} {:#x} depth {:#x}, command buffer "
+                     "{:#x}, through with {} of {} draws, recorded {} ms ago",
+                     what, id, pass.width, pass.height, pass.layers, pass.colors, pass.views[0], pass.views[1], pass.views[2],
+                     pass.command, words[0] == id ? words[1] : 0, pass.draws.load(), NowMs() - pass.ms);
+    };
+    u32 finished = 0, waiting = 0;
+    std::vector<u32> begun;
+    for (u32 back = 0; back < std::min(newest, PassCount - 1); ++back) {
+        const u32 id = newest - back;
+        const volatile u32* const words = g_markers + SlotCount * 2 + id % PassCount * 4;
+        if (words[2] == id) {
+            if (finished++ < 3) tell("finished", id);
+        } else if (words[0] == id) {
+            begun.push_back(id);
+        } else if (waiting++ < 4 || finished) {
+            if (waiting < 40) tell("not started", id);
+        }
+    }
+    // Oldest first: the likeliest to hold up the rest.
+    for (size_t i = 0; i < begun.size() && i < 48; ++i) tell("STARTED, not finished", begun[begun.size() - 1 - i]);
+    LOG_CRITICAL(Render_Vulkan, "PERF-SGT-516:   {} passes started without an end, {} not started", begun.size(), waiting);
+}
+
+} // namespace
+
 DrawInputs& Inputs() {
     static thread_local DrawInputs inputs;
     return inputs;
@@ -263,7 +447,7 @@ DrawInputs& Inputs() {
 static int Mode() {
     static const int mode = [] {
         const char* env = std::getenv("SHADGT_GPU_MARKERS");
-        return env && (env[0] == '1' || env[0] == '2') && env[1] == '\0' ? env[0] - '0' : 0;
+        return env && (env[0] >= '1' && env[0] <= '3') && env[1] == '\0' ? env[0] - '0' : 0;
     }();
     return mode;
 }
@@ -275,14 +459,14 @@ bool Requested() {
 void Tick() {
     static u32 seconds = 0;
     static bool done = false;
-    if (!g_on || Mode() != 2 || done || ++seconds < 60) return;
+    if (!g_work_on || Mode() < 2 || done || ++seconds < 60) return;
     done = true;
     Report(false, "self-test, 60 s after start (most should have finished)");
 }
 
 void Setup(const Instance& instance, bool coherent) {
     const vk::Device device = instance.GetDevice();
-    const vk::DeviceSize size = vk::DeviceSize{SlotCount} * 2 * sizeof(u32);
+    const vk::DeviceSize size = (vk::DeviceSize{SlotCount} * 2 + vk::DeviceSize{PassCount} * 4) * sizeof(u32);
     auto [buffer_result, buffer] = device.createBuffer(vk::BufferCreateInfo{
         .size = size,
         .usage = vk::BufferUsageFlagBits::eTransferDst,
@@ -341,11 +525,14 @@ void Setup(const Instance& instance, bool coherent) {
     std::memset(mapped, 0, size);
     g_entries = std::make_unique<Entry[]>(SlotCount);
     g_inputs = std::make_unique<InputEntry[]>(InputSlotCount); // DIAG-SGT-474
+    g_passes = std::make_unique<Pass[]>(PassCount);
     g_buffer = buffer;
     g_memory = device_memory;
     g_markers = static_cast<const volatile u32*>(mapped);
-    g_on = true;
+    g_on = Mode() != 3;
+    g_work_on = true;
     g_command_marks = {BeginCommand, EndCommand}; // DIAG-GT7-300
+    HookPasses();
     const auto flags = memory.memoryTypes[type].propertyFlags;
     LOG_WARNING(Render_Vulkan,
                 "DIAG-SGT-473: GPU markers on: each draw and dispatch writes one before and one "
@@ -413,7 +600,7 @@ u32 Newest() {
 }
 
 void Report(bool device_lost, const char* note) {
-    if (!g_on) return;
+    if (!g_work_on) return;
     if (!note && (device_lost ? g_lost_reported.test_and_set() : g_stall_reports.fetch_add(1) >= 8)) {
         return;
     }
@@ -456,6 +643,7 @@ void Report(bool device_lost, const char* note) {
                  "{} without finishing them; {} recorded after the last one it finished were not "
                  "started (or not submitted)",
                  why, span, unfinished_count, not_started);
+    ReportPasses();
     if (const auto tell = g_tell_async.load()) tell();
     TellBindings();
     for (u32 back = 0, shown = 0; back < span && shown < 60; ++back) {

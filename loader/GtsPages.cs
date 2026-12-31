@@ -729,22 +729,46 @@ namespace RyGT
         // Renderer (GPU.native_renderer): the native renderer (the default; GT Sport's command
         // buffers recorded straight into Vulkan, faster in races) or the old renderer (shadGT's,
         // with the direct memory renderer). SHADGT_NATIVE=1 or =0 overrides the choice.
-        void AddRendererSetting(TableLayoutPanel panel)
+        void AddRendererSetting(TableLayoutPanel page, TableLayoutPanel panel)
         {
             var row = new FlowLayoutPanel { AutoSize = true, BackColor = Color.Transparent, Margin = new Padding(0, 2, 0, 4), WrapContents = false };
             var label = new Label { Text = "Renderer", AutoSize = false, Width = 110, Height = 20, BackColor = Color.Transparent, Margin = new Padding(0, 6, 8, 0) };
             var renderer = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, FlatStyle = FlatStyle.Flat };
-            renderer.Items.AddRange(new object[] { "Old renderer", "Native renderer (default)" });
-            renderer.SelectedIndex = ReadSetting("GPU", "native_renderer", true) ? 1 : 0;
+            renderer.Name = "SportRenderer";
+            renderer.Items.AddRange(new object[] { "Old renderer", "Native renderer (default)", "Native (Multithreaded)" });
+            bool reading = false;
+            Action read = delegate // FEAT-GT7-1311: the third is one of the saved variables, which the Advanced page may have changed
+            {
+                reading = true;
+                try { renderer.SelectedIndex = !ReadSetting("GPU", "native_renderer", true) ? 0 : RendererThreads.Chosen(SettingsOf(GameKind.GTSport).Env) ? 2 : 1; }
+                finally { reading = false; }
+            };
+            read();
+            page.VisibleChanged += delegate { if (page.Visible) read(); };
             rendererCombo = renderer;
             renderer.SelectedIndexChanged += delegate
             {
-                try { WriteSetting("GPU", "native_renderer", renderer.SelectedIndex == 1); refreshSceneChoice(); }
+                if (reading) return;
+                try
+                {
+                    WriteSetting("GPU", "native_renderer", renderer.SelectedIndex >= 1);
+                    var s = SettingsOf(GameKind.GTSport);
+                    bool several = renderer.SelectedIndex == 2;
+                    if (several || s.Env.Any(e => e.Name == RendererThreads.Name))
+                    {
+                        RendererThreads.Write(s.Env, several);
+                        s.Save();
+                    }
+                    refreshSceneChoice();
+                }
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
             };
             row.Controls.Add(label);
             row.Controls.Add(renderer);
             panel.Controls.Add(row);
+            var threadsHint = Hint("Multithreaded is experimental in GT Sport: in races three processor threads draw the long parts of a picture together instead of one, so far without more pictures a second. NVIDIA cards only, and not while the UI is drawn at screen resolution, as it is where the picture fills a screen that is not 16:9. " + RendererThreads.Advice);
+            threadsHint.Name = "SportRendererHint";
+            panel.Controls.Add(threadsHint);
         }
 
 

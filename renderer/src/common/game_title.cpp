@@ -21,7 +21,7 @@
 namespace Common {
 
 GameTitle CurrentGameTitle() {
-    static constinit Common::ReadOnce<GameTitle> title_once;
+    READ_ONCE(GameTitle, title_once);
     const GameTitle title = title_once([] {
         if (const auto launcher = LauncherGameTitle()) { // GAME-004: the launcher says
             return *launcher;

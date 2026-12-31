@@ -177,7 +177,7 @@ using BufferResourceList = boost::container::static_vector<BufferResource, NUM_B
 
 /// FIX-GT7-043: whether the key tells an FMask from anything else. SHADGT_FMASK_KEY=0: as before.
 inline bool FMaskKeyEnabled() {
-    static constinit Common::ReadOnce<bool> enabled_once;
+    READ_ONCE(bool, enabled_once);
     const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_FMASK_KEY");
         return !(env && env[0] == '0');
@@ -191,7 +191,7 @@ inline bool FMaskKeyEnabled() {
 /// and GT7's draws with such a T# were queued again and again and never drawn (one failed
 /// translation every 2 s in quiet race stretches of 11-08). SHADGT_MSAA_ARRAY_SAMPLE=0: as before.
 inline bool MsaaArrayEnabled() {
-    static constinit Common::ReadOnce<bool> enabled_once;
+    READ_ONCE(bool, enabled_once);
     const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_MSAA_ARRAY_SAMPLE");
         return !(env && env[0] == '0');
@@ -292,7 +292,7 @@ using ImageResourceList = boost::container::static_vector<ImageResource, NUM_IMA
 
 /// FIX-215: whether samplers of cube maps clamp at the faces' edges (SHADGT_CUBE_SAMPLER_CLAMP=0 off).
 inline bool CubeSamplerClampEnabled() {
-    static constinit Common::ReadOnce<bool> enabled_once;
+    READ_ONCE(bool, enabled_once);
     const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_CUBE_SAMPLER_CLAMP");
         return !(env && env[0] == '0');

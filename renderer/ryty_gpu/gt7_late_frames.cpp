@@ -23,6 +23,7 @@
 #include "ryty_gpu/gt7_late_frames.h"
 #include "ryty_gpu/gt7_race_rate.h"
 #include "ryty_gpu/native/entry_hook.h"
+#include "ryty_gpu/ryty_replay_record.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_places.h"
 
@@ -135,6 +136,13 @@ void Complete(bool wait) {
         if (!wait && !done()) {
             return;
         }
+#ifdef RYGT_REPLAY
+        // DIAG-SGT-522: while a series is recorded the card is through long before the next picture is built, and that one got the
+        // same memory again: pictures that cannot overlap. As with a card at work, it is given back once the next is handed over.
+        if (!wait && ReplayRecord::PictureTime() != 0) {
+            return;
+        }
+#endif
         // Not for good, but for longer than a driver or a start of the recorder has ever stood still: what is given back here the
         // card may still read. (A lost device ends the game by itself.)
         for (int passed = 5; !g.cv.wait_for(lock, std::chrono::seconds(5), done); passed += 5) {
@@ -364,6 +372,16 @@ void Install(u8* exe_base) {
                                  : "[patch] PERF-SGT-501: the game's code cannot be changed%s\n",
                  patched && Wanted() == Mode::Turns ? ", by turns of 128" : "");
 }
+
+#ifdef RYGT_REPLAY
+void ReplayNext(bool ahead) { // DIAG-SGT-522: as TakeHook does it for the next frame
+    std::scoped_lock lock{g.mutex};
+    g.book.BeforeTake();
+    g.ahead.store(ahead, std::memory_order_relaxed);
+    g.book.Submits(ahead);
+    g.ready = true;
+}
+#endif
 
 bool EndsAtDecode() {
     return g.ready ? g.ahead.load(std::memory_order_relaxed) : RytyVr::EndsAtDecode();

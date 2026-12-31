@@ -17,6 +17,7 @@
 
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
+#include <set>
 #include "shader_recompiler/ir/passes/srt.h"
 #include "shader_recompiler/ir/passes/srt_walk.h"
 #include "shader_recompiler/recompiler.h"
@@ -68,6 +69,20 @@ public:
         EXPECT_TRUE(std::all_of(flat.end() - 8, flat.end(), [](u32 word) { return word == 0xABABABAB; }));
         flat.resize(plan.FlatDwords());
         return flat;
+    }
+    /// PERF-SGT-553: the lines read of the tables the registers point to, and those the plan asks for ahead.
+    std::pair<std::set<u64>, std::set<u64>> Lines(const Shader::SrtWalk& walk, const StagePlan& plan) const {
+        std::pair<std::set<u64>, std::set<u64>> lines;
+        const auto read = [&](u32 table, u32 word) {
+            if (table == 0 || walk.tables[table].from != 0) return;
+            u64 address;
+            std::memcpy(&address, &user_data[walk.tables[table].dword], sizeof(address));
+            lines.first.insert(((address & 0xFFFFFFFFFFFFull) + word * 4ull) & ~63ull);
+        };
+        for (const auto& one : walk.reads) read(one.table, one.dword);
+        for (const auto& table : walk.tables) read(table.from, table.dword), read(table.from, table.dword + 1u);
+        plan.EachAsked(user_data.data(), [&](u64 line) { lines.second.insert(line); });
+        return lines;
     }
     void NewContents() {
         for (size_t t = 0; t < tables.size(); ++t) {
@@ -122,7 +137,7 @@ private:
 };
 
 TEST(SeenPlan, CopiesWhatTheGeneratedWalkerCopies) {
-    size_t words = 0, tables = 0;
+    size_t words = 0, tables = 0, lines = 0, more = 0;
     for (u32 seed = 1; seed <= 400; ++seed) {
         Tree tree{seed};
         const auto walk = Shader::ReadSrtWalker(CodeOf(tree.info));
@@ -134,6 +149,9 @@ TEST(SeenPlan, CopiesWhatTheGeneratedWalkerCopies) {
         for (u32 round = 0; round < 3; ++round, tree.NewContents()) {
             ASSERT_EQ(tree.ByPlan(*plan), tree.ByWalker()) << "seed " << seed;
         }
+        const auto [read, asked] = tree.Lines(*walk, *plan);
+        ASSERT_TRUE(std::ranges::includes(asked, read)) << "seed " << seed;
+        lines += read.size(), more += asked.size() - read.size();
         words += walk->reads.size();
         tables += walk->tables.size() - 1;
         // The same work makes the same block, whichever copy of the walker it came from.
@@ -144,6 +162,8 @@ TEST(SeenPlan, CopiesWhatTheGeneratedWalkerCopies) {
     }
     EXPECT_GT(words, 10000u);
     EXPECT_GT(tables, 800u);
+    EXPECT_GT(lines, 2000u);
+    EXPECT_LT(more, lines / 10); // (short gaps between what is read)
 }
 
 TEST(SeenPlan, KnowsNothingButTheGeneratorsLoads) {
@@ -211,6 +231,7 @@ struct FullKey {
         Put(sharp);
     }
     void Image(AmdGpu::Image image) {
+        image.last_array = u64(image.last_array) - u64(image.base_array), image.base_array = 0; // as MixImage: how many layers, not which
         words.push_back(image.base_address != 0);
         image.base_address = 0;
         Put(image);
@@ -422,6 +443,26 @@ TEST(SeenPlan, AddressesAndRecordCountsAreNoPartOfTheKey) {
     EXPECT_EQ(draw.Key(), key);
     draw.flat[42] ^= 1; // its width
     EXPECT_NE(draw.Key(), key);
+}
+
+// PERF-SGT-551: each of GT7's trees reads another layer of one array.
+TEST(SeenPlan, WhichLayersOfAnArrayArePartOfNoKey) {
+    Descriptors draw{3};
+    const auto layers = [&](u32 first, u32 last) { draw.flat[45] = (draw.flat[45] & ~0x3FFFFFFu) | first | last << 13; };
+    draw.flat[43] |= 0x80000000u; // a T#
+    layers(8, 8);
+    const u64 one = draw.Key();
+    for (const u32 layer : {0u, 1u, 16u, 0x1FFFu}) {
+        layers(layer, layer);
+        EXPECT_EQ(draw.Key(), one) << layer;
+    }
+    layers(8, 9); // two of them
+    EXPECT_NE(draw.Key(), one);
+    const u64 two = draw.Key();
+    layers(0, 1);
+    EXPECT_EQ(draw.Key(), two);
+    layers(0, 7);
+    EXPECT_NE(draw.Key(), two);
 }
 
 TEST(SeenPlan, WhatTheProgramHoldsTakesNoPlace) {

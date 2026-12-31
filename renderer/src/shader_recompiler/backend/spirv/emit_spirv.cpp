@@ -321,6 +321,7 @@ void Traverse(EmitContext& ctx, const IR::Program& program) {
             }
             current_block = node.data.block;
             ctx.AddLabel(label);
+            ctx.BeginWideBlock(current_block); // PERF-SGT-546
             if (std::exchange(first_block, false) && loop_cap != 0) {
                 for (const IR::AbstractSyntaxNode& loop : program.syntax_list) {
                     if (loop.type == IR::AbstractSyntaxNode::Type::Loop) {
@@ -905,6 +906,7 @@ std::vector<u32> EmitSPIRV(const Profile& device_profile, const RuntimeInfo& run
         profile.needs_manual_interpolation = true;
     }
     EmitContext ctx{profile, runtime_info, program.info, binding};
+    ctx.PlanWideConstants(program); // PERF-SGT-546
     const Id main{DefineMain(ctx, program)};
     DefineEntryPoint(program.info, ctx, main);
     SetupCapabilities(program.info, profile, runtime_info, ctx);

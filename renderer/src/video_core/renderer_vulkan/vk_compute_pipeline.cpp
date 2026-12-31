@@ -13,6 +13,7 @@
 #include "shader_recompiler/bindless_rows.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/lane_read_policy.h"
+#include "shader_recompiler/wide_constants.h"
 #include "video_core/renderer_vulkan/compute_ahead.h"
 #include "video_core/renderer_vulkan/compute_warm_recipe.h"
 #include "video_core/renderer_vulkan/compiler_worker_budget.h"
@@ -227,6 +228,7 @@ u64 RecipeSignature(const Instance& instance, const Shader::Profile& p) {
     // made before it are then not found.
     if (p.bindless) add(u64((Shader::Backend::SPIRV::BindlessWalkBranchEnabled() ? 5 : 4) + (Shader::BindlessConstantsByAddress() ? 8 : 0)));
     if (Shader::SharedRangeChecks()) add(540); // FEAT-SGT-540: only when on, for the same reason
+    if (const u32 wide = p.bindless ? Shader::WideConstants() : 0; wide != 0) add(546 + 1000 * wide + 10000 * Shader::WideConstantsLeast()); // PERF-SGT-546
     const std::array<const char*, 4> policies{std::getenv("SHADGT_DISABLE_PERF"),
         std::getenv("SHADGT_FMASK_KEY"), std::getenv("SHADGT_UNNORMALIZED_MIP"),
         std::getenv("SHADGT_FLOAT_ATOMIC_EXACT")};

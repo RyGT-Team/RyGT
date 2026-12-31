@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/read_once.h"
 #include "common/assert.h"
 #include "common/bindless_switch.h"
 #include "common/vr_switch.h"
@@ -82,7 +83,8 @@ public:
     }
 
     static int Mode() {
-        static const int mode = [] {
+        READ_ONCE(int, mode_once);
+        const int mode = mode_once([] {
             const char* env = std::getenv("SHADGT_GT7_FRAME_COPY");
             const char* vr = std::getenv("SHADGT_VR"); // tested in VR races only
             const int asked = env && *env ? std::atoi(env) : vr && vr[0] == '1' ? 2 : 0;
@@ -90,7 +92,7 @@ public:
             // this copy, instance counts too. They have one of their own (FrameCopy). Not so in a headset: no draw finds its
             // buffers by areas there, and the game's next frame is built over memory the card would still read (FIX-GT7-443).
             return Common::BindlessOn() && !Common::VrAsked() ? 0 : asked;
-        }();
+        });
         return mode;
     }
 

@@ -15,6 +15,7 @@
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/bindless_rows.h"
+#include "shader_recompiler/wide_constants.h"
 #include "shader_recompiler/direct_learning.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/lane_read_policy.h"
@@ -335,6 +336,9 @@ void DataBase::Open() {
                     }
                     if (Shader::BindlessConstantsByAddress()) {
                         parts += ", constants by address"; // PERF-SGT-478
+                    }
+                    if (const u32 wide = Shader::WideConstants(); wide != 0) { // PERF-SGT-546
+                        parts += fmt::format(", wide constants {} least {}", wide, Shader::WideConstantsLeast());
                     }
                 }
                 // PERF-GTS-473: direct buffer reads that share one branch per run of reads.
