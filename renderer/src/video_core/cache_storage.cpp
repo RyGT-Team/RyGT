@@ -69,20 +69,9 @@ namespace {
 // incompatible store is preserved while a compatible numbered sibling is opened instead.
 
 // Tests: a store of its own for this tag. A test keeps one store per renderer and switches.
-// NEO-GT7-007: SHADGT_NEO_SDWA_CMP=0 translates SDWA compares the old way (to VCC), which breaks the
-// PS4 Pro checkerboard resolve; those translations get a store of their own, so a session run once
-// with the switch leaves nothing wrong in the usual store. Only with the Pro mode's switch
-// (SHADGT_NEO=1; ryGT7's libkernel reads the same switch as RYGT_NEO, which SWITCH-001 hands
-// on under this name): the base mode has no SDWA, so its store stays.
 std::string StoreTag() {
     const char* env = std::getenv("SHADGT_SHADER_STORE_TAG");
     std::string tag = env && *env ? std::string{"-"} + env : std::string{};
-    // NEO-GTS-505: whatever turned the Pro mode on (GT Sport's SHADGT_PS4_PRO or config too):
-    // the base mode has no SDWA, so the tag costs it nothing.
-    const char* sdwa = std::getenv("SHADGT_NEO_SDWA_CMP");
-    if (sdwa && sdwa[0] == '0') {
-        tag += "-sdwa-vcc";
-    }
     return tag;
 }
 
@@ -304,27 +293,14 @@ void DataBase::Open() {
                 }
                 // FIX-GTS-441: translations with the invariant position (the default) are kept
                 // apart from those made without it.
-                if (const char* env = std::getenv("SHADGT_INVARIANT_POSITION");
-                    !(env && env[0] == '0')) {
-                    parts += ", invariant position";
-                }
+                parts += ", invariant position";
                 // DIAG-GTS-459: translations with this run's counter address are never reused.
-                if (const char* env = std::getenv("SHADGT_DIAG_LDS_READS"); env && env[0] == '1') {
+                if (const char* env = Common::DiagEnv("SHADGT_DIAG_LDS_READS"); env && env[0] == '1') {
                     parts += fmt::format(", lds read diag {}",
                                          std::chrono::system_clock::now().time_since_epoch().count());
                 }
                 // PERF-GTS-458: hull LDS writer stores shared by the patch's invocations.
-                if (const char* env = std::getenv("SHADGT_TESS_LDS_SPREAD");
-                    !(env && env[0] == '0')) {
-                    parts += ", lds spread";
-                }
-                // FIX-SGT-115: stored walkers empty the descriptors of branches that are off.
-                // Switched off, such translations must not be read: a store of its own. Unset,
-                // the version is unchanged and existing stores stay in use.
-                if (const char* env = std::getenv("SHADGT_BRANCH_OFF_DESCRIPTORS");
-                    env && env[0] == '0') {
-                    parts += ", branch-off descriptors read";
-                }
+                parts += ", lds spread";
                 // FEAT-SGT-082: bindless translations (table and heap, no stage sets).
                 if (Common::BindlessOn()) {
                     parts += ", bindless uniform tables"; // M1d: stage tables in uniform buffer windows
@@ -340,10 +316,6 @@ void DataBase::Open() {
                     if (const u32 wide = Shader::WideConstants(); wide != 0) { // PERF-SGT-546
                         parts += fmt::format(", wide constants {} least {}", wide, Shader::WideConstantsLeast());
                     }
-                }
-                // PERF-GTS-473: direct buffer reads that share one branch per run of reads.
-                if (Shader::Backend::SPIRV::DirectLoadGroupsEnabled()) {
-                    parts += ", direct groups";
                 }
                 // PERF-SGT-263/264: relaxed float and interpolation by attribute.
                 if (Shader::RelaxedFloat()) {
@@ -379,7 +351,7 @@ void DataBase::Open() {
                     parts += ", vertex in place by descriptor";
                 }
                 // DIAG-GTS-447: constant-output diagnosis shaders get a store of their own.
-                if (const char* env = std::getenv("SHADGT_DIAG_FS_CONST"); env && *env) {
+                if (const char* env = Common::DiagEnv("SHADGT_DIAG_FS_CONST"); env && *env) {
                     parts += fmt::format(", fs const {}", env);
                 }
                 // FIX-GTS-443: -1..1 depth converted in the vertex shader (opt-in).
@@ -488,29 +460,6 @@ void DataBase::NoteBlobName(BlobType type, const std::string& name) {
     }
 }
 
-void DataBase::OpenLegacy() {
-    if (opened || EmulatorSettings.IsPipelineCacheArchived()) {
-        return;
-    }
-    const auto& game_info = Common::ElfInfo::Instance();
-    cache_path = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / game_info.GameSerial();
-    std::error_code ec;
-    opened = std::filesystem::is_directory(cache_path, ec);
-    LOG_INFO(Render, "D10: old renderer's shader store {} at {}", opened ? "found" : "not found",
-             cache_path.string());
-    if (opened) {
-        ListBlobNames(); // FIX-SGT-311
-        // PERF-SGT-443: the old store's files go into a pack of its own as well.
-        pack = BlobPack::Open(cache_path, BlobPack::Mode::Write);
-        if (pack && pack->Writable()) {
-            tidy_worker = std::jthread{[folder = cache_path, p = pack.get()](std::stop_token stop) {
-                Common::SetCurrentThreadName("shadGT:StoreTidy");
-                Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
-                PackStoreFiles(p, folder, stop);
-            }};
-        }
-    }
-}
 
 void DataBase::Close() {
     if (!IsOpened()) {
@@ -546,7 +495,7 @@ bool RefreshSameBlobs() {
 }
 
 // FEAT-SGT-324
-u64 Storage::BlobWriteFailures() {
+u64 BlobWriteFailures() {
     return blob_write_failures.load(std::memory_order_relaxed);
 }
 

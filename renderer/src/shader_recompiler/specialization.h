@@ -257,7 +257,7 @@ struct StageSpecialization {
                 // FIX-GT7-043: translation has no image for an FMask, so code with one isn't for
                 // this T#. Two translations matching one state would let the read-ahead change the
                 // current draw's key, as the last match decides between them.
-                spec.type = FMaskKeyEnabled() && sharp.Valid() && AmdGpu::IsFmask(sharp.GetDataFmt())
+                spec.type = sharp.Valid() && AmdGpu::IsFmask(sharp.GetDataFmt())
                                 ? AmdGpu::ImageType::Invalid
                                 : sharp.GetViewType(desc.is_array);
                 spec.is_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
@@ -276,11 +276,6 @@ struct StageSpecialization {
             true);
         ForEachSharp(binding, fmasks, info->fmasks,
                      [](auto& spec, const auto& desc, AmdGpu::Image sharp) {
-                         if (!FMaskKeyEnabled()) {
-                             spec.width = sharp.width;
-                             spec.height = sharp.height;
-                             return;
-                         }
                          // FIX-GT7-043: zero for a T# that isn't an FMask, which this code
                          // can't read. The size counts only where the code reads it: GT7 leaves
                          // float data in many slots, which would make a variant per value.
@@ -550,7 +545,7 @@ private:
             const auto sharp = desc.GetSharp(info);
             // Unbound images too: the constructor records what translation saw (SHD-003).
             u64 w = sharp ? 1 : 0;
-            const auto type = FMaskKeyEnabled() && sharp.Valid() && AmdGpu::IsFmask(sharp.GetDataFmt())
+            const auto type = sharp.Valid() && AmdGpu::IsFmask(sharp.GetDataFmt())
                                   ? AmdGpu::ImageType::Invalid
                                   : sharp.GetViewType(desc.is_array);
             w |= u64(type) << 1;
@@ -583,15 +578,11 @@ private:
                 out.push_back(0);
                 continue;
             }
-            u64 width = sharp.width;
-            u64 height = sharp.height;
-            if (FMaskKeyEnabled()) {
-                width = 0;
-                height = 0;
-                if (sharp.Valid() && AmdGpu::IsFmask(sharp.GetDataFmt())) {
-                    width = desc.size_read ? sharp.width + 1 : 1;
-                    height = desc.size_read ? sharp.height + 1 : 1;
-                }
+            u64 width = 0;
+            u64 height = 0;
+            if (sharp.Valid() && AmdGpu::IsFmask(sharp.GetDataFmt())) {
+                width = desc.size_read ? sharp.width + 1 : 1;
+                height = desc.size_read ? sharp.height + 1 : 1;
             }
             out.push_back(1 | width << 8 | height << 32);
         }

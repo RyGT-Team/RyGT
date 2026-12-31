@@ -156,7 +156,7 @@ public:
 
 private:
     bool active{};
-    HoldSite site{};
+    [[maybe_unused]] HoldSite site{};
     std::chrono::steady_clock::time_point start{};
 };
 

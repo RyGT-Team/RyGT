@@ -317,7 +317,6 @@ namespace RyGT
                 else {
                     plan.SportPicture = true;
                     plan.Kind = "stretched";
-                    plan.Refusal = SportFillRefusal(setting);
                 }
             } else if (taller && !SavedStretch(setting, mode) &&
                        // GT7 too asks its renderer: without the menus rendered at 16:9 inside the
@@ -343,7 +342,6 @@ namespace RyGT
                 else if (rendererHas("RYGT_TALL_SCREEN")) {
                     plan.SportPicture = true;
                     plan.Kind = "taller";
-                    plan.Refusal = SportFillRefusal(setting);
                 } else plan.Kind = "taller-ui";
             }
             if (plan.Refusal == null) {
@@ -395,14 +393,6 @@ namespace RyGT
             return output.Height > 0 && (double)output.Width / output.Height < 16.0 / 9.0 - 0.01;
         }
 
-        // FIX-RT-049: GT Sport's wide picture keeps its menus 16:9 and its race HUD unstretched
-        // through the native renderer (WIDE-001); the old renderer can only stretch everything.
-        public static string SportFillRefusal(Func<string, object> setting)
-        {
-            return Equals(setting("native_renderer"), false)
-                ? "Choose the Native renderer to fill this screen in GT Sport, or set Screen shape to 16:9." : null;
-        }
-
         // FIX-RT-048: the game's own 1920 x 1080 scene outside Pro mode needs no patch: it is the
         // game default (Auto in a 1920 x 1080 window), and nothing conflicts with it.
         public static bool IsGameDefault(Size? scene, string pro)
@@ -419,16 +409,14 @@ namespace RyGT
                                      string wayOut = null)
         {
             if (pro == "4k" || IsGameDefault(scene, pro)) return null;
-            bool oldRenderer = Equals(setting("native_renderer"), false);
             if (Equals(setting("fsr_enabled"), true) || Equals(setting("dlss_enabled"), true))
                 return wayOut != null
                     ? "Turn off upscaling (DLSS, FSR) on the Graphics page to render at the screen's shape, or " + wayOut + "."
                     : "Turn off upscaling (DLSS, FSR) on the Graphics page to use this render resolution, or set Render resolution to Game default.";
-            if (oldRenderer || Equals(setting("experimental_render_scale"), true))
+            if (Equals(setting("experimental_render_scale"), true))
                 return wayOut != null
-                    ? "Choose the Native renderer and turn off experimental viewport scaling to render at the screen's shape, or " +
-                      (gts && oldRenderer ? "set Screen shape to 16:9" : wayOut) + "."
-                    : "Choose the Native renderer and turn off experimental viewport scaling for a fixed render resolution.";
+                    ? "Turn off experimental viewport scaling to render at the screen's shape, or " + wayOut + "."
+                    : "Turn off experimental viewport scaling for a fixed render resolution.";
             bool tall = SupportsTallScene(scene.Value);
             if (!SupportsWideScene(scene.Value) && !tall) return null;
             string shape = WideOutputWarning(scene.Value, output);
@@ -457,7 +445,7 @@ namespace RyGT
             // for the renderer: there the wide scene comes from the shape, not from the mode.
             if (gts && setting("screen_aspect") == null && setting("screen_stretch") == null &&
                 Equals(setting("wide_scene"), true) && !Equals(setting("wide_scene_alloc"), false) &&
-                !Equals(setting("native_renderer"), false) && !Equals(setting("ui_hires"), false) &&
+                !Equals(setting("ui_hires"), false) &&
                 MatchOutputShape(setting("aspect_ratio") as string) && IsWideOutput(output)) {
                 int height;
                 int.TryParse(Convert.ToString(setting("wide_scene_height")), out height);
@@ -662,7 +650,6 @@ namespace RyGT
                 start.EnvironmentVariables["SHADGT_ASPECT"] = aspect;
             }
             start.EnvironmentVariables["SHADGT_EXPERIMENTAL_SCENE_VIEWPORT"] = "0";
-            start.EnvironmentVariables["SHADGT_LOW_RES_COMPOSITION"] = "0";
         }
 
         public static void ConfigureStart(ProcessStartInfo start, string root, Size? scene)
@@ -670,8 +657,6 @@ namespace RyGT
             start.EnvironmentVariables.Remove("SHADGT_EXPERIMENTAL_SCENE_VIEWPORT");
             start.EnvironmentVariables.Remove("SHADGT_SCENE_WIDTH");
             start.EnvironmentVariables.Remove("SHADGT_SCENE_HEIGHT");
-            // Composition downscaling is an independent quality experiment, not an upscaler.
-            start.EnvironmentVariables.Remove("SHADGT_LOW_RES_COMPOSITION");
             if (!scene.HasValue) return;
             if (!String.IsNullOrEmpty(start.EnvironmentVariables["SHADGT_PATCH"]))
                 throw new InvalidOperationException("Unset SHADGT_PATCH before using launcher render scaling.");

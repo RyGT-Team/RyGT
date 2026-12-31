@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "common/read_once.h"
 #include "ryty_gpu/native/ordered_timing.h"
 #include "ryty_gpu/ryty_vr_in_place.h"
 #include <stop_token>
@@ -37,6 +36,7 @@
 #include "shader_recompiler/direct_learning.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/direct_memory.h"
+#include "video_core/buffer_cache/guest_views.h"
 #include "video_core/buffer_cache/import_hold.h"
 #include "video_core/buffer_cache/defer_import_releases.h"
 #include "video_core/buffer_cache/import_cleanup_worker.h"
@@ -44,10 +44,7 @@
 #include "video_core/buffer_cache/imported_part_plan.h"
 #include "video_core/renderer_vulkan/buffer_families.h"
 #include "ryty_gpu/native/slow_call_trace.h"
-#include "ryty_gpu/native/direct_coherence_registry.h"
-#include "ryty_gpu/native/parallel_direct_capability.h"
 #include "ryty_gpu/native/snapshot_backing_protocol.h"
-#include "video_core/buffer_cache/proto_import.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "ryty_gpu/native/image_registry.h" // FEAT-SGT-084: the memo counts
@@ -58,11 +55,6 @@ namespace {
 // Every view insertion/removal and owner lifetime change invalidates all local
 // shortcuts. The view mutex still protects each lookup and returned wrapper.
 std::atomic<u64> imported_view_epoch{1};
-Native::Parallel::DirectCoherenceRegistry<> direct_coherence;
-bool TrackParallelDirect() noexcept {
-    static const bool active=[] { const char* p=std::getenv("SHADGT_PARALLEL_D2"); return p && p[0]=='1' && p[1]=='\0'; }();
-    return active;
-}
 
 using MapAliasFn = void* (*)(std::uintptr_t, std::size_t);
 using UnmapAliasFn = void (*)(void*);
@@ -368,23 +360,12 @@ void* DmabufMarkerAlias(std::uintptr_t address, std::size_t bytes) {
 
 } // namespace
 
-bool ParallelDirectViewsCoherent(const DirectMemory* owner, std::span<const std::pair<std::uint64_t,std::uint64_t>> ranges) noexcept {
-    return ranges.empty() || (TrackParallelDirect() && direct_coherence.CoversAll(owner,ranges));
-}
-
-bool ParallelDirectViewCoherent(const DirectMemory* owner, std::uint64_t base, std::uint64_t size) noexcept {
-    return TrackParallelDirect() && direct_coherence.Covers(owner,base,size);
-}
-
 u64 DirectMemory::ImportedViewEpoch() {
     return imported_view_epoch.load(std::memory_order_acquire);
 }
 
 DirectMemory::DirectMemory(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_)
-    : instance{instance_}, scheduler{scheduler_}, imported_coverage{[] {
-          const char* flag = std::getenv("SHADGT_IMPORT_COVERAGE_SUMMARY"); // PERF-SGT-224
-          return !(flag && std::strcmp(flag, "0") == 0);
-      }()} {
+    : instance{instance_}, scheduler{scheduler_} {
     imported_view_epoch.fetch_add(1, std::memory_order_acq_rel);
     l1 = std::make_unique<Buffer>(instance, 0, L1Entries * sizeof(u64), MemoryType::Stream,
                                   "D1 page table L1");
@@ -392,8 +373,6 @@ DirectMemory::DirectMemory(const Vulkan::Instance& instance_, Vulkan::Scheduler&
                                        MemoryType::Stream, "D1 page table L2");
     zero_page = std::make_unique<Buffer>(instance, 0, 2 * PageSize, MemoryType::Stream,
                                          "D1 zero page");
-    if (TrackParallelDirect()) direct_coherence.Register(this,
-        l1->is_coherent && l2_pool->is_coherent && zero_page->is_coherent);
     std::memset(zero_page->mapped_data.data(), 0, zero_page->mapped_data.size());
     std::memset(l1->mapped_data.data(), 0, l1->mapped_data.size());
     l2_index.assign(L1Entries, 0);
@@ -417,7 +396,6 @@ DirectMemory::DirectMemory(const Vulkan::Instance& instance_, Vulkan::Scheduler&
 }
 
 DirectMemory::~DirectMemory() {
-    if (TrackParallelDirect()) direct_coherence.Erase(this);
     imported_view_epoch.fetch_add(1, std::memory_order_acq_rel);
     // Active mapped views can still be referenced by the final non-native submission. Their
     // lease deleters free Vulkan memory when the map is destroyed immediately after this body.
@@ -525,18 +503,13 @@ bool DirectMemory::Covered(VAddr address, u64 size) const {
 
 std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindBuffer(VAddr address,
                                                                      u64 size) const {
-    // PERF-GT7-127 (SHADGT_DIRECT_FIND_RECENT=0 off): in a 20-car race the recorder asked for a
+    // PERF-GT7-127: in a 20-car race the recorder asked for a
     // view ~10,000 times a frame, each time under the lock and down the map (2.5% of its busy
     // time in the map walk alone), almost always for one of a few dozen views. The thread's
     // own memo of the views it found is checked before the lock: it is this thread's alone,
     // and a view only goes when imported_view_epoch moves on.
-    READ_ONCE(bool, recent_on_once);
-    const bool recent_on = recent_on_once([] {
-        const char* env = std::getenv("SHADGT_DIRECT_FIND_RECENT");
-        return !(env && env[0] == '0');
-    });
     static thread_local Native::EpochRangeMemo<const Buffer*> memo;
-    if (recent_on) {
+    {
         const auto epoch = imported_view_epoch.load(std::memory_order_acquire);
         if (const auto found = memo.Find(this, epoch, address, size))
             return std::make_pair(found->value, found->offset);
@@ -1232,8 +1205,6 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
     }
     MapPages(base, end, device_address);
     trace.Next(7);
-    if (TrackParallelDirect()) direct_coherence.Add(this,base,end,
-        bool(mem_props.memoryTypes[memory_type_index].propertyFlags & vk::MemoryPropertyFlagBits::eHostCoherent));
     Native::MemoCountNow(Native::MemoMoveImport); // FEAT-SGT-084
     imported_view_epoch.fetch_add(1, std::memory_order_acq_rel);
     imported_bytes += end - base;
@@ -1528,7 +1499,6 @@ void DirectMemory::OnUnmap(VAddr address, u64 size) {
     {
     auto invalidate_coverage = imported_coverage.Invalidate();
     const VAddr end = address + size;
-    if (TrackParallelDirect()) direct_coherence.Remove(this,address,end);
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     const u64 tick = scheduler.CurrentTick();
 #endif

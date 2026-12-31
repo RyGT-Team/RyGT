@@ -1,5 +1,4 @@
 // REFACTOR-SGT-308: NativeRenderer's render targets, wide UI and stage binding, moved from vk_rasterizer_native.cpp.
-#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 #include "ryty_gpu/gt7_menu_layout.h"
@@ -409,8 +408,7 @@ bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPip
 
 bool NativeRenderer::PassIsKept(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline) {
 #if defined(NDEBUG)
-    READ_ONCE(bool, allowed_once);
-    const bool allowed = allowed_once([&] { return !Common::DiagnosticsBuilt && !ParallelRecordingRequested(); });
+    static constexpr bool allowed = !Common::DiagnosticsBuilt;
 #else
     static constexpr bool allowed = false; // debug builds watch every target
 #endif
@@ -531,12 +529,7 @@ void NativeRenderer::KeepPass(const Targets& targets, bool whole) {
 bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,
                                     Targets& out) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Targets}; // DIAG-SGT-023
-    READ_ONCE(bool, reuse_once);
-    const bool reuse = reuse_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_REUSE");
-        return !(env && env[0] == '0');
-    });
-    const bool memo = reuse && Native::WatchedTextures().empty() && !r.FrameDumpActive();
+    const bool memo = Native::WatchedTextures().empty() && !r.FrameDumpActive();
     Ctx().pass_kept = memo && PassIsKept(regs, pipeline); // FEAT-SGT-089
     if (Ctx().pass_kept) {
         if (!Native::g_setup_verify.load(std::memory_order_relaxed)) {
@@ -591,7 +584,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
             (key.mrt_mask & (1u << cb)) == 0) {
             continue;
         }
-        const VideoCore::TextureCache::ImageDesc desc{col_buf, r.liverpool->DrawCbExtent(cb)};
+        const VideoCore::ImageDesc desc{col_buf, r.liverpool->DrawCbExtent(cb)};
         const u32 backing_height = Gt7TallFlipBackingHeight(desc.info);
         Native::ImageEntry* entry = nullptr;
         if (backing_height != desc.info.size.height) {
@@ -659,7 +652,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
     if ((regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
         (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid())) {
         const VAddr htile = regs.depth_htile_data_base.GetAddress();
-        const VideoCore::TextureCache::ImageDesc desc{regs.depth_buffer, regs.depth_view,
+        const VideoCore::ImageDesc desc{regs.depth_buffer, regs.depth_view,
                                                       regs.depth_control, htile,
                                                       r.liverpool->DrawDbExtent()};
         htile_meta = desc.info.meta_info.htile_addr != 0;
@@ -799,15 +792,6 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
 void NativeRenderer::BindStagesStable(std::span<const Shader::Info* const> stages,
                                       const AmdGpu::Regs& regs, bool compute, DrawBindings& b) {
     DropDuePerFrameRegions(); // FIX-GT7-122: before this work binds anything
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_STABLE_BINDINGS");
-        return !env || env[0] != '0';
-    });
-    if (!enabled) {
-        BindStages(stages, regs, compute, b);
-        return;
-    }
     if (BindRegionsStable([&] { return regions_taken_in; }, [&] {
             BindStages(stages, regs, compute, b);
             return !b.failed;
@@ -823,20 +807,6 @@ void NativeRenderer::BindStagesStable(std::span<const Shader::Info* const> stage
 
 void NativeRenderer::BindStages(std::span<const Shader::Info* const> stages,
                                 const AmdGpu::Regs& regs, bool compute, DrawBindings& b) {
-    // FEAT-SGT-083 (M3): a retained draw's slots from the first, sized for the whole draw now
-    // (a slot bound from must not move while the draw binds).
-    Ctx().texture_cursor = Ctx().buffer_cursor = 0;
-    if (RetainedSlots* const slots = Ctx().active_slots) {
-        size_t images = 0, buffers = 0;
-        for (const auto* stage : stages) {
-            if (stage) {
-                images += stage->images.size();
-                buffers += stage->buffers.size();
-            }
-        }
-        if (slots->textures.size() < images) slots->textures.resize(images);
-        if (slots->buffers.size() < buffers) slots->buffers.resize(buffers);
-    }
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     const u64 nulls_before = stats.null_images; // DIAG-170
     const auto reasons_before = stats.null_reasons;

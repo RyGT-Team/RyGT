@@ -38,7 +38,6 @@
 #include "video_core/amdgpu/keep_close.h"
 #include "video_core/amdgpu/read_ahead_states.h"
 #include "video_core/amdgpu/state_blocks.h"
-#include "common/read_capture.h"
 #include "video_core/amdgpu/regs.h"
 #include "video_core/amdgpu/regs_delta.h"
 #include "video_core/amdgpu/regs_versions.h"
@@ -124,11 +123,6 @@ public:
         CbDbExtent db_extent{};
         RegVersions versions{}; ///< FEAT-SGT-088: of regs and the extents (a pipe's recorder only)
     };
-    /// NAT-030: the calling thread's own draw registers (a native render job's, read from the
-    /// job's commands), or nullptr for the live ones. DrawRegs() and the extents follow it.
-    static void SetThreadDrawState(RecorderState* state) {
-        recorder_state = state;
-    }
 
     /// PERF-031: the registers of the draw or dispatch being recorded. On the recorder thread
     /// of the draw pipe these are its copy, up to date with that draw; otherwise the live ones.
@@ -150,7 +144,7 @@ public:
                                                                   : nullptr;
     }
 
-    /// PERF-031: whether draws are recorded on a second thread (SHADGT_DRAW_PIPE=1).
+    /// PERF-031: whether draws are recorded on a second thread.
     bool Pipelined() const {
         return pipelined.load(std::memory_order_acquire);
     }
@@ -205,7 +199,6 @@ public:
         vo_port = port;
     }
 
-    /// NAT-030: for the native renderer's job threads.
     Vulkan::Rasterizer* GetRasterizer() const {
         return rasterizer;
     }
@@ -333,17 +326,6 @@ public:
         bool in_cmd_buffer{};
     };
     static std::optional<TessSubmitRecord> FindTessSubmit(VAddr base);
-    /// PERF-082: label writes the buffer stage runs past. The stage notes how far the recorder
-    /// was when it planned a draw; the recorder redoes a planned buffer a label written since
-    /// lies in.
-    u64 LabelsPushed() const {
-        return labels_pushed.load(std::memory_order_acquire);
-    }
-    u64 LabelsDone() const {
-        return labels_done.load(std::memory_order_acquire);
-    }
-    /// Whether a label pushed after `done` and up to `pushed` overlaps the range.
-    bool LabelWrittenOver(u64 done, u64 pushed, VAddr address, u64 size) const;
     /// DIAG-062: the indirect buffer decoded last differed from its contents at submission.
     static bool CurrentIbChangedSinceSubmit();
     /// DIAG-066: how many EOPs were signaled, and which submission the last one ended.
@@ -478,43 +460,6 @@ private:
     static inline thread_local RecorderState* recorder_state = nullptr;
     std::unique_ptr<RecorderState> recorder;
     std::unique_ptr<DrawPipe> draw_pipe;
-    // PERF-063: early fences. The work queued since the last fence ("window") reads guest
-    // memory through a capture taken at decode; when all of it does, the fence that ends the
-    // window is signaled at decode.
-    int early_fences_mode{};
-    int early_fences_pending{};                          // EXP-120
-    std::chrono::steady_clock::time_point early_fences_at{}; // EXP-120
-    std::shared_ptr<Common::ReadCapture> window_capture;
-    std::vector<std::pair<VAddr, u64>> window_guards; // PERF-070
-    std::atomic<u64> guard_waits_070{};
-    std::atomic<u64> guard_wait_us_070{};
-    // Captures are reused (a table per window is large); see TakeCapture.
-    static std::shared_ptr<Common::ReadCapture> TakeCapture();
-    bool window_safe{true};
-    std::atomic<u64> fences_decoded{};
-    std::atomic<u64> fences_delivered{};
-    struct EarlyWindow {
-        std::shared_ptr<Common::ReadCapture> capture;
-        u64 end_job; // the recorder has recorded the window when it finished this many jobs
-    };
-    std::mutex early_windows_mutex;
-    std::deque<EarlyWindow> early_windows;
-    struct EarlyStats {
-        u64 early{};
-        u64 normal{};
-        std::map<std::string, u64> unsafe;
-        u64 earlier_fence_pending{};
-        u64 deferred_pending{};
-        u64 recent_readbacks{};
-        u64 windows_captured{};
-        u64 pages_captured{};
-        u64 full{};
-    } early_stats;
-    std::chrono::steady_clock::time_point early_report{};
-    std::atomic<u64> guard_waits{};
-    std::atomic<u64> guard_wait_us{};
-    std::atomic<u64> guard_skipped_in_wait{};
-    std::atomic<bool> recorder_in_wait{};
     std::atomic<bool> pipelined{};
     RegsDelta<Regs::NumRegs> regs_dirty;
     /// PERF-GT7-384: the registers as of the last draw or dispatch, and that draw's job.
@@ -673,37 +618,7 @@ private:
     void ReportDrawPipe();
     void VerifyRecorderRegs(const Regs& expected);
     /// Runs work on the recorder thread behind everything queued before it (inline without one).
-    void Record(Common::UniqueFunction<void>&& work, const char* reason = "command");
-    /// PERF-063: a CP DMA; `src`/`src_bytes` the guest memory it reads (0: none),
-    /// `writes_memory` whether it writes guest memory (GPU data the CPU may read).
-    void RecordDma(Common::UniqueFunction<void>&& work, VAddr src = 0, u64 src_bytes = 0,
-                   VAddr dst = 0, u64 dst_bytes = 0);
-    /// PERF-070: guards a range GPU work of the current window writes, until it is recorded.
-    void GuardGpuWrite(VAddr address, u64 size);
-    /// PERF-063: queues work that reads no guest memory and writes none the CPU reads
-    /// (submission bookkeeping, markers, fence-ordered waits); it keeps the window safe.
-    void RecordSafe(Common::UniqueFunction<void>&& work);
-    /// PERF-063: the work queued since the last fence is not all covered by a capture.
-    void UnsafeWindow(const char* reason);
-    /// PERF-063: whether the graphics fence being decoded may be signaled now.
-    bool EarlyFenceAllowed();
-    /// PERF-063: after a graphics fence signaled at decode.
-    void NoteEarlyFence();
-    /// PERF-069: writes a label (WriteData, ReleaseMem) at decode when the fence rules allow
-    /// and its page is unprotected; then only the submit runs on the recorder.
-    bool TryEarlyLabel(VAddr address, std::span<const u8> value,
-                       u32 drain_source, int irq = -1);
-    /// PERF-063: the work after a fence goes into a new window.
-    void NewWindow();
-    void ReportEarlyFences();
-
-public:
-    /// PERF-063: a CPU fault on a game thread (see Rasterizer::WaitForEarlyFences).
-    void WaitForEarlyFences(VAddr page);
-    /// PERF-070: a CPU fault on a game thread on a guarded page waits for the recorder.
-    void WaitForGuard(VAddr page);
-
-private:
+    void Record(Common::UniqueFunction<void>&& work);
     /// Records a draw or dispatch together with the registers written since the previous one.
     /// `direct_draw`: a draw packet with its counts in the packet (PERF-047 selects its pipeline
     /// here, while decoding).
@@ -841,25 +756,11 @@ private:
     std::array<ConstDumpRecord, 256> recent_cmd_buffers{};
     u64 cmd_buffer_sequence{};
     std::atomic<u64> submitted_count{}; // DIAG-061
-    // PERF-082
-    struct LabelRecord {
-        std::atomic<u64> seq{};
-        VAddr address{};
-        u64 size{};
-    };
-    std::array<LabelRecord, 4096> label_ring{};
-    std::atomic<u64> labels_pushed{};
-    std::atomic<u64> labels_done{};
     std::atomic<u64> decoding_submit{};
     // FIX-GT7-1193
     static constexpr u32 ColorViewReg = 0xA31B, DepthViewReg = 0xA002;
     bool RightEyesLamps();
     std::array<u32, 16> right_eyes_lamps{}; ///< matrices of the draw the game named the right eye's layer for
-    /// OPT-012: the draw packet RecordDraw records (direct draws), for the prepared-draw check.
-    const void* decode_draw_packet{};
-    /// FIX-GTS-492: the command memory decoded since the last end-of-pipe interrupt (begin, end):
-    /// what the game takes back at the next one. Command thread only.
-    std::vector<std::pair<u64, u64>> decoded_command_ranges;
 
     using CmdBuffer = std::pair<std::span<const u32>, std::span<const u32>>;
     CmdBuffer CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb);
@@ -888,7 +789,6 @@ private:
         /// first (command thread only). The last one not finished is the one to resume.
         std::vector<Task::Handle> nest;
     };
-    static bool DirectNestedResume();
     std::array<GpuQueue, NumTotalQueues> mapped_queues{};
     /// PERF-SGT-245: per queue (0 = graphics, vqid + 1 = compute), whether it sent a packet that
     /// orders work since its last dispatch (see OrdersDispatches in liverpool.cpp).

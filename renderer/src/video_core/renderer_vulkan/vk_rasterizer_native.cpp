@@ -1,3 +1,4 @@
+#include "common/diagnostics.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "common/read_once.h"
@@ -6,11 +7,29 @@
 namespace Vulkan {
 void RytyWatchWrites(std::uint64_t address, std::uint32_t ms, std::string label); // DIAG-067
 
-namespace {
-std::shared_ptr<AheadContext> BeginAheadShutdown(const NativeRenderer* renderer) {
-    if(!AheadRequested())return {};std::scoped_lock lock{ahead_context_mutex};const auto it=ahead_contexts.find(renderer);
-    if(it==ahead_contexts.end())return {};auto c=it->second;c->closing.store(true,std::memory_order_release);SetAheadMode(*c,false);c->pools.BeginClose();ahead_contexts.erase(it);return c;
+void NativeRenderer::ChangeLog::Note(VAddr begin, VAddr end) {
+    const u64 next = seq.load(std::memory_order_relaxed) + 1;
+    entries[next % entries.size()] = {next, begin, end};
+    seq.store(next, std::memory_order_release);
 }
+
+bool NativeRenderer::ChangeLog::Untouched(u64 since,
+                                          std::span<const std::pair<VAddr, VAddr>> ranges) const {
+    const u64 now = seq.load(std::memory_order_acquire);
+    if (now == since) {
+        return true;
+    }
+    if (now - since > entries.size()) {
+        return false;
+    }
+    const FreshnessRangeSearch<VAddr> search{ranges};
+    for (u64 at = since + 1; at <= now; ++at) {
+        const Entry& entry = entries[at % entries.size()];
+        if (search.Intersects(entry.begin, entry.end)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // FEAT-SGT-022: out of line, where SnapshotUploadMemo is complete.
@@ -23,30 +42,19 @@ void NativeRenderer::DrawBindings::PrepareDescriptorKeys(const Pipeline& pipelin
         if (grouped_writes[set].empty() || set == pipeline.PushSet()) continue;
         descriptor_keys[set].Build<false>(pipeline.SetLayout(set), grouped_writes[set]);
         auto& key = descriptor_keys[set];
-        if (key.cacheable && (!SkipRedundantDescriptorWork() || pipeline.DynamicBuffers(set) == 0)) {
+        if (key.cacheable && (pipeline.DynamicBuffers(set) == 0)) {
             key.hash = Native::Parallel::AdaptiveXXH3(key.words.data(), key.words.size() * sizeof(u64));
         }
     }
     key_layout = pipeline.GetLayout();
 }
 
-void NativeRenderer::DrawBindings::AppendStorageWrite(u32 slot, bool in_place) {
-    if (in_place) {
-        auto& write = writes.emplace_back();
-        write.dstBinding = slot;
-        write.descriptorCount = 1;
-        write.descriptorType = vk::DescriptorType::eStorageBuffer;
-        write.pBufferInfo = &buffers.back();
-        return;
-    }
-    writes.push_back(vk::WriteDescriptorSet{
-        .dstSet = VK_NULL_HANDLE,
-        .dstBinding = slot,
-        .dstArrayElement = 0,
-        .descriptorCount = 1,
-        .descriptorType = vk::DescriptorType::eStorageBuffer,
-        .pBufferInfo = &buffers.back(),
-    });
+void NativeRenderer::DrawBindings::AppendStorageWrite(u32 slot) {
+    auto& write = writes.emplace_back(); // PERF-SGT-211: made where it stays
+    write.dstBinding = slot;
+    write.descriptorCount = 1;
+    write.descriptorType = vk::DescriptorType::eStorageBuffer;
+    write.pBufferInfo = &buffers.back();
 }
 
 void NativeRenderer::DrawBindings::PrepareWriteGroups() {
@@ -56,47 +64,11 @@ void NativeRenderer::DrawBindings::PrepareWriteGroups() {
     groups_ready = true;
 }
 
-namespace {
-// OPT-013..015 on (SHADGT_NATIVE_REUSE=0 off; DIAG-GT7-003 switches it while the game runs).
-std::atomic<bool> g_reuse_on{[] {
-    const char* env = std::getenv("SHADGT_NATIVE_REUSE");
-    return !(env && env[0] == '0');
-}()};
-// PERF-GT7-013..016 (SHADGT_NATIVE_NEXT=1).
-std::atomic<bool> g_next_on{[] {
-    const char* env = std::getenv("SHADGT_NATIVE_NEXT");
-    return env && env[0] == '1';
-}()};
-// PERF-GT7-018 (on; SHADGT_NATIVE_RING=0 off; DIAG-GT7-003 switches it while the game runs).
-std::atomic<bool> g_ring_on{[] {
-    const char* env = std::getenv("SHADGT_NATIVE_RING");
-    return !(env && env[0] == '0');
-}()};
-
-} // namespace
-
-bool NativeRenderer::NextOn() {
-    return g_next_on.load(std::memory_order_relaxed);
-}
-
-bool NativeRenderer::ReuseOn() {
-    return g_reuse_on.load(std::memory_order_relaxed);
-}
-
-bool NativeRenderer::RingOn() {
-    return g_ring_on.load(std::memory_order_relaxed);
-}
-
-bool NativeRenderer::PreparedOn() {
-    return PrepareEnabled();
-}
-
-// PERF-GT7-010 (on; SHADGT_NATIVE_GPU_PRIORITY=0 off since PERF-419-GTS, as in shadgt7): the
+// PERF-GT7-010 (since PERF-419-GTS in both games): the
 // native threads run above normal priority, see Common::NativeCpuPriorityRequested.
 bool NativeRenderer::BoostOn() {
     return Common::NativeCpuPriorityRequested();
 }
-
 
 
 bool NativeRenderer::AbOn() {
@@ -159,7 +131,7 @@ u64 NativeRenderer::ReuseGeneration() const {
 std::pair<vk::Buffer, u64> NativeRenderer::UploadBytes(u32 slot, const void* data, u32 size,
                                                       u64 align) {
     Stream& s = Ctx().stream;
-    if (ReuseOn() && slot < s.upload_memos.size()) {
+    if (slot < s.upload_memos.size()) {
         UploadMemo& memo = s.upload_memos[slot];
         if (memo.list == s.serial && memo.bytes.size() == size &&
             std::memcmp(memo.bytes.data(), data, size) == 0) {
@@ -310,7 +282,7 @@ void NativeRenderer::CaptureNativeFsr(const GraphicsPipeline& pipeline, const Ta
 
     Splice();
     const auto captured_frame = g_prepared_frames.load(std::memory_order_relaxed);
-    const bool captured = r.temporalDlss.Capture(captured_frame, TemporalImage(*color),
+    [[maybe_unused]] const bool captured = r.temporalDlss.Capture(captured_frame, TemporalImage(*color),
         TemporalImage(*depth), TemporalImage(*motion), TemporalImage(*resolved),
         constants, !original_capture);
 #if !defined(NDEBUG)
@@ -490,31 +462,11 @@ bool NativeRenderer::FinishNativeFsr(const Targets& targets) {
     return true;
 }
 
-static bool InPlaceStorageWritesRequested() {
-    const char* value = std::getenv("SHADGT_IN_PLACE_STORAGE_WRITES"); // PERF-SGT-211
-    return !(value && std::strcmp(value, "0") == 0);
-}
-
 NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
-    : r{rasterizer}, in_place_storage_writes{InPlaceStorageWritesRequested()} {
-    const char* dedup = std::getenv("SHADGT_DEDUP_DOWNLOAD_PAGES"); // PERF-SGT-231
-    dedup_download_pages = !(dedup && dedup[0] == '0' && dedup[1] == '\0');
-    copy_literal_samplers = true; // PERF-SGT-232: on unless exactly 0
-    if (const char* value = std::getenv("SHADGT_COPY_LITERAL_SAMPLERS")) { // PERF-SGT-232
-        copy_literal_samplers = !(value[0] == '0' && value[1] == '\0');
-        LOG_INFO(Render_Vulkan, "Literal sampler copies {}", copy_literal_samplers);
-    }
-    read_clean_sources = true; // PERF-SGT-233: on unless exactly 0
-    if (const char* value = std::getenv("SHADGT_READ_CLEAN_SOURCES")) { // PERF-SGT-233
-        read_clean_sources = !(value[0] == '0' && value[1] == '\0');
-        LOG_INFO(Render_Vulkan, "Texture source refresh: {}", read_clean_sources ? "read first" : "stock");
-    }
-    const char* skip_upkeep = std::getenv("SHADGT_SKIP_EMPTY_DESCRIPTOR_UPKEEP"); // PERF-SGT-234
-    skip_empty_long_sets_upkeep = !(skip_upkeep && std::strcmp(skip_upkeep, "0") == 0);
+    : r{rasterizer} {
     DecideGtsCpuWritebackNow(); // FIX-GTS-538
     SnapshotLease::BackingProtocol::Initialize(r.instance.GetVendorID());
     sampler_cache_epoch.fetch_add(1, std::memory_order_acq_rel);
-    if(PreparedSampledProofRequested())try {prepared_proof_contexts.Register(this);} catch(...) {}
     device = Native::Rhi::CreateVulkanDevice(r.instance);
     ASSERT_MSG(device, "NAT-100: no native device");
     const VkSemaphore semaphore = r.scheduler.GetWorkSemaphore()->Handle();
@@ -607,15 +559,11 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     // FIX-SGT-357: occlusion predication is off by default on AMD GPUs (RyGT #273).
     SetOcclusionPredicationDefault(r.instance.GetVendorID() != 0x1002);
     if (OcclusionPredicationOn()) {
-        // FIX-SGT-314: the guest's occlusion queries and predication. Without the extension,
-        // hostQueryReset (the pool's first reset) or with the parallel recorder (its passes are
-        // recorded elsewhere), every predicated draw is drawn, as before.
+        // FIX-SGT-314: the guest's occlusion queries and predication. Without the extension or
+        // hostQueryReset (the pool's first reset), every predicated draw is drawn, as before.
         if (!r.instance.IsConditionalRenderingSupported() || !r.instance.IsHostQueryResetSupported()) {
             LOG_WARNING(Render_Vulkan, "FIX-SGT-314: occlusion predication off: no conditional "
                                        "rendering or host query reset on this device");
-        } else if (ParallelRecordingRequested()) {
-            LOG_WARNING(Render_Vulkan,
-                        "FIX-SGT-314: occlusion predication off with SHADGT_PARALLEL_RECORDING=1");
         } else {
             auto made = std::make_unique<OcclusionPredication>();
             const vk::Device vk_device = r.instance.GetDevice();
@@ -645,7 +593,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     mirror_preparation = std::make_unique<AsyncMirrorPool<Native::Rhi::Buffer>>(
         [this](auto request) -> std::unique_ptr<Native::Rhi::Buffer> {
             if (request.generation != unmap_generation.load()) return {};
-            auto* direct = r.buffer_cache.GetDirectMemory();
+            auto* direct = r.GetDirectMemory();
             if (!direct) return {};
             direct->WarmImported(request.begin, request.end - request.begin);
             VideoCore::DirectMemory::PartOutcome coverage{};
@@ -667,13 +615,9 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
             SetThreadPriorityBoost(GetCurrentThread(), TRUE);
 #endif
         });
-    if(AheadRequested() && ParallelRecordingRequested() && !r.instance.Intel().list) {
-        try {auto context=std::make_shared<AheadContext>(r.instance.GetDevice());std::scoped_lock guard{ahead_context_mutex};ahead_contexts.emplace(this,context);}
-        catch(...) {LOG_WARNING(Render_Vulkan,"PARALLEL-PRODUCER-DESC setup failed; using original descriptors");}
-    }
     LOG_INFO(Render_Vulkan, "NAT-100: native mode: draws, dispatches and copies are recorded with "
                             "native images and guest memory read in place");
-    if (auto* direct = r.buffer_cache.GetDirectMemory()) direct->HoldNativeReleases();
+    if (auto* direct = r.GetDirectMemory()) direct->HoldNativeReleases();
     static const bool learn = [] {
         const char* value = std::getenv("SHADGT_ONE_OFF_LEARN");
         // A sampled skipped output may be an ordinary multi-pass frame, not a
@@ -716,7 +660,7 @@ Native::ImageRegistry::UploadSource NativeRenderer::UploadSourceOf(const Native:
          "gather-allocate", "gather-copies", "refresh-overlaps", "copy-overlaps", "cpu-stage-policy"}};
     // NAT-107: textures are uploaded from guest memory as the GPU sees it, in GPU order.
     Native::ImageRegistry::UploadSource source;
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     const VAddr address = entry.info.guest_address;
     const u64 size = entry.info.guest_size;
     const auto cpu_source = [&]() {
@@ -795,16 +739,8 @@ Native::ImageRegistry::UploadSource NativeRenderer::UploadSourceOf(const Native:
         source.behind = SectionBehindWrites(address, size);
         // RefreshRegion may record transfer writes after FlushUploads' initial barrier.
         // The upload or untiling dispatch must read those refreshed bytes (FIX-196).
-        // SHADGT_NATIVE_UPLOAD_BARRIER=0: no barrier, as before FIX-196 (diagnosis only:
-        // textures the CPU writes in a region can upload stale).
-        static const bool upload_barrier = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_UPLOAD_BARRIER");
-            return !(env && env[0] == '0');
-        }();
-        if (upload_barrier) {
-            list.Barrier(Native::Rhi::ScopeTransfer,
-                         Native::Rhi::ScopeTransfer | Native::Rhi::ScopeCompute);
-        }
+        list.Barrier(Native::Rhi::ScopeTransfer,
+                     Native::Rhi::ScopeTransfer | Native::Rhi::ScopeCompute);
         trace.Next(2);
         auto wrapped = device->WrapBuffer(region->buffer->NativeHandle(), region->buffer->Size());
         source.buffer = wrapped.get();
@@ -996,16 +932,11 @@ NativeRenderer::~NativeRenderer() {
     g_lds_owned_epoch.fetch_add(1, std::memory_order_acq_rel); // PERF-GT7-133
     auto expected_observer = one_off_observer;
     g_one_off_observer.compare_exchange_strong(expected_observer, {}, std::memory_order_acq_rel);
-    if(PreparedSampledProofRequested())prepared_proof_contexts.Close(this);
-    auto ahead_shutdown=BeginAheadShutdown(this);
-    if(ahead_shutdown)while(ahead_shutdown->active.load(std::memory_order_acquire) || !ahead_shutdown->pools.Quiescent())std::this_thread::yield();
     // Finish all deferred recording before resources referenced by replay are destroyed.
-    if (!ParallelRecordingRequested()) {
-        Splice();
-        ApplyRingPriority(false);
-        r.scheduler.Finish();
-        r.scheduler.SyncCommandThread();
-    }
+    Splice();
+    ApplyRingPriority(false);
+    r.scheduler.Finish();
+    r.scheduler.SyncCommandThread();
     g_frame_copy = nullptr; // PERF-GT7-303
     if (binder) { // FEAT-SGT-022: its placeholders replayed, nothing points at it any more
         binder->WaitReplayed();
@@ -1016,44 +947,16 @@ NativeRenderer::~NativeRenderer() {
     mirror_preparation.reset(); // Join before any device or direct-memory teardown.
     sampler_cache_epoch.fetch_add(1, std::memory_order_acq_rel);
     std::scoped_lock lock{mutex};
-    if (auto* sidecar=FindParallelRuntime(this)) {
-        sidecar->closing=true;
-        EndRendering();Splice();
-        const auto ahead_pending=[&] {return sidecar->ahead_live!=0;};
-        if(sidecar->coordinator->InFlightNodes() || sidecar->sync_pins.Waiting() || ahead_pending()) {
-            r.scheduler.Finish();
-            while(sidecar->coordinator->InFlightNodes() || sidecar->sync_pins.Waiting() || ahead_pending()) {
-                const u64 done=timeline->Completed();sidecar->coordinator->Collect(done);
-                sidecar->sync_pins.Collect(done,[&](auto& callback) noexcept {return Native::Rhi::TryEnqueueCompleted(*device,callback);});
-                for(auto& flight:sidecar->ahead_flights)if(flight.release && flight.tick && flight.tick<=done){
-                    flight.lease.reset();if(!Native::Rhi::TryEnqueueCompleted(*device,flight.release))continue;flight.tick=0;--sidecar->ahead_live;}
-                if(sidecar->coordinator->InFlightNodes() || sidecar->sync_pins.Waiting() || ahead_pending())std::this_thread::yield();
-            }
-        }
-        std::lock_guard sidecar_lock(parallel_sidecars_mutex);
-        parallel_sidecars_generation.fetch_add(1,std::memory_order_release);
-        parallel_sidecars.erase(this); // joins workers before device/view destruction
-    }
-    if(ahead_shutdown) {
-        {std::scoped_lock prepared_lock{prepared_pool_mutex};for(auto& prepared:prepared_all)if(prepared)prepared->ahead_descriptor_lease.store({},std::memory_order_release);}
-        r.scheduler.Finish();
-        while(!ahead_shutdown->pools.DestroyReady(timeline->Completed()))std::this_thread::yield();
-
-    }
     if (Ctx().stream.list) Splice();
     // Snapshot owners also need GPU retirement when direct imports are unavailable.
     r.scheduler.Finish();
-    if (ParallelRingOn()) { // PERF-GTS-399: as without parallel recording, above
-        ApplyRingPriority(false);
-        r.scheduler.SyncCommandThread();
-    }
     r.scheduler.SetSubmittedCallback({}); // PERF-SGT-496: (the last list went out with what was finished above)
     ClearTemporalPictures();
     retired_pipeline_owners.ClearAfterGpuIdle();
     DropRecorderViews(); // PERF-SGT-516: the helpers have ended
     Ctx().stream.writeback_plan_leases.clear();
     retired_writeback_plans.ClearAfterGpuIdle();
-    if (auto* direct = r.buffer_cache.GetDirectMemory()) {
+    if (auto* direct = r.GetDirectMemory()) {
         // Teardown must also cover an earlier enqueue failure and any pending scheduler
         // callback that has not yet run, before either device or imported backing dies.
         Ctx().stream.imported_view_leases.clear();
@@ -1190,7 +1093,7 @@ void NativeRenderer::SpliceHudStream(u64 tick) {
 
 bool NativeRenderer::HudBatchOn() {
     static const bool on = [] {
-        const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_HUD_BATCH");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_TEMPORAL_HUD_BATCH");
         return !(env && env[0] == '0');
     }();
     return on;
@@ -1441,7 +1344,7 @@ bool NativeRenderer::HudSplitNow() const {
 // without it the HUD stays at the display's size).
 u32 NativeRenderer::HudScale() const {
     static const bool wanted = [] {
-        const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_HUD_SCALE");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_TEMPORAL_HUD_SCALE");
         return !(env && env[0] == '1');
     }();
     if (!wanted || !Gt7TemporalRequested() || RytyDisplayAspect() > 0.0f) {

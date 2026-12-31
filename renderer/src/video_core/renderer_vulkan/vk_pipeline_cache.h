@@ -137,11 +137,11 @@ u32 PipelineBuildsRunning();
 bool CompilationInProgress();
 
 /// NAT-031: the pipeline cache's lookup lock. The command and recorder threads take it
-/// exclusively (as before); game job threads looking pipelines up take it shared, and step aside
+/// exclusively (as before); lookups that only read (LookupBuiltPipeline) take it shared, and step aside
 /// while one of the threads above waits for it.
 ///
 /// PERF-SGT-030 (SHADGT_LOOKUP_SPIN=0: as before): both sides spin a little before they sleep.
-/// With prepared draws on in GT7, the prepare workers' shared holds made the command thread block
+/// With four threads looking pipelines up in GT7, their shared holds made the command thread block
 /// on this lock about 7,600 times a second (3.6 us on average) and wait about as long again to
 /// run once woken; the workers spent a tenth of their time in yield. A hold is a few
 /// microseconds, so a bounded spin (about 20 us) takes the lock without the sleep and the wake.
@@ -244,9 +244,6 @@ public:
     void SetWaitForShaders(bool on) {
         wait_for_shaders = on;
     }
-    void SetShadersUnlocked(bool on) {
-        shaders_unlocked = on;
-    }
     std::shared_ptr<PipelineBuild> TakeSkippedBuild() {
         return std::move(skipped_build);
     }
@@ -303,8 +300,7 @@ public:
         return std::exchange(compute_deferred, false);
     }
 
-    /// NAT-030: the pipeline already built for the draw a game job thread is reading (its
-    /// registers installed with Liverpool::SetThreadDrawState), or nullptr. Nothing is
+    /// NAT-030: the pipeline already built for the calling thread's draw, or nullptr. Nothing is
     /// translated, loaded, built or waited for, and the selection made by the threads above is
     /// left as it was. Hold LookupMutex.
     const GraphicsPipeline* LookupBuiltPipeline(const DrawIndirectParams params);
@@ -323,10 +319,6 @@ public:
     u64 SelectionEpoch() const {
         return selection_epoch.load(std::memory_order_acquire);
     }
-    /// FEAT-SGT-080: whether the last lookup's key was made of the old renderer's translations.
-    bool LastKeyUsedLegacy() const {
-        return S().key_uses_legacy;
-    }
     /// The comparisons of recognised draws: whether the draw whose lookup just made `found` fits the shader variants of
     /// `other` as well. A draw can fit several (an unbound resource is not compared, see Program::ahead_memo), and the
     /// lookup takes the one it found last. Lookup lock held, right after the lookup.
@@ -344,10 +336,6 @@ public:
         seen_pins.insert(infos.begin(), infos.end());
     }
     void SeenRepin(std::vector<const Shader::Info*> infos);
-    /// NAT-030: why the last LookupBuiltPipeline found nothing.
-    const char* LookupMiss() const {
-        return t_last_miss;
-    }
     /// NAT-032: the stage infos of this thread's last LookupBuiltPipeline (its own copies, with
     /// the draw's user data), valid until its next lookup.
     static const std::array<const Shader::Info*, MaxShaderStages>& JobInfos() {
@@ -423,8 +411,6 @@ private:
     /// FIX-SGT-036: the wait for a released pipeline's rebuild in a race (budgeted).
     static std::chrono::microseconds ReleasedRebuildWait();
     static void NoteRebuildWaited(std::chrono::steady_clock::duration waited); // PERF-GT7-807
-    /// FIX-119: whether this draw's old-renderer (D10) pipeline is waited for.
-    bool LegacyWaits() const;
     /// PB-1: SHADGT_REPLAY_TEST, see the constructor.
     void ReplayTest(const std::string& dir);
     /// PB-2: SHADGT_TEMPLATE_TEST, see the constructor.
@@ -490,8 +476,6 @@ public:
     /// Waits come back during an offline pause, after the finish and in GT Sport's replays.
     static bool RaceNeverWaits();
     static bool IsGt7ThumbnailDraw(const AmdGpu::Regs& regs); // FIX-GT7-913
-    /// FIX-SGT-048: pipelines of skipped draws into a picture then read are built first.
-    static bool SkippedReadFirst();
     /// FIX-SGT-048: while one lives on a thread, the pipeline lookups there that skip a draw move
     /// its build to the front of the queue (PromoteSkippedBuild).
     struct PromoteSkippedScope {
@@ -608,33 +592,6 @@ private:
     vk::ShaderModule LoadStoredModule(u64 pgm_hash, size_t perm_idx);
     vk::ShaderModule LoadStoredModule(u64 pgm_hash, size_t perm_idx, Storage::DataBase& store);
 
-    // D10: while the new renderer's own translations of a draw's shaders, or its pipeline, are
-    // not built yet, the draw uses the old renderer's stored translations (its own store, read
-    // only). The new ones are built in the background meanwhile, so the game neither waits nor
-    // skips draws for them.
-    bool LegacyFallback() const {
-        return legacy_fallback;
-    }
-    std::optional<Result> TryLegacyProgram(Shader::HwStage hw_stage, const Shader::ShaderParams& params,
-                                           const Shader::RuntimeInfo& runtime_info,
-                                           Shader::Backend::Bindings& binding);
-    tsl::robin_map<size_t, std::unique_ptr<Program>> legacy_programs;
-    bool legacy_fallback{};
-    bool force_legacy{};      ///< making the key with the old translations only
-    bool fallback_nested{};
-    bool fallback_miss{};     ///< a new translation was queued for the current key
-    struct LegacyStats {
-        u64 programs{};
-        u64 draws{};
-        u64 queued{};
-        u64 pipelines{};
-        u64 no_legacy{};
-        u64 fallback_ok{};
-        u64 fallback_unbuilt{};
-        u64 fallback_none{};
-        std::chrono::steady_clock::time_point since{};
-    } legacy_stats;
-    void ReportLegacy();
     tsl::robin_map<ComputePipelineKey, std::shared_ptr<ComputePipeline>> compute_pipelines;
     /// PERF-GTS-493: compute pipelines building on a worker while their dispatches are skipped.
     struct PendingCompute {
@@ -675,8 +632,8 @@ private:
     std::chrono::steady_clock::time_point retention_now{std::chrono::steady_clock::now()};
     std::chrono::steady_clock::time_point retention_last_scan{};
     /// NAT-031: what a key is computed in. The command and recorder threads use the cache's own
-    /// (scratch_, under the exclusive lock); a game job thread looking a pipeline up uses its
-    /// own (under the shared lock), so job threads look pipelines up at the same time.
+    /// (scratch_, under the exclusive lock); a lookup that only reads (LookupBuiltPipeline) uses
+    /// its thread's own (under the shared lock), so several threads look up at the same time.
     struct KeyScratch {
         std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
         std::array<const Shader::Info*, MaxShaderStages> infos{};
@@ -685,18 +642,14 @@ private:
         GraphicsPipelineKey graphics_key{};
         DrawIndirectParams draw_indirect_params{};
         bool stage_deferred{};
-        bool legacy_failed{};   ///< a stage had none
-        bool key_uses_legacy{}; ///< the current key has a stage with an old translation
-        const char* lookup_miss{}; ///< NAT-030: why a job thread's lookup found nothing
     };
     KeyScratch scratch_;
     static inline thread_local KeyScratch* t_scratch = nullptr;
-    /// NAT-030: this thread is a game job thread looking a pipeline up (LookupBuiltPipeline).
+    /// NAT-030: this thread is in a lookup that only reads (LookupBuiltPipeline).
     static inline thread_local bool t_lookup_only = false;
     static inline thread_local bool t_promote_skipped = false; ///< FIX-SGT-048
     static inline thread_local const char* t_promote_stop = nullptr; ///< FIX-SGT-048
     static inline thread_local u64 t_promote_hash = 0;               ///< FIX-SGT-048
-    static inline thread_local const char* t_last_miss = nullptr; ///< of this thread's last lookup
     static inline thread_local const std::array<const Shader::Info*, MaxShaderStages>* t_job_infos =
         nullptr;
     KeyScratch& S() {
@@ -705,10 +658,10 @@ private:
     const KeyScratch& S() const {
         return t_scratch ? *t_scratch : scratch_;
     }
-    /// NAT-031: the info a job thread's lookup matches in: its own copy of a cached one (the
+    /// NAT-031: the info such a lookup matches in: its thread's own copy of a cached one (the
     /// threads above write the draw's user data into the cached ones).
     Shader::Info& MatchInfo(const Shader::Info& cached);
-    /// NAT-031: GetProgram for a game job thread's lookup (read-only).
+    /// NAT-031: GetProgram for such a lookup (read-only).
     Result GetProgramForJob(Shader::HwStage hw_stage, const Shader::ShaderParams& params,
                             const Shader::RuntimeInfo& runtime_info,
                             Shader::Backend::Bindings& binding);
@@ -950,11 +903,10 @@ private:
         std::chrono::steady_clock::time_point since{};
     } prewarm_stats;
     std::jthread prewarm_reader;
-    LookupLock lookup_mutex; // PERF-047, PERF-060; NAT-031: shared for job threads
+    LookupLock lookup_mutex; // PERF-047, PERF-060; NAT-031: shared for lookups that only read
     u32 unlocked_required_waits{}; // Protected by lookup_mutex.
     bool force_wait{};       ///< shadgt7 FIX-198 (lookup lock held)
     bool wait_for_shaders{}; ///< shadgt7 PERF-GT7-020 (lookup lock held)
-    bool shaders_unlocked{}; ///< shadgt7 PERF-GT7-036 (lookup lock held)
     std::shared_ptr<PipelineBuild> skipped_build; ///< shadgt7 PERF-GT7-020 (FIX-GTS-517)
 
     /// FIX-078: a shader the read-ahead found with no matching translation is translated on a
@@ -1009,13 +961,13 @@ private:
     bool HarvestTranslations(u64 hash, bool wait, Shader::HwStage hw_stage,
                              Shader::SwStage sw_stage, const Shader::RuntimeInfo& runtime_info,
                              const Shader::Backend::Bindings& binding, bool budgeted = false);
-    /// FIX-078 (lookup lock held): a ready translation made for the inputs of this lookup. A draw
-    /// (`insert`) adds it as a permutation; the read-ahead only learns it exists. Translations
-    /// no draw matches (made from read-ahead states that were never drawn) are dropped later.
+    /// FIX-078 (lookup lock held): a ready translation made for the inputs of this lookup, by a
+    /// draw or the read-ahead, is added as a permutation. Translations no lookup matches (made
+    /// from read-ahead states that were never drawn) are dropped later.
     bool TakeReadyTranslation(Shader::HwStage hw_stage, Shader::SwStage sw_stage, u64 hash,
                               Program& program, const Shader::ShaderParams& params,
                               const Shader::RuntimeInfo& runtime_info,
-                              const Shader::Backend::Bindings& binding, bool insert);
+                              const Shader::Backend::Bindings& binding);
 #ifndef NDEBUG
     /// DIAG-GT7-013 (port, Debug builds): why a worker's translation becomes a new permutation.
     void LogNewPermutation(const Program& program, Shader::HwStage hw_stage,
@@ -1073,7 +1025,7 @@ private:
     std::unordered_map<u64, std::shared_future<StoredListing>> pending_listings;
     std::unique_ptr<StoreReaders> store_readers;
     /// PERF-GT7-118: a stored permutation's module, made by a store reader from the SPIR-V it
-    /// read ahead (SHADGT_PREFETCH_MODULES=0: not made); LoadStoredModule takes it.
+    /// read ahead; LoadStoredModule takes it.
     void PrefetchStoredModule(u64 pgm_hash, size_t perm_idx, const std::vector<u32>& words);
     /// The module a store reader made of it, no longer the readers' (null: none).
     vk::ShaderModule TakePrefetchedModule(u64 pgm_hash, size_t perm_idx);

@@ -21,6 +21,7 @@
 // SHADGT_SEEN_VERIFY=1: every hit also runs the full selection and counts differences (it draws
 // with the full one). SHADGT_SEEN_STATS=1: a line every 5 s. SHADGT_SEEN_AB=<s>: phases of <s>
 // seconds in cycles of off, on, off, on, verify for the whole run, with a line at each phase's end.
+#include "common/diagnostics.h"
 #include "common/prefetch.h"
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
@@ -128,7 +129,6 @@ constexpr std::array<const char*, SeenReasons> SeenReasonNames{
 /// Why a missed draw's full selection was not stored.
 enum SeenRefuse : u32 {
     RefuseNoPipeline, ///< no pipeline (not built yet, skipped, special draw)
-    RefuseLegacy,     ///< the old renderer's translations
     RefuseQuad,
     RefusePresent,    ///< a stage's info and the selection's stages disagree
     RefuseStages,     ///< more than four stages
@@ -141,7 +141,7 @@ enum SeenRefuse : u32 {
     Refuses,
 };
 constexpr std::array<const char*, Refuses> SeenRefuseNames{
-    "no-pipeline", "legacy", "quad", "present", "stages", "guarded", "no-layout", "vsharp-range", "vsharp-null", "keepalive", "no-stages"};
+    "no-pipeline", "quad", "present", "stages", "guarded", "no-layout", "vsharp-range", "vsharp-null", "keepalive", "no-stages"};
 
 struct SeenStats {
     u64 by_content{}; ///< PERF-SGT-550: hits by the second look
@@ -287,8 +287,9 @@ u64 FoldParts(const GraphicsPipeline* pipeline, const SeenParts& parts) {
     for (const u64 part : parts) h = Mix(h, part);
     return h;
 }
+/// A test switch: diagnostics builds only.
 bool EnvOn(const char* name) {
-    const char* value = std::getenv(name);
+    const char* value = Common::DiagEnv(name);
     return value && value[0] == '1';
 }
 
@@ -623,10 +624,6 @@ struct Rasterizer::SeenTable {
     bool phase_on{true};
     bool verify_phase{}; ///< SHADGT_SEEN_AB: the fifth phase of each cycle verifies
     u32 phase_index{};
-    /// FEAT-SGT-083 (SHADGT_RETAINED_AB=1 with SHADGT_SEEN_AB): the phases turn the recorder's
-    /// retained draws on and off (and check them in the fifth) while seen-select stays on.
-    bool retained_phase{true};
-    bool retained_verify{};
     /// FEAT-SGT-094: the last pixel stage selected here, and its number.
     struct {
         const Shader::Info* info{};
@@ -707,19 +704,11 @@ struct Rasterizer::SeenTable {
     }
 };
 
-static bool RetainedAb() {
-    static const bool on = [] {
-        const char* v = std::getenv("SHADGT_RETAINED_AB");
-        return v && v[0] == '1';
-    }();
-    return on;
-}
-
 /// FEAT-SGT-084 (SHADGT_RANGE_AB=1 with SHADGT_SEEN_AB): the phases turn the memos' checks by
 /// range on and off (on in the fifth too) while seen-select stays on.
 static bool RangeAb() {
     static const bool on = [] {
-        const char* v = std::getenv("SHADGT_RANGE_AB");
+        const char* v = Common::DiagEnv("SHADGT_RANGE_AB");
         return v && v[0] == '1';
     }();
     return on;
@@ -729,7 +718,7 @@ static bool RangeAb() {
 /// tables itself or by way of descriptor writes (both, compared, in the fifth).
 static bool TablesAb() {
     static const bool on = [] {
-        const char* v = std::getenv("SHADGT_TABLES_AB");
+        const char* v = Common::DiagEnv("SHADGT_TABLES_AB");
         return v && v[0] == '1';
     }();
     return on;
@@ -740,7 +729,7 @@ static bool TablesAb() {
 /// tables whose slots come from the heap's map).
 static bool SlotsAb() {
     static const bool on = [] {
-        const char* v = std::getenv("SHADGT_SLOTS_AB");
+        const char* v = Common::DiagEnv("SHADGT_SLOTS_AB");
         return v && v[0] == '1';
     }();
     return on;
@@ -750,7 +739,7 @@ static bool SlotsAb() {
 /// records or one by one (the fifth: one by one, and compared with the record).
 static bool SetsAb() {
     static const bool on = [] {
-        const char* v = std::getenv("SHADGT_SETS_AB");
+        const char* v = Common::DiagEnv("SHADGT_SETS_AB");
         return v && v[0] == '1';
     }();
     return on;
@@ -761,7 +750,7 @@ static bool SetsAb() {
 /// and all of it, compared with the full way (5).
 static bool SetupAb() {
     static const bool on = [] {
-        const char* v = std::getenv("SHADGT_SETUP_AB");
+        const char* v = Common::DiagEnv("SHADGT_SETUP_AB");
         return v && v[0] == '1';
     }();
     return on;
@@ -786,7 +775,7 @@ static const char* SetupName() {
 /// frames (3, see BufferAreasFrame), all (4), and all, compared with the full way (5).
 static bool AreasAb() {
     static const bool on = [] {
-        const char* v = std::getenv("SHADGT_AREAS_AB");
+        const char* v = Common::DiagEnv("SHADGT_AREAS_AB");
         return v && v[0] == '1';
     }();
     return on;
@@ -811,7 +800,7 @@ static const char* AreasName() {
 /// with the write notes kept and asked both ways, and buffers bound both ways (5).
 static bool LeanAb() {
     static const bool on = [] {
-        const char* v = std::getenv("SHADGT_LEAN_AB");
+        const char* v = Common::DiagEnv("SHADGT_LEAN_AB");
         return v && v[0] == '1';
     }();
     return on;
@@ -1044,7 +1033,7 @@ bool Rasterizer::SeenSelectOn() {
 void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
     static const bool stats_on = EnvOn("SHADGT_SEEN_STATS") || SeenPlanMode() == 4;
     static const u32 ab_seconds = [] {
-        const char* value = std::getenv("SHADGT_SEEN_AB");
+        const char* value = Common::DiagEnv("SHADGT_SEEN_AB");
         return value ? u32(std::strtoul(value, nullptr, 10)) : 0u;
     }();
     if (!stats_on && ab_seconds == 0) return;
@@ -1084,8 +1073,7 @@ void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
                 SetsAb() ? (Native::g_picture_sets_verify.load() ? "sets verify"
                             : Native::PictureSetsOn() ? "sets on" : "sets off") :
                 SetupAb() ? SetupName() :
-                RetainedAb() ? (t.retained_verify ? "retained verify" : t.retained_phase ? "retained on" : "retained off")
-                             : t.verify_phase ? "verify" : t.phase_on ? "on" : "off",
+                t.verify_phase ? "verify" : t.phase_on ? "on" : "off",
                 frames ? seconds * 1000.0 / frames : 0.0, frames, s.draws * per_frame,
                 s.hits * per_frame, s.hits ? s.hit_ticks / ticks_per_us / s.hits : 0.0,
                 misses ? s.miss_ticks / ticks_per_us / misses : 0.0,
@@ -1119,11 +1107,6 @@ void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
             t.verify_phase = false;
         } else if (LeanAb()) { // PERF-SGT-472
             SetLeanPhase(in_cycle);
-            t.phase_on = true;
-            t.verify_phase = false;
-        } else if (RetainedAb()) { // FEAT-SGT-083
-            t.retained_phase = t.phase_on;
-            t.retained_verify = t.verify_phase;
             t.phase_on = true;
             t.verify_phase = false;
         } else if (RangeAb()) { // FEAT-SGT-084
@@ -1222,19 +1205,18 @@ Rasterizer::SeenTable& Rasterizer::MadeSeenTable() {
         // pipeline cache's own teardown never waits for.
         seen_table = new SeenTable{};
         selected_recycler.Own(); // PERF-SGT-555: the command thread
-        if (std::getenv("SHADGT_SEEN_AB")) {
+        if (Common::DiagEnv("SHADGT_SEEN_AB")) {
             // FEAT-SGT-083: seen-select stays on
             seen_table->phase_on =
-                RetainedAb() || RangeAb() || TablesAb() || SlotsAb() || SetsAb() || SetupAb() ||
+                RangeAb() || TablesAb() || SlotsAb() || SetsAb() || SetupAb() ||
                 AreasAb() || LeanAb();
-            seen_table->retained_phase = !RetainedAb();
             if (AreasAb()) AreasPhase(0);
             else if (LeanAb()) SetLeanPhase(0);
             else if (RangeAb()) Native::g_range_memos.store(false, std::memory_order_relaxed); // phase 0: off
-            else if (TablesAb() && !RetainedAb()) Native::g_direct_tables.store(false, std::memory_order_relaxed);
-            else if (SlotsAb() && !RetainedAb()) Native::g_keep_slots.store(false, std::memory_order_relaxed);
-            else if (SetsAb() && !RetainedAb()) Native::g_picture_sets.store(false, std::memory_order_relaxed);
-            else if (SetupAb() && !RetainedAb()) SetupPhase(0);
+            else if (TablesAb()) Native::g_direct_tables.store(false, std::memory_order_relaxed);
+            else if (SlotsAb()) Native::g_keep_slots.store(false, std::memory_order_relaxed);
+            else if (SetsAb()) Native::g_picture_sets.store(false, std::memory_order_relaxed);
+            else if (SetupAb()) SetupPhase(0);
         }
     }
     return *seen_table;
@@ -1244,7 +1226,7 @@ Rasterizer::SeenTable& Rasterizer::MadeSeenTable() {
 u32 Rasterizer::SeenPlanMode() {
     static const u32 mode = [] {
         const char* value = std::getenv("SHADGT_SEEN_PLAN");
-        if (!SeenSelectOn() || std::getenv("SHADGT_SEEN_AB")) return 0u; // (that one has phases of its own)
+        if (!SeenSelectOn() || Common::DiagEnv("SHADGT_SEEN_AB")) return 0u; // (that one has phases of its own)
         if (const char* select = std::getenv("SHADGT_SEEN_SELECT"); select && select[0] == '2') {
             return 4u; // seen-select itself on and off in turns
         }
@@ -1315,7 +1297,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
         const auto it = t.fetch_layouts.find(FetchAddress(info, user_data));
         return it != t.fetch_layouts.end() ? &it->second : nullptr;
     };
-    static const bool stats_on = EnvOn("SHADGT_SEEN_STATS") || std::getenv("SHADGT_SEEN_AB") || SeenPlanMode() >= 2;
+    static const bool stats_on = EnvOn("SHADGT_SEEN_STATS") || Common::DiagEnv("SHADGT_SEEN_AB") || SeenPlanMode() >= 2;
     static const bool verify_env = EnvOn("SHADGT_SEEN_VERIFY");
     // (In turns, one draw of 256 is selected in full as well, and compared.)
     static const bool verify_some = SeenPlanMode() == 4;
@@ -1346,7 +1328,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
     // SHADGT_SEEN_STAND_IN=0: untagged draws take the full selection, as before.
     READ_ONCE(bool, stand_in_once);
     const bool stand_in = stand_in_once([] {
-        const char* v = std::getenv("SHADGT_SEEN_STAND_IN");
+        const char* v = Common::DiagEnv("SHADGT_SEEN_STAND_IN");
         return !(v && v[0] == '0');
     });
     // PERF-GTS-534: where the game has no markers at all (GT Sport; an update of GT7 whose draw calls are others), such a count
@@ -1375,7 +1357,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
     // SHADGT_SEEN_HULL=0: tessellated draws take the full selection, as before.
     READ_ONCE(bool, seen_hull_once);
     const bool seen_hull = seen_hull_once([] {
-        const char* v = std::getenv("SHADGT_SEEN_HULL");
+        const char* v = Common::DiagEnv("SHADGT_SEEN_HULL");
         return !(v && v[0] == '0');
     });
     const bool quad = regs.primitive_type == AmdGpu::PrimitiveType::QuadList;
@@ -1649,8 +1631,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
         selected.keepalive[0] = rec.keepalive;
         selected.keepalive[1].reset();
         selected.keepalive[2].reset();
-        selected.seen_tag = t.retained_phase ? tag : 0; // FEAT-SGT-083
-        selected.retained_verify = t.retained_verify;
+        selected.seen_tag = tag;
         rec.last_use = __rdtsc();
         rec.pipeline->NoteRetentionUse(t.coarse_now);
         ++t.hits_unscanned;
@@ -1718,7 +1699,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
                 }
             }
             RecycleSelectedPipeline(std::move(snapshot));
-            if (full) full->seen_tag = t.retained_phase ? tag : 0; // FEAT-SGT-083
+            if (full) full->seen_tag = tag;
             return full;
         }
         return snapshot;
@@ -1737,7 +1718,6 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
     const auto record = [&]() -> SeenRefuse {
         if (!full || !full->pipeline || !capture.taken) return RefuseNoPipeline;
         if (full->is_quad_list) return RefuseQuad;
-        if (capture.legacy) return RefuseLegacy;
         // The infos this draw's lookup matched (what its flattened user data came from). A
         // pipeline's own infos are those of the draw that installed it; later draws with the same
         // key can match other infos of the same translations.
@@ -1843,7 +1823,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
         ++t.stats.not_recorded;
         ++t.stats.refused[refused];
     }
-    if (full) full->seen_tag = t.retained_phase ? tag : 0; // FEAT-SGT-083
+    if (full) full->seen_tag = tag;
     if (stats_on) t.stats.miss_ticks += __rdtsc() - start;
     return full;
 }
@@ -1877,7 +1857,6 @@ std::shared_ptr<const Shader::Gcn::FetchShaderData> ParsedFetchLayout(const Shad
 void Rasterizer::TakeSeenCapture(SeenCapture& capture) {
     const auto& infos = pipeline_cache.SelectedInfos();
     boost::container::static_vector<const Shader::Info*, Shader::MaxStageTypes> pins;
-    capture.legacy = pipeline_cache.LastKeyUsedLegacy();
     for (u32 sw = 0; sw < Shader::MaxStageTypes; ++sw) {
         const Shader::Info* info = sw < infos.size() ? infos[sw] : nullptr;
         capture.infos[sw] = info;

@@ -84,9 +84,9 @@ TEST(RequiredPipelineWait, RechecksStateAfterConcurrentInstallAndRehash) {
 }
 
 TEST(RequiredPipelineWait, RejectsEveryTransientLookupMode) {
-    EXPECT_TRUE(Vulkan::CanUnlockRequired(false, false, false, false));
-    for (unsigned int mask = 1; mask < 16; ++mask) {
-        EXPECT_FALSE(Vulkan::CanUnlockRequired(mask & 1, mask & 2, mask & 4, mask & 8));
+    EXPECT_TRUE(Vulkan::CanUnlockRequired(false, false));
+    for (unsigned int mask = 1; mask < 4; ++mask) {
+        EXPECT_FALSE(Vulkan::CanUnlockRequired(mask & 1, mask & 2));
     }
 }
 

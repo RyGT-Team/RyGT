@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/diagnostics.h"
 #include "common/logging/log.h"
 #include "common/game_title.h"
 #include "common/ryty_config.h"
@@ -712,7 +713,7 @@ bool Temporal::Evaluate(vk::PhysicalDevice physical_device, vk::Device device,
     });
     // DIAG-202 (SHADGT_FSR_JITTER=<x sign><y sign>, e.g. "+-"): jitter signs, to compare.
     static const std::array<float, 2> jitter_sign = [] {
-        const char* env = std::getenv("SHADGT_FSR_JITTER");
+        const char* env = Common::DiagEnv("SHADGT_FSR_JITTER");
         if (!env || std::strlen(env) < 2) {
             return std::array<float, 2>{1.0f, 1.0f};
         }

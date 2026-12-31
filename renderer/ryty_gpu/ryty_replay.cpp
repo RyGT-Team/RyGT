@@ -489,7 +489,7 @@ __declspec(dllexport) u64 RytyReplayDraws() {
 /// The card has this memory already.
 __declspec(dllexport) int RytyReplayIsImported(u64 address, u64 size) {
     auto* const rasterizer = liverpool ? liverpool->GetRasterizer() : nullptr;
-    auto* const direct = rasterizer ? rasterizer->GetBufferCache().GetDirectMemory() : nullptr;
+    auto* const direct = rasterizer ? rasterizer->GetDirectMemory() : nullptr;
     return direct && direct->ReplayIsImported(address, size) ? 1 : 0;
 }
 /// It gets it now: a game's memory has long been with the card when it races.
@@ -516,7 +516,7 @@ __declspec(dllexport) void RytyReplayMakeRegion(u64 begin, u64 end) {
 }
 __declspec(dllexport) void RytyReplayImport(u64 address, u64 size) {
     auto* const rasterizer = liverpool ? liverpool->GetRasterizer() : nullptr;
-    auto* const direct = rasterizer ? rasterizer->GetBufferCache().GetDirectMemory() : nullptr;
+    auto* const direct = rasterizer ? rasterizer->GetDirectMemory() : nullptr;
     if (direct) liverpool->SendCommand<true>([&] { direct->EnsureImported(address, size); });
 }
 

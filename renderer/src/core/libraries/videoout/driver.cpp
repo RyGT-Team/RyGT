@@ -15,6 +15,7 @@
 #include "core/libraries/videoout/fps_lock.h"
 #include "core/libraries/videoout/videoout_error.h"
 #include "imgui/renderer/imgui_core.h"
+#include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "ryty_gpu/ryty_diag.h"
@@ -28,23 +29,11 @@
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
 #ifdef RYTY_GPU
-namespace Vulkan { bool NativeModeRequested(); void NoteHeldLabelAbFlip(); /* FIX-SGT-273 */ }
+namespace Vulkan { void NoteHeldLabelAbFlip(); /* FIX-SGT-273 */ }
 #endif
 
 namespace Libraries::VideoOut {
 
-constexpr static bool Is32BppPixelFormat(PixelFormat format) {
-    switch (format) {
-    case PixelFormat::A8R8G8B8Srgb:
-    case PixelFormat::A8B8G8R8Srgb:
-    case PixelFormat::A2R10G10B10:
-    case PixelFormat::A2R10G10B10Srgb:
-    case PixelFormat::A2R10G10B10Bt2020Pq:
-        return true;
-    default:
-        return false;
-    }
-}
 
 constexpr u32 PixelFormatBpp(PixelFormat pixel_format) {
     switch (pixel_format) {
@@ -204,7 +193,7 @@ int VideoOutDriver::RegisterBuffers(VideoOutPort* port, s32 startIndex, void* co
 #ifdef RYTY_GPU
         Vulkan::SetDisplaySlot(startIndex + i, address, group.attrib);
 #endif
-        presenter->RegisterVideoOutSurface(group, address);
+        presenter->RegisterVideoOutSurface(address);
         LOG_INFO(Lib_VideoOut, "buffers[{}] = {:#x}", i + startIndex, address);
     }
 
@@ -629,13 +618,7 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
 // FIX-GT7-139: bound catch-up after a host stall to six vblank periods on either clock.
 static void LimitVblankCatchUp(std::chrono::steady_clock::time_point& deadline,
                                std::chrono::nanoseconds period) {
-    static const bool limit = [] {
-        const char* env = std::getenv("SHADGT_VBLANK_CATCHUP");
-        return !(env && env[0] == '0');
-    }();
-    if (limit) {
-        deadline = std::max(deadline, std::chrono::steady_clock::now() - period * 6);
-    }
+    deadline = std::max(deadline, std::chrono::steady_clock::now() - period * 6);
 }
 
 void VideoOutDriver::PresentThread(std::stop_token token) {
@@ -654,14 +637,12 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     // p99 28.2 -> 15.4 ms).
     static const u32 ticks_per_vblank = [] {
         std::optional<bool> configured;
-        bool native = false;
 #ifdef RYTY_GPU
         configured = Ryty::ConfigBool("fast_flips");
-        native = Vulkan::NativeModeRequested();
 #endif
         const bool fsr_frame_generation =
             EmulatorSettings.IsFrameGenEnabled() && !EmulatorSettings.IsDlssgEnabled();
-        const bool fast = FastFlipsEnabled(std::getenv("SHADGT_FAST_FLIPS"), configured, native,
+        const bool fast = FastFlipsEnabled(std::getenv("SHADGT_FAST_FLIPS"), configured,
                                            fsr_frame_generation);
         if (fast) {
             LOG_INFO(Lib_VideoOut, "FAST-FLIP: frames flip when ready, between vblanks");

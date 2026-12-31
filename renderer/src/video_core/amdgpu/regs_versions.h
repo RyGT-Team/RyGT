@@ -14,6 +14,7 @@
 #include <immintrin.h>
 #endif
 
+#include "common/diagnostics.h"
 #include "common/read_once.h"
 #include "common/vr_switch.h"
 #include "common/types.h"
@@ -222,7 +223,7 @@ inline std::atomic<bool> g_state_versions{true};
 inline bool StateVersionsOn() {
     READ_ONCE(bool, env_once);
     const bool env = env_once([] {
-        const char* v = std::getenv("SHADGT_STATE_VERSIONS");
+        const char* v = Common::DiagEnv("SHADGT_STATE_VERSIONS");
         return v && *v ? v[0] != '0' : SetupKeptByDefault();
     });
     return env && g_state_versions.load(std::memory_order_relaxed);
@@ -233,7 +234,7 @@ inline std::atomic<bool> g_keep_pass{true};
 inline bool KeepPassOn() {
     READ_ONCE(bool, env_once);
     const bool env = env_once([] {
-        const char* v = std::getenv("SHADGT_KEEP_PASS");
+        const char* v = Common::DiagEnv("SHADGT_KEEP_PASS");
         return v && *v ? v[0] != '0' : SetupKeptByDefault();
     });
     return env && g_keep_pass.load(std::memory_order_relaxed);

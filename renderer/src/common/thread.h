@@ -111,6 +111,10 @@ bool CompileThreadsLow();
 /// compile cores below normal priority (unless a draw waits for its pipeline), and the calling
 /// thread runs above normal priority on the other cores. Calls nest; End once per Begin, on the
 /// same thread.
+// PERF-GT7-032 (port): a build the GPU's commands wait for runs above normal priority off the
+// compile cores while the other compiles stay there below normal (Common::BeginForegroundCompile).
+// In a GT7 race on a new track two compute pipelines took 1.3-1.6 s each beside a catch-up's
+// compiles on every core.
 void BeginForegroundCompile();
 void EndForegroundCompile();
 

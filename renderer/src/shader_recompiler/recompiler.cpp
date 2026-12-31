@@ -7,7 +7,7 @@
 #include <magic_enum/magic_enum.hpp>
 #include "common/logging/log.h"
 #include "common/logging/classes.h"
-#include "common/read_capture.h"
+#include "common/guest_read.h"
 #include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/frontend/structured_control_flow.h"

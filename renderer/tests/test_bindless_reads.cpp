@@ -388,7 +388,12 @@ TEST(BindlessReads, WalkOnlyBehindABranch) {
     const auto fragment = Emit(HwStage::Fragment, SwStage::Fragment, true, true, lanes);
     Save(fragment, "bindless_guest_fragment.spv");
     counts = Count(fragment);
-    EXPECT_EQ(counts.walks, lanes);
+    if (DirectLearning::FragmentInPlace()) { // the default: read through the descriptor, no walk at all
+        EXPECT_EQ(counts.walks, 0u);
+        EXPECT_EQ(counts.raw_loads, 0u);
+        return;
+    }
+    EXPECT_EQ(counts.walks, lanes); // SHADGT_FRAGMENT_IN_PLACE=0 (bindless_reads_fragment_walk)
     EXPECT_EQ(counts.reads_joined, lanes);
     EXPECT_EQ(counts.raw_loads, 2 * lanes);
 }

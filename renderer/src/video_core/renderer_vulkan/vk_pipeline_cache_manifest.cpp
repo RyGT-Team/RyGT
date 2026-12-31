@@ -31,17 +31,6 @@ static std::vector<u32> ReadRecordCode(u64 hash, u64 code_xxh, u32 code_words) {
     return program;
 }
 
-// FIX-SGT-099: the hold can end before the pre-translation does (15 minutes at most), and its
-// workers kept every logical CPU at normal priority while the game played. They follow the hold
-// now. SHADGT_PRETRANSLATE_FOLLOW_HOLD=0: as they started, as before.
-static bool PretranslateFollowsHold() {
-    static const bool on = [] {
-        const char* env = std::getenv("SHADGT_PRETRANSLATE_FOLLOW_HOLD");
-        return !(env && env[0] == '0');
-    }();
-    return on;
-}
-
 std::filesystem::path PipelineCache::WarmComputeDir() {
     const auto& serial = Common::Singleton<Common::ElfInfo>::Instance()->GameSerial();
     return Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
@@ -391,22 +380,14 @@ static bool StoreHasProgram(u64 pgm_hash) {
     }
 }
 
-// FIX-SGT-119 (on unless SHADGT_PRETRANSLATE_STORED=0): a program the store already has is not left
+// FIX-SGT-119: a program the store already has is not left
 // alone any more. A start once skipped every record of such a program, so no recipe was mapped to
 // it, and ImportForeignPipelines left those recipes unresolved: a preparation run stores its menus'
 // translations, and 920 of a list's 1,661 recipes named one of those programs (GT7, 13.71). Now a
 // record is skipped only when recipe-perms.txt already maps it to a permutation the store still
 // has; otherwise it is replayed, and mapped to a stored permutation of the same specialization,
-// or stored as a new one beside them. Off: the old rule.
-static bool PretranslateStoredOn() {
-    static const bool on = [] {
-        const char* env = std::getenv("SHADGT_PRETRANSLATE_STORED");
-        return !(env && env[0] == '0');
-    }();
-    return on;
-}
-
-// FIX-SGT-119: what earlier starts mapped (recipe-perms.txt: program, record SPIR-V hash, permutation).
+// or stored as a new one beside them.
+// What earlier starts mapped (recipe-perms.txt: program, record SPIR-V hash, permutation).
 static std::unordered_map<u64, std::vector<std::pair<u64, size_t>>> ReadRecipePerms() {
     std::unordered_map<u64, std::vector<std::pair<u64, size_t>>> mapped;
     // PERF-SGT-443: in the store's pack (a file of earlier builds read too).
@@ -434,19 +415,15 @@ void PipelineCache::PretranslateManifest(std::stop_token stop) {
         if (entry.path().extension() == ".rec") files.push_back(entry.path());
     }
     std::sort(files.begin(), files.end());
-    const bool keep_stored = PretranslateStoredOn();
-    const auto mapped = keep_stored ? ReadRecipePerms()
-                                    : std::unordered_map<u64, std::vector<std::pair<u64, size_t>>>{};
+    const auto mapped = ReadRecipePerms();
     // FIX-SGT-267: every start opened and read every record (51,257 in GT Sport, 43,623 in GT7)
     // to find, at the first check below, that an earlier start had translated it: 1-3 s with the
     // splash holding the game, after a fixed 2 s wait. A record is named <program>-<record SPIR-V
     // hash>.rec, the key recipe-perms.txt maps, so a record mapped to a permutation the store
     // still has (one listing of its metadata, not a check per record) is left out unread. Only
     // what is left is translated, and the wait is kept only when something is.
-    // SHADGT_PRETRANSLATE_BY_NAME=0: every record is read, as before.
     u32 skipped_by_name = 0;
-    if (const char* by_name = std::getenv("SHADGT_PRETRANSLATE_BY_NAME");
-        keep_stored && !mapped.empty() && !(by_name && by_name[0] == '0')) {
+    if (!mapped.empty()) {
         const auto filter_start = std::chrono::steady_clock::now();
         std::unordered_set<u64> stored_perms;
         for (const auto& [name, time] :
@@ -515,9 +492,9 @@ void PipelineCache::PretranslateManifest(std::stop_token stop) {
     std::unordered_map<u64, Stored> programs;
     // FEAT-GTS-469: while the splash precompile holds the game for it, every logical processor
     // translates at normal priority; during play a few low-priority threads, as before.
-    // FIX-SGT-099: and from the hold's end as during play.
-    PretranslateCrew crew{std::thread::hardware_concurrency(), PrecompileHoldsGame(),
-                          PretranslateFollowsHold(), files.size()};
+    // FIX-SGT-099: and from the hold's end as during play. The hold can end before the pre-translation does (15 minutes at
+    // most), and its workers kept every logical CPU at normal priority while the game played.
+    PretranslateCrew crew{std::thread::hardware_concurrency(), PrecompileHoldsGame(), true, files.size()};
     const auto work = [&] {
         PretranslateCrew::Worker worker{
             crew,
@@ -543,7 +520,7 @@ void PipelineCache::PretranslateManifest(std::stop_token stop) {
                 NormalizeForeignRecord(r, profile);
                 ++foreign;
             }
-            if (keep_stored) {
+            {
                 // FIX-SGT-119: mapped by an earlier start, to a permutation the store still has.
                 const auto it = mapped.find(r.hash);
                 if (it != mapped.end() &&
@@ -562,11 +539,7 @@ void PipelineCache::PretranslateManifest(std::stop_token stop) {
                 std::scoped_lock lk{mutex};
                 auto [it, added] = programs.try_emplace(r.hash);
                 if (added && StoreHasProgram(r.hash)) {
-                    if (keep_stored) {
-                        it->second.in_store = true; // FIX-SGT-119: mapped onto what it has
-                    } else {
-                        it->second.next_idx = ~0u; // the store has this program: left alone
-                    }
+                    it->second.in_store = true; // FIX-SGT-119: mapped onto what it has
                 }
                 if (it->second.next_idx == ~0u) {
                     ++already;

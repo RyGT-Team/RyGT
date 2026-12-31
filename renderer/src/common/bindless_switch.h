@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdlib>
 
+#include "common/diagnostics.h"
 #include "common/read_once.h"
 #include "common/types.h"
 #ifdef RYTY_GPU
@@ -16,16 +17,13 @@
 namespace Common {
 
 /// What was asked for: SHADGT_BINDLESS, and while it is unset the game's default (PERF-GTS-533, PERF-GT7-318). That
-/// needs the native renderer, which alone binds these shaders, and gives way to GT Sport's parallel
-/// recorder, which records from prepared draws and their descriptor sets.
+/// needs the native renderer, which alone binds these shaders.
 inline bool BindlessAsked() {
     if (const char* v = std::getenv("SHADGT_BINDLESS"); v && *v) {
         return v[0] == '1';
     }
 #ifdef RYTY_GPU
-    const char* parallel = std::getenv("SHADGT_PARALLEL_RECORDING");
-    return VideoCore::CurrentTitleDefaults().bindless && Vulkan::NativeModeRequested() &&
-           !(parallel && parallel[0] == '1');
+    return VideoCore::CurrentTitleDefaults().bindless;
 #else
     return false;
 #endif
@@ -57,7 +55,7 @@ inline void RefuseBindless() {
 inline bool BindlessDumpOn() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* v = std::getenv("SHADGT_BINDLESS_DUMP");
+        const char* v = Common::DiagEnv("SHADGT_BINDLESS_DUMP");
         return v && v[0] == '1';
     });
     return on;

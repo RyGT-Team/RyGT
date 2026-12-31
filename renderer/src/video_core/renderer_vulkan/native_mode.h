@@ -3,13 +3,9 @@
 
 namespace Vulkan {
 
-#ifdef RYTY_GPU
-// The renderer selected at startup by SHADGT_NATIVE or the game profile.
-bool NativeModeRequested();
-#else
+/// The native renderer is the only one (PERF-SGT-590 took the old one out).
 constexpr bool NativeModeRequested() {
-    return false;
+    return true;
 }
-#endif
 
 } // namespace Vulkan

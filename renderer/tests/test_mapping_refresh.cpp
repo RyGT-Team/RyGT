@@ -4,7 +4,6 @@
 #include <vector>
 #include "ryty_gpu/native/mapping_refresh.h"
 #include "video_core/buffer_cache/imported_view_lease.h"
-#include "video_core/buffer_cache/mapping_readback_guard.h"
 #include "common/mapping_writeback_gate.h"
 #include <future>
 #include <chrono>
@@ -36,21 +35,6 @@ TEST(MappingRefresh, OldGapImportRemainsLeasedAfterMapInvalidation) {
     EXPECT_EQ(freed, 0);
     submitted.reset(); // earlier GPU submission completed
     EXPECT_EQ(freed, 1);
-}
-
-TEST(MappingRefresh, OldAndGapReadbacksCannotCompleteIntoRemappedPages) {
-    VideoCore::MappingReadbackGuard guard;
-    bool old_valid = true, gap_valid = true;
-    guard.BeginUnmap(4096, 4096);
-    EXPECT_FALSE(guard.MayComplete(4096, 4));
-    EXPECT_TRUE(guard.MayComplete(8192, 4));
-    guard.PublishMap(4096, 4096, [&] {
-        EXPECT_FALSE(guard.MayComplete(4096, 4));
-        old_valid = gap_valid = false;
-    });
-    EXPECT_TRUE(guard.MayComplete(4096, 4));
-    EXPECT_FALSE(old_valid);
-    EXPECT_FALSE(gap_valid);
 }
 
 TEST(MappingRefresh, MappingTokensRejectOldAndGapWritebacksButKeepOtherRanges) {

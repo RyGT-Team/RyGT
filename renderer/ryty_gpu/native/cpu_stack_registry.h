@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <new>
@@ -17,7 +16,6 @@ class CpuStackRegistry {
 public:
     using Address = std::uint64_t;
     struct Range { Address begin, end; };
-    explicit CpuStackRegistry(bool cache_gap = false) : cache_gap_(cache_gap) {}
     class Lease {
     public:
         explicit Lease(CpuStackRegistry& owner) : owner_(owner), lock_(owner.mutex_, std::try_to_lock) {}
@@ -34,12 +32,8 @@ public:
     class PointQuery {
     public:
         explicit PointQuery(CpuStackRegistry& owner) : owner_(owner) {}
+        /// PERF-SGT-228: the last free gap answers again while no stack came or went.
         bool Allowed(Address begin, Address end) {
-            if (!owner_.cache_gap_) return Lease{owner_}.Allowed(begin, end);
-            return AllowedCached(begin, end);
-        }
-    private:
-        bool AllowedCached(Address begin, Address end) {
             if (begin >= end) return false;
             const auto started = owner_.started_.load(std::memory_order_acquire);
             const bool same_revision = valid_ && stamp_ == started;
@@ -67,6 +61,7 @@ public:
             }
             return allowed;
         }
+    private:
         static bool Check(std::span<const Range> coverage, Address begin, Address end, Range& gap) {
             const auto i = static_cast<std::size_t>(std::lower_bound(coverage.begin(), coverage.end(), begin,
                 [](Range range, Address address) { return range.end <= address; }) - coverage.begin());
@@ -119,10 +114,10 @@ private:
     struct WriterChange {
         CpuStackRegistry& owner;
         explicit WriterChange(CpuStackRegistry& registry) : owner(registry) {
-            if (owner.cache_gap_) owner.started_.fetch_add(1, std::memory_order_acq_rel);
+            owner.started_.fetch_add(1, std::memory_order_acq_rel);
         }
         ~WriterChange() {
-            if (owner.cache_gap_) owner.finished_.fetch_add(1, std::memory_order_release);
+            owner.finished_.fetch_add(1, std::memory_order_release);
         }
     };
     static std::vector<Range> BuildCoverage(const std::vector<Range>& ranges) {
@@ -141,14 +136,10 @@ private:
     std::shared_mutex mutex_;
     std::vector<Range> ranges_;
     std::vector<Range> coverage_;
-    const bool cache_gap_;
     std::atomic<std::uint64_t> started_{}, finished_{};
 };
 inline CpuStackRegistry& CpuStacks() {
-    static CpuStackRegistry registry{[] {
-        const char* value = std::getenv("SHADGT_STACK_GAP_MEMO"); // PERF-SGT-228
-        return !(value && value[0] == '0' && value[1] == '\0');
-    }()};
+    static CpuStackRegistry registry;
     return registry;
 }
 } // namespace Native

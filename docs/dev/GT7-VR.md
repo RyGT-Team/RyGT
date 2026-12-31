@@ -322,8 +322,8 @@ card time is the sum of the timed segments:
   3 ms do not depend on the pixels, 0.4 to 1.5 ms do. Another 4.5 ms are dispatches and small steps between them.
 - In some reports the shadow passes take 1.4 instead of 0.2 ms. Not theirs: it comes and goes within one run and the
   picture rate does not follow. Probably other work on the card at that moment.
-- No gain: `SHADGT_NATIVE_NEXT=1`, `SHADGT_ASYNC_DESCRIPTOR_UPDATES=1`, `SHADGT_CORE_OWNERS=2`,
-  `SHADGT_DIAG_NO_DRAW_BARRIERS=1`.
+- No gain: `SHADGT_NATIVE_NEXT=1`, `SHADGT_ASYNC_DESCRIPTOR_UPDATES=1` (both gone since PERF-SGT-592),
+  `SHADGT_CORE_OWNERS=2`, `SHADGT_DIAG_NO_DRAW_BARRIERS=1`.
 - Not done: leaving draws out of the sharp view that fall outside it. The only test at hand (samples passed in earlier
   frames) is out of date at every eye or head movement and would leave holes; at most about 2 ms.
 - `SHADGT_VR_HALF_RATE=1`: each picture for exactly two refreshes (45 a second at 90 Hz), by pacing the flips and

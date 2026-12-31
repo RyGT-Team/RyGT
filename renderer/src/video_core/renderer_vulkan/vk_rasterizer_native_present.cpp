@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's splices and display lookup, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -39,7 +40,6 @@ void NativeRenderer::Splice(std::source_location where) {
     // DIAG-SGT-023: only a splice that ends a list drains (the submit callback after
     // ChunkFlushCheck's own splice finds none open).
     Native::OrderedTiming::NoteSplice(where.line());
-    s.upload_incarnation=s.upload_incarnation && s.upload_incarnation!=UINT64_MAX ? s.upload_incarnation+1 : 0;
     const u64 boundary_signal=ActiveSubmitSignal()?ActiveSubmitSignal():r.scheduler.CurrentTick();
     EndRendering(0, where); // DIAG-GT7-1176: whoever ends the list ends the pass
     GridScratch(nullptr, 0, 0); // PERF-SGT-284: the occlusion block back before the list ends
@@ -53,40 +53,10 @@ void NativeRenderer::Splice(std::source_location where) {
         s.list->End();
     }
     r.scheduler.EndRendering();
-    if (auto* sidecar=FindParallelRuntime(this); sidecar) {
-        const u64 signal=boundary_signal;
-        ASSERT_MSG(sidecar->sync_pins.AssignPending(signal),"parallel synchronous pin epoch mismatch");
-        sidecar->coordinator->Collect(r.scheduler.GetWorkSemaphore()->KnownGpuTick());
-        sidecar->sync_pins.Collect(r.scheduler.GetWorkSemaphore()->KnownGpuTick(),
-            [&](auto& callback) noexcept {return Native::Rhi::TryEnqueueCompleted(*device,callback);});
-        if(sidecar->coordinator->PendingNodes()) {
-#if !defined(NDEBUG)
-        const auto parallel_wait_start=std::chrono::steady_clock::now();
-#endif
-
-        const bool drained=sidecar->coordinator->Drain(signal,
-            [&](Native::Rhi::CommandList* list,Native::Parallel::PassCoordinator::JobPtr,
-                Native::Parallel::PassCoordinator::PrefixPtr) noexcept {
-                // PERF-GTS-399: a recorder list (raw or ring-recorded) or a worker's raw one.
-                r.scheduler.CommandBuffer().executeCommands(StreamCmdOf(*list));
-                device->MarkExecuted(list,{timeline.get(),signal});
-            });
-#if !defined(NDEBUG)
-        NATIVE_DIAGNOSTIC(sidecar->drain_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-parallel_wait_start).count());
-#endif
-
-        ASSERT_MSG(drained,"parallel node preflight or submission epoch failed");
-        }
-    }
     SplicePrologue(s); // PERF-SGT-516
     if (!wrapped) {
         r.scheduler.CommandBuffer().executeCommands(s.cmd);
     }
-    // PERF-GTS-398: every pass of the list has been recorded: its packets' prepared draws go
-    // (at the next draw: a draw that is being recorded may have asked for this splice).
-    late_bound_done.insert(late_bound_done.end(), late_bound_prepared.begin(),
-                           late_bound_prepared.end());
-    late_bound_prepared.clear();
     const u64 tick = r.scheduler.CurrentTick();
     QueueCpuWritebacks(tick); // FIX-SGT-266: those not already queued ahead of a fence
     GpuTimeCollect(); // DIAG-GT7-001: lists the GPU finished
@@ -112,7 +82,7 @@ void NativeRenderer::Splice(std::source_location where) {
         [&](auto owners) { r.pipeline_cache.ReleaseCompletedPipelineOwners(std::move(owners)); });
     retired_writeback_plans.Retire(s.writeback_plan_leases, retire_tick);
     retired_writeback_plans.Collect(r.scheduler.GetWorkSemaphore()->KnownGpuTick());
-    if (auto* direct = r.buffer_cache.GetDirectMemory()) {
+    if (auto* direct = r.GetDirectMemory()) {
         direct->RetireLeasesAfterSplice(s.imported_view_leases, retire_tick);
         direct->ReleaseHeldAfterSplice(retire_tick);
     }
@@ -120,22 +90,10 @@ void NativeRenderer::Splice(std::source_location where) {
         std::scoped_lock chunk_lock{chunk_mutex};
         RetireUploadChunks(s.chunks, retiring_chunks, s.chunk_used, tick, ChunkSize());
     }
-    UploadMemoFor(this).Clear(); // bindings expire before upload chunks can be recycled
-    if (Ctx().snapshot_upload_memo) Ctx().snapshot_upload_memo->Clear();
-    for (auto& upload : s.flat_uploads) {
-        upload.bytes.clear();
-        upload.binding = {};
-    }
+    if (Ctx().snapshot_upload_memo) Ctx().snapshot_upload_memo->Clear(); // bindings expire before upload chunks can be recycled
     // The last partial standard chunk remains append-only across lists. The
     // immutable binding memo is still cleared above: only unused bytes survive.
     LeaveBindPart(s, tick); // PERF-GT7-422: the binder needn't be done with it
-    if(auto* sidecar=FindParallelRuntime(this);sidecar && sidecar->ahead_context && sidecar->ahead_live) {
-        const auto completed=r.scheduler.GetWorkSemaphore()->KnownGpuTick();
-        for(auto& flight:sidecar->ahead_flights)if(flight.release) {
-            if(!flight.tick) {ASSERT_MSG(flight.lease && flight.lease->lease->MarkUsed(boundary_signal),"ahead descriptor invalid signal");flight.tick=boundary_signal;}
-            if(flight.tick<=completed) {flight.lease.reset();if(!Native::Rhi::TryEnqueueCompleted(*device,flight.release))continue;flight.tick=0;--sidecar->ahead_live;}
-        }
-    }
     for (auto& snapshot : s.pooled_snapshots) {
         if (!snapshot_pool.Retire(snapshot, std::max(tick, boundary_signal)))
             s.keep.push_back(std::move(snapshot));
@@ -152,85 +110,6 @@ void NativeRenderer::Splice(std::source_location where) {
     s.rendering = false;
     ++s.serial;        // OPT-015: the list's upload memory retires with it
     ForgetBindings(s); // OPT-014
-#if !defined(NDEBUG)
-    if(auto* sidecar=FindParallelRuntime(this);sidecar && sidecar->transfer_mode_controller && !sidecar->closing) {
-        const auto changed=sidecar->transfer_applied_mode.Apply(sidecar->transfer_mode_controller->Requested(),true);
-        if(changed || !sidecar->transfer_mode_initial_logged) {
-            sidecar->transfer_mode_initial_logged=true;
-            const bool available=sidecar->coordinator->TransferEnabled();
-#ifdef _WIN32
-            LARGE_INTEGER qpc{},frequency{};SYSTEMTIME utc{};QueryPerformanceCounter(&qpc);QueryPerformanceFrequency(&frequency);GetSystemTime(&utc);
-            LOG_INFO(Render_Vulkan,"PARALLEL-TRANSFER-MODE-APPLIED mode={} generation={} signal={} qpc={} frequency={} utc={:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z pool_available={}",
-                sidecar->transfer_applied_mode.Enabled() && available,changed?changed->generation:0,boundary_signal,qpc.QuadPart,frequency.QuadPart,
-                utc.wYear,utc.wMonth,utc.wDay,utc.wHour,utc.wMinute,utc.wSecond,utc.wMilliseconds,available);
-#else
-            LOG_INFO(Render_Vulkan,"PARALLEL-TRANSFER-MODE-APPLIED mode={} generation={} signal={} pool_available={}",sidecar->transfer_applied_mode.Enabled() && available,changed?changed->generation:0,boundary_signal,available);
-#endif
-        }
-    }
-    if(auto* sidecar=FindParallelRuntime(this);sidecar && sidecar->view_mode_controller && !sidecar->closing) {
-        const auto changed=sidecar->view_applied_mode.Apply(sidecar->view_mode_controller->Requested(),true);
-        if(changed || !sidecar->view_mode_initial_logged) {
-            sidecar->view_mode_initial_logged=true;
-#ifdef _WIN32
-            LARGE_INTEGER qpc{},frequency{};SYSTEMTIME utc{};
-            QueryPerformanceCounter(&qpc);QueryPerformanceFrequency(&frequency);GetSystemTime(&utc);
-            LOG_INFO(Render_Vulkan,"PARALLEL-VIEW-MODE-APPLIED mode={} generation={} signal={} qpc={} frequency={} utc={:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-                sidecar->view_applied_mode.Enabled(),changed?changed->generation:0,boundary_signal,qpc.QuadPart,frequency.QuadPart,
-                utc.wYear,utc.wMonth,utc.wDay,utc.wHour,utc.wMinute,utc.wSecond,utc.wMilliseconds);
-#else
-            LOG_INFO(Render_Vulkan,"PARALLEL-VIEW-MODE-APPLIED mode={} generation={} signal={}",sidecar->view_applied_mode.Enabled(),changed?changed->generation:0,boundary_signal);
-#endif
-        }
-    }
-    // A mode change takes effect only after this stream and all ordered nodes
-    // have been appended and owner pins have their submission signal.
-    if(auto* sidecar=FindParallelRuntime(this);sidecar && sidecar->mode_controller && !sidecar->closing) {
-        const u64 signal=boundary_signal;
-        const auto request=sidecar->mode_controller->Requested();
-        if(sidecar->ahead_context && !request.enabled) {
-            std::scoped_lock ahead_lock{ahead_context_mutex};
-            SetAheadMode(*sidecar->ahead_context,false);
-        }
-        if(sidecar->prepared_proof_context && !request.enabled)sidecar->prepared_proof_context->SetMode(false);
-        const auto changed=sidecar->applied_mode.Apply(request,true);
-        if(sidecar->ahead_context && sidecar->applied_mode.Enabled()) {
-            std::scoped_lock ahead_lock{ahead_context_mutex};
-            if(!sidecar->ahead_context->closing.load(std::memory_order_acquire))
-                SetAheadMode(*sidecar->ahead_context,true);
-        }
-        if(sidecar->prepared_proof_context && sidecar->applied_mode.Enabled())sidecar->prepared_proof_context->SetMode(true);
-        if((changed || !sidecar->mode_initial_logged) && sidecar->prepared_proof_context) {
-            const auto state=sidecar->prepared_proof_context->state.load(std::memory_order_seq_cst);
-            const auto active=sidecar->prepared_proof_context->active.load(std::memory_order_seq_cst);
-#ifdef _WIN32
-            LARGE_INTEGER qpc{},frequency{};SYSTEMTIME utc{};QueryPerformanceCounter(&qpc);QueryPerformanceFrequency(&frequency);GetSystemTime(&utc);
-            LOG_INFO(Render_Vulkan,"PARALLEL-PREPARED-VIEW-STATE mode={} generation={} active={} control_generation={} signal={} qpc={} frequency={} utc={:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-                bool(state&1),state>>1,active,changed?changed->generation:0,signal,qpc.QuadPart,frequency.QuadPart,
-                utc.wYear,utc.wMonth,utc.wDay,utc.wHour,utc.wMinute,utc.wSecond,utc.wMilliseconds);
-#else
-            LOG_INFO(Render_Vulkan,"PARALLEL-PREPARED-VIEW-STATE mode={} generation={} active={} control_generation={} signal={}",bool(state&1),state>>1,active,changed?changed->generation:0,signal);
-#endif
-        }
-        if((changed || !sidecar->mode_initial_logged) && sidecar->ahead_context) {
-            const auto& a=*sidecar->ahead_context;
-            LOG_INFO(Render_Vulkan,"PARALLEL-PRODUCER-MODE mode={} preparing={} pool_quiescent={}",
-                a.mode.load(std::memory_order_acquire),a.active.load(std::memory_order_acquire),a.pools.Quiescent());
-        }
-        if(changed || !sidecar->mode_initial_logged) {
-            sidecar->mode_initial_logged=true;
-#ifdef _WIN32
-            LARGE_INTEGER qpc{},frequency{};SYSTEMTIME utc{};
-            QueryPerformanceCounter(&qpc);QueryPerformanceFrequency(&frequency);GetSystemTime(&utc);
-            LOG_INFO(Render_Vulkan,"PARALLEL-MODE-APPLIED mode={} generation={} signal={} qpc={} frequency={} utc={:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-                sidecar->applied_mode.Enabled(),changed?changed->generation:0,signal,qpc.QuadPart,frequency.QuadPart,
-                utc.wYear,utc.wMonth,utc.wDay,utc.wHour,utc.wMinute,utc.wSecond,utc.wMilliseconds);
-#else
-            LOG_INFO(Render_Vulkan,"PARALLEL-MODE-APPLIED mode={} generation={} signal={}",sidecar->applied_mode.Enabled(),changed?changed->generation:0,signal);
-#endif
-        }
-    }
-#endif
     NATIVE_DIAGNOSTIC(++stats.splices);
 }
 
@@ -431,12 +310,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     // a 3840x2160 surface, registered as 3200x1800 with a pitch of 3840: the display shows that
     // corner, copied below into an image of the display's size each frame. A lookup by the
     // registered size found nothing and showed guest memory the GPU never wrote: a black screen.
-    // SHADGT_NEO_DISPLAY_CROP=0: as before.
-    static const bool neo_display_crop = [] {
-        const char* env = std::getenv("SHADGT_NEO_DISPLAY_CROP");
-        return Common::IsGt7() && Libraries::Kernel::sceKernelIsNeoMode() != 0 &&
-               !(env && env[0] == '0');
-    }();
+    static const bool neo_display_crop = Common::IsGt7() && Libraries::Kernel::sceKernelIsNeoMode() != 0;
     Native::ImageEntry* corner_of = nullptr;
     if (neo_display_crop) {
         corner_of =
@@ -548,7 +422,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     // made of targets, is uploaded from guest memory again before its next use (=2: only those
     // from 0x200000000 to 0x208000000, GT7's per-frame memory).
     static const int reupload = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_REUPLOAD");
+        const char* env = Common::DiagEnv("SHADGT_NATIVE_REUPLOAD");
         return env && *env ? std::atoi(env) : 0;
     }();
     if (reupload) {

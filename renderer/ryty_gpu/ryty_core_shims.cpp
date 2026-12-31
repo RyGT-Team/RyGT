@@ -27,7 +27,7 @@
 #include "common/logging/log.h"
 #include "common/game_title.h"
 #include "common/perf_monitor.h"
-#include "common/read_capture.h"
+#include "common/guest_read.h"
 #include "core/address_space.h"
 #include "core/libraries/kernel/equeue.h"
 #include "core/libraries/kernel/process.h"
@@ -139,14 +139,6 @@ void DropAliases(VAddr address, u64 size) {
 // such (a null view) and return false, so the caller takes the usual path.
 constexpr VAddr AliasPage = 0x4000;
 
-bool AliasCacheEnabled() {
-    static const bool cache_views = [] {
-        const char* env = std::getenv("SHADGT_ALIAS_CACHE");
-        return !(env && env[0] == '0');
-    }();
-    return cache_views;
-}
-
 // The first 16 KiB page of [address, address + size), or 0 when the range spans more than one.
 VAddr SingleAliasPage(VAddr address, u64 size) {
     const VAddr first = address & ~(AliasPage - 1);
@@ -188,7 +180,7 @@ void CacheAliasView(VAddr first) {
 bool WriteThroughCachedAlias(VAddr address, const void* source, u64 size) {
     static const auto map_alias = RendererMapAlias();
     static const auto unmap_alias = RytyFunction<UnmapAliasFn>("libc.prx", "674-w6lwWXI");
-    if (!AliasCacheEnabled() || map_alias == nullptr || unmap_alias == nullptr) {
+    if (map_alias == nullptr || unmap_alias == nullptr) {
         return false;
     }
     const VAddr first = SingleAliasPage(address, size);
@@ -217,7 +209,7 @@ bool WriteThroughCachedAlias(VAddr address, const void* source, u64 size) {
 // waits for that gate to defer its next fence).
 void Core::RytyMemory::PrepareCachedAlias(VAddr address, u64 size) {
     static const auto map_alias = RendererMapAlias();
-    if (!AliasCacheEnabled() || map_alias == nullptr || size == 0) return;
+    if (map_alias == nullptr || size == 0) return;
     if (!Common::PerfFeatureEnabled(112)) return; // TryWriteBacking won't use the cache
     if (!Core::RytyMemory::IsValidMapping(address, size)) return;
     if (const VAddr first = SingleAliasPage(address, size)) CacheAliasView(first);
@@ -235,13 +227,9 @@ bool CopyThroughAlias(VAddr address, void* dest, const void* source, u64 size) {
     constexpr VAddr AliasPage = 0x4000;
     const VAddr first = address & ~(AliasPage - 1);
     const VAddr last = (address + size + AliasPage - 1) & ~(AliasPage - 1);
-    // On unless SHADGT_ALIAS_CACHE=0. The two race crashes that made it opt-in were occlusion
+    // The two race crashes that made it opt-in were occlusion
     // results written to garbage addresses (FIX-072), not the cache.
-    static const bool cache_views = [] {
-        const char* env = std::getenv("SHADGT_ALIAS_CACHE");
-        return !(env && env[0] == '0');
-    }();
-    if (cache_views && dest == nullptr && last - first == AliasPage &&
+    if (dest == nullptr && last - first == AliasPage &&
         WriteThroughCachedAlias(address, source, size)) {
         // Share the bounded writer; bulk reads never populate this cache.
         return true;
@@ -1231,16 +1219,6 @@ void MemoryManager::CopySparseMemory(VAddr virtual_addr, u8* dest, u64 size) {
         virtual_addr += chunk;
         dest += chunk;
     }
-}
-
-void MemoryManager::CopySparseMemory(VAddr virtual_addr, u8* dest, u64 size,
-                                     const Common::ReadCapture* capture) {
-    if (!capture) {
-        CopySparseMemory(virtual_addr, dest, size);
-        return;
-    }
-    capture->Copy(virtual_addr, dest, size,
-                  [this](VAddr address, u8* to, u64 n) { CopySparseMemory(address, to, n); });
 }
 
 #ifndef NDEBUG

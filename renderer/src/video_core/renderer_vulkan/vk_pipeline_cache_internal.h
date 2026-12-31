@@ -75,7 +75,7 @@ extern char** environ; // FIX-SGT-255
 #include "ryty_gpu/ryty_ghost.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
 #endif
-#include "common/read_capture.h"
+#include "common/guest_read.h"
 #include "common/scope_exit.h"
 #include "video_core/title_defaults.h"
 #include "common/singleton.h"
@@ -98,7 +98,6 @@ extern char** environ; // FIX-SGT-255
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/build_queue.h"
-#include "common/read_capture.h"
 #include "common/vr_switch.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "video_core/renderer_vulkan/compile_pack.h"
@@ -136,7 +135,7 @@ inline namespace PipelineCacheShared {
 // draw skipped all the same).
 inline bool WalkerMemoEnabled() {
     static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_SRT_FULL_MEMO");
+        const char* env = Common::DiagEnv("SHADGT_SRT_FULL_MEMO");
         return !(env && env[0] == '0');
     }();
     return enabled;
@@ -633,15 +632,10 @@ public:
         // factor writes keep it from being skipped, SHD-005), so it goes before the others, in
         // order, and is never dropped as too old: on a cold Monza race start 211 draws waited
         // 1.5 s for hull shaders queued behind ~2,500 newer jobs, one wait after another.
-        // SHADGT_TRANSLATE_URGENT_HS=0: in the common queue, as before.
-        static const bool urgent_hs = [] {
-            const char* env = std::getenv("SHADGT_TRANSLATE_URGENT_HS");
-            return !(env && env[0] == '0');
-        }();
         {
             std::scoped_lock lk{mutex};
             job->queued_at = std::chrono::steady_clock::now();
-            if (urgent_hs && job->sw_stage == Shader::SwStage::TessellationControl) {
+            if (job->sw_stage == Shader::SwStage::TessellationControl) {
                 urgent.push_back(std::move(job));
             } else {
                 EnqueueTranslation(queue, std::move(job), MaxAge().count() > 0);
@@ -1241,12 +1235,7 @@ public:
 
 private:
     static void SetCatchUpPolicy(bool on) {
-        static const bool low = [] {
-            const char* value = std::getenv("SHADGT_CATCH_UP_LOW");
-            return !(value && value[0] == '0');
-        }();
-        if (low) Common::SetCompileCatchUp(on);
-        else Common::SetCompileCoresWide(on);
+        Common::SetCompileCatchUp(on);
     }
 
     /// PERF-GT7-029: a catch-up's width; FIX-GT7-106 (port): a backlog's too.
@@ -1417,25 +1406,6 @@ struct PipelineCache::PipelineBuild {
 using Shader::HwStage;
 using Shader::SwStage;
 
-inline bool WarmComputeOn() {
-    static const bool on = [] { const char* p = std::getenv("SHADGT_WARM_COMPUTE");
-                                return !(p && p[0] == '0'); }();
-    return on;
-}
-
-// PERF-GT7-032 (port): a build the GPU's commands wait for runs above normal priority off the
-// compile cores while the other compiles stay there below normal (Common::BeginForegroundCompile).
-// In a GT7 race on a new track two compute pipelines took 1.3-1.6 s each beside a catch-up's
-// compiles on every core. SHADGT_FOREGROUND_COMPILE=0: built as the other compiles are.
-inline bool ForegroundCompileOn() {
-    static const bool on = [] {
-        const char* env = std::getenv("SHADGT_FOREGROUND_COMPILE");
-        return !(env && env[0] == '0');
-    }();
-    return on;
-}
-
-
 size_t UnoccupiedShaderSlot(u64 pgm_hash, size_t candidate); // PERF-GT7-117
 bool TranslatedEverySession(u64 pgm_hash); // FIX-SGT-572, vk_pipeline_cache_stored.cpp
 
@@ -1443,11 +1413,10 @@ bool TranslatedEverySession(u64 pgm_hash); // FIX-SGT-572, vk_pipeline_cache_sto
 // before the precompile stops waiting for it. Queued for the store's one writer, 26,624 of 73,754
 // translations were still missing when the game stopped, some 76 s after it said it was done, and
 // the precompile had skipped 2,224 of 2,987 pipelines (one run on an RTX 4070 / Ryzen 7 8700G,
-// with other builds running meanwhile). SHADGT_PRETRANSLATE_WRITE_NOW=0: queued as before.
+// with other builds running meanwhile).
 inline bool PretranslateWritesNow() {
     static const bool on = [] {
-        const char* env = std::getenv("SHADGT_PRETRANSLATE_WRITE_NOW");
-        return !(env && env[0] == '0') && !EmulatorSettings.IsPipelineCacheArchived();
+        return !EmulatorSettings.IsPipelineCacheArchived();
     }();
     return on;
 }
@@ -1470,7 +1439,7 @@ inline std::atomic<bool> rejected_driver_cache{false};
 // each slower), e.g. on a lock in the driver.
 inline bool DiagPrecompile() {
     static const bool on = [] {
-        const char* env = std::getenv("SHADGT_DIAG_PRECOMPILE");
+        const char* env = Common::DiagEnv("SHADGT_DIAG_PRECOMPILE");
         return env && env[0] == '1';
     }();
     return on;
@@ -1481,21 +1450,6 @@ inline std::atomic<u64> g_diag_built{}, g_diag_build_us{}, g_diag_installed{}, g
 // Required-build context is local to this translation unit and restored after nested waits.
 inline thread_local const std::shared_future<void>* t_required_pipeline_build = nullptr;
 inline thread_local std::unique_lock<LookupLock>* t_required_lookup_lock = nullptr;
-inline bool UnlockedShadersEnabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("SHADGT_ONE_OFF_SHADERS_UNLOCKED");
-        return !value || value[0] != '0';
-    }();
-    return enabled;
-}
-
-inline bool RetryBlockedReadAhead() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("SHADGT_READ_AHEAD_RETRY");
-        return !value || value[0] != '0';
-    }();
-    return enabled;
-}
 
 // DIAG-GTS-515: out of races (menus, loads), the draws that waited for their new pipeline
 // instead of being skipped, by the rule that made them wait, and how long: every 10 s a summary,
@@ -1870,7 +1824,7 @@ inline bool SaneTessConstants(const Shader::Info& hull, const AmdGpu::Liverpool*
         static thread_local u32 thread_sane_logged{};
         const u32 n = DrawPreparationEnabled(8) ? ++thread_sane_logged : ++sane_logged;
         if (n <= (DrawPreparationEnabled(8) ? 4u : 40u) || n % 5000 == 0) {
-            if (n % 5000 == 0 && std::getenv("SHADGT_TESS_SUBMIT_CHECK")) {
+            if (n % 5000 == 0 && Common::DiagEnv("SHADGT_TESS_SUBMIT_CHECK")) {
                 WatchIbAfterDecode(n, true, base);
             }
             const auto dump = liverpool ? liverpool->FindRecentConstDump(base, sizeof(c))
@@ -1899,12 +1853,9 @@ inline bool SaneTessConstants(const Shader::Info& hull, const AmdGpu::Liverpool*
     if (!sane) {
         static std::atomic<u32> logged{};
         if (const u32 n = ++logged; n <= 60 || n % 100 == 0) {
-            if (n <= 40 && std::getenv("SHADGT_TESS_SUBMIT_CHECK")) {
+            if (n <= 40 && Common::DiagEnv("SHADGT_TESS_SUBMIT_CHECK")) {
                 WatchIbAfterDecode(n, false, base);
             }
-            auto* rasterizer = Core::Memory::Instance()->GetRasterizer();
-            const bool gpu_written =
-                rasterizer && rasterizer->GetBufferCache().IsRegionGpuModified(base, sizeof(c));
             // Where the V# itself was read: a table in memory the user data points to, or the
             // user data registers.
             VAddr table = 0;
@@ -1914,9 +1865,6 @@ inline bool SaneTessConstants(const Shader::Info& hull, const AmdGpu::Liverpool*
                 table &= 0xFFFFFFFFFFFFULL;
                 table += u64(hull.tess_consts_dword_offset) * 4;
             }
-            const bool table_gpu_written =
-                rasterizer && table != 0 &&
-                rasterizer->GetBufferCache().IsRegionGpuModified(table, 16);
             const auto dump = liverpool ? liverpool->FindRecentConstDump(base, sizeof(c))
                                         : std::nullopt;
             LOG_WARNING(Render_Vulkan,
@@ -1959,19 +1907,19 @@ inline bool SaneTessConstants(const Shader::Info& hull, const AmdGpu::Liverpool*
                         liverpool ? liverpool->SubmittedCount() : 0,
                         AmdGpu::Liverpool::DescribeEops());
             LOG_WARNING(Render_Vulkan,
-                        "FIX-058: V# of draw {} read from {} {:#x} (GPU-written: {}); user data "
+                        "FIX-058: V# of draw {} read from {} {:#x}; user data "
                         "regs {} (ptr base {}, dword {})",
-                        n, table ? "memory" : "user data", table, table_gpu_written,
+                        n, table ? "memory" : "user data", table,
                         hull.user_data.size(), u32(hull.tess_consts_ptr_base),
                         hull.tess_consts_dword_offset);
             LOG_WARNING(Render_Vulkan,
                         "FIX-058: skipping tessellated {} {} of hs {:#x}: constants at {:#x} "
                         "are garbage (ls stride {:#x}, cp stride {:#x}, patches {:#x}, output "
-                        "base {:#x}, patch output size {:#x}); GPU-written: {}; V# {:08x} "
+                        "base {:#x}, patch output size {:#x}); V# {:08x} "
                         "{:08x} {:08x} {:08x}",
                         read_ahead ? "read-ahead state" : "draw", n, hull.pgm_hash, base,
                         c.ls_stride, c.hs_cp_stride, c.num_patches,
-                        c.hs_output_base, c.patch_output_size, gpu_written,
+                        c.hs_output_base, c.patch_output_size,
                         reinterpret_cast<const u32*>(&buf)[0], reinterpret_cast<const u32*>(&buf)[1],
                         reinterpret_cast<const u32*>(&buf)[2], reinterpret_cast<const u32*>(&buf)[3]);
         }

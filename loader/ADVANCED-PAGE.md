@@ -24,11 +24,11 @@ build". A description without a matching name (for example a switch only a diagn
 is not listed. Switches the launcher sets from its own settings (`RYGT_LOG_DIRECTORY`,
 `RYGT_HDD_STREAMING`, `SHADGT_ANTI_LAG`, the render-scale ones) are left out.
 
-Within a group, switches whose names share their first two words (`SHADGT_PARALLEL_*`,
-`SHADGT_DIAG_*`) are one family row (named `SHADGT_PARALLEL`), closed at first (FEAT-GTS-274). The row shows how many switches the
+Within a group, switches whose names share their first two words (`SHADGT_RACE_*`,
+`SHADGT_DIAG_*`) are one family row (named `SHADGT_RACE`), closed at first (FEAT-GTS-274). The row shows how many switches the
 family holds and how many are changed; in each group the families come first, then the switches
 of no family. A click anywhere on it opens or closes it (Right and Left
-from the keyboard). When the family is named after a switch (`SHADGT_NATIVE` for `SHADGT_NATIVE_*`),
+from the keyboard). When the family is named after a switch (`SHADGT_VR` for `SHADGT_VR_*`),
 that switch is the family row: its toggle (or value box) works as on any row, and a click elsewhere
 on the row opens the family. A family needs two switches; a lone `RYGT_X_Y` stays a plain row.
 Searching or "Only changed" opens the families with a match; sorting by a column lists every

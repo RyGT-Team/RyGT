@@ -515,7 +515,7 @@ inline std::string IndexName(u64 key, u32 generation = Generation().load(std::me
 inline u32 NewestGeneration(const Storage::BlobPack* pack) {
     u32 newest = 0;
     if (!pack) return newest;
-    pack->Count([&newest](std::string_view name) {
+    (void)pack->Count([&newest](std::string_view name) {
         if (name.size() > 18 && name.substr(16, 2) == "-g" && name.ends_with(".vkpc")) {
             const std::string number{name.substr(18)};
             newest = std::max(newest, static_cast<u32>(std::strtoul(number.c_str(), nullptr, 10)));

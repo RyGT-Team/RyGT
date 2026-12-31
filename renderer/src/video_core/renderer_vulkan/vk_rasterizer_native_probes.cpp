@@ -100,7 +100,7 @@ void NativeRenderer::ProbeDraw(const Targets& targets, const AmdGpu::Regs& regs)
     u32 extra = 0;
     std::array<u32, 2> lengths{};
     const u32 texture_bytes = sampled->info.props.is_block ? 256 : 16 * 16 * sampled->info.num_bits / 8;
-    if (auto* direct = r.buffer_cache.GetDirectMemory()) {
+    if (auto* direct = r.GetDirectMemory()) {
         for (u32 i = 0; i < probe_buffers.size(); ++i) {
             const auto [address, size] = probe_buffers[i];
             if (direct->EnsureImported(address, size)) {

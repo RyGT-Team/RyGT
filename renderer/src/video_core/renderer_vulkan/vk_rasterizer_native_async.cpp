@@ -112,7 +112,7 @@ bool AsyncCompute::GridLaneChecked() {
 
 void NativeRenderer::StartAsync() {
     if (AsyncCompute::Asked() == '0' || !r.instance.GetAsyncComputeQueue() ||
-        !r.scheduler.CommandThreadRing() || ParallelRecordingRequested() || CpuWriteback()) {
+        !r.scheduler.CommandThreadRing() || CpuWriteback()) {
         return;
     }
     async = std::make_unique<AsyncCompute>(r.instance, *r.scheduler.GetWorkSemaphore());
@@ -126,7 +126,7 @@ void NativeRenderer::StartAsync() {
         reinterpret_cast<u64>(static_cast<VkSemaphore>(async->Timeline().Handle())));
     // Never mistaken for one of the main stream's.
     Stream& s = Ctx().async_stream;
-    s.serial = s.upload_incarnation = s.resource_recording_serial = u64{1} << 40;
+    s.serial = s.resource_recording_serial = u64{1} << 40;
     LOG_WARNING(Render_Vulkan,
                 "FEAT-GT7-300: guest compute queues {:#x} (0: the particles' ring) may use the card's compute queue",
                 AsyncQueues());
@@ -578,7 +578,7 @@ bool NativeRenderer::AsyncPictureOk(const Shader::ImageResource& image, const Sh
     const auto tsharp = image.GetSharp(cs);
 #ifdef RYGT_VR_DEV
     if (static u32 shown = 0; cs.pgm_hash == 0xf0ea2249 && shown++ % 400 < 4) {
-        const VideoCore::TextureCache::ImageDesc shown_desc{tsharp, image};
+        const VideoCore::ImageDesc shown_desc{tsharp, image};
         auto* const at = tsharp.Address() ? registry->Find(shown_desc.info, false, frame, false) : nullptr;
         std::fprintf(stderr, "[ring] picture %llx %ux%ux%u type %u fmt %u/%u mips %u found %d made %d written %lld upload %lld frame %llu usage\n",
                      (unsigned long long)tsharp.Address(), tsharp.width + 1, tsharp.height + 1, tsharp.depth + 1, u32(tsharp.GetType()),
@@ -595,7 +595,7 @@ bool NativeRenderer::AsyncPictureOk(const Shader::ImageResource& image, const Sh
             vk::Format::eUndefined) {
         return false;
     }
-    const VideoCore::TextureCache::ImageDesc desc{tsharp, image};
+    const VideoCore::ImageDesc desc{tsharp, image};
     auto* const entry = registry->Find(desc.info, false, frame, false);
     if (!entry || !entry->image) {
         async_why = "a picture not made yet";
@@ -1073,7 +1073,7 @@ bool NativeRenderer::RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u3
     const u32 rows_before = direct_rows;
     const auto take = [&](u32 i) {
         b.buffers.push_back(was.buffers[i]);
-        b.AppendStorageWrite(binding.unified++, true);
+        b.AppendStorageWrite(binding.unified++);
         b.write_sets.push_back(set);
         ++binding.buffer;
     };
@@ -1294,7 +1294,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::LendCounters(VAddr bas
     }();
     LentCounters& c = lent_counters;
     c.lent = false;
-    auto* const direct = r.buffer_cache.GetDirectMemory();
+    auto* const direct = r.GetDirectMemory();
     if (!on || !in_async || !RytyVr::Ab::Side('a') || !direct || RegionOver(base, job.size) || !direct->EnsureImported(base, job.size)) {
         return std::nullopt;
     }
@@ -1361,7 +1361,6 @@ NativeRenderer::Stream& NativeRenderer::BeginAsync() {
     s.run_queue = ~0u;
     s.run_texels.Clear();
     ++s.serial;
-    ++s.upload_incarnation;
     ForgetBindings(s);
     s.full_barrier_mark = ~u64{0};
     s.fills.mark = ~u64{0};
@@ -1459,7 +1458,7 @@ void NativeRenderer::SubmitAsync() {
         });
     }
     retired_writeback_plans.Retire(s.writeback_plan_leases, tick);
-    if (auto* direct = r.buffer_cache.GetDirectMemory()) {
+    if (auto* direct = r.GetDirectMemory()) {
         direct->RetireLeasesAfterSplice(s.imported_view_leases, tick);
     }
     {
@@ -1467,10 +1466,6 @@ void NativeRenderer::SubmitAsync() {
         RetireUploadChunks(s.chunks, retiring_chunks, s.chunk_used, tick, ChunkSize());
     }
     if (Ctx().snapshot_upload_memo) Ctx().snapshot_upload_memo->Clear();
-    for (auto& upload : s.flat_uploads) {
-        upload.bytes.clear();
-        upload.binding = {};
-    }
     LeaveBindPart(s, tick);
     for (auto& snapshot : s.pooled_snapshots) {
         if (!snapshot_pool.Retire(snapshot, tick)) s.keep.push_back(std::move(snapshot));

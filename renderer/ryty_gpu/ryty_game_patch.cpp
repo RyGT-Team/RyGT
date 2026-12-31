@@ -210,7 +210,6 @@ struct MiscInstance {
 std::mutex g_misc_mutex;
 std::vector<MiscInstance> g_misc;
 float g_misc_scale[std::size(kMiscFields)];
-bool g_misc_any_scale = false;
 
 bool ReadableRange(const void* address, size_t size) {
     MEMORY_BASIC_INFORMATION info{};
@@ -5102,8 +5101,6 @@ void EndPrepareSlice(bool cut) {
     ShowPrepareStatus();
 }
 
-bool GameCommandsWaiting(); // FEAT-SGT-323, with the feed below
-u64 GamePushes();           // FEAT-SGT-327, with the feed below
 
 void PrepareLoad(bool from_tour) {
     // FEAT-SGT-325: only the tour's own loads count, never a race's.
@@ -5864,10 +5861,6 @@ bool TourFeedHasMore() {
            (feed.next < feed.lines.size() || feed.loads_started < feed.loads_handed);
 }
 
-u64 GamePushes() {
-    std::scoped_lock lock{g_feed.mutex};
-    return g_feed.game_pushes;
-}
 
 // FEAT-SGT-327: every 10 s while the tour has work left, how its queue stands (the scene runs it:
 // its waiting count goes down, and loads start).
@@ -5918,20 +5911,6 @@ bool TourPausedInOwnRenderer() {
     return false;
 }
 
-// FEAT-SGT-323: whether the scene's queue holds more than the tour's own waiting commands: a menu's
-// commands, which the tour's wait for the capture's scan then lets run.
-bool GameCommandsWaiting() {
-    std::scoped_lock lock{g_feed.mutex};
-    const auto& feed = g_feed;
-    if (!feed.queue || feed.keeping) {
-        return false;
-    }
-    const size_t consumed = feed.loads_started == 0 ? 0 : feed.load_lines[feed.loads_started - 1] + 1;
-    const u64 tour = feed.next > consumed ? feed.next - consumed : 0;
-    const u64 waiting =
-        *reinterpret_cast<const volatile u64*>(static_cast<const u8*>(feed.queue) + kGt7SceneQueueCount);
-    return waiting > tour;
-}
 
 // FEAT-SGT-326: the scene command this thread runs (PrepareExecCommand), if any: a load's own.
 thread_local const char* t_scene_command = nullptr;
@@ -6723,7 +6702,7 @@ struct RaceTrace {
 // SHADGT_RACE_TRACE=1: the trace below (off by default).
 bool RaceTraceOn() {
     static const bool on = [] {
-        const char* env = std::getenv("SHADGT_RACE_TRACE");
+        const char* env = Common::DiagEnv("SHADGT_RACE_TRACE");
         return env && env[0] == '1';
     }();
     return on;
@@ -7480,7 +7459,6 @@ void InstallMiscHooks(u8* base) {
                 if (item.compare(0, eq, kMiscFields[i].name) == 0 &&
                     std::strlen(kMiscFields[i].name) == eq) {
                     g_misc_scale[i] = std::strtof(item.c_str() + eq + 1, nullptr);
-                    g_misc_any_scale = true;
                     std::fprintf(stderr, "[env] scaling %s by %g\n", kMiscFields[i].name,
                                  g_misc_scale[i]);
                 }
@@ -7869,8 +7847,7 @@ bool RytyWideScene() {
         if (const char* env = std::getenv("SHADGT_WIDE_SCENE")) {
             return env[0] == '1';
         }
-        return ConfigFlag("wide_scene", false) && ConfigFlag("ui_hires", false) &&
-               ConfigFlag("native_renderer", false);
+        return ConfigFlag("wide_scene", false) && ConfigFlag("ui_hires", false);
     }();
     return wide;
 }
@@ -7885,7 +7862,7 @@ bool RytyWideScene() {
 // The game keeps its vertical field of view, so the race view loses a little at the sides.
 // Not GT7 (its taller screens go through its own path). RYGT_TALL_SCREEN=0 keeps GTS-009's
 // stretched picture. Decided once; WIDE-001's own switches (SHADGT_WIDE_SCENE, GPU.wide_scene,
-// ui_hires, native_renderer) still apply.
+// ui_hires) still apply.
 bool RytyTallScreen() {
     static const bool tall = [] {
         const float aspect = RytyDisplayAspect();
@@ -8253,7 +8230,7 @@ void PS4_SYSV_ABI TelemetryUpdateHookGt7(void* service, void* context) {
     Input::TriggerFeedback::Publish(packet);
     Input::TelemetryHaptics::Publish(packet);
     static const bool log = [] {
-        const char* env = std::getenv("SHADGT_ADAPTIVE_TRIGGERS_LOG");
+        const char* env = Common::DiagEnv("SHADGT_ADAPTIVE_TRIGGERS_LOG");
         return env && env[0] == '1';
     }();
     static u64 calls = 0;
@@ -8643,7 +8620,7 @@ void InstallScopedMenuCompiles(u8* base) {
 // is not a photo, and a race never reads them (photos are taken in the photo project, out of
 // races). A count the game never brings back keeps the editor waiting for new pipelines, as every
 // menu did before the scoped capture guard, until photo mode ends (Scapes) or for good (replay
-// photo mode); races are not affected. SHADGT_PHOTO_PIPELINE_WAIT=0: off.
+// photo mode); races are not affected.
 std::atomic<const u8*> g_photo_handle_slot{nullptr};
 using StagePhotoFn = void(PS4_SYSV_ABI*)(u64, u64);
 StagePhotoFn g_stage_take_photo{};
@@ -8664,12 +8641,7 @@ void PS4_SYSV_ABI StageTakePhoto(u64 self, u64 args) {
 }
 
 void InstallPhotoCaptureWatch(u8* base) {
-    const char* enabled = std::getenv("SHADGT_PHOTO_PIPELINE_WAIT");
     const bool gts = Common::CurrentGameSerial() == "CUSA03220";
-    if (enabled && enabled[0] == '0') {
-        if (gts) std::fprintf(stderr, "[patch] FIX-SGT-049 photo capture wait off (SHADGT_PHOTO_PIPELINE_WAIT=0)\n");
-        return;
-    }
     const auto matches = [&](u64 rva, std::span<const u8> expected) {
         std::array<u8, 16> actual{};
         return expected.size() <= actual.size() &&
@@ -9699,10 +9671,10 @@ void Install(u8* base) {
     DWORD ignored = 0;
     VirtualProtect(join, sizeof(jump), old_protect, &ignored);
     FlushInstructionCache(GetCurrentProcess(), join, sizeof(jump));
-    if (const char* verify = std::getenv("SHADGT_FAST_CIPHER_VERIFY"); verify && verify[0]) {
+    if (const char* verify = Common::DiagEnv("SHADGT_FAST_CIPHER_VERIFY"); verify && verify[0]) {
         g_verify_left = std::strtoll(verify, nullptr, 0);
     }
-    if (const char* stats = std::getenv("SHADGT_DIAG_CIPHER"); stats && stats[0] == '1') {
+    if (const char* stats = Common::DiagEnv("SHADGT_DIAG_CIPHER"); stats && stats[0] == '1') {
         g_stats = true;
     }
     std::fprintf(stderr, "[patch] PERF-GT7-113 fast file cipher applied (%s)\n",

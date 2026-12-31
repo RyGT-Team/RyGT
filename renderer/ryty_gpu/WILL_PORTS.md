@@ -43,7 +43,7 @@ completed port of every inventory entry.
 
 Will's switches/defaults are retained: `SHADGT_D1_VIEW_MB=256`,
 `SHADGT_NATIVE_KEEP_TEXTURES_MB=2048`, buffer/texture revalidation enabled,
-`SHADGT_NATIVE_WRITEBACK_EACH` unset, writeback batching enabled and same-texel
+write-backs once a frame, writeback batching enabled and same-texel
 optimization enabled. Program-specific dispatch shortcuts require the exact
 upstream program identity and proofs; other dispatches keep their barriers.
 
@@ -100,9 +100,8 @@ and the general write-fault splitting default are unchanged.
   record native command buffers on the scheduler ring, keep replay state on its
   owning thread, and start a list during serialized recorder idle. The ring is
   excluded when recorder workers, Intel direct recording, raw checkpoints or
-  unsupported timing paths require direct command handles. Explicit
-  `SHADGT_NATIVE_RING=0` remains available in Release; periodic A/B diagnostics
-  are Debug-only.
+  unsupported timing paths require direct command handles. (The switch to turn it off went with PERF-SGT-594;
+  periodic A/B diagnostics are Debug-only.)
 - `PERF-273`: early submission when the preceding tick is complete, bounded
   read-only storage mirrors. `FIX-290` follows upstream `83502d8b`, removing
   the display-awake workaround that upstream reverted after identifying the
@@ -129,8 +128,7 @@ and the general write-fault splitting default are unchanged.
 - `FIX-258`: precise changed-word region writeback, operation-wide preflight,
   imported-part leases, exact image overlap preservation, and a bounded snapshot
   pool. Large or unsupported writebacks invalidate recency instead of dropping
-  the guest operation. Fault-ahead remains opt-in (`SHADGT_NATIVE_FAULT_AHEAD=1`),
-  with image exclusions and guarded snapshots.
+  the guest operation. (Fault-ahead, opt-in and never faster, went with PERF-SGT-592.)
 - `FIX-289`, `FIX-302`: mip-crop layout checks, superseded-target retirement,
   fill-hash invalidation, packed-order alias isolation, whole-cube view checks,
   source-format resolves and an intermediate fallback. Unsupported resolves stop

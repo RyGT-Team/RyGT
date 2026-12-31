@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
-#include <cstdlib>
 #include "common/assert.h"
 #include "core/libraries/kernel/process.h"
 #include "shader_recompiler/frontend/decode.h"
@@ -464,13 +463,7 @@ void GcnDecodeContext::decodeSubDwordAddressing(InstEncoding encoding, GcnCodeSl
             // pair sdst. Compares write dst[1] (vector_alu.cpp; VCC by default), so a mask put in
             // dst[0] was lost: VCC took it and the pair kept its old bits, which the PS4 Pro
             // checkerboard resolve then used as its exec mask (no store at all).
-            // SHADGT_NEO_SDWA_CMP=0: as before (the mask goes to VCC), in a shader store of its own
-            // (cache_storage.cpp).
-            static const bool sdwa_to_sgpr = [] {
-                const char* env = std::getenv("SHADGT_NEO_SDWA_CMP");
-                return !(env && env[0] == '0');
-            }();
-            const bool to_sgpr = sdwa.sd && sdwa_to_sgpr;
+            const bool to_sgpr = sdwa.sd;
             m_instruction.dst[1].field =
                 to_sgpr ? getOperandField(sdwa.sdst) : OperandField::VccLo;
             m_instruction.dst[1].code =

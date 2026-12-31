@@ -453,11 +453,6 @@ public:
     /// Starts a new session.
     void BeginSession();
 
-    /// Returns the current command buffer used for uploads. PERF-066: it runs before the
-    /// session's primary command buffer, after everything submitted before it (barriers at its
-    /// start and end).
-    CmdBuf UploadCommandBuffer();
-
     /// PERF-084: from now on, Vulkan commands are recorded into a ring and replayed by a
     /// command thread, which also submits. Call once, from the thread that records.
     void EnableCommandThread();
@@ -491,11 +486,6 @@ public:
     /// The current command buffer itself, for code that calls it directly. With a command
     /// thread, waits for it to replay everything recorded so far first.
     vk::CommandBuffer DirectCommandBuffer();
-
-    /// PERF-066: changes with every new session.
-    u64 SessionId() const noexcept {
-        return session_id;
-    }
 
     /// Sets a function to be called on every session finalization.
     void SetSessionCallback(SessionFunc&& on_session) {
@@ -568,10 +558,10 @@ public:
     /// Returns the current command buffer.
     CmdBuf CommandBuffer() const {
         if (CommandRing* worker = ThreadRing()) {
-            return CmdBuf{worker, CmdTarget::Primary}; // MT-002
+            return CmdBuf{worker}; // MT-002
         }
         if (ring) {
-            return CmdBuf{ring.get(), CmdTarget::Primary};
+            return CmdBuf{ring.get()};
         }
         return CmdBuf{sessions.back().primary};
     }
@@ -664,7 +654,7 @@ public:
     std::atomic<Semaphore*> lanes_timeline{nullptr};
 
 private:
-    friend vk::CommandBuffer ReplayCommandBuffer(Scheduler& scheduler, CmdTarget target);
+    friend vk::CommandBuffer ReplayCommandBuffer(Scheduler& scheduler);
 
     void EndSession();
 
@@ -690,7 +680,6 @@ private:
         }
         priority_pending_ops_cv.notify_one();
     }
-    vk::CommandBuffer OpenUploadCommandBuffer();
 
     void CommandThread(std::stop_token stoken);
     /// MT-002: replays [start, end) of a worker ring on the command thread.
@@ -711,12 +700,10 @@ private:
     SessionFunc on_session{};
     SubmitFunc on_submit{};
     struct Session {
-        vk::CommandBuffer upload{};
         vk::CommandBuffer primary{};
     };
     std::vector<Session> sessions; ///< The command thread's, when there is one.
     bool session_open{};           ///< Recorder side.
-    u64 session_id{};
     // PERF-084
     std::unique_ptr<CommandRing> ring;
     struct LanePart { // PERF-GT7-832
@@ -772,7 +759,7 @@ private:
     std::jthread compile_monitor_thread; // Functional compile-core policy, independent of diagnostics.
     RenderState render_state;
     bool is_rendering = false;
-    tracy::VkCtxScope* profiler_scope{};
+    [[maybe_unused]] tracy::VkCtxScope* profiler_scope{};
 #ifndef NDEBUG
     std::jthread perf_monitor_thread;
 #endif

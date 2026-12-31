@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's temporal pictures, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -52,7 +53,7 @@ void NativeRenderer::NoteTemporalDraw(const GraphicsPipeline& pipeline, const Ta
     // a HUD draw, which is why a race keeps the first way. SHADGT_DLSS_TEMPORAL_MIRROR=0: such
     // frames are left to the game as before; =2: every frame goes this way, races too.
     static const bool menus_too = [] {
-        const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_MENUS");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_TEMPORAL_MENUS");
         return env && env[0] == '1';
     }();
     const bool race_hud =
@@ -69,7 +70,7 @@ void NativeRenderer::NoteTemporalDraw(const GraphicsPipeline& pipeline, const Ta
     }
     temporal.race = race;
     static const int mirror_mode = [] {
-        const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_MIRROR");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_TEMPORAL_MIRROR");
         return env && env[0] >= '0' && env[0] <= '2' ? env[0] - '0' : 0;
     }();
     // 2026-11-12: three records a HUD draw took the main menu from 60 to 57 frames a second,
@@ -108,7 +109,7 @@ void NativeRenderer::NoteTemporalDraw(const GraphicsPipeline& pipeline, const Ta
     // SHADGT_DLSS_TEMPORAL_MENU_CLASSIC=1: classic DLSS where a menu reads its display back (the
     // quick way of earlier the same day).
     static const bool menu_classic = [] {
-        const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_MENU_CLASSIC");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_TEMPORAL_MENU_CLASSIC");
         return env && env[0] == '1';
     }();
     // Not with GT7-UW's wide screen (RytyDisplayAspect): there the menus' interface is split off
@@ -241,7 +242,7 @@ void NativeRenderer::NoteTemporalDraw(const GraphicsPipeline& pipeline, const Ta
     // is the tone mapping (DLSS-GT7-003, Draw). SHADGT_DLSS_TEMPORAL_BLOOM=1: before the next draw
     // into the result too, as until 2026-11-13; =0: replaced at once.
     static const bool late = [] {
-        const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_BLOOM");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_TEMPORAL_BLOOM");
         return !(env && env[0] == '0');
     }();
     temporal.mirror = mirror;
@@ -258,7 +259,7 @@ void NativeRenderer::NoteTemporalDraw(const GraphicsPipeline& pipeline, const Ta
 
 bool NativeRenderer::TemporalKeepsResolved() {
     static const bool on = [] {
-        const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_BLOOM");
+        const char* env = Common::DiagEnv("SHADGT_DLSS_TEMPORAL_BLOOM");
         return !(env && (env[0] == '0' || env[0] == '1'));
     }();
     return on;
@@ -322,16 +323,8 @@ void NativeRenderer::ReleaseTemporalPicture(std::shared_ptr<TemporalScratchImage
     picture.reset();
 }
 
-bool NativeRenderer::TemporalRetirementEnabled() {
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_RETIRE");
-        return !(env && env[0] == '0');
-    }();
-    return enabled;
-}
-
 void NativeRenderer::CollectTemporalPictures(u64 completed) {
-    if (!TemporalRetirementEnabled() || temporal.retired.empty()) return;
+    if (temporal.retired.empty()) return;
     // While an unpublished Display exists it owns a reference. After its last reference drops
     // this lock makes its submitted tick visible without relying on use_count for ordering.
     std::scoped_lock read_lock{temporal_read_mutex};

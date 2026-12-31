@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's GPU fills, rewrites and dispatches, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "ryty_gpu/ryty_replay_record.h"
 #include "ryty_gpu/native/cascade_side.h"
 #include "ryty_gpu/ryty_vr.h"
@@ -120,13 +121,6 @@ bool IsSameTexelProgram(u64 program) {
 
 static std::optional<u64> SameTexelKey(const Shader::Info& cs,
                                        std::span<const Native::ImageEntry* const> entries) {
-    static const bool on = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_SAME_TEXEL");
-        return !(env && env[0] == '0');
-    }();
-    if (!on) {
-        return std::nullopt;
-    }
     const auto it = std::ranges::find(SameTexelPrograms, cs.pgm_hash, &SameTexelProgram::program);
     if (it == std::end(SameTexelPrograms)) {
         return std::nullopt;
@@ -205,12 +199,8 @@ void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>*
     // A private region can contain GPU-only bytes that a CPU partial write must merge.
     // Remember only a complete directly imported range with no overlapping region.
     bool guest_authoritative = false;
-    auto* direct = r.buffer_cache.GetDirectMemory();
-    static const bool remember_fills = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_FILL_NEW_TARGETS");
-        return !(env && env[0] == '0');
-    }();
-    if (remember_fills && pattern && direct && size && size <= 16_MB &&
+    auto* direct = r.GetDirectMemory();
+    if (pattern && direct && size && size <= 16_MB &&
         size <= ~u64{0} - address) {
         std::shared_lock lock{buffer_map_mutex};
         guest_authoritative = !RegionOver(address, size) && direct->EnsureImported(address, size);
@@ -410,15 +400,11 @@ bool NativeRenderer::FillImage(Native::ImageEntry& entry, u32 lo, u32 hi, u32 ro
     if (desc.dim == Native::Rhi::ImageDim::D3 && entry.rewrite_bytes < info.guest_size) {
         // FIX-SGT-072: a guest prefix may end between slices, rows, or texels.
         // Pitched copies keep the lo/hi pattern in phase across padding.
-        static const bool direct = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_VOLUME_FILL");
-            return !(env && env[0] == '0');
-        }();
         const auto& mip = info.mips_layout[0];
         const u32 pitch = mip.pitch ? mip.pitch : info.pitch;
         const u32 height = mip.height ? mip.height : info.size.height;
         const u64 written = entry.rewrite_bytes;
-        if (!direct || info.props.is_tiled ||
+        if (info.props.is_tiled ||
             desc.width != info.size.width || desc.height != info.size.height ||
             desc.depth != info.size.depth ||
             mip.offset || (desc.mips > 1 && written > mip.size)) {
@@ -487,7 +473,7 @@ bool NativeRenderer::NextCopyCovers(Native::ImageEntry& entry) {
         return Common::IsGt7() && !(env && env[0] == '0');
     }();
     const auto& info = entry.info;
-    if (!on || WholeSourcesOn() || !entry.image || !entry.sources_dirty.load(std::memory_order_relaxed) ||
+    if (!on || !entry.image || !entry.sources_dirty.load(std::memory_order_relaxed) ||
         info.props.is_depth || info.props.is_block || info.num_samples != 1 ||
         (entry.possible_depth_twin.load(std::memory_order_acquire) &&
          LiverpoolToVK::IsFormatDepthCompatible(info.pixel_format))) {
@@ -770,17 +756,12 @@ void NativeRenderer::ReadFillShader(const Shader::Info& cs, DrawBindings& b) {
     // FIX-GT7-031: GT7's is the same shader. Without it, its fills of targets were lost: the
     // headlight shadow maps were never cleared and kept the nearest depth of every frame since
     // the race began, so the lights lit only what no object ever covered (the middle of the road).
-    // SHADGT_NATIVE_GT7_FILLS=0: as before.
     // FIX-GT7-324: only the low half of its hash is compared. The high half is shared by a game
     // version's library shaders and changed from 1.71 (0xabe48410) to 1.73 (0x34c21991), so on
     // 1.73 every fill was missed again: the low-resolution effect layer, which shares its memory
     // with other passes, was drawn into without being cleared.
     constexpr u32 FillShaderGt7Low = 0x8a360b66;
-    static const bool gt7_fills = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_GT7_FILLS");
-        return !(env && env[0] == '0');
-    }();
-    if ((cs.pgm_hash != FillShader && !(gt7_fills && u32(cs.pgm_hash) == FillShaderGt7Low)) ||
+    if ((cs.pgm_hash != FillShader && !(u32(cs.pgm_hash) == FillShaderGt7Low)) ||
         cs.buffers.size() < 2) {
         return;
     }
@@ -1448,17 +1429,17 @@ void NativeRenderer::DispatchDirect() {
 #if !defined(NDEBUG)
     const auto& diag_cs = pipeline->GetStage(Shader::SwStage::Compute);
     static const u64 capture_budget = [] {
-        const char* p=std::getenv("SHADGT_A82_GPU_CAPTURE");
+        const char* p=Common::DiagEnv("SHADGT_A82_GPU_CAPTURE");
         return p && *p ? std::min<u64>(std::strtoull(p,nullptr,0),256) : u64{0};
     }();
     static const u64 capture_from = [] {
-        const char* p=std::getenv("SHADGT_A82_GPU_CAPTURE_FROM_FRAME");
+        const char* p=Common::DiagEnv("SHADGT_A82_GPU_CAPTURE_FROM_FRAME");
         return p && *p ? std::strtoull(p,nullptr,0) : u64{0};
     }();
     static u64 captures=0;
     // PERF-GTS-389: read once. Asked at every dispatch it was 1.4% of the recorder's CPU time
     // in a race at Tokyo (8,000 dispatches a second; getenv takes a lock and walks the block).
-    static const char* const forced_descriptor=std::getenv("SHADGT_A82D2FE_DESCRIPTOR_ONLY");
+    static const char* const forced_descriptor=Common::DiagEnv("SHADGT_A82D2FE_DESCRIPTOR_ONLY");
     const bool after_race_ready=A82CaptureAfterRace();
     if (after_race_ready && capture_budget && captures < capture_budget && frame >= capture_from &&
         diag_cs.pgm_hash == 0xa82d2fe && forced_descriptor && forced_descriptor[0]=='1' &&
@@ -1542,7 +1523,7 @@ void NativeRenderer::DispatchDirect() {
             const auto rebound=b.buffers.empty()?vk::DescriptorBufferInfo{}:b.buffers[0];
             // Only replace when the entire original logical descriptor was copied.
             // This does not rely on the hash identifying a particular SPIR-V variant.
-            const char* freeze_env=std::getenv("SHADGT_A82_FREEZE_CAPTURE");
+            const char* freeze_env=Common::DiagEnv("SHADGT_A82_FREEZE_CAPTURE");
             const bool frozen=freeze_env && freeze_env[0]=='1' && !b.buffers.empty() &&
                 !diag_cs.buffers[0].is_written && descriptor.range-adjust == bytes;
             if (frozen) {
@@ -1679,7 +1660,7 @@ void NativeRenderer::DispatchDirect() {
         // CPU guest bytes may differ from the GPU descriptor; label accordingly.
 #if !defined(NDEBUG)
         static const bool capture_a82 = [] {
-            const char* p = std::getenv("SHADGT_A82_INPUT_DIAG"); return p && p[0] == '1';
+            const char* p = Common::DiagEnv("SHADGT_A82_INPUT_DIAG"); return p && p[0] == '1';
         }();
         if (capture_a82 && cs.pgm_hash == 0xa82d2fe && !cs.buffers.empty() &&
             !cs.buffers[0].IsSpecial() && !b.buffers.empty()) {
@@ -1736,7 +1717,7 @@ void NativeRenderer::DispatchDirect() {
         // Opt-in: when buffer0 is an upload chunk, its already-copied bytes are
         // the bound snapshot, unlike a second read of mutable guest memory.
         static const bool inspect_snapshot=[] {
-            const char* p=std::getenv("SHADGT_A82_INPUT_DIAG"); return p && p[0]=='1';
+            const char* p=Common::DiagEnv("SHADGT_A82_INPUT_DIAG"); return p && p[0]=='1';
         }();
         if (inspect_snapshot && cs.pgm_hash==0xa82d2fe && !b.buffers.empty()) {
             constexpr u64 wanted=336;
@@ -2014,9 +1995,9 @@ void NativeRenderer::ResolveDraw(const AmdGpu::Regs& regs) {
         ResolveUiDisplay(regs.color_buffers[0].Address(), true);
         ResolveUiDisplay(regs.color_buffers[1].Address(), false);
     }
-    const VideoCore::TextureCache::ImageDesc src_desc{regs.color_buffers[0],
+    const VideoCore::ImageDesc src_desc{regs.color_buffers[0],
                                                       r.liverpool->DrawCbExtent(0)};
-    const VideoCore::TextureCache::ImageDesc dst_desc{regs.color_buffers[1],
+    const VideoCore::ImageDesc dst_desc{regs.color_buffers[1],
                                                       r.liverpool->DrawCbExtent(1)};
     Native::ImageEntry* src = registry->Find(src_desc.info, true, frame);
     Native::ImageEntry* dst =
@@ -2125,13 +2106,9 @@ void NativeRenderer::ResolveDraw(const AmdGpu::Regs& regs) {
     // map, drawn in R8G8B8A8, came out converted to 10-bit fields once a 512x512 A2B10G10R10 target
     // was left at 0x100a0b0000 (the rewards screen draws one), and the map's texture read those bits
     // as R8G8B8A8: an orange line and a rainbow shadow instead of white and grey. A view of the
-    // source's format writes the bits a guest resolve would. SHADGT_NATIVE_RESOLVE_VIEW=0: as before.
-    static const bool resolve_view = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_RESOLVE_VIEW");
-        return !(env && env[0] == '0');
-    }();
+    // source's format writes the bits a guest resolve would.
     const auto src_format = src->image->Desc().format;
-    if (resolve_view && layers == 1 && src->image->Desc().samples > 1 &&
+    if (layers == 1 && src->image->Desc().samples > 1 &&
         dst->image->Desc().samples == 1 && src_format != dst->image->Desc().format &&
         src->info.num_bits == dst->info.num_bits) {
         static std::atomic<u32> logged{};
@@ -2184,17 +2161,13 @@ void NativeRenderer::ResolveDraw(const AmdGpu::Regs& regs) {
         if (src_format != dst->image->Desc().format) {
             // Resolve through attachment views in the source format. Vulkan's
             // direct resolve requires identical image formats.
-            static const bool resolve_view = [] {
-                const char* env = std::getenv("SHADGT_NATIVE_RESOLVE_VIEW");
-                return !(env && env[0] == '0');
-            }();
             const vk::Format format = static_cast<vk::Format>(src_format);
             const vk::Format dst_format = static_cast<vk::Format>(dst->image->Desc().format);
             const bool view_compatible = [&] {
                 try { return VideoCore::IsVulkanFormatCompatible(dst_format, format); }
                 catch (const std::out_of_range&) { return false; }
             }();
-            const bool compatible = resolve_view && layers == 1 &&
+            const bool compatible = layers == 1 &&
                 src->info.num_bits == dst->info.num_bits &&
                 view_compatible &&
                 r.instance.GetSupportedFormat(format, vk::FormatFeatureFlags2{src->backend_features}) == format &&

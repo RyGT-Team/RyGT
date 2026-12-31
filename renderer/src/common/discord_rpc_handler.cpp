@@ -17,9 +17,6 @@ constexpr const char* RunningOn = "Running on shadGT";
 constexpr const char* GtsApplicationId = "1440140585595047977";
 // Discord's official game id for Gran Turismo 7 (a string: it is above 2^53).
 constexpr const char* Gt7ApplicationId = "1440143189372567552"; // "Gran Turismo 7"
-// The game's icon as the large image (a public URL, uploaded to the earlier RyGT application).
-constexpr const char* Gt7Icon = "https://cdn.discordapp.com/app-icons/1563296318623977472/"
-                                "184b3f0882be7369afbcdbb523416da6.png?size=512";
 
 void RPC::init(const std::string&, const std::string&) {
     // GAME-001: the one game test (by GT7.exe under Ryty, whose title id is GT Sport's for both

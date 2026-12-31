@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's guest buffers, snapshots and per-frame ranges, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "common/prefetch.h"
 #include "ryty_gpu/ryty_vr_in_place.h"
 #include "common/read_once.h"
@@ -8,15 +9,10 @@ namespace Vulkan {
 
 bool RytyGtsMenuSnapshotsAllowed();
 
-/// PERF-GT7-052 (SHADGT_POLL_FRAME_TEXTURES=0: watched as before): a texture of 256 KB or less in a
+/// PERF-GT7-052: a texture of 256 KB or less in a
 /// listed in-place range (GT7's per-frame memory) is checked each frame, not write-watched.
 bool NativeRenderer::PolledFrameTexture(VAddr address, u64 size) {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_POLL_FRAME_TEXTURES");
-        return !(env && env[0] == '0');
-    });
-    if (!enabled || size > 256_KB) {
+    if (size > 256_KB) {
         return false;
     }
     for (const auto& [begin, end] : InplaceRanges()) {
@@ -27,8 +23,6 @@ bool NativeRenderer::PolledFrameTexture(VAddr address, u64 size) {
     return InPerFrameMemory(address, size); // FIX-GT7-122: up to its end as seen
 }
 
-/// FIX-194: written ranges up to this size have their recently CPU-written pages written back.
-constexpr u64 MaxRegionWriteback = 4_MB;
 
 /// FIX-GT7-927 (SHADGT_PERFRAME_LOOK_AGAIN=0: as before)
 static bool PerFrameLooksAgain() {
@@ -233,7 +227,7 @@ thread_local bool g_inplace_diag_snapshot = false;
 bool InPlaceDiagOn() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_DIAG_INPLACE_BYTES");
+        const char* env = Common::DiagEnv("SHADGT_DIAG_INPLACE_BYTES");
         return env && env[0] == '1';
     });
     return on;
@@ -434,9 +428,8 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     // order (the prefetcher sees it coming); a range out of order is found again through a small
     // index. Only then the hashed memo: a cache miss each, and with about 10,000 ranges a frame
     // in 16384 slots, half of them held another range.
-    const bool order_on = BufferOrderOn();
     BufferMemo* order_entry = nullptr;
-    if (order_on) {
+    {
         auto& c = Ctx();
         const size_t n = c.order_last.size();
         for (size_t ahead = 0; ahead <= 8 && c.order_cursor + ahead < n; ++ahead) {
@@ -476,8 +469,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     }
     BufferMemo* memo_at = order_entry;
     if (!memo_at) {
-        const u64 slot = NextMemoEnabled() ? MemoHash(memo_key.data(), memo_key.size(), 0)
-                                          : XXH3_64bits(memo_key.data(), sizeof(memo_key));
+        const u64 slot = XXH3_64bits(memo_key.data(), sizeof(memo_key));
         const size_t memo_slot = slot & (Ctx().buffer_memos.size() - 1);
         memo_at = &Ctx().buffer_memos[memo_slot];
         {
@@ -492,21 +484,15 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     // PERF-GT7-047 (Will Scarlett): unrelated region/mirror changes do not
     // invalidate owned-range memos. In-place reads still take the full lookup.
     if (memo.Matches(address, size, flags) && memo.generation != buffer_generation) {
-        READ_ONCE(bool, revalidate_once);
-        const bool revalidate = revalidate_once([] {
-            const char* env = std::getenv("SHADGT_NATIVE_BUFFER_REVALIDATE");
-            return !(env && env[0] == '0');
-        });
         const std::pair<VAddr, VAddr> range{address, address + size};
         // FIX-GTS-520: never for a range in the listed in-place ranges or GT7's per-frame memory.
         // There the same addresses are bound in place for some work and through a region for
         // other work, and regions come and go every frame (FIX-GT7-122). A revalidated memo kept
         // one binding while the range had moved to the other: GT7's GPU culling then read its
         // depth pyramid (cs 0xebdbf166 -> 0xaca0d43e, 0x1020000f00) from a copy that its writer no
-        // longer updated, and scenery dropped out every other culling run until a restart.
-        // SHADGT_NATIVE_BUFFER_REVALIDATE=0 removed it. GT Sport lists no such ranges.
+        // longer updated, and scenery dropped out every other culling run until a restart. GT Sport lists no such ranges.
         const bool listed = ListedInPlace(address, size);
-        if (revalidate && !listed && (memo.RegionOf() || memo.MirrorOf()) &&
+        if (!listed && (memo.RegionOf() || memo.MirrorOf()) &&
             memo.hard_generation == buffer_hard_generation &&
             buffer_log.Seq() - memo.log_seq <= 64 &&
             buffer_log.Untouched(memo.log_seq, {&range, 1})) {
@@ -551,7 +537,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
                                                              : 4,
                                frame);
             }
-            if (order_on) Ctx().order_now.push_back(memo); // PERF-SGT-120
+            Ctx().order_now.push_back(memo); // PERF-SGT-120
             return std::pair{memo.buffer, memo.Offset()};
         }
     }
@@ -598,8 +584,8 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
             .owner = keep_region ? static_cast<void*>(keep_region)
                                  : static_cast<void*>(keep_mirror),
         };
-        if (order_on) Ctx().order_now.push_back(memo); // PERF-SGT-120
-    } else if (order_on) {
+        Ctx().order_now.push_back(memo); // PERF-SGT-120
+    } else {
         // PERF-SGT-120: not memoized: the key alone keeps the order; it never passes as fresh
         // (no owner to revalidate, a generation never reached).
         Ctx().order_now.push_back(BufferMemo{.address = address, .size = size,
@@ -609,17 +595,9 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     return result;
 }
 
-// PERF-SGT-120 (on by default; SHADGT_NATIVE_BUFFER_ORDER=0 turns it off). GT7 Tokyo replay,
+// PERF-SGT-120. GT7 Tokyo replay,
 // Release ThinLTO+PGO under nsys, chase cam, 2 s A/B: the recorder 14.58 -> 13.49 ms a frame
 // (-7.5%), GuestBuffer's share of it 17.8% -> 10.8%, memo hits 44-65% -> 92-95%.
-bool NativeRenderer::BufferOrderOn() {
-    READ_ONCE(bool, on_once);
-    const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_BUFFER_ORDER");
-        return !(env && env[0] == '0');
-    });
-    return on;
-}
 
 u64 NativeRenderer::BufferOrderHash(const std::array<u64, 3>& key) {
     // Cheap: three multiplies; the index only needs to spread the ranges.
@@ -630,7 +608,6 @@ u64 NativeRenderer::BufferOrderHash(const std::array<u64, 3>& key) {
 }
 
 void NativeRenderer::BufferOrderFrame() {
-    if (!BufferOrderOn()) return;
     auto& c = Ctx();
     c.order_last.swap(c.order_now);
     c.order_now.clear();
@@ -709,7 +686,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
     if (listed_only && std::ranges::any_of(InplaceRanges(), [&](const auto& range) {
             return address < range.second && address + size > range.first;
         })) {
-        if (auto* direct = r.buffer_cache.GetDirectMemory()) {
+        if (auto* direct = r.GetDirectMemory()) {
             std::optional<std::pair<const VideoCore::Buffer*, u64>> found;
             if (direct->EnsureImported(address, size)) {
                 found = direct->FindBuffer(address, size);
@@ -756,11 +733,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
     // over PCIe (the GPU was 85% busy waiting on PCIe, 55% with this; the race went from 25 to
     // 33-39 FPS). What the GPU writes there doesn't reach guest memory: GT Sport's CPU doesn't
     // read it back (the old renderer runs with buffer readbacks off too); small render targets
-    // still go back (NAT-112). SHADGT_NATIVE_WRITE_REGIONS=0: written ranges in guest memory.
-    static const bool write_regions = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_WRITE_REGIONS");
-        return !(env && env[0] == '0');
-    }();
+    // still go back (NAT-112).
     // FIX-150: GT Sport's small buffers from 0xf000000000 up are ones the GPU writes for the CPU
     // to read back (in a region the CPU never saw them: no rain drops on the windshield); written
     // ranges there stay in guest memory. SHADGT_NATIVE_INPLACE_FROM=<hex address> moves the limit
@@ -772,7 +745,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
     const bool listed_in_place = std::ranges::any_of(inplace_ranges, [&](const auto& range) {
         return address < range.second && address + size > range.first;
     }) || ListedInPlace(address, size); // FIX-GT7-122: per-frame memory too
-    if (write && write_regions && size <= 256_MB && address < inplace_from && !listed_in_place) {
+    if (write && size <= 256_MB && address < inplace_from && !listed_in_place) {
         if (Region* region = MakeRegion(address, size, true)) {
             NATIVE_DIAGNOSTIC(++stats.region_binds);
             Ctx().memo_kind = MemoKind::Region; // OPT-003
@@ -809,7 +782,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
     if (write) {
         DropMirrorsCardWrites(address, size); // NAT-150: the GPU writes guest memory there
     }
-    if (auto* direct = r.buffer_cache.GetDirectMemory();
+    if (auto* direct = r.GetDirectMemory();
         direct && direct->EnsureImported(address, size)) {
         if (const auto found = direct->FindBuffer(address, size)) {
             if (!write && !in_async) RytyVr::Early::Note(RytyVr::Early::g_dispatch ? RytyVr::Early::ByDispatch : RytyVr::Early::InPlace);
@@ -877,12 +850,8 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr ad
         if (!Ctx().snapshot_upload_memo) Ctx().snapshot_upload_memo = std::make_unique<SnapshotUploadMemo>();
         auto& cache = *Ctx().snapshot_upload_memo;
         const u64 lease_frame = frame + (frame != UINT64_MAX);
-        static const bool direct_compare = [] {
-            const char* value = std::getenv("SHADGT_NATIVE_SNAPSHOT_DIRECT_COMPARE");
-            return !value || value[0] != '0';
-        }();
         const u64 readable = Native::ReadablePrefix(reinterpret_cast<const void*>(address), size);
-        const auto candidate = direct_compare && readable == size ? cache.hints.Candidate(address, size) : std::nullopt;
+        const auto candidate = readable == size ? cache.hints.Candidate(address, size) : std::nullopt;
         const SnapshotLease::Range source{address, size};
         const auto source_pages = SnapshotLease::Pages(source);
         const auto& protocol = SnapshotLease::BackingProtocol::Get();
@@ -1038,15 +1007,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr ad
                                         });
                                         return non_exec && covered == bytes;
                                     },
-                                    [](u64, u64) {
-                                        // All P1/P2 import entry points are disabled by these
-                                        // immutable startup modes. A later DLL load revokes leases.
-#ifndef NDEBUG
-                                        if (VideoCore::g_imported_count.load(std::memory_order_acquire) != 0)
-                                            return false;
-#endif
-                                        return SnapshotLease::PrototypeCompatible();
-                                    },
+                                    [](u64, u64) { return true; },
                                     [&](u64 begin, u64 bytes) {
                                         touched_watch = true;
                                         WatchPages(begin, bytes);
@@ -1207,7 +1168,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr ad
 
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GatherOnGpu(VAddr address, u64 size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::GatherOnGpu}; // DIAG-SGT-023
-    auto* direct = r.buffer_cache.GetDirectMemory();
+    auto* direct = r.GetDirectMemory();
     if (!direct || size > 256_MB || !direct->EnsureImported(address, size)) {
         return std::nullopt;
     }
@@ -1215,10 +1176,6 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GatherOnGpu(VAddr addr
     // kept until the list retired. At the Nurburgring start one 3.6 MB range bound by many draws
     // filled 8 to 15 GB of video memory this way (6.7 GB budget): the driver paged, and frames
     // took 300 ms to 3.5 s. A list now gathers each range once.
-    static const bool reuse_gathers = [] {
-        const char* env = std::getenv("SHADGT_GATHER_REUSE");
-        return !(env && env[0] == '0');
-    }();
     // The open list's gathers; none when no list is open (they go with it), so a hit needs no
     // Begin(). The report reads the clock every 1024 calls, not on each one.
     static u64 reused = 0, made = 0, calls = 0; // recorder thread only
@@ -1246,7 +1203,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GatherOnGpu(VAddr addr
     }();
     const VAddr want_end = address + size;
     VAddr lo = address, hi = want_end;
-    if (reuse_gathers && !Ctx().stream.gathers.empty()) {
+    if (!Ctx().stream.gathers.empty()) {
         auto& gathers = Ctx().stream.gathers;
         if (const u64 unmaps = g_guest_unmaps.load(std::memory_order_acquire); unmaps != Ctx().stream.gather_unmaps) {
             gathers.clear();
@@ -1277,7 +1234,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GatherOnGpu(VAddr addr
     }
     // Only large reads are widened: small ones (most gathers) copy just their bytes, as before.
     constexpr u64 WidenFrom = 16_MB;
-    if (reuse_gathers && size >= WidenFrom) {
+    if (size >= WidenFrom) {
         const VAddr rounded = lo & ~VAddr{1_MB - 1};
         if (hi - rounded <= 256_MB && direct->EnsureImported(rounded, hi - rounded)) {
             lo = rounded;
@@ -1334,15 +1291,14 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GatherOnGpu(VAddr addr
     if (!all) {
         return std::nullopt;
     }
-    if (reuse_gathers) { // PERF-GTS-365
-        if (s.gathers.empty()) s.gather_unmaps = g_guest_unmaps.load(std::memory_order_acquire);
-        // FIX-SGT-282: the gathers this one holds are not looked at again (newer bytes here).
-        std::erase_if(s.gathers, [&](const auto& entry) {
-            return entry.first.first >= lo && entry.first.first + entry.first.second <= hi;
-        });
-        s.gathers.emplace(std::pair{lo, gather_size}, dst);
-        s.gather_max = std::max(s.gather_max, gather_size);
-    }
+    // PERF-GTS-365
+    if (s.gathers.empty()) s.gather_unmaps = g_guest_unmaps.load(std::memory_order_acquire);
+    // FIX-SGT-282: the gathers this one holds are not looked at again (newer bytes here).
+    std::erase_if(s.gathers, [&](const auto& entry) {
+        return entry.first.first >= lo && entry.first.first + entry.first.second <= hi;
+    });
+    s.gathers.emplace(std::pair{lo, gather_size}, dst);
+    s.gather_max = std::max(s.gather_max, gather_size);
     NATIVE_DIAGNOSTIC(++stats.gathers);
     NATIVE_DIAGNOSTIC(stats.gathered_bytes += gather_size);
     return std::pair{dst, u64{address - lo}};

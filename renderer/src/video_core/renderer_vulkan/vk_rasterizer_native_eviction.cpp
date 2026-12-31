@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's bind watches and image eviction, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -6,7 +7,7 @@ namespace Vulkan {
 namespace {
 
 
-// FIX-GT7-153 (SHADGT_KEPT_SHADOW_MAPS=0: as before): GT7 draws one shadow map of the whole circuit
+// FIX-GT7-153: GT7 draws one shadow map of the whole circuit
 // per track (see kept_shadow_map.h), at one of a few addresses, and keeps it: the scene samples it
 // beyond the real-time cascades. Two things lost it on a cold first race, for the whole visit (no
 // shadow past ~100 m in a hood view, shadows "appearing" as they enter the cascades, until the
@@ -23,12 +24,9 @@ namespace {
 // A draw whose colour target was not drawn lately takes the general rule first (the map passes are
 // depth-only).
 bool KeptShadowMapsOn() {
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHADGT_KEPT_SHADOW_MAPS");
-        // Merge (shadGT): GT7's maps only. GT Sport's terrain shadow map has the same shape and
-        // is kept by its own rule (EvictImages, tracked_depth).
-        return Common::IsGt7() && !(env && env[0] == '0');
-    }();
+    // Merge (shadGT): GT7's maps only. GT Sport's terrain shadow map has the same shape and
+    // is kept by its own rule (EvictImages, tracked_depth).
+    static const bool enabled = Common::IsGt7();
     return enabled;
 }
 
@@ -731,13 +729,9 @@ void NativeRenderer::EvictImages() {
             kept_texture_shard = 0;
         }
     }
-    // A loaded texture that went idle after the last full walk (SHADGT_NATIVE_KEEP_NEW_IDLE=0: not).
-    static const bool keep_new_idle = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_KEEP_NEW_IDLE");
-        return !(env && env[0] == '0');
-    }();
+    // A loaded texture that went idle after the last full walk.
     const auto keep_new_texture = [&](Native::ImageEntry& entry) {
-        if (!keep_new_idle || pressure || texture_budget == 0 || !entry.from_cpu || !entry.image) {
+        if (pressure || texture_budget == 0 || !entry.from_cpu || !entry.image) {
             return false;
         }
         const u64 size = std::max<u64>(entry.info.guest_size, 1);
@@ -762,7 +756,7 @@ void NativeRenderer::EvictImages() {
         {
             // DIAG-SGT-019: what is evicted (its kept descriptor sets go with it)
             static const bool evict_diag = [] {
-                const char* env = std::getenv("SHADGT_DIAG_DESCRIPTOR_REUSE");
+                const char* env = Common::DiagEnv("SHADGT_DIAG_DESCRIPTOR_REUSE");
                 return env && env[0] == '1';
             }();
             if (evict_diag) {

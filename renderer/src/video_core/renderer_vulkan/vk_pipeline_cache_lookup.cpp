@@ -49,11 +49,6 @@ bool PipelineCache::BuildQueueFull() {
 const GraphicsPipeline* PipelineCache::GetGraphicsPipelineUnlocked(
     const DrawIndirectParams params, std::unique_lock<LookupLock>& lock) {
     ASSERT(lock.owns_lock());
-    static const bool enabled = [] {
-        const char* value = std::getenv("SHADGT_ONE_OFF_UNLOCKED");
-        return !value || value[0] != '0';
-    }();
-    if (!enabled) return GetGraphicsPipeline(params);
     auto* previous = std::exchange(t_required_lookup_lock, &lock);
     SCOPE_EXIT {
         t_required_lookup_lock = previous;
@@ -65,9 +60,8 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineUnlocked(
         unlocked_listings.clear();
         const auto* pipeline = GetGraphicsPipeline(params);
         if (pipeline || (unlocked_translations.empty() && unlocked_listings.empty())) return pipeline;
-        // Speculative and legacy modes use shared lookup state and may not cross an unlock.
-        if (!CanUnlockRequired(regs_override != nullptr, force_legacy, fallback_nested,
-                               defer_misses)) {
+        // Speculative modes use shared lookup state and may not cross an unlock.
+        if (!CanUnlockRequired(regs_override != nullptr, defer_misses)) {
             t_required_lookup_lock = nullptr;
             return GetGraphicsPipeline(params);
         }
@@ -112,34 +106,8 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
 #endif
     defer_misses = AsyncTranslation();
     deferred_miss = false;
-    fallback_miss = false;
     translation_skipped = false; // SHD-005
     bool key_valid = RefreshGraphicsKey();
-    // D10: a new translation this draw needs is being made; the old renderer's draw it.
-    if (!key_valid && fallback_miss) {
-        fallback_nested = true;
-        force_legacy = true;
-        const bool legacy_valid = RefreshGraphicsKey() && !S().legacy_failed;
-        force_legacy = false;
-        const GraphicsPipeline* legacy = legacy_valid ? PipelineForCurrentKey(params) : nullptr;
-#ifndef NDEBUG
-        ++(legacy ? legacy_stats.fallback_ok : legacy_stats.fallback_none);
-#endif
-        ReportLegacy();
-        if (legacy) {
-            fallback_nested = false;
-            return legacy;
-        }
-        // No old translations: the usual way (the queued translations are taken when ready).
-        deferred_miss = false;
-        key_valid = RefreshGraphicsKey();
-    }
-    struct NestedReset {
-        bool& flag;
-        ~NestedReset() {
-            flag = false;
-        }
-    } nested_reset{fallback_nested};
     // One stage is queued per pass (a stage's start bindings follow from the stages before it);
     // the read-ahead runs once, after the first.
     for (u32 pass = 0; !key_valid && deferred_miss && pass < 6; ++pass) {
@@ -205,7 +173,6 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         }
     }
 #ifndef NDEBUG
-    // A normal key may be replaced by a legacy fallback before PipelineForCurrentKey.
     if (!regs_override) if (auto* trace = KeyTrace()) trace->Actual(S().graphics_key);
 #endif
     if (regs_override == nullptr && stale_ahead_poll.Due()) { // PERF-SGT-337
@@ -249,46 +216,11 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             }
         }
     }
-    // D10: a key of new translations whose pipeline is not built yet. It is built in the
-    // background; meanwhile the draw uses the key made of the old renderer's translations.
-    if (legacy_fallback && !MenusWait() && !fallback_nested && !S().key_uses_legacy && regs_override == nullptr &&
-        !graphics_pipelines.contains(S().graphics_key)) {
-        const auto pending = pending_builds.find(S().graphics_key);
-        const bool ready = pending != pending_builds.end() &&
-                           pending->second->done.wait_for(std::chrono::seconds{0}) ==
-                               std::future_status::ready;
-        if (!ready && S().graphics_key.num_color_attachments <= AmdGpu::NUM_COLOR_BUFFERS) {
-            if (pending == pending_builds.end()) {
-                auto build = StartPipelineBuild(false);
-                build->SetAsync();
-                pending_builds[S().graphics_key] = build;
-            }
-            fallback_nested = true;
-            force_legacy = true;
-            const bool legacy_valid = RefreshGraphicsKey() && !S().legacy_failed;
-            force_legacy = false;
-            const GraphicsPipeline* legacy =
-                legacy_valid ? PipelineForCurrentKey(params) : nullptr;
-            fallback_nested = false;
-#ifndef NDEBUG
-            ++(legacy ? legacy_stats.fallback_ok
-                      : legacy_valid ? legacy_stats.fallback_unbuilt : legacy_stats.fallback_none);
-#endif
-            ReportLegacy();
-            if (legacy) {
-                return legacy;
-            }
-            // No old translations for every stage: the new key again, the usual way.
-            if (!RefreshGraphicsKey()) {
-                return nullptr;
-            }
-        }
-    }
     return PipelineForCurrentKey(params);
 }
 
 namespace {
-// NAT-031: a job thread's own copies of the infos it matches (MatchInfo).
+// NAT-031: a reading thread's own copies of the infos it matches (MatchInfo).
 struct JobInfoCopy {
     u64 identity{};
     std::unique_ptr<Shader::Info> info;
@@ -303,8 +235,8 @@ const GraphicsPipeline* PipelineCache::LookupBuiltPipeline(const DrawIndirectPar
     // FIX-SGT-148 (RyGT #72): programs come and go, so the copies are not kept forever; they are
     // dropped here, before any stage is matched. MatchInfo dropped them itself once there were
     // 8192, in the middle of a lookup: the stages bound before it (the pixel shader first)
-    // pointed at freed infos, and PrepareJobDraw's StageHash read their user data through a
-    // null pointer (GT Sport, Prepare0, read of 0x0 at a race start). The last lookup's infos
+    // pointed at freed infos, whose user data was then read through a null pointer (GT Sport,
+    // read of 0x0 at a race start). The last lookup's infos
     // are valid only until the next one (JobInfos), so nothing still in use is dropped.
     if (t_job_info_copies.size() > 8192) {
         t_job_info_copies.clear();
@@ -312,7 +244,6 @@ const GraphicsPipeline* PipelineCache::LookupBuiltPipeline(const DrawIndirectPar
     KeyScratch* const saved = std::exchange(t_scratch, &scratch);
     t_lookup_only = true;
     scratch.draw_indirect_params = params;
-    scratch.lookup_miss = nullptr;
     const GraphicsPipeline* found = nullptr;
     if (RefreshGraphicsKey()) {
         if (const auto it = graphics_pipelines.find(scratch.graphics_key);
@@ -320,17 +251,10 @@ const GraphicsPipeline* PipelineCache::LookupBuiltPipeline(const DrawIndirectPar
             found = it->second.get();
             found->NoteRetentionUse(std::chrono::steady_clock::now());
         }
-        if (!found) {
-            scratch.lookup_miss = "pipeline not built";
-        }
-    } else if (!scratch.lookup_miss) {
-        scratch.lookup_miss = "no key (unsupported state or hull constants)";
     }
     t_lookup_only = false;
     t_scratch = saved;
     t_job_infos = &scratch.infos;
-    // The miss reason is read through LookupMiss() on this thread right after: keep it.
-    t_last_miss = scratch.lookup_miss;
     return found;
 }
 
@@ -373,7 +297,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
         if (pending != pending_builds.end() && pending->second->async &&
             pending->second->done.wait_for(std::chrono::microseconds{0}) !=
                 std::future_status::ready &&
-            !LegacyWaits() && !WritesMemory(S().infos) && !NeverSkipped(S().infos) &&
+            !WritesMemory(S().infos) && !NeverSkipped(S().infos) &&
             !MenusWait() && !WaitForStored(pending->second)) { // PERF-GT7-810
 #ifndef NDEBUG
             ++async_stats.skipped_draws;
@@ -384,7 +308,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
         }
         // FIX-SGT-585: only a draw that would be skipped anyway. One waited for, one whose picture was read while it was
         // skipped, the HUD's and one the driver's cache has are queued whatever waits.
-        if (pending == pending_builds.end() && BuildQueueFull() && AsyncPipelines() && !LegacyWaits() && !WritesMemory(S().infos) &&
+        if (pending == pending_builds.end() && BuildQueueFull() && AsyncPipelines() && !WritesMemory(S().infos) &&
             !NeverSkipped(S().infos) && !MenusWait() && !t_promote_skipped && !(wait_for_shaders && OneOffBounded()) &&
             !DrawsIntoDisplay() && !CacheHas(S().graphics_key)) {
             NoteSkippedDraw();
@@ -560,7 +484,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
         // it starts building now, and the draws after it are read for more new pipelines to
         // build at the same time on other cores.
         std::shared_ptr<PipelineBuild> build;
-        bool predicted = false;
+        [[maybe_unused]] bool predicted = false;
         auto pending = pending_builds.find(S().graphics_key);
         if (pending != pending_builds.end() && pending->second->libraries_only) {
             // FEAT-GTS-470: a precompile build of the stage libraries only has no pipeline to
@@ -590,15 +514,13 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                 ++(stored->async ? async_stats.installed : prewarm_stats.hits);
 #endif
                 // Stored again, so the next session builds it among the first.
-                if (!S().key_uses_legacy) {
-                    RegisterPipelineData(S().graphics_key, pipeline_hash, sdata);
-                }
+                RegisterPipelineData(S().graphics_key, pipeline_hash, sdata);
                 retention_now = std::chrono::steady_clock::now();
                 pipeline_last_use[it->second.get()] = retention_now;
                 return it->second.get();
             }
             if ((stored->async || (CompileMode() == 2 && AsyncPipelines())) &&
-                !LegacyWaits() && !WritesMemory(S().infos) && !NeverSkipped(S().infos) &&
+                !WritesMemory(S().infos) && !NeverSkipped(S().infos) &&
                 !MenusWait()) {
                 // PERF-076: still building; this draw is skipped, the next ones look again.
                 graphics_pipelines.erase(it);
@@ -613,8 +535,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                 return nullptr;
             }
             if (!(t_required_lookup_lock &&
-                  CanUnlockRequired(regs_override != nullptr, force_legacy, fallback_nested,
-                                    defer_misses) && PreservesDepthOutput()) &&
+                  CanUnlockRequired(regs_override != nullptr, defer_misses) && PreservesDepthOutput()) &&
                 CancelBuild(*stored)) {
                 // Not started in the background yet: built now the usual way.
                 pending_builds.erase(pending);
@@ -630,10 +551,9 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
         }
         ++Common::GetWorkCounters().pipelines_compiled;
         last_pipeline_miss = std::chrono::steady_clock::now();
-        GraphicsPipeline::NotePipelineMiss();
         // PERF-109 (WillScarlettOhara, PERF-GT7-025): builds for draws that go on
         // run in draw order, after waiting draws and before read-ahead.
-        const bool goes_on = AsyncPipelines() && !LegacyWaits() && !WritesMemory(S().infos) &&
+        const bool goes_on = AsyncPipelines() && !WritesMemory(S().infos) &&
                              !NeverSkipped(S().infos) && !MenusWait();
         auto* const queued_states = liverpool->PipeReadAheadStates();
         if (queued_states) {
@@ -671,9 +591,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
         // or -DisablePerf 76 waits as before.
         // PERF-103: in slow-motion mode every new pipeline goes on in the background at once
         // and the game goes on in slow motion until it is built.
-        // D10: a pipeline of old translations is built right away (the driver usually has it
-        // from the old renderer's sessions, so it takes milliseconds).
-        if (build && AsyncPipelines() && !LegacyWaits() && !WritesMemory(S().infos) &&
+        if (build && AsyncPipelines() && !WritesMemory(S().infos) &&
             !NeverSkipped(S().infos) && !MenusWait() &&
             [&] {
                 if (!CacheHas(S().graphics_key)) { // PERF-GT7-806
@@ -720,8 +638,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                 QueueBuild(build, BuildQueue::Kind::Urgent);
             }
             if (t_required_lookup_lock &&
-                CanUnlockRequired(regs_override != nullptr, force_legacy, fallback_nested,
-                                  defer_misses) && PreservesDepthOutput() &&
+                CanUnlockRequired(regs_override != nullptr, defer_misses) && PreservesDepthOutput() &&
                 build->done.wait_for(std::chrono::microseconds{0}) != std::future_status::ready) {
                 // Keep the job discoverable while the recorder sleeps. Do not retain an
                 // iterator or draw-stage pointers across the unlock: another lookup can
@@ -737,7 +654,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                     SCOPE_EXIT { Common::SetCompileCoresWide(false); };
                     while (build->done.wait_for(std::chrono::milliseconds{5}) !=
                            std::future_status::ready) {
-                        if (RetryBlockedReadAhead() && lock->try_lock()) {
+                        if (lock->try_lock()) {
                             SCOPE_EXIT { lock->unlock(); };
                             const auto* previous_required = t_required_pipeline_build;
                             t_required_pipeline_build = &build->done;
@@ -788,7 +705,6 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
             // DIAG-124: why this draw waited instead of being skipped.
             std::string why;
             if (!AsyncPipelines()) why += " no-async";
-            if (S().key_uses_legacy) why += " legacy";
             if (WritesMemory(S().infos)) why += " writes-memory";
             if (NeverSkipped(S().infos)) why += " required-output";
             if (MenusWait()) why += " menus";
@@ -806,14 +722,8 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
             it.value() = std::move(build->pipeline);
         }
 
-        if (!S().key_uses_legacy) { // D10: old translations are not in this store
-            RegisterPipelineData(S().graphics_key, pipeline_hash, sdata);
-            PipelineUses::NoteUse(pipeline_hash); // FIX-SGT-192
-        } else {
-#ifndef NDEBUG
-            ++legacy_stats.pipelines;
-#endif
-        }
+        RegisterPipelineData(S().graphics_key, pipeline_hash, sdata);
+        PipelineUses::NoteUse(pipeline_hash); // FIX-SGT-192
         ++num_new_pipelines;
         MaybeSaveDriverCache();
 
@@ -832,11 +742,9 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
             unclaimed != prewarm_unclaimed.end()) {
             auto sdata = std::move(unclaimed.value().sdata);
             prewarm_unclaimed.erase(unclaimed);
-            if (!S().key_uses_legacy) {
-                const u64 hash = std::hash<GraphicsPipelineKey>{}(S().graphics_key);
-                RegisterPipelineData(S().graphics_key, hash, sdata);
-                PipelineUses::NoteUse(hash); // FIX-SGT-192
-            }
+            const u64 hash = std::hash<GraphicsPipelineKey>{}(S().graphics_key);
+            RegisterPipelineData(S().graphics_key, hash, sdata);
+            PipelineUses::NoteUse(hash); // FIX-SGT-192
         }
     }
     if (is_new) retention_now = std::chrono::steady_clock::now();
@@ -882,23 +790,8 @@ const ComputePipeline* PipelineCache::GetComputePipelineUnlocked() {
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
-    fallback_miss = false;
     compute_deferred = false;
-    bool key_valid = RefreshComputeKey();
-    if (!key_valid && fallback_miss) {
-        // D10: as for graphics, the old translation while the new one is made.
-        fallback_nested = true;
-        force_legacy = true;
-        key_valid = RefreshComputeKey() && !S().legacy_failed;
-        force_legacy = false;
-#ifndef NDEBUG
-        ++(key_valid ? legacy_stats.fallback_ok : legacy_stats.fallback_none);
-#endif
-        if (!key_valid) {
-            key_valid = RefreshComputeKey();
-        }
-        fallback_nested = false;
-    }
+    const bool key_valid = RefreshComputeKey();
     if (!key_valid) {
         return nullptr;
     }
@@ -997,9 +890,8 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
             auto job = std::make_shared<std::packaged_task<std::unique_ptr<ComputePipeline>()>>(
                 [this, inputs, key, module, new_shader] {
                     SCOPE_EXIT { new_shader->Release(); };
-                    const bool foreground = ForegroundCompileOn(); // PERF-GT7-032 (port)
-                    if (foreground) Common::BeginForegroundCompile();
-                    SCOPE_EXIT { if (foreground) Common::EndForegroundCompile(); };
+                    Common::BeginForegroundCompile(); // PERF-GT7-032 (port)
+                    SCOPE_EXIT { Common::EndForegroundCompile(); };
                     auto made = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap,
                         profile, *pipeline_cache, key, inputs->info, module, inputs->sdata);
                     inputs->built = std::chrono::steady_clock::now();
@@ -1032,12 +924,12 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
         it.value()->SetStageInfo(*S().infos[0]);
         const double ms =
             std::chrono::duration<double, std::milli>(take_built() - build_start).count();
-        if (const Shader::Info* info = S().infos[0]; WarmComputeOn() && info) {
+        if (const Shader::Info* info = S().infos[0]; info) {
             const auto dir = WarmComputeDir();
             const auto file = dir / fmt::format("{:#018x}-{:#018x}.bin", pipeline_hash,
                                                   ComputePipeline::RecipePolicy(instance, profile));
             std::error_code ec;
-            // FIX-GT7-150 (SHADGT_WARM_COMPUTE_REFRESH=0: as before): a recipe was written once and
+            // FIX-GT7-150: a recipe was written once and
             // never again, so once a renderer update changed a program's translation the warm-up
             // went on building the old code at every start while the pipeline of the new code was
             // built here, the game waiting: on a PC whose recipes were five days old, the same 16
@@ -1046,11 +938,8 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
             // that took long although its recipe was there has a recipe that did not serve: it is
             // compared with this pipeline's code and written again when different (a recipe the
             // warm-up had not reached yet is the same, and left alone).
-            static const bool refresh = [] {
-                // GT7 by default; GT Sport keeps its recipes as written (PERF-260) unless =1.
-                const char* env = std::getenv("SHADGT_WARM_COMPUTE_REFRESH");
-                return env && *env ? env[0] != '0' : Common::IsGt7();
-            }();
+            // GT7 only; GT Sport keeps its recipes as written (PERF-260).
+            static const bool refresh = Common::IsGt7();
             const bool known = std::filesystem::exists(file, ec);
             if (!known || (refresh && ms >= 50.0)) {
                 std::optional<size_t> perm;
@@ -1072,9 +961,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
             }
         }
         sdata = take_sdata();
-        if (!S().key_uses_legacy) { // D10
-            RegisterPipelineData(compute_key, sdata);
-        }
+        RegisterPipelineData(compute_key, sdata);
         ++num_new_pipelines;
         MaybeSaveDriverCache();
 
@@ -1134,7 +1021,7 @@ JobShaders<PipelineCache::JobShader>::Entry* PipelineCache::JobShaderAsBefore() 
 void PipelineCache::NoteJobShader(const ComputePipeline& pipeline, const std::shared_ptr<const void>& keepalive) {
     auto* const info = const_cast<Shader::Info*>(S().infos[0]); // the cache's own
     // Only the info the pipeline was made from: that one stays as long as the pipeline does.
-    if (!info || S().key_uses_legacy || pipeline.CanonicalStages()[u32(Shader::SwStage::Compute)] != info ||
+    if (!info || pipeline.CanonicalStages()[u32(Shader::SwStage::Compute)] != info ||
         !Shader::StageSpecialization::Packable(*info)) {
         return;
     }
@@ -1182,8 +1069,7 @@ const ComputePipeline* PipelineCache::ComputePipelineAhead() {
     if (remembers) {
         if (auto* const entry = JobShaderAsBefore()) {
             auto& found = entry->found;
-            fallback_miss = compute_deferred = false;
-            S().legacy_failed = S().key_uses_legacy = false;
+            compute_deferred = false;
             S().infos[0] = found.info;
             S().modules[0] = found.module;
             compute_key = found.key;

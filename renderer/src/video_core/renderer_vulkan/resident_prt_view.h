@@ -1,14 +1,14 @@
 #pragma once
 #include <algorithm>
 #include <limits>
-#include "video_core/texture_cache/texture_cache.h"
+#include "video_core/texture_cache/image_desc.h"
 
 namespace Vulkan {
 // A sampled PRT view can exclude deliberately uncommitted leading mips.
 // Rebase only when every selected layout is byte-for-byte equivalent and its
 // complete backing validates. No hole is filled, read, or accepted as resident.
 template <class ValidBacking>
-bool RebaseResidentPrtView(VideoCore::TextureCache::ImageDesc& desc, ValidBacking&& valid) {
+bool RebaseResidentPrtView(VideoCore::ImageDesc& desc, ValidBacking&& valid) {
     const auto& info=desc.info;
     const auto& view=desc.view_info;
     const u32 first=view.range.base.level, count=view.range.extent.levels;

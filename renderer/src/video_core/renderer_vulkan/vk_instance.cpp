@@ -1998,7 +1998,7 @@ bool Instance::CreateDevice() {
             const bool has_host_time_domain = false;
 #endif
             if (has_host_time_domain) {
-                static constexpr std::string_view context_name{"vk_rasterizer"};
+                [[maybe_unused]] static constexpr std::string_view context_name{"vk_rasterizer"};
                 profiler_context = TracyVkContextHostCalibrated(
                     *instance, physical_device, *device,
                     VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,

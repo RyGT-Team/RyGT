@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
-#include <cstdlib>
 #include <limits>
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
@@ -97,7 +96,7 @@ u32 BufferAddressShift(const IR::Inst& inst, AmdGpu::DataFormat data_format) {
 class Descriptors {
 public:
     explicit Descriptors(Info& info_)
-        : info{info_}, buffer_resources{info_.buffers}, image_resources{info_.images},
+        : buffer_resources{info_.buffers}, image_resources{info_.images},
           sampler_resources{info_.samplers}, fmask_resources(info_.fmasks) {}
 
     u32 Add(const BufferResource& desc) {
@@ -124,7 +123,7 @@ public:
     }
 
     u32 Add(const SamplerResource& desc) {
-        const u32 index{Add(sampler_resources, desc, [this, &desc](const auto& existing) {
+        const u32 index{Add(sampler_resources, desc, [&desc](const auto& existing) {
             return desc.sharp_fetch == existing.sharp_fetch && desc.post_op == existing.post_op &&
                    desc.post_op_tsharp_dw3_off == existing.post_op_tsharp_dw3_off &&
                    desc.is_depth == existing.is_depth && desc.is_cube == existing.is_cube;
@@ -153,7 +152,6 @@ private:
         return static_cast<u32>(descriptors.size()) - 1;
     }
 
-    const Info& info;
     BufferResourceList& buffer_resources;
     ImageResourceList& image_resources;
     SamplerResourceList& sampler_resources;
@@ -260,13 +258,12 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
             LOG_WARNING(Render_Recompiler,
                         "FIX-GT7-125: program {:#x} ({}) uses an MSAA array T# at {} with {}: "
                         "address {:#x}, format {}/{}, {}x{}, {} samples, layers {}-{} of {}, "
-                        "pitch {}{} ({} so far)",
+                        "pitch {} ({} so far)",
                         info.pgm_hash, info.hw_stage, image_res.sharp_fetch.offsets[0],
                         inst.GetOpcode(), image.Address(), u32(image.GetDataFmt()),
                         u32(image.GetNumberFmt()), image.width + 1, image.height + 1,
                         image.NumSamples(), u32(image.base_array), u32(image.last_array),
-                        image.depth + 1, image.Pitch(),
-                        MsaaArrayEnabled() ? "" : "; SHADGT_MSAA_ARRAY_SAMPLE=0: not translated", n);
+                        image.depth + 1, image.Pitch(), n);
         }
     }
     // Port of xacidr4inx's reflection fix (RyGT 0066): keep integer accesses,
@@ -328,16 +325,14 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
         // lamp halos (vs 0x59b5b0b6) leave float data in their cube's slot on draws that don't read
         // it; the rare time it looked like an FMask, the cube's read became these constants, and
         // the draws with a real cube took that code for the rest of the session: light of 1e33,
-        // the long pink rays. SHADGT_FMASK_KEY=0: as before.
+        // the long pink rays.
         const bool size_read = inst.GetOpcode() == IR::Opcode::ImageQueryDimensions;
-        if (FMaskKeyEnabled() || size_read) {
-            const u32 index = descriptors.Add(fmask_res);
-            info.fmasks[index].size_read |= size_read;
-            LOG_WARNING(Render_Recompiler,
-                        "FIX-GT7-043: program {:#x}: the T# at {} ({:#x}) is an FMask, its reads are "
-                        "constants",
-                        info.pgm_hash, image_res.sharp_fetch.offsets[0], image.Address());
-        }
+        const u32 index = descriptors.Add(fmask_res);
+        info.fmasks[index].size_read |= size_read;
+        LOG_WARNING(Render_Recompiler,
+                    "FIX-GT7-043: program {:#x}: the T# at {} ({:#x}) is an FMask, its reads are "
+                    "constants",
+                    info.pgm_hash, image_res.sharp_fetch.offsets[0], image.Address());
 
         IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
         switch (inst.GetOpcode()) {
@@ -715,7 +710,7 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
     const auto view_type = image.GetViewType(image_res.is_array);
     // FIX-GT7-125: an MSAA array's address registers are a 2D array's (x, y, slice; 2D offsets
     // and derivatives); it is read as multisampled below (is_msaa).
-    const auto layout_type = view_type == AmdGpu::ImageType::Color2DMsaaArray && MsaaArrayEnabled()
+    const auto layout_type = view_type == AmdGpu::ImageType::Color2DMsaaArray
                                  ? AmdGpu::ImageType::Color2DArray
                                  : view_type;
     // FIX-GT7-125: the program and the T#, for a type no case below handles.
@@ -829,15 +824,11 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
     // were divided by the base mip's dimensions, so a sample at LOD n read 2^n times nearer the
     // origin. GT7's car hull shaders cull patches against an occlusion depth pyramid that way (the
     // cell at (x >> n) + 0.5 of mip n, n from the patch's size on screen); with FIX-227 they no
-    // longer culled patches in view in the race start's close-ups. SHADGT_UNNORMALIZED_MIP=0: as
-    // before. Hull shaders only (where it was verified; their stored translations have their own
+    // longer culled patches in view in the race start's close-ups.
+    // Hull shaders only (where it was verified; their stored translations have their own
     // version).
-    static const bool mip_unnormalized_on = [] {
-        const char* env = std::getenv("SHADGT_UNNORMALIZED_MIP");
-        return !(env && env[0] == '0');
-    }();
     const bool mip_unnormalized =
-        mip_unnormalized_on && info.sw_stage == SwStage::TessellationControl;
+        info.sw_stage == SwStage::TessellationControl;
     const auto is_slice = [&](u32 dim_idx) {
         return (layout_type == AmdGpu::ImageType::Color1DArray && dim_idx == 1) ||
                (layout_type == AmdGpu::ImageType::Color2DArray && dim_idx == 2);

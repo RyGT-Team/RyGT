@@ -75,12 +75,6 @@ static void EmitLdsEmulationPrologue(EmitContext& ctx) {
     } else {
         ctx.lds_vertex_base = own;
     }
-    const auto scratch_pointer = [&](Id dword) {
-        const Id address = ctx.OpIAdd(
-            ctx.U64, ctx.lds_scratch_base,
-            ctx.OpUConvert(ctx.U64, ctx.OpShiftLeftLogical(ctx.U32[1], dword, ctx.ConstU32(2u))));
-        return ctx.OpConvertUToPtr(ctx.physical_pointer_type_f32, address);
-    };
     // The writer pass: invocation 0 stores the patch's inputs, the tessellation levels are 0
     // (nothing is drawn) and the shader ends.
     const Id write_label = ctx.OpLabel();
@@ -88,17 +82,15 @@ static void EmitLdsEmulationPrologue(EmitContext& ctx) {
     ctx.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
     ctx.OpBranchConditional(writer, write_label, merge_label);
     ctx.AddLabel(write_label);
-    // PERF-GTS-458 (SHADGT_TESS_LDS_SPREAD=0: as before): the patch's invocations share the stores,
+    // PERF-GTS-458: the patch's invocations share the stores,
     // control point cp by invocation cp % invocations, one vec4 store per attribute. Before, the
     // first invocation stored every float alone (GT Sport's car bodies: 26 control points of 2
     // attributes, 208 single-float stores a patch while 3 of 4 invocations waited).
-    static const bool spread = [] {
-        const char* env = std::getenv("SHADGT_TESS_LDS_SPREAD");
-        return !(env && env[0] == '0');
-    }();
     const Id invocation = ctx.OpLoad(ctx.U32[1], ctx.invocation_id);
-    const u32 invocations = spread ? std::max(tcs.NumOutputControlPoints(), 1u) : 1u;
-    const Id in_ptr = ctx.TypePointer(spv::StorageClass::Input, ctx.F32[1]);
+    const u32 invocations = std::max(tcs.NumOutputControlPoints(), 1u);
+    // (Unused since PERF-SGT-594, but declared here all the same: without it the ids of a module change, and with them the
+    // hash stored pipelines name it by.)
+    ctx.TypePointer(spv::StorageClass::Input, ctx.F32[1]);
     const Id in_vec_ptr = ctx.TypePointer(spv::StorageClass::Input, ctx.F32[4]);
     const Id physical_vec4 = ctx.TypePointer(spv::StorageClass::PhysicalStorageBuffer, ctx.F32[4]);
     for (u32 first = 0; first < invocations && first < num_cp; ++first) {
@@ -116,26 +108,15 @@ static void EmitLdsEmulationPrologue(EmitContext& ctx) {
                     ctx.OpIMul(ctx.U32[1], ctx.OpIAdd(ctx.U32[1], own, ctx.ConstU32(cp)),
                                ctx.ConstU32(num_attrs * 4)),
                     ctx.ConstU32(attr * 4));
-                if (spread) {
-                    const Id value = ctx.OpLoad(
-                        ctx.F32[4], ctx.OpAccessChain(in_vec_ptr, ctx.input_attr_array,
-                                                      ctx.ConstU32(cp), ctx.ConstU32(attr)));
-                    const Id address = ctx.OpIAdd(
-                        ctx.U64, ctx.lds_scratch_base,
-                        ctx.OpUConvert(ctx.U64, ctx.OpShiftLeftLogical(ctx.U32[1], base_dword,
-                                                                       ctx.ConstU32(2u))));
-                    ctx.OpStore(ctx.OpConvertUToPtr(physical_vec4, address), value,
-                                spv::MemoryAccessMask::Aligned, 4u);
-                    continue;
-                }
-                for (u32 comp = 0; comp < 4; ++comp) {
-                    const Id value = ctx.OpLoad(
-                        ctx.F32[1], ctx.OpAccessChain(in_ptr, ctx.input_attr_array,
-                                                      ctx.ConstU32(cp), ctx.ConstU32(attr),
-                                                      ctx.ConstU32(comp)));
-                    const Id dword = ctx.OpIAdd(ctx.U32[1], base_dword, ctx.ConstU32(comp));
-                    ctx.OpStore(scratch_pointer(dword), value, spv::MemoryAccessMask::Aligned, 4u);
-                }
+                const Id value = ctx.OpLoad(
+                    ctx.F32[4], ctx.OpAccessChain(in_vec_ptr, ctx.input_attr_array,
+                                                  ctx.ConstU32(cp), ctx.ConstU32(attr)));
+                const Id address = ctx.OpIAdd(
+                    ctx.U64, ctx.lds_scratch_base,
+                    ctx.OpUConvert(ctx.U64, ctx.OpShiftLeftLogical(ctx.U32[1], base_dword,
+                                                                   ctx.ConstU32(2u))));
+                ctx.OpStore(ctx.OpConvertUToPtr(physical_vec4, address), value,
+                            spv::MemoryAccessMask::Aligned, 4u);
             }
         }
         ctx.OpBranch(stored_label);
@@ -363,7 +344,7 @@ void ConvertPositionToClipSpace(EmitContext& ctx) {
 static bool DiagConstantOutput(u64 hash) {
     static const std::vector<u64> hashes = [] {
         std::vector<u64> list;
-        const char* env = std::getenv("SHADGT_DIAG_FS_CONST");
+        const char* env = Common::DiagEnv("SHADGT_DIAG_FS_CONST");
         for (const char* at = env ? env : ""; *at;) {
             char* end = nullptr;
             const u64 value = std::strtoull(at, &end, 16);

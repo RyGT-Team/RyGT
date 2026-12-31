@@ -229,8 +229,8 @@ u64 RecipeSignature(const Instance& instance, const Shader::Profile& p) {
     if (p.bindless) add(u64((Shader::Backend::SPIRV::BindlessWalkBranchEnabled() ? 5 : 4) + (Shader::BindlessConstantsByAddress() ? 8 : 0)));
     if (Shader::SharedRangeChecks()) add(540); // FEAT-SGT-540: only when on, for the same reason
     if (const u32 wide = p.bindless ? Shader::WideConstants() : 0; wide != 0) add(546 + 1000 * wide + 10000 * Shader::WideConstantsLeast()); // PERF-SGT-546
-    const std::array<const char*, 4> policies{std::getenv("SHADGT_DISABLE_PERF"),
-        std::getenv("SHADGT_FMASK_KEY"), std::getenv("SHADGT_UNNORMALIZED_MIP"),
+    // PERF-SGT-594: two switches are gone, their places stay: without them the number changes and no recipe made before is found.
+    const std::array<const char*, 4> policies{std::getenv("SHADGT_DISABLE_PERF"), nullptr, nullptr,
         std::getenv("SHADGT_FLOAT_ATOMIC_EXACT")};
     for (const char* str : policies) {
         if (str) for (; *str; ++str) add(static_cast<unsigned char>(*str));

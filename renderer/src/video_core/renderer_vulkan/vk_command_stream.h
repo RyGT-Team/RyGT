@@ -29,12 +29,11 @@ namespace Vulkan {
 
 class Scheduler;
 
-/// PERF-084: which of a session's command buffers a command goes to (PERF-GT7-018: Slot, the
-/// command buffer the command carries).
-enum class CmdTarget : u8 { Primary, Upload, Slot };
+/// PERF-084: the session's command buffer, or (PERF-GT7-018: Slot) the one the command carries.
+enum class CmdTarget : u8 { Primary, Slot };
 
 /// PERF-084: the command buffer a replayed command goes to (the scheduler's command thread).
-vk::CommandBuffer ReplayCommandBuffer(Scheduler& scheduler, CmdTarget target);
+vk::CommandBuffer ReplayCommandBuffer(Scheduler& scheduler);
 
 #if !defined(NDEBUG)
 /// DIAG-GTS-460: counts each barrier recorded through a CmdBuf by the source line that asked for
@@ -291,7 +290,7 @@ private:
         if constexpr (target == CmdTarget::Slot) {
             f(vk::CommandBuffer{});
         } else {
-            f(ReplayCommandBuffer(scheduler, target));
+            f(ReplayCommandBuffer(scheduler));
         }
         f.~F();
     }
@@ -420,7 +419,7 @@ class CmdBuf {
 public:
     CmdBuf() noexcept = default;
     explicit CmdBuf(vk::CommandBuffer direct_) noexcept : direct{direct_} {}
-    CmdBuf(CommandRing* ring_, CmdTarget target_) noexcept : ring{ring_}, target{target_} {}
+    explicit CmdBuf(CommandRing* ring_) noexcept : ring{ring_} {}
     /// PERF-GT7-018: records into the ring for the command buffer at *slot_, which the thread
     /// replaying the ring fills in (a list it makes itself) and reads when it replays.
     CmdBuf(CommandRing* ring_, const vk::CommandBuffer* slot_) noexcept
@@ -745,29 +744,6 @@ public:
                 cmd.pushDescriptorSetKHR(bind_point, layout, set, count, copied);
             };
         });
-    }
-
-    /// PERF-GTS-371: writes to descriptor sets not bound yet, made where the commands that bind
-    /// them are replayed (in order, so before those binds) instead of on the recording thread.
-    /// False when there is no ring or a write cannot be copied: the caller writes them itself.
-    bool updateDescriptorSets(vk::Device device,
-                              vk::ArrayProxy<const vk::WriteDescriptorSet> const& writes) const {
-        if (!ring) {
-            return false;
-        }
-        for (const auto& write : writes) {
-            if (write.pNext != nullptr) {
-                return false;
-            }
-        }
-        Record(DescriptorWriteBytes(writes), [&](CommandRing::Extra& extra) {
-            const auto* copied = CopyDescriptorWrites(extra, writes);
-            const u32 count = writes.size();
-            return [=](vk::CommandBuffer) {
-                device.updateDescriptorSets(count, copied, 0, nullptr);
-            };
-        });
-        return true;
     }
 
     void bindDescriptorSets(vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
@@ -1129,11 +1105,7 @@ private:
             });
             return;
         }
-        if (target == CmdTarget::Primary) {
-            ring->Record<CmdTarget::Primary>(extra_bytes, build);
-        } else {
-            ring->Record<CmdTarget::Upload>(extra_bytes, build);
-        }
+        ring->Record<CmdTarget::Primary>(extra_bytes, build);
     }
 
     template <typename T, typename F>
@@ -1222,7 +1194,6 @@ private:
 
     vk::CommandBuffer direct{};
     CommandRing* ring{};
-    CmdTarget target{CmdTarget::Primary};
     const vk::CommandBuffer* slot{}; ///< PERF-GT7-018
 };
 

@@ -9,9 +9,6 @@
 #include "video_core/renderer_vulkan/prepared_descriptor_key.h"
 #include "video_core/renderer_vulkan/async_mirror_pool.h"
 #include "video_core/renderer_vulkan/optional_mirror_budget.h"
-#include "ryty_gpu/native/prepared_sampled_view_proof.h"
-#include "ryty_gpu/native/prepared_proof_context.h"
-#include "ryty_gpu/native/prepared_lifetime.h"
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -31,6 +28,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <map>
@@ -344,44 +342,10 @@ public:
     /// NAT-116: saves the render targets noted while the rasterizer collected a frame.
     void DumpFrame(const std::filesystem::path& dir);
 
-    /// OPT-010 (SHADGT_NATIVE_PREPARE=1): whether game job threads prepare draws.
-    static bool PrepareEnabled();
-    /// Whether the prepared draws are used (the recorder takes them, the command thread trusts them).
-    static bool PreparedOn();
     /// PERF-GT7-010 (on by default, PERF-419-GTS): whether the native threads run above normal priority.
     static bool BoostOn();
-    /// PERF-GT7-013..016 (SHADGT_NATIVE_NEXT=1, A/B mode C): the draw path's next changes under test.
-    static bool NextOn();
-    /// PERF-GT7-018: whether new lists are recorded by the scheduler's command thread.
-    static bool RingOn();
     /// PERF-GT7-008 (B): on the recorder when it runs out of work, the next list is begun.
     void BeginAhead();
-    /// OPT-012: on the command thread, whether a job thread prepared the draw at the packet
-    /// (with its stages): then the command thread doesn't select its pipeline.
-    bool HasPrepared(const void* packet);
-    /// FIX-GTS-492: whether a prepared draw ends with the command memory it was made from
-    /// (SHADGT_PREPARED_LIFETIME=0: it stays until a draw takes it, as before).
-    static bool PreparedLifetimeOn();
-    /// FIX-GTS-492: what a job reads as it ends, while its command memory is certainly its own,
-    /// for the walk that prepares its draws (now, or later on a prepare worker).
-    u64 PreparedSerial() const {
-        return retired_commands.Serial();
-    }
-    /// FIX-GTS-492: the calling thread walks a job that read `serial` as it ended.
-    static void SetWalkSerial(u64 serial);
-    /// FIX-GTS-492: an end-of-pipe interrupt is about to tell the game it has this command memory
-    /// back (what the command thread decoded since the last one): the prepared draws kept under
-    /// packets in it are dropped, and no walk begun before can publish there. Any thread;
-    /// `ranges` comes back sorted and merged.
-    void RetirePreparedDraws(std::vector<Native::CommandRange>& ranges);
-    /// OPT-010: on a game job thread whose walk reached a draw (`regs` its state there) and
-    /// found its built pipeline, the stage infos holding the draw's user data: the draw's
-    /// bindings worked out ahead for the recorder (see PreparedDraw).
-    void PrepareJobDraw(const void* packet, u32 epoch, const AmdGpu::Regs& regs,
-                        const GraphicsPipeline& pipeline,
-                        std::shared_ptr<const void> pipeline_keepalive,
-                        std::span<const Shader::Info* const> stages, bool is_indexed,
-                        u32 index_offset);
 
     /// FIX-SGT-357: the default when SHADGT_OCCLUSION_PREDICATION is not set (false on AMD).
     static void SetOcclusionPredicationDefault(bool on);
@@ -448,7 +412,7 @@ private:
         Pipeline::WriteSets write_sets; ///< SHD-002: the set of each write
         std::array<std::span<const vk::WriteDescriptorSet>, Shader::Backend::MaxDescriptorSets> grouped_writes{};
         bool groups_ready = false;
-        void AppendStorageWrite(u32 slot, bool in_place);
+        void AppendStorageWrite(u32 slot);
         void PrepareWriteGroups();
         vk::PipelineLayout key_layout{};
         void PrepareDescriptorKeys(const Pipeline& pipeline);
@@ -651,7 +615,7 @@ private:
         std::unique_ptr<BindPart> bind = std::make_unique<BindPart>(); ///< never null (PERF-GT7-422)
         std::unique_ptr<Native::Rhi::CommandList> wrapped_list;
         Native::Rhi::CommandList* list = nullptr;
-        /// PERF-GT7-018: into the command thread's ring for a list it records (RingOn).
+        /// PERF-GT7-018: into the command thread's ring for a list it records (RingEnabled).
         CmdBuf cmd{};
         bool rendering = false;
         RenderState render{};
@@ -744,14 +708,6 @@ private:
         u64 chunk_size = 0;
         vk::Buffer chunk_handle{};
         u8* chunk_mapped = nullptr;
-        u64 upload_incarnation = 1;
-        // Flattened user data is read-only. Keep the last immutable upload for each
-        // stage until this command list retires; compare bytes, never just addresses.
-        struct FlatUpload {
-            std::vector<u8> bytes; // CPU-cached reference; never read back upload memory
-            vk::DescriptorBufferInfo binding{};
-        };
-        std::array<FlatUpload, Shader::MaxStageTypes> flat_uploads{};
         std::vector<std::unique_ptr<Native::Rhi::Buffer>> keep; ///< alive until the list ran
         std::vector<std::shared_ptr<void>> imported_view_leases;
         std::vector<std::shared_ptr<void>> writeback_plan_leases;
@@ -1049,7 +1005,6 @@ private:
     void RetireTemporalPicture(std::shared_ptr<TemporalScratchImage>& slot);
     void SealTemporalPictures(u64 tick);
     void CollectTemporalPictures(u64 completed);
-    static bool TemporalRetirementEnabled();
     void ReleaseTemporalPicture(std::shared_ptr<TemporalScratchImage>& picture);
     void ClearTemporalPictures();
     /// DLSS-GT7-001: the HUD split for this frame: a wide screen's, or a frame with the pass.
@@ -1080,7 +1035,6 @@ private:
     /// DIAG-GTS-460: Diagnostics builds count the rendering scopes ended by the line that ended them.
     void EndRendering(u32 reason = 0,
                       std::source_location where = std::source_location::current());
-    bool ContinueSmallParallelPass(const RenderState& target, u32 reason, bool safe);
     void BeginRendering(const RenderState& state);
     /// FEAT-SGT-511: our pictures for a pass into the wet road's mirror, and what the passes left in them.
     struct SmoothMirrorPictures {
@@ -1160,13 +1114,7 @@ private:
     Chunk TakeChunk(u64 size, bool may_fail = false);
     bool RelieveDeviceMemory(); // FIX-SGT-140
     void TrimIdleChunks();
-    vk::DescriptorBufferInfo UploadFlatData(u32 stage, const u8* source, u32 size, bool* backing_proven = nullptr);
     vk::DescriptorPool TakeDescriptorPool();
-    /// PERF-GTS-399: a list for the recorder to go on in after a parallel pass (not begun): one
-    /// recorded through the command ring when the ring is on for parallel recording, else a
-    /// secondary of this thread. And the command stream of a list of either kind.
-    Native::Rhi::CommandList* AcquireReplacementList();
-    CmdBuf StreamCmdOf(Native::Rhi::CommandList& list) const;
     /// PERF-GTS-375: descriptor sets with dynamic buffer offsets kept across command lists.
     /// Recorder thread only. An entry goes when a handle it holds is about to be destroyed
     /// (Native::DeadHandles); its set stays unused in its pool until the next Flush.
@@ -1186,50 +1134,14 @@ private:
         std::vector<vk::DescriptorPool> pools;
         u64 unused_sets = 0; ///< sets whose layout was destroyed, still in the pools
         u64 hits = 0, made = 0, dropped = 0, flushes = 0, rewritten = 0;
-        /// PERF-GTS-398: the handles DropLongSets was given, in order (a ring; `dead_count`
-        /// is how many in all). A set made late for a draw recorded before one of its
-        /// handles died is not kept.
-        std::array<u64, 4096> dead_ring{};
-        u64 dead_count = 0;
-        u64 late_hits = 0, late_made = 0, late_not_kept = 0;
     };
     LongSets long_sets;
     static constexpr size_t LongSetLimit = 200000;
     alignas(64) std::atomic<bool> long_sets_over_limit{false};
-    bool skip_empty_long_sets_upkeep = false;
-    /// PERF-GTS-398: with parallel recording the pass workers look sets up and make them too:
-    /// then everything of `long_sets` is read and changed under this.
+    /// FEAT-SGT-022: the binder looks sets up and makes them too: then everything of `long_sets` is read and changed under this.
     alignas(64) std::mutex long_sets_mutex;
     /// The recorder: dead handles' sets dropped, the table flushed when it is too large.
     void LongSetsUpkeep();
-    /// PERF-GTS-377: upload memory the job threads copy a prepared draw's constants into, so
-    /// the recorder only binds them. One buffer used as a ring; positions only grow (the offset
-    /// is the position modulo the capacity). A draw's bytes hold until the head is a whole
-    /// capacity past them (checked at commit), and no thread writes into a 1 MB segment before
-    /// the GPU ran the lists that bound bytes of it.
-    struct AheadArena {
-        static constexpr u64 SegmentBits = 20;
-        static constexpr u64 Align = 64;
-        /// A segment's mark: the lap in the high bits, the GPU tick in the low ones.
-        static constexpr u64 TickBits = 44;
-        static constexpr u64 TickMask = (u64{1} << TickBits) - 1;
-        std::unique_ptr<Native::Rhi::Buffer> buffer;
-        vk::Buffer handle{};
-        u64 capacity = 0;
-        std::atomic<u8*> mapped{nullptr}; ///< set last: the job threads' sign that it is there
-        std::atomic<u64> head{0};
-        std::unique_ptr<std::atomic<u64>[]> busy; ///< by segment: its mark (lap and GPU tick)
-        std::atomic<u64> copied{0}, refused{0};   ///< by the job threads
-        u64 bound = 0, stale = 0;                 ///< by the recorder
-        bool tried = false;
-    };
-    AheadArena ahead_arena;
-    void EnsureAheadArena();
-    /// A job thread: space for `size` bytes. False when there is none now.
-    bool AheadAllocate(u32 size, u64& position, u8*& data);
-    /// The recorder: the bytes at `position` are still the draw's, and stay until the GPU ran
-    /// the list being recorded. False when they were written over.
-    bool AheadCommit(u64 position, u32 size, vk::DescriptorBufferInfo& info);
     vk::DescriptorSet MakeLongSet(vk::DescriptorSetLayout layout);
     /// FIX-GTS-503: false (the set not kept) when it holds a sampler dropped since its handles
     /// were looked up: the drop's note may already have been taken, and nothing would drop it.
@@ -1273,23 +1185,17 @@ private:
                    })->first < to;
         }
 
-        void MarkDownloadPage(VAddr page, bool deduplicate) {
-            if (deduplicate) {
-                const VAddr number = page >> 18;
-                const u64 bit = u64{1} << ((page >> 12) & 63);
-                auto& group = recent_downloads[number % recent_downloads.size()];
-                if (group.number == number && (group.bits & bit)) return;
-                dirty_pages.push_back(page);
-                if (group.number != number) group = {number, 0};
-                group.bits |= bit;
-            } else {
-                dirty_pages.push_back(page);
-            }
+        void MarkDownloadPage(VAddr page) { // PERF-SGT-231: a page marked lately is in the list
+            const VAddr number = page >> 18;
+            const u64 bit = u64{1} << ((page >> 12) & 63);
+            auto& group = recent_downloads[number % recent_downloads.size()];
+            if (group.number == number && (group.bits & bit)) return;
+            dirty_pages.push_back(page);
+            if (group.number != number) group = {number, 0};
+            group.bits |= bit;
             dirty_sorted = false;
         }
     };
-    bool read_clean_sources = false;
-    bool dedup_download_pages{};
     std::map<VAddr, Region> regions; ///< by begin; guarded by mutex
     /// PERF-SGT-046: `regions` as flat sorted arrays for RegionOver (about 230 regions in a GT7
     /// race fit in L1; the tree's nodes are scattered). Rebuilt after every change of `regions`,
@@ -1315,8 +1221,6 @@ private:
     /// were last copied in (taken at the write fault; guarded by region_dirty_mutex).
     tsl::robin_map<VAddr, std::unique_ptr<std::array<u8, 4096>>, Common::AddressHash> page_snapshots; // PERF-GT7-721
     std::atomic<u64> snapshots_taken{0}; ///< PERF-SGT-473: raised with each, before its page opens
-    std::unordered_map<VAddr, u64> cpu_recent_pages; ///< under region_dirty_mutex
-    std::unordered_set<VAddr> ahead_pages; ///< under region_dirty_mutex
     std::unordered_set<VAddr> remapped_pages; ///< complete newly mapped pages awaiting refresh
     /// DIAG-GTS-411: pages marked as written in 10 s, by what marked them: 0 a CPU write fault,
     /// 1 the pages unwatched ahead of one, 2 a new mapping, 3 a picture copied back to memory,
@@ -1327,9 +1231,7 @@ private:
         u64 pages = 0, refreshes = 0;
     };
     std::unordered_map<VAddr, DiagRegionRefresh> diag_region_refresh; ///< recorder, by begin
-    std::unordered_map<VAddr, u64> fault_chunks; ///< under region_dirty_mutex
     tsl::robin_map<VAddr, std::vector<std::pair<VAddr, VAddr>>, Common::AddressHash> downloaded_ranges; // PERF-GT7-721
-    void FaultAhead(VAddr begin, VAddr end);
     struct WrittenBefore {
         VAddr address{}, begin{}, end{};
         u64 size{};
@@ -1624,21 +1526,6 @@ private:
     std::mutex fault_pages_mutex;
     std::unordered_map<VAddr, FaultPage> fault_pages;
     void NoteFaultPages(VAddr begin, VAddr end);
-    /// PERF-GT7-030: after a write fault in a region page (its copy kept, FIX-173), the other
-    /// still watched pages of its 64 KB chunk and region are opened too, when the chunk faulted
-    /// within the last 8 frames: GT7 writes such chunks whole, a page at a time, every ~4 frames.
-    /// FIX-GT7-006 (under region_dirty_mutex): the regions' cpu_pages as FaultAhead may read
-    /// them from any thread (page: frame the CPU last wrote it), and the pages it opened that no
-    /// refresh has copied in yet.
-    std::atomic<u64> fault_ahead_faults{};
-    std::atomic<u64> fault_ahead_pages{};
-    std::atomic<u64> fault_ahead_pictures{}; ///< FIX-GT7-018: pages left shut for a picture
-    /// FIX-GT7-020 (under region_dirty_mutex): region pages a picture's download writes, copied
-    /// in whole at their next refresh; of them (recorder), those that had a copy from before,
-    /// and those PERF-GT7-030 had opened.
-    std::unordered_set<VAddr> downloaded_pages;
-    u64 downloaded_with_copy = 0;
-    u64 downloaded_ahead = 0;
     u64 draws_at_frame = 0; ///< DIAG-GT7-011: stats.draws at the last frame's end
     std::string FaultPagesText(); ///< the window's pages, then cleared
     bool one_off_kinds_changed = false;
@@ -1895,9 +1782,8 @@ private:
     };
     using TextureMemo = TextureMemoOf<TextureMemoViews>;
     static_assert(sizeof(TextureMemo) == 128);
-    using JobTextureMemo = TextureMemoOf<4>; ///< OPT-010's, per job thread (thread-local)
     size_t TextureMemoSlot(const std::array<u64, 4>& raw_sharp, u32 memo_flags) const;
-    std::atomic<u64> unmap_generation{0}; ///< (OPT-010: read by job threads)
+    std::atomic<u64> unmap_generation{0};
     /// NAT-107: a guest range gathered on the GPU from the imported views holding it, into a
     /// buffer of the list (none when part of it is not imported).
     std::optional<std::pair<vk::Buffer, u64>> GatherOnGpu(VAddr address, u64 size);
@@ -2023,9 +1909,6 @@ private:
     std::map<std::array<u64, 3>, GpuKind> gpu_time_kinds;
     u64 gpu_time_first_frame = 0;
     u32 gpu_time_trace = 0;
-    /// OPT-013..015 (SHADGT_NATIVE_REUSE=0 turns them off): work the previous draws of the list
-    /// already did is not done again.
-    static bool ReuseOn();
     /// DIAG-GT7-003 (SHADGT_NATIVE_AB=1): the change under test alternates with the defaults
     /// every 10 s report window (A the defaults without PERF-GT7-018, B with it), each window's
     /// cost logged.
@@ -2377,9 +2260,6 @@ private:
         bool indexed = false;
         u32 count = 0, instances = 0, vertex_offset = 0, first_instance = 0;
     };
-    /// PERF-GT7-060 (on; SHADGT_NATIVE_LDS_BATCH=0 off): the FIX-227 draws of a
-    /// run share one barrier.
-    static bool LdsBatchOn();
     static bool CaptureLdsReader(LdsReader& reader, const DrawBindings& bindings);
     void BindGraphics(Stream& s, const GraphicsPipeline& pipeline,
                       const std::shared_ptr<const void>& owner);
@@ -2766,13 +2646,11 @@ private:
     void WrittenSubresources(const Native::ImageEntry* entry, u64 at, const DrawnRange* range);
     /// FIX-208: the version of one subresource (the picture's when it keeps none of its own).
     static u64 SubVersion(Native::ImageEntry& entry, u32 mip, u32 layer);
-    static bool SubVersionsOn();
     /// NAT-104: copies the newer pictures of the render targets a texture is made of into it.
     void RefreshSources(Native::ImageEntry& texture);
     void CheckAndRefreshSources(Native::ImageEntry& texture);
     /// FIX-212: a depth target and a colour target of its layout at its address (D16/R16,
-    /// D32/R32) are one picture: the other's newer one is copied in before either is used
-    /// (SHADGT_NATIVE_DEPTH_TWINS=0 off).
+    /// D32/R32) are one picture: the other's newer one is copied in before either is used.
     void SyncDepthTwin(Native::ImageEntry& entry);
     /// PERF-GT7-734 (SHADGT_VR_SHADOW_TILE): the R16 picture holds only these tiles newer than its depth twin;
     /// the rest of it is old. Any other use of it first brings the depth picture up to date.
@@ -2794,13 +2672,8 @@ private:
     void CarryShadowTiles(Native::ImageEntry& depth, Native::ImageEntry& color, ShadowTiles& tiles);
     /// FIX-210: before a draw into a target that is mips or layers of a larger one (FIX-197),
     /// the subresources of the drawn view that the larger one holds newer pictures for are
-    /// copied in (SHADGT_NATIVE_PART_SYNC=0 off).
+    /// copied in.
     void SyncPartFromWholes(Native::ImageEntry& part, const DrawnRange& range);
-    static bool PartSyncOn();
-    /// FIX-207: textures made of targets made of targets (SHADGT_NATIVE_WHOLE_SOURCES=0 off), and
-    /// the version of such a whole: that of its newest part.
-    static bool WholeSourcesOn();
-    static u64 WholeVersion(Native::ImageEntry& source);
     /// PERF-GT7-867: the cube's level and face over the memory of `part`, the small picture a T# resolved to, ready to be
     /// bound in its place and noted in b.cube_parts; none: the small picture is bound, as before.
     std::optional<CubePart> CubePartOf(Native::ImageEntry& part, const AmdGpu::Image& tsharp,
@@ -2830,189 +2703,11 @@ private:
 #endif
     void Report();
 
-    /// OPT-010: a draw's bindings worked out on the game job thread that recorded it, before
-    /// the command processor reaches it: BindStages' lookups (buffers bound from regions or
-    /// guest memory, textures from existing pictures and their views, samplers) with nothing
-    /// done that must happen in GPU order (no picture or region made, nothing copied, uploaded
-    /// or rewritten; upload memory is filled later). The recorder takes it by the draw packet's
-    /// address and uses it when it was made for the same pipeline and user data and no
-    /// picture, region or mirror over what it binds was made or dropped since (and no memory
-    /// unmapped); then it does the ordered part (pending rewrites, copies in, upload memory).
-    struct PreparedDraw {
-        const void* packet = nullptr;
-        u32 epoch = 0;
-        /// FEAT-SGT-022: the last binder job binding from this draw's bindings (0: none); the
-        /// draw is given back only once that job has run.
-        u64 binder_job = 0;
-        const GraphicsPipeline* pipeline = nullptr;
-        std::shared_ptr<const void> pipeline_keepalive;
-        std::atomic<std::shared_ptr<void>> ahead_descriptor_lease;
-        // Producer-only metadata, published by the existing prepared-draw shard.
-        struct CpuProof {
-            struct StageSchema { u64 identity{}; size_t count{}; size_t table_local{SIZE_MAX}; size_t table_upload{SIZE_MAX}; };
-            std::array<StageSchema, Shader::MaxStageTypes - 1> stages{};
-            const void* prepared_identity{}; const void* pipeline_identity{}; vk::PipelineLayout pipeline_layout{};
-            const void* writes_data{}; size_t writes_size{}; const void* buffers_data{}; size_t buffers_size{}; const void* images_data{}; size_t images_size{};
-            const void* vertex_identity{}; const void* vertex_buffers_data{}; size_t vertex_buffers_size{};
-            bool descriptor_structure{},vertex_shape{},vertex_bindings{},vertex_pnext{};
-            std::array<u64,2> image_seal_mask{}; u64 image_seal_infos{},image_seal_rows{},image_seal_epoch{}; const void* image_seal_owner{};
-            std::array<const void*, Shader::Backend::MaxDescriptorSets> group_data{};
-            std::array<size_t, Shader::Backend::MaxDescriptorSets> group_sizes{};
-            size_t ordinary_writes{}, ordinary_buffers{}, ordinary_images{};
-            u32 counts_push{}; bool counts_valid{};
-            u32 push_index{}; const void* push_data{}; size_t push_size{}, push_buffer_first{}, push_buffer_count{};
-            std::shared_ptr<void> push_snapshot;
-        } cpu_proof;
-        // Bounded producer action plan; capacity is retained when the draw is recycled.
-        struct DescriptorAction {
-            u32 upload_size{};
-            u16 buffer_first{}, stage_local{};
-            u8 range_hint{255}, region_hint{255};
-            u8 stage_index{255};
-            // 0: no matching upload, 1: unique matching upload, 2: use the original scan.
-            u8 upload_match{2};
-            bool is_buffer{};
-        };
-        static_assert(sizeof(DescriptorAction)==16);
-        std::vector<DescriptorAction> descriptor_actions;
-        // Factory-proven buffer prefix; any failed guard retains the original loop.
-        bool buffer_prefix_sealed{}, buffer_prefix_clip{};
-        const VideoCore::DirectMemory* buffer_prefix_direct{};
-        u64 buffer_prefix_l1{}, buffer_prefix_zero{};
-        boost::container::small_vector<std::pair<VAddr,VAddr>,4> buffer_prefix_ranges;
-
-        std::array<u64, Shader::MaxStageTypes> stage_hashes{};
-        u64 image_generation = 0;
-        u64 buffer_seq = 0;
-        u64 unmap_gen = 0;
-        u64 sampler_drops = 0; ///< FIX-GTS-503
-        DrawBindings bindings;
-        // Private heap packet metadata; no NativeRenderer layout change.
-        std::vector<Native::Parallel::SampledViewProof<vk::ImageView>> sampled_view_proofs;
-        std::shared_ptr<Native::Parallel::ProofProducerContext> proof_context;
-        u64 proof_mode_state{};
-        struct RegionUse {
-            Region* region;
-            VAddr address;
-            u64 size;
-            bool operator==(const RegionUse& other) const { return region == other.region && address == other.address && size == other.size; }
-        };
-        boost::container::small_vector<RegionUse, 4> regions;
-        std::vector<std::pair<VAddr, VAddr>> image_ranges;
-        /// PERF-GTS-404: the own range (address and size) of every picture held in
-        /// bindings.sampled and bindings.stored, as the registry logs it when it evicts one.
-        std::vector<std::pair<VAddr, VAddr>> picture_ranges;
-        /// PERF-GTS-405: the ranges of the mirrors held in `mirrors`.
-        boost::container::small_vector<std::pair<VAddr, VAddr>, 4> mirror_ranges;
-        std::vector<std::pair<VAddr, VAddr>> buffer_ranges;
-        /// Upload memory (flattened user data, clip planes, D3 tables): bytes copied at commit
-        /// into the list's upload memory, and the buffer info that binds them.
-        struct Upload {
-            u32 info = 0;
-            u32 offset = 0;
-            u32 size = 0;
-            s32 flat_stage = -1; ///< >= 0: that stage's flattened user data, the recorder's
-            /// PERF-GTS-377: where the job thread already copied the bytes in the ahead arena
-            /// (NoAhead: not there; copied at commit as before).
-            u64 ahead = ~u64{0};
-        };
-        std::vector<u8> upload_bytes;
-        boost::container::small_vector<Upload, 4> uploads;
-        u64 upload_receipt_incarnation = 0;
-        u32 null_images = 0;
-        /// OPT-011: vertex inputs and buffers and the index buffer (not for quad lists), as
-        /// ResolveVertexBuffers and ResolveIndices work them out; the V#s they came from (a
-        /// hash), the mirrors bound (copied in at commit) and the ranges read in place (mirror
-        /// candidates, noted at commit).
-        bool native_vertex_receipt = false, native_index_receipt = false;
-        bool has_vertices = false;
-        std::unique_ptr<VertexIndexState> vertex_index;
-        u64 vertex_hash = 0;
-        bool indexed = false;
-        u32 index_offset = 0;
-        VAddr index_address = 0;
-        boost::container::small_vector<Mirror*, 4> mirrors;
-        boost::container::small_vector<std::pair<VAddr, u64>, 4> in_place;
-        /// OPT-012: the stages as the job thread matched them (what the command thread's
-        /// selection would copy): the recorder installs them when the command thread didn't
-        /// select (HasPrepared).
-        struct StageCopy {
-            bool present = false;
-            VAddr pgm_base = 0;
-            u32 num_user_data = 0;
-            std::array<u32, 16> user_data{};
-            std::vector<u32> flattened;
-        };
-        std::array<StageCopy, Shader::MaxStageTypes> stage_copies;
-        struct SamplerOrigin { size_t slot{}; vk::Sampler handle{}; };
-        boost::container::static_vector<SamplerOrigin,Shader::NUM_SAMPLERS*(Shader::MaxStageTypes-1)> sampler_origins;
-        u64 sampler_origins_epoch{};
-        bool sampler_origins_valid{true};
-        /// PERF-GTS-392: given back without Reset; NewPrepared resets it on the thread that
-        /// takes it (written and read under prepared_pool_mutex's ordering).
-        bool reset_pending = false;
-        /// PERF-GTS-398 (set by the recorder when the draw goes into a pass packet): how many
-        /// handles had died by then, and the tick after which a set made for it may be reused.
-        u64 late_dead_seq = 0, late_retire_tick = 0;
-        /// PERF-GTS-403: sampled pictures the job thread did not find (they are made in GPU
-        /// order): where their views go in bindings.images, and what the recorder looks them
-        /// up and views them with at commit.
-        struct MissingPicture {
-            u32 first = 0;
-            u32 constant_mip = 0;
-            u8 bindings = 0;
-            u8 fallback = 0;
-            bool cube = false;
-            VideoCore::ImageInfo info;
-            VideoCore::ImageViewInfo view_info;
-        };
-        std::vector<MissingPicture> missing_pictures;
-        /// FEAT-SGT-083: a retained draw (kept by its identity tag across frames, never put in
-        /// the shards): the tag, the frame it last drew, the sampler border colour base it was
-        /// worked out with, and its images and push block as committed (RecordDraw changes both
-        /// in place: feedback layouts, depth snapshots, sample locations).
-        u64 retained_tag = 0;
-        u64 retained_frame = 0;
-        u64 retained_border = 0;
-        /// What its in-place buffer answers also stood on, as PERF-SGT-457's memo has it: the
-        /// imported views' epoch and the end of the game's per-frame memory (the cuts).
-        u64 retained_views = 0;
-        u64 retained_cut = 0;
-        Common::PlainList<vk::DescriptorImageInfo, Shader::NUM_IMAGES> retained_images;
-        Shader::PushData retained_push{};
-        /// FEAT-SGT-083: its stage tables and flattened user data in kept memory (blocks of
-        /// the retained arena, ~0u: none), where the push block points (a stage set's window
-        /// slot and offset), the table words and flat bytes written there, and the heap's drop
-        /// sequence its slots were looked up at. A table a list read is never written again: a
-        /// change makes a new block, and the old one goes once the GPU ran that list.
-        u32 kept_tables = ~0u;
-        u32 kept_flats = ~0u;
-        u32 kept_sets = 0;
-        std::array<u64, Shader::Backend::MaxDescriptorSets> kept_places{};
-        std::vector<u32> kept_words;
-        std::vector<u8> kept_flat;
-        u64 kept_drop = ~u64{0};
-        std::array<u64, 3> kept_inputs{}; ///< what the tables were built from: buffers, rows, images
-        /// FEAT-SGT-083: where the buffer part of its bindings ends (writes, sets: PrepareBuffers
-        /// runs before PrepareTextures), its vertex ranges, and each stage's sharps without the
-        /// buffers' addresses: a draw whose buffers moved has only that part done again.
-        u32 buffer_writes_mark = 0, buffer_sets_mark = 0;
-        std::vector<std::pair<VAddr, VAddr>> retained_vertex_ranges;
-        std::array<u64, Shader::MaxStageTypes> retained_shapes{};
-        bool kept_flat_same = false; ///< this draw's flattened user data are kept_flat
-        void Reset();
-    };
     /// OPT-010: the guest ranges whose region or mirror was made or dropped, by sequence number
-    /// (written and checked by the recorder; job threads read the sequence before looking up).
+    /// (written and checked by the recorder).
     class ChangeLog {
     public:
-        /// `mirror`: the range of a mirror made or dropped (PERF-GTS-405); else a region's.
-        void Note(VAddr begin, VAddr end, bool mirror = false);
-        /// PERF-GTS-405: as Untouched, for work that holds mirrors by pointer: a mirror made
-        /// or dropped counts only when its range meets one of `held`, the ranges of the
-        /// mirrors held. A region made or dropped over `ranges` counts as before.
-        bool UntouchedHolding(u64 since, std::span<const std::pair<VAddr, VAddr>> ranges,
-                              std::span<const std::pair<VAddr, VAddr>> held) const;
+        void Note(VAddr begin, VAddr end);
         /// Whether none of the ranges changed after `since` (false when the log no longer
         /// reaches back that far).
         bool Untouched(u64 since, std::span<const std::pair<VAddr, VAddr>> ranges) const;
@@ -3025,225 +2720,15 @@ private:
             u64 seq = 0;
             VAddr begin = 0;
             VAddr end = 0;
-            bool mirror = false;
         };
         std::array<Entry, 1024> entries{};
         std::atomic<u64> seq{0};
-
-    public:
-        /// DIAG-GTS-401: why Untouched said no: a change over the ranges, or the log too short.
-        mutable std::atomic<u64> no_changed{0}, no_lost{0};
     };
     ChangeLog buffer_log;
     ChangeLog written_log; ///< PERF-GT7-946: the pages the CPU wrote, as SortRegionWrites took them (recorder)
-    /// PERF-GTS-405: whether no region or mirror the prepared draw depends on changed after
-    /// `since` (SHADGT_PREPARED_MIRROR_EXACT=1: a mirror only when the draw holds it).
-    bool PreparedBuffersUntouched(const PreparedDraw& p, u64 since) const;
-    /// OPT-010: regions and mirrors are added and removed under it (exclusive); job threads
-    /// look regions up under it (shared).
+    /// Regions and mirrors are added and removed under it (exclusive); others look them up under it (shared).
     std::shared_mutex buffer_map_mutex;
-    struct PreparedShard {
-        std::mutex mutex;
-        /// PERF-SGT-034: a flat map (the node map's find and erase were about 2.5% of the GT7
-        /// recorder with prepared draws, the command thread looks each draw up too).
-        tsl::robin_map<const void*, PreparedDraw*, Common::PointerHash> draws;
-    };
-    std::array<PreparedShard, 64> prepared_shards;
-    /// FIX-GTS-492: the command memory the game took back at the last end-of-pipe interrupts.
-    Native::RetiredCommandMemory retired_commands;
-    /// FIX-GTS-492: prepared draws dropped with their command memory, dropped by age (their
-    /// job's commands never reached the command thread), publications refused (the walk ran
-    /// after its frame ended, or a newer one was there), ones taken for another draw, and
-    /// ones published over one still in the table (left by a job never decoded, or a second
-    /// walk of the same commands).
-    std::atomic<u64> prepared_retired{0}, prepared_aged{0}, prepared_refused{0},
-        prepared_mismatched{0}, prepared_replaced{0};
-    /// FIX-GTS-492: whether the prepared draw was made for the draw the registers describe
-    /// (Native::PreparedStagesAreTheDraws).
-    static bool PreparedIsForDraw(const PreparedDraw& p, const AmdGpu::Regs& regs);
-    PreparedShard& ShardFor(const void* packet) {
-        return prepared_shards[(reinterpret_cast<u64>(packet) * 0x9E3779B97F4A7C15ULL) >> 58];
-    }
-    std::mutex prepared_pool_mutex;
-    std::vector<std::unique_ptr<PreparedDraw>> prepared_all;
-    std::vector<PreparedDraw*> prepared_free;
-    PreparedDraw* NewPrepared();
-    void FreePrepared(PreparedDraw* draw);
-    /// PERF-GTS-398: whether every set of the draw that is not pushed can be looked up late (a
-    /// long-lived set with a complete key), and its keys are made for the pipeline.
-    bool CanBindLate(const Pipeline& pipeline, DrawBindings& b);
-    /// PERF-GTS-398: any thread that records the prepared draw: its sets from the long-lived
-    /// table (made and written when not there), their dynamic buffer counts and offsets.
-    void BindLate(PreparedDraw& p,
-                  std::array<vk::DescriptorSet, Shader::Backend::MaxDescriptorSets>& sets,
-                  std::array<u8, Shader::Backend::MaxDescriptorSets>& counts,
-                  boost::container::static_vector<u32, 128>& offsets);
-    static void BindLateThunk(void* owner, void* prepared,
-                              std::array<vk::DescriptorSet, Shader::Backend::MaxDescriptorSets>& sets,
-                              std::array<u8, Shader::Backend::MaxDescriptorSets>& counts,
-                              boost::container::static_vector<u32, 128>& offsets);
-    /// Prepared draws a pass packet points at: given back once the passes of the list have
-    /// been recorded (Splice, after the coordinator was drained).
-    std::vector<PreparedDraw*> late_bound_prepared;
-    std::vector<PreparedDraw*> late_bound_done; ///< recorded: given back at the next draw
-    /// FEAT-SGT-022 (recorder): prepared draws whose binds the binder still makes, and the
-    /// prepared draw the current draw binds from.
-    std::vector<PreparedDraw*> binder_held;
-    void ReleaseBinderHeld();
-    /// FEAT-SGT-083 (M2, SHADGT_RETAINED_DRAWS=1): the recorder's retained draws, a native
-    /// game's draw list. A draw with an identity tag (FEAT-SGT-079/080) keeps its bindings as a
-    /// prepared draw the recorder made itself; the same tag's next draw commits it (the checks
-    /// and the ordered part of OPT-010) instead of binding again. Recorder only, under mutex.
-    struct RetainedDraws {
-        tsl::robin_map<u64, PreparedDraw*> by_tag;
-        u64 swept_frame = 0;
-        /// 0 hits, 1 made, 2 not made (the prepare refused), 3 refused to keep (writes,
-        /// uploads not from user data), 4 commit turned down, 5 vertices turned down, 6 other
-        /// pipeline, 7 border colour, 8 dropped unused, 9 no tag, 10..17 the commit's reasons;
-        /// SHADGT_RETAINED_VERIFY=1: 18 hits checked, 19 full bind failed, 20 buffers, 21
-        /// images, 22 table rows or push offsets, 23 pictures differed, 27 vertices differed;
-        /// 24 dropped for the imported views' epoch, 25 for the per-frame cut, 26 not made
-        /// (backing off after commits turned down in a row).
-        /// 28 kept tables bound as they were, 29 tables built and kept, 30 built for the list
-        /// only, 31 kept tables that differed from tables built again (verify), 32 buffers
-        /// moved and done again, 33 doing them again refused, 34 sharps other than buffer
-        /// addresses changed.
-        /// M3: 35 draws bound from a retained draw, 36 retained draws made, 37/38 texture
-        /// slots answered by the record as it was / checked again or taken from the shared
-        /// memo, 39/40 the same for buffer slots, 41 dropped unused, 42 verified, 43 verify
-        /// differed, 44 texture slots looked up in full, 45 buffer slots bound the full way,
-        /// 46 verify: a buffer bound elsewhere.
-        std::array<u64, 47> counts{};
-        /// Recorder time (ns) and draws: 0 retained hits, 1 draws binding in full; the commit
-        /// or bind, and PushBindless.
-        std::array<u64, 2> bind_ns{}, push_ns{}, timed{};
-        std::array<u64, 11> refused_why{}; ///< FillPrepared's no, by its reason
-        std::array<u64, 7> kept_miss{};    ///< kept tables not bound: why
-        std::chrono::steady_clock::time_point since{};
-        /// By key (tag and pipeline): commits turned down in a row, and the frame before
-        /// which no retained draw is made for it again.
-        tsl::robin_map<u64, std::pair<u32, u64>> backoff;
-    };
-    /// The lookups of PrepareJobDraw into p (false: some binding needs the recorder).
-    bool FillPrepared(PreparedDraw& p, const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,
-                      std::span<const Shader::Info* const> stages, bool is_indexed,
-                      u32 index_offset);
-    /// SHADGT_RETAINED_VERIFY=1: the full bind beside a hit's committed bindings, compared.
-    void VerifyRetained(const PreparedDraw& kept, const AmdGpu::Regs& regs,
-                        const GraphicsPipeline& pipeline, bool is_indexed, u32 index_offset,
-                        bool vertices_committed);
-    RetainedDraws retained;
-    /// FEAT-SGT-083: kept memory for retained draws' tables and flattened user data: 1 MB
-    /// upload pages, each with a window slot every 32 KB for good, cut into blocks of 256 B to
-    /// 32 KB. A block given back is free once the GPU ran the list open then.
-    struct RetainedArena {
-        static constexpr u64 PageBytes = 1024 * 1024;
-        static constexpr u32 MaxPages = 64;
-        static constexpr u32 Classes = 8; ///< 256 << class bytes
-        struct Page {
-            std::unique_ptr<Native::Rhi::Buffer> buffer;
-            vk::Buffer handle{};
-            u8* mapped = nullptr;
-            std::array<u32, PageBytes / (32 * 1024)> windows{};
-        };
-        std::vector<Page> pages;
-        u64 bump = PageBytes; ///< in the last page
-        std::array<std::vector<u32>, Classes> free;
-        std::deque<std::pair<u64, u32>> retiring; ///< (tick, block)
-        u64 blocks = 0, refused = 0;              ///< in use; not given (full)
-    };
-    RetainedArena kept_arena;
-    /// A block (page << 16 | offset / 256 << 4 | class) of at least `bytes` (~0u: none).
-    u32 KeptAllocate(u32 bytes);
-    void KeptRetire(u32 block);
-    /// FEAT-SGT-083: the retained draw whose bindings the draw being recorded binds.
-    /// In PushBindless: the retained draw's kept tables put in the push block when they still
-    /// hold (false: built again, then StoreKeptTables).
-    bool PushKeptTables(PreparedDraw& kept, DrawBindings& b, const std::array<u64, 3>& inputs);
-    bool StoreKeptTables(PreparedDraw& kept, DrawBindings& b,
-                         std::span<const std::vector<u32>> tables, u32 used,
-                         const std::array<u64, 3>& inputs, bool check);
-    /// FEAT-SGT-083: the stage's sharps as StageHash has them, without the buffers' addresses.
-    static u64 StageShapeHash(const Shader::Info& info);
-    /// The retained draw's buffer part worked out again (its buffers moved; its pictures and
-    /// samplers stand). False: it can't be kept as it is now.
-    bool RebufferRetained(PreparedDraw& p, const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline);
-    /// Before the tables are built: the retained draw's flattened user data moved to kept
-    /// memory (false: left where the commit uploaded them).
-    bool KeepFlats(PreparedDraw& kept, const Pipeline& pipeline, DrawBindings& b);
-    static bool RetainedDrawsOn();
-    /// Makes a retained draw for the draw being recorded (nullptr when it can't be kept).
-    PreparedDraw* MakeRetained(u64 tag, const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,
-                               std::shared_ptr<const void> keepalive, bool is_indexed,
-                               u32 index_offset);
-    void DropRetained(PreparedDraw* draw);
-    void SweepRetained();
-    u32 commit_rejected = 0; ///< FEAT-SGT-083: why CommitPrepared last said no
-    /// FIX-GTS-393: the recorder, for parallel recording: whether `info` (buffer info
-    /// `info_index` of the prepared draw) binds bytes of the arena that hold until the GPU ran
-    /// the list being recorded (their segments are marked for it again).
-    bool AheadRetained(const PreparedDraw& p, size_t info_index,
-                       const vk::DescriptorBufferInfo& info);
-    /// The prepared draw for the packet, taken out of the table (none if there is none).
-    PreparedDraw* TakePrepared(const void* packet);
-    bool PrepareBuffers(const Shader::Info& stage, const AmdGpu::Regs& regs,
-                        Shader::Backend::Bindings& binding, PreparedDraw& p);
-    bool PrepareTextures(const Shader::Info& stage, const AmdGpu::Regs& regs,
-                         Shader::Backend::Bindings& binding, PreparedDraw& p);
-    bool PrepareVertices(PreparedDraw& p, const AmdGpu::Regs& regs,
-                         const GraphicsPipeline& pipeline, const Shader::Info& vs,
-                         bool is_indexed, u32 index_offset);
-    /// A vertex or index range from a region, a mirror or guest memory read in place (none
-    /// when it would need ordered work).
-    std::optional<std::pair<vk::Buffer, u64>> JobVertexBuffer(VAddr address, u64 size,
-                                                              PreparedDraw& p,
-                                                              Mirror** mirror_out,
-                                                              bool* native_receipt);
-    bool CommitPreparedVertices(PreparedDraw& p, const GraphicsPipeline& pipeline,
-                                const AmdGpu::Regs& regs, bool is_indexed, u32 index_offset,
-                                bool quad_triangles, bool trusted);
-    static u64 VertexHash(const GraphicsPipeline& pipeline, const Shader::Info& vs,
-                          u32 step_rate_0, u32 step_rate_1);
-    /// GuestBufferLookup's lookups without its side effects: none when it would make a region,
-    /// gather or copy.
-    std::optional<std::pair<vk::Buffer, u64>> JobGuestBuffer(VAddr address, u64 size, bool write,
-                                                             PreparedDraw& p);
-    /// Recorder: whether the prepared draw holds for the draw being recorded (its ordered part
-    /// is then done).
-    bool CommitPrepared(PreparedDraw& p, const GraphicsPipeline& pipeline,
-                        const AmdGpu::Regs& regs, bool trusted);
-    /// OPT-012: installs the prepared draw's stages for its pipeline (nullptr if they don't
-    /// fit it).
-    const GraphicsPipeline* InstallPrepared(PreparedDraw& p);
-    static u64 StageHash(const Shader::Info& info);
-    std::atomic<u64> shared_frame{0}; ///< OPT-010: `frame`, for job threads
-    std::atomic<u32> recorder_epoch{0};
-    struct PrepareStats {
-        std::atomic<u64> made{0}, failed{0}, replaced{0}, stale{0}, ns{0};
-        /// DIAG-GTS-401: why a job thread could not prepare a draw: 0 a buffer kind the
-        /// recorder binds, 1 a buffer cut short, 2 a region that must grow, 3 a written buffer
-        /// without a region, 4 a buffer not imported, 5 a composition texture, 6 a long array
-        /// or the grass shader, 7 the depth stand-in not made yet, 8 a picture not made yet,
-        /// 9 a storage picture that cannot be bound as one.
-        std::array<std::atomic<u64>, 10> why{};
-        std::atomic<u32> missing_logged{0};
-        std::atomic<u64> left_missing{0}; ///< PERF-GTS-403: pictures left for the recorder
-        /// DIAG-GTS-402: the pictures job threads did not find, by address: how often, the
-        /// last size asked for, how many different sizes, and one program that asked.
-        struct Missing {
-            u64 count = 0, bytes = 0, program = 0;
-            u32 width = 0, height = 0, layers = 0, levels = 0, sizes = 0, first_frame = 0;
-            u32 last_frame = 0;
-            bool depth = false;
-        };
-        std::mutex missing_mutex;
-        std::unordered_map<u64, Missing> missing;
-        /// DIAG-GTS-402 (the recorder): prepared draws turned down for their pictures, by
-        /// where the change began.
-        std::unordered_map<u64, u64> turned_down_at;
-    } prepare_stats;
-
-    const bool in_place_storage_writes;
+    std::atomic<u64> shared_frame{0}; ///< `frame`, for threads other than the recorder
     std::unique_ptr<Native::Rhi::Device> device;
     std::shared_ptr<OneOffObserver> one_off_observer;
     std::unique_ptr<AsyncMirrorPool<Native::Rhi::Buffer>> mirror_preparation;
@@ -3428,8 +2913,6 @@ private:
     /// FIX-SGT-314: around one issue of a draw: its Vulkan occlusion query when a guest query
     /// counts it, and conditional rendering when it is predicated.
     class OcclusionScope;
-    std::unique_ptr<Native::Rhi::Image> composition_scratch;
-    bool composition_scratch_initialized = false;
 
     /// PERF-GTS-368: game threads waiting for `mutex` to change mappings; the recorder steps
     /// aside for them before its next draw or dispatch (it took the lock back first every time).
@@ -3451,16 +2934,6 @@ private:
         u32 frame_try = 0; // frame's low 31 bits; top bit: the full path tried a mirror
     };
     static constexpr u32 BindMemoSets = 256; // two ways each, 32 KB
-    /// FEAT-SGT-083 (M3): a retained draw: its own copy of the buffer and texture memos its
-    /// binds used, in bind order, so a draw seen again reads one record instead of hashing each
-    /// slot into the shared tables (the texture table is 1.4 MB). Each slot keeps every check
-    /// the shared memo makes; a slot that doesn't match takes the shared memo's answer.
-    struct RetainedSlots {
-        std::vector<TextureMemo> textures;
-        std::vector<BufferBindMemo> buffers;
-        u64 frame = 0;
-    };
-
     /// FEAT-SGT-087: where a stage's T#s and S#s lie in its flattened user data, so that they are
     /// read without walking its resource lists (60 bytes a picture). Two cache lines a stage.
     struct alignas(64) PicturePlan {
@@ -3765,12 +3238,6 @@ private:
         std::array<u64, BindingSlots> binding_jobs{}; ///< each slot's last binder job
         u32 binding_next = 0;
         std::unique_ptr<BufferBindMemo[]> bind_memos;
-        /// FEAT-SGT-083 (M3): this recorder's retained draws by tag and pipeline, the one the
-        /// draw being bound uses (null: none) and where its binds are in it.
-        tsl::robin_map<u64, std::unique_ptr<RetainedSlots>> retained_slots;
-        u64 retained_slots_swept = 0;
-        RetainedSlots* active_slots = nullptr;
-        u32 texture_cursor = 0, buffer_cursor = 0;
         std::array<BufferMemo, 16384> buffer_memos{}; ///< OPT-006: 2048 thrashed
         /// PERF-SGT-120: the frame before's GuestBuffer results in call order, this frame's so
         /// far, the next one expected, and a range's hash -> its place in order_last (~0u: none).
@@ -3846,7 +3313,6 @@ private:
     RecordContext& Ctx() {
         return main_record_context;
     }
-    static bool BufferOrderOn(); ///< PERF-SGT-120
     static u64 BufferOrderHash(const std::array<u64, 3>& key);
     void BufferOrderFrame(); ///< PERF-SGT-120: at the frame's end
     const RecordContext& Ctx() const {
@@ -4065,8 +3531,7 @@ private:
     /// list (HoldsDroppedSampler) while the recorder waits for the binder with sampler_mutex held (RecycleSamplers): with
     /// that lock for both, the two waited for each other for good, minutes into a race.
     std::mutex retired_samplers_mutex;
-    /// Samplers dropped in all: binding memos and prepared draws made before a drop are not
-    /// used after it.
+    /// Samplers dropped in all: binding memos made before a drop are not used after it.
     std::atomic<u64> samplers_dropped{0};
     u64 samplers_made = 0;
     u64 sampler_stand_ins = 0;
@@ -4132,11 +3597,8 @@ private:
     std::array<std::unique_ptr<Native::Rhi::ImageView>, 2> depth_stand_in_views;
     std::array<std::atomic<VkImageView>, 2> depth_stand_in_handles{};
     /// FIX-GT7-133: the stand-in's view (made, and the image cleared, on the recorder only when
-    /// `may_create`); none when off or not made yet.
+    /// `may_create`); none when not made yet.
     vk::ImageView DepthStandIn(bool array, bool may_create);
-    /// FIX-GT7-133: SHADGT_NATIVE_DEPTH_STAND_IN is not 0. A prepared draw that needs the stand-in
-    /// before the recorder made it goes to the recorder.
-    static bool DepthStandInOn();
     /// Color targets by their CMASK address, depth targets by their HTILE address (so a clear
     /// of the metadata can be told from a clear of a picture).
     tsl::robin_set<VAddr, Common::AddressHash> known_meta; // PERF-GT7-721
@@ -4177,10 +3639,6 @@ private:
     RepeatedDraw repeated;
     const RepeatedDraw* repeating = nullptr; ///< BindBuffers takes unchanged buffers from it
     u64 stage_rebinds = 0;    ///< FIX-GT7-090: BindStages done again for that
-    PreparedDraw* binding_prepared = nullptr;
-    PreparedDraw* binding_retained = nullptr;
-    bool binding_retained_verify = false; ///< its kept tables are built again and compared
-    bool binding_retained_m3 = false;     ///< M3: the draw being bound has a retained draw
     bool in_async = false;
     std::vector<AsyncRange> async_ranges;
     std::vector<AsyncUse> async_uses;
@@ -4219,19 +3677,10 @@ private:
         /// written, pushed sets and push constants not pushed again, uploads reused.
         u64 targets_reused = 0, sets_reused = 0, sets_written = 0, pushes_skipped = 0,
             push_constants_skipped = 0, uploads_reused = 0;
-        /// OPT-010: draws bound from a prepared draw, without one, and prepared draws not used:
-        /// another pipeline, other user data, memory unmapped, pictures or buffers changed.
-        u64 flat_upload_hits = 0, flat_upload_bytes_saved = 0, flat_upload_misses = 0;
-        u64 flat_upload_bytes_hashed = 0, flat_upload_reference_bytes = 0, flat_upload_bytes_uploaded = 0;
         u64 descriptor_allocate_calls = 0, descriptor_reserve_hits = 0;
-        u64 descriptor_async_updates = 0; ///< PERF-GTS-371
-        /// DIAG-GTS-372: where the bindings and prepared-draw commits of timed draws spend time.
+        /// DIAG-GTS-372: where the bindings of timed draws spend time.
         std::array<uint64_t, 9> bind_phase_ns{};
-        std::array<uint64_t, 8> commit_phase_ns{};
-        uint64_t bind_phase_calls = 0, commit_phase_calls = 0;
-        /// DIAG-GTS-379: the per-picture checks of a prepared draw's commit, by check.
-        std::array<uint64_t, 7> image_check_ns{};
-        uint64_t image_check_calls = 0, image_check_pictures = 0;
+        uint64_t bind_phase_calls = 0;
         /// DIAG-GTS-373: allocated graphics sets whose key, with buffer offsets left out, was
         /// seen before in the same list, in the same frame, or in the last 10 s.
         uint64_t reuse_diag_sets = 0, reuse_diag_exact = 0, reuse_diag_list = 0,
@@ -4263,15 +3712,6 @@ private:
         std::unordered_map<uint64_t, MissDiagRecent> miss_diag_recent;
         std::unordered_set<uint64_t> miss_diag_keys, miss_diag_views, miss_diag_buffers_seen,
             miss_diag_ranges;
-        u64 prepared_used = 0, prepared_missing = 0;
-        std::array<u64, 5> prepared_rejected{};
-        /// DIAG-GTS-401: prepared draws turned down for their pictures (log too short, a
-        /// picture made, pictures evicted, a picture reused) and for their buffers (a
-        /// range changed, log too short).
-        u64 prepared_image_no[4]{}, prepared_buffer_no[2]{};
-        u64 prepared_vertices = 0, prepared_vertices_rejected = 0; ///< OPT-011
-        u64 prepared_installed = 0; ///< OPT-012: pipelines from a job thread's selection
-        u64 prepared_pictures_made = 0; ///< PERF-GTS-403: missing pictures filled in at commit
         /// OPT-011: the record phase's parts: barrier choice, pass begin, dynamic state, vertex
         /// and index binds, pipeline bind, descriptors and push constants, the draw, write notes.
         std::array<u64, 8> record_ns{};
@@ -4356,7 +3796,6 @@ private:
 #else
     std::chrono::steady_clock::time_point last_report{};
 #endif
-    bool copy_literal_samplers = false;
 };
 
 struct NativeRenderer::SectionBook::Begun {

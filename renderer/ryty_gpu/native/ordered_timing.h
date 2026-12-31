@@ -68,7 +68,6 @@ enum Site : std::uint8_t {
     RegistryFind,
     MakeImage,
     NoteWrites,
-    CommitPrepared,
     LongSetsUpkeep,
     PipelineLookup,
     Splice,
@@ -81,13 +80,13 @@ enum Site : std::uint8_t {
 };
 
 inline constexpr std::array<Kind, SiteCount> kKind{
-    Kind::Parallel,  Kind::Parallel,  Kind::Ordered,   Kind::Uncertain, Kind::Ordered,
-    Kind::Ordered,   Kind::Ordered,   Kind::Uncertain, Kind::Ordered,   Kind::Ordered,
-    Kind::Ordered,   Kind::Ordered,   Kind::Ordered,   Kind::Ordered,   Kind::Uncertain,
-    Kind::Ordered,   Kind::Ordered,   Kind::Ordered,   Kind::Ordered,   Kind::Ordered,
-    Kind::Ordered,   Kind::Ordered,   Kind::Uncertain, Kind::Ordered,   Kind::Ordered,
-    Kind::Ordered,   Kind::Ordered,   Kind::Uncertain, Kind::Barrier,   Kind::Barrier,
-    Kind::Barrier,   Kind::Barrier,   Kind::Resolve,   Kind::Encode,
+    Kind::Parallel, Kind::Parallel, Kind::Ordered, Kind::Uncertain, Kind::Ordered,
+    Kind::Ordered, Kind::Ordered, Kind::Uncertain, Kind::Ordered, Kind::Ordered,
+    Kind::Ordered, Kind::Ordered, Kind::Ordered, Kind::Ordered, Kind::Uncertain,
+    Kind::Ordered, Kind::Ordered, Kind::Ordered, Kind::Ordered, Kind::Ordered,
+    Kind::Ordered, Kind::Ordered, Kind::Uncertain, Kind::Ordered, Kind::Ordered,
+    Kind::Ordered, Kind::Uncertain, Kind::Barrier, Kind::Barrier, Kind::Barrier,
+    Kind::Barrier, Kind::Resolve, Kind::Encode,
 };
 
 inline constexpr std::array<const char*, SiteCount> kName{
@@ -97,7 +96,7 @@ inline constexpr std::array<const char*, SiteCount> kName{
     "GatherOnGpu",    "SnapshotRange",  "Import",          "PrepareImages",
     "WritebacksBefore", "RegionPlan",   "GlobalBarrier",   "FlushWritebacks",
     "RefreshSources", "ApplyRewrite",   "RegistryFind",    "MakeImage",
-    "NoteWrites",     "CommitPrepared", "LongSetsUpkeep",  "PipelineLookup",
+    "NoteWrites",     "LongSetsUpkeep",  "PipelineLookup",
     "Splice",         "FindDisplay",    "Fill/Copy/InlineWrite", "Unmap/NewMapping",
     "BindPhase",      "EncodePhase",
 };
@@ -140,8 +139,6 @@ struct Totals {
     /// FEAT-SGT-022: binder jobs, binds made on the recorder while it is on, drains, and the
     /// ticks the recorder waited for it (for a job slot, a bindings slot or a drain).
     std::array<std::uint64_t, 4> binder{};
-    /// OPT-010 prepared draws, by outcome (see PreparedOutcome).
-    std::array<std::uint64_t, 9> prepared{};
     /// Splices by the line that asked for them (the first 32 lines seen).
     std::array<std::pair<std::uint32_t, std::uint64_t>, 32> splice_lines{};
 };
@@ -165,21 +162,6 @@ inline void EndRun(Totals& totals) {
 }
 
 /// A draw's or dispatch's binding phase ended; `recorded`: it recorded resource work.
-/// What became of a direct draw's prepared bindings.
-enum PreparedOutcome : std::uint8_t {
-    PreparedFound,       ///< a prepared draw was taken for it
-    PreparedMissing,     ///< none was there (or one made for another draw)
-    PreparedRejected,    ///< CommitPrepared refused it: + the reason (pipeline, user data, unmap,
-                         ///< images, buffers), 5 entries
-    PreparedUsed = 7,    ///< bound from it
-    PreparedDropped = 8, ///< bound from it, then dropped when the vertices changed its buffers
-};
-
-inline void NotePrepared(std::uint32_t outcome) {
-    if (Enabled() && outcome < Local().prepared.size()) {
-        ++Local().prepared[outcome];
-    }
-}
 
 /// A splice that ended a list: both recorders drain, a run of draws resolved ahead ends.
 enum BinderCount : std::uint8_t { BinderJobs, BinderInline, BinderDrains, BinderWaitTicks };

@@ -12,8 +12,6 @@
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
 
 namespace VideoCore {
-class BufferCache;
-class TextureCache;
 } // namespace VideoCore
 
 namespace Serialization {

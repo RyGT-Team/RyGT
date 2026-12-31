@@ -395,7 +395,6 @@ void CFG::SplitDivergenceScopes() {
                     } else {
                         // No epilogue block is needed since the divergence block
                         // also ends the parent block. Inherit the end condition.
-                        auto& parent_blk = *blk;
                         ASSERT(blk->cond == IR::Condition::True && blk->branch_true);
                         block->cond = IR::Condition::True;
                         block->branch_true = blk->branch_true;

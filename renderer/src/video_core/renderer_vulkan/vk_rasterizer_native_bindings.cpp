@@ -1,6 +1,7 @@
 // REFACTOR-SGT-308: NativeRenderer's buffer and texture bindings, long-lived sets and late binding, moved from vk_rasterizer_native.cpp.
 #include <map>
 #include <chrono>
+#include "common/diagnostics.h"
 #include "common/prefetch.h"
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
@@ -130,7 +131,7 @@ void WidenFlattened(u64 hash, u8* data, u32 size) {
 
 
 // DIAG-GTS-509: a shader binding as a texture an image a checkerboard draw wrote.
-static void NoteCheckerboardRead(VAddr address, u64 program, bool storage) {
+[[maybe_unused]] static void NoteCheckerboardRead(VAddr address, u64 program, bool storage) {
     if (!CheckerboardDiagOn()) {
         return;
     }
@@ -223,7 +224,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
     // Diagnostic A/B: retain shader compilation but use descriptor bindings.
     READ_ONCE(bool, descriptor_only_a82d2fe_once);
     const bool descriptor_only_a82d2fe = descriptor_only_a82d2fe_once([] {
-        const char* value = std::getenv("SHADGT_A82D2FE_DESCRIPTOR_ONLY");
+        const char* value = Common::DiagEnv("SHADGT_A82D2FE_DESCRIPTOR_ONLY");
         return value && value[0] == '1';
     });
     const bool force_descriptor = descriptor_only_a82d2fe &&
@@ -237,7 +238,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
     // OPT-015: the stage set's upload memos (flattened user data, clip planes, D3 table).
     const u32 upload_slot = Shader::Backend::StageSet(u32(stage.sw_stage)) * 3;
     auto* direct = stage.uses_direct && !descriptor_composition && !force_descriptor
-        ? r.buffer_cache.GetDirectMemory() : nullptr;
+        ? r.GetDirectMemory() : nullptr;
     // D3's table: page table L1 and zero page, then base, size and valid of each buffer read
     // through it.
     static thread_local DirectTableScratch table_scratch;
@@ -298,10 +299,10 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     const auto [buffer, offset, data] = Allocate(size, alignment);
                     static const bool on_binder = [] {
                         const char* env = std::getenv("SHADGT_FLAT_ON_BINDER");
-                        return env && env[0] == '1' && !ParallelRecordingRequested();
+                        return env && env[0] == '1';
                     }();
                     // GT7's temporal pass reads its constants' descriptors again after the binds.
-                    if (on_binder && binder && !compute && !widen_flat && !hud_spread && !watched && !binding_prepared &&
+                    if (on_binder && binder && !compute && !widen_flat && !hud_spread && !watched &&
                         stage.pgm_hash != 0xcfa125dd && &b >= Ctx().binding_slots.data() &&
                         &b < Ctx().binding_slots.data() + Ctx().binding_slots.size() &&
                         b.num_flats < b.flats.size()) {
@@ -343,7 +344,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 }
                 break;
             case Shader::BufferType::DirectTable: {
-                auto* memory = r.buffer_cache.GetDirectMemory();
+                auto* memory = r.GetDirectMemory();
                 const auto table = table_scratch.Pack(stage.buffers.size(), direct_entries, memory);
                 if (memory) {
                     Shader::DirectLearning::NoteBind(stage.pgm_hash, table.subspan(1), [&](u32 slot) {
@@ -420,10 +421,8 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             }();
             BufferBindMemo* memo_set = nullptr;
             BufferBindMemo* memo_found = nullptr; // the entry holding this key
-            bool memo_one_way = false; // FEAT-SGT-083 (M3): memo_set is a retained draw's slot
             BufferBindMemo verify_memo{}; // FEAT-SGT-084: a vouched answer, checked (verify phase)
             bool verify_vouched = false;
-            BufferBindMemo* shared_buffer_set = nullptr; // and the shared set its answer also goes to
             bool memo_hit = false, memo_bound = false;
             // GFX-GT7-366: with the eye cameras jittered, the game's TAA constants are copied
             // when bound (not remembered, mirrored or read in place) and the jitter written in.
@@ -506,52 +505,11 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     const u64 mixed = (base ^ (memo_key << 20)) * 0x9E3779B97F4A7C15ull;
                     return &bind_memos[(mixed >> 56) * 2];
                 };
-                if (RetainedSlots* const slots = Ctx().active_slots) {
-                    // FEAT-SGT-083 (M3): the retained draw's own memo for this slot (one way);
-                    // when it holds another buffer, the shared memo's answer is taken into it.
-                    const u32 at = Ctx().buffer_cursor++;
-                    shared_buffer_set = shared_set();
-                    if (at < slots->buffers.size()) {
-                        memo_set = &slots->buffers[at];
-                        memo_one_way = true;
-                        const bool same = memo_set->base == base && memo_set->key == memo_key;
-                        if (same && memo_set->epoch == memo_epoch && memo_set->cut == memo_cut) {
-                            ++retained.counts[39]; // answered by the record as it is
-                        } else {
-                            // The shared memo's answer when it is this buffer's (or this slot
-                            // held another): taken into the record, then checked as there.
-                            const BufferBindMemo* shared =
-                                shared_buffer_set[0].base == base && shared_buffer_set[0].key == memo_key
-                                    ? &shared_buffer_set[0]
-                                : shared_buffer_set[1].base == base && shared_buffer_set[1].key == memo_key
-                                    ? &shared_buffer_set[1]
-                                    : nullptr;
-                            if (shared) {
-                                *memo_set = *shared;
-                            } else if (!same) {
-                                *memo_set = {};
-                            }
-                            ++retained.counts[40];
-                        }
-                        if (memo_set->base == base && memo_set->key == memo_key) {
-                            memo_found = memo_set;
-                        }
-                    } else {
-                        memo_set = shared_buffer_set;
-                        shared_buffer_set = nullptr;
-                        if (memo_set[0].base == base && memo_set[0].key == memo_key) {
-                            memo_found = &memo_set[0];
-                        } else if (memo_set[1].base == base && memo_set[1].key == memo_key) {
-                            memo_found = &memo_set[1];
-                        }
-                    }
-                } else {
-                    memo_set = shared_set();
-                    if (memo_set[0].base == base && memo_set[0].key == memo_key) {
-                        memo_found = &memo_set[0];
-                    } else if (memo_set[1].base == base && memo_set[1].key == memo_key) {
-                        memo_found = &memo_set[1];
-                    }
+                memo_set = shared_set();
+                if (memo_set[0].base == base && memo_set[0].key == memo_key) {
+                    memo_found = &memo_set[0];
+                } else if (memo_set[1].base == base && memo_set[1].key == memo_key) {
+                    memo_found = &memo_set[1];
                 }
                 // PERF-SGT-462: not what may be copied when recorded (its size as bound, after
                 // the cuts: the V#'s own is often far larger). A copy is never remembered.
@@ -631,7 +589,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
 #if !defined(NDEBUG)
             // DIAG-204 (SHADGT_PROBE_SHADER=<hash>): that program's buffers and their first bytes.
             static const u64 probe_hash = [] {
-                const char* env = std::getenv("SHADGT_PROBE_SHADER");
+                const char* env = Common::DiagEnv("SHADGT_PROBE_SHADER");
                 return env && *env ? std::strtoull(env, nullptr, 16) : 0;
             }();
             if (probe_hash != 0 && stage.pgm_hash == probe_hash) {
@@ -661,12 +619,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 !impossible && base != 0 && sharp_size != 0 && !r.IsMappedStart(base);
             const bool bindable = base != 0 && sharp_size != 0 && !impossible && !unmapped;
             u64 size = bindable ? r.memory->ClampRangeSize(base, sharp_size) : 0;
-            READ_ONCE(bool, readable_cut_once);
-            const bool readable_cut = readable_cut_once([] {
-                const char* env = std::getenv("SHADGT_NATIVE_READABLE_CUT");
-                return !(env && env[0] == '0');
-            });
-            auto* readable_direct = r.buffer_cache.GetDirectMemory();
+            auto* readable_direct = r.GetDirectMemory();
             g_bind_hash = stage.pgm_hash; // DIAG-SGT-003
 #ifdef RYGT_REPLAY // DIAG-SGT-522: the buffer, and the pages its program's arguments were read from
             ReplayNoteBuffer(bindable, base, size, vsharp.num_records, desc.is_written, stage, frame);
@@ -678,7 +631,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 LearnInplaceRange(base, size, "GT7 visibility states");
             }
             if (bindable) size = Native::ReadableBindingSize(base, size, desc.is_written,
-                readable_cut, readable_direct != nullptr,
+                true, readable_direct != nullptr,
                 [&](u64 a, u64 n) { std::shared_lock lock{buffer_map_mutex}; return RegionOver(a, n) != nullptr; },
                 [&](u64 a, u64 n) { return readable_direct->EnsureImported(a, n); },
                 [&](u64 a, u64 n) { return Native::ReadablePrefix(reinterpret_cast<const void*>(a), n); });
@@ -881,38 +834,9 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                         // list's upload memory (storage-aligned, kept until the list retires),
                         // instead of a device-local copy made for it. Each copy came with a
                         // transfer->compute barrier and ended rendering: ~170 GPU drains a frame
-                        // in GT Sport's garage. SHADGT_COMPUTE_PREFIX_COPY=1: copy, as before.
-                        static const bool prefix_copy = [] {
-                            const char* env = std::getenv("SHADGT_COMPUTE_PREFIX_COPY");
-                            return env && env[0] == '1';
-                        }();
-                        if (!prefix_copy) {
-                            info = {source, offset, PrefixSize};
-                            direct_entries[buffer_index][3] = u32(PrefixSize);
-                        }
-                        auto prefix = !prefix_copy ? nullptr : device->CreateBuffer({
-                            .size = PrefixSize,
-                            .usage = Native::Rhi::BufferUsageStorage |
-                                     Native::Rhi::BufferUsageTransferDst,
-                            .memory = Native::Rhi::MemoryKind::DeviceLocal,
-                            .name = "native scalar prefix"});
-                        if (prefix) {
-                            EndRendering();
-                            const vk::Buffer target{Handle<VkBuffer_T>(prefix->NativeHandle())};
-                            // PERF-GTS-453: no resource_recording_serial bump. The copy writes a
-                            // buffer made for this dispatch, and the transfer->compute barrier
-                            // below orders it; the bump only made RunNeedsBarrier add a full
-                            // barrier before every such dispatch (GT Sport's cube-map filter
-                            // 0xd0af5a54, ~144 dispatches a frame in the garage, never overlapped).
-                            Ctx().stream.cmd.copyBuffer(source, target,
-                                vk::BufferCopy{.srcOffset = offset, .dstOffset = 0,
-                                               .size = PrefixSize});
-                            Ctx().stream.list->Barrier(Native::Rhi::ScopeTransfer,
-                                                 Native::Rhi::ScopeCompute);
-                            info = {target, 0, PrefixSize};
-                            direct_entries[buffer_index][3] = u32(PrefixSize);
-                            Ctx().stream.keep.push_back(std::move(prefix));
-                        }
+                        // in GT Sport's garage.
+                        info = {source, offset, PrefixSize};
+                        direct_entries[buffer_index][3] = u32(PrefixSize);
                     }
                     // Bounded zero-copy scalar prefix: alias an existing imported view.
                     // No gather, snapshot or new buffer allocation; out-of-prefix reads
@@ -1024,7 +948,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     info = {found->first, aligned, bound_size + adjust};
 #ifdef RYGT_VR_DEV
                     READ_ONCE(bool, note_views_once);
-                    const bool note_views = note_views_once([&] { return std::getenv("RYGT_TEST_NO_VIEW_NOTES") == nullptr; }); // to see the check report
+                    const bool note_views = note_views_once([&] { return Common::DiagEnv("RYGT_TEST_NO_VIEW_NOTES") == nullptr; }); // to see the check report
 #else
                     constexpr bool note_views = true;
 #endif
@@ -1048,7 +972,6 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 }
             }
             if (memo_set) {
-                if (memo_one_way && !memo_hit) ++retained.counts[45]; // FEAT-SGT-083: the full path ran
                 if (memo_hit && !(memo_in_view && memo_found->info.buffer == info.buffer &&
                                   memo_found->info.offset == info.offset &&
                                   memo_found->info.range == info.range &&
@@ -1089,9 +1012,6 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             }
             if (memo_in_view && memo_epoch == binding_epoch() && memo_cut == binding_cut()) {
                     BufferBindMemo* into = memo_found;
-                    if (!into && memo_one_way) {
-                        into = memo_set;
-                    }
                     if (!into) {
                         // An empty way, else the one not used for longer, else either.
                         const u32 f0 = memo_set[0].frame_try & 0x7fffffffu;
@@ -1101,17 +1021,6 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     }
                     *into = {base, memo_key, memo_epoch, memo_cut, info, memo_adjust,
                              memo_frame | (memo_mirror_try ? 0x80000000u : 0u)};
-                    if (memo_one_way && shared_buffer_set) {
-                        // FEAT-SGT-083 (M3): the other draws' answer too (a way as below).
-                        const u32 f0 = shared_buffer_set[0].frame_try & 0x7fffffffu;
-                        const u32 f1 = shared_buffer_set[1].frame_try & 0x7fffffffu;
-                        BufferBindMemo* const way =
-                            shared_buffer_set[0].base == base && shared_buffer_set[0].key == memo_key ? &shared_buffer_set[0]
-                            : shared_buffer_set[1].base == base && shared_buffer_set[1].key == memo_key ? &shared_buffer_set[1]
-                            : &shared_buffer_set[shared_buffer_set[0].base == 0 ? 0 : shared_buffer_set[1].base == 0 ? 1
-                                                 : f0 != f1 ? (f0 < f1 ? 0 : 1) : (base >> 6) & 1];
-                        *way = *into;
-                    }
                 } else if (memo_found) {
                     *memo_found = {}; // bound another way now
                 }
@@ -1165,7 +1074,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             ++binding.unified;
         } else {
             b.write_sets.push_back(u8(table_set)); // SHD-002
-            b.AppendStorageWrite(binding.unified++, in_place_storage_writes);
+            b.AppendStorageWrite(binding.unified++);
         }
         ++binding.buffer;
     }
@@ -1189,7 +1098,7 @@ size_t NativeRenderer::TextureMemoSlot(const std::array<u64, 4>& raw_sharp, u32 
 static bool QuietTextureBinds() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_QUIET_TEXTURE_BIND");
+        const char* env = Common::DiagEnv("SHADGT_QUIET_TEXTURE_BIND");
         return !(env && env[0] == '0');
     });
     return on;
@@ -1239,24 +1148,6 @@ static u32 TextureMemoFlags(const Shader::ImageResource& image, u32 num_bindings
 void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs& regs,
                                   Shader::Backend::Bindings& binding, DrawBindings& b,
                                   PictureNote* note) {
-    RetainedSlots* const retained_slots = Ctx().active_slots; // FEAT-SGT-083 (M3)
-    if (!retained_slots && NextMemoEnabled() && stage.images.size() > 1 && !r.FrameDumpCollecting()) {
-        // PERF-GT7-014 (C): the stage's texture memo slots are fetched into the cache first;
-        // each slot's first touch was the costliest line of BindTextures (a 1.4 MB table).
-        for (const auto& image_desc : stage.images) {
-            const auto tsharp = image_desc.GetSharp(stage);
-            if (tsharp.Address() == 0) {
-                continue;
-            }
-            std::array<u64, 4> raw_sharp{};
-            std::memcpy(raw_sharp.data(), &tsharp, sizeof(raw_sharp));
-            const u32 memo_flags = TextureMemoFlags(image_desc, image_desc.NumBindings(stage));
-            const char* line =
-                reinterpret_cast<const char*>(&Ctx().texture_memos[TextureMemoSlot(raw_sharp, memo_flags)]);
-            Common::FetchRead(line);
-            Common::FetchRead(line + 64);
-        }
-    }
     if(SceneTrace::Id()) {
         std::string constants;
         for(size_t i=0;i<std::min<size_t>(stage.flattened_ud_buf.size(),128);++i)constants+=fmt::format(" {}:{:08x}",i,stage.flattened_ud_buf[i]);
@@ -1301,7 +1192,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
     // DIAG-207 (SHADGT_NULL_TEXTURES=<hash>:<hex slot mask>): that program's chosen texture slots
     // are bound empty, to see which one carries a wrong colour. Recorder-side draws only.
     static const std::pair<u64, u64> null_textures = [] {
-        const char* env = std::getenv("SHADGT_NULL_TEXTURES");
+        const char* env = Common::DiagEnv("SHADGT_NULL_TEXTURES");
         if (!env || !*env) {
             return std::pair<u64, u64>{0, 0};
         }
@@ -1473,23 +1364,19 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
         static const bool slot_log = Common::DiagEnv("SHADGT_DIAG_IMAGE_SLOTS") != nullptr &&
                                      Common::DiagEnv("SHADGT_WATCH_SHADERS") != nullptr;
         const bool log_slot = slot_log && frame % 30 == 0 && IsWatchedShader(stage.pgm_hash);
-        // PERF-GT7-006: the slot's text is only made when it is logged (A, the reference, still
-        // makes it for every slot, as before).
-        const bool make_text = log_slot || !ReuseOn();
+        // PERF-GT7-006: the slot's text is only made when it is logged.
         const auto slot_text = [&](const auto& make_bound) {
-            if (!make_text) {
+            if (!log_slot) {
                 return;
             }
             const std::string bound = make_bound();
-            if (log_slot) {
-                LOG_WARNING(Render_Vulkan, "DIAG-213: frame {} program {:#x} slot {} T# {:#x} {}x{} "
-                            "fmt {}/{} type {} levels {}-{} layers {}-{}{} -> {}", frame,
-                            stage.pgm_hash, first, tsharp.Address(), tsharp.width + 1,
-                            tsharp.height + 1, u32(tsharp.GetDataFmt()), u32(tsharp.GetNumberFmt()),
-                            u32(tsharp.GetType()), u32(tsharp.base_level), u32(tsharp.last_level),
-                            u32(tsharp.base_array), u32(tsharp.last_array),
-                            image_desc.is_written ? " (store)" : "", bound);
-            }
+            LOG_WARNING(Render_Vulkan, "DIAG-213: frame {} program {:#x} slot {} T# {:#x} {}x{} "
+                        "fmt {}/{} type {} levels {}-{} layers {}-{}{} -> {}", frame,
+                        stage.pgm_hash, first, tsharp.Address(), tsharp.width + 1,
+                        tsharp.height + 1, u32(tsharp.GetDataFmt()), u32(tsharp.GetNumberFmt()),
+                        u32(tsharp.GetType()), u32(tsharp.base_level), u32(tsharp.last_level),
+                        u32(tsharp.base_array), u32(tsharp.last_array),
+                        image_desc.is_written ? " (store)" : "", bound);
         };
         const auto bind_null = [&](u32 reason) {
             if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-null-image id={} stage={} program={:#x} binding={} reason={} address={:#x}",SceneTrace::Id(),u32(stage.sw_stage),stage.pgm_hash,binding.unified,reason,tsharp.Address()));
@@ -1520,7 +1407,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
 #endif
         // PERF-GT7-006: an empty T# (no address or format: ~0.8 a draw in GT7) is bound empty
         // before the memo is hashed; the memo never holds one.
-        if (ReuseOn() && EmptyTexture(tsharp)) {
+        if (EmptyTexture(tsharp)) {
             NATIVE_DIAGNOSTIC(++stats.texture_lookups);
             bind_null(0);
             continue;
@@ -1528,38 +1415,12 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
         // OPT-002: the picture and views this T# resolved to last time.
         NATIVE_DIAGNOSTIC(++stats.texture_lookups);
         TextureMemo* memo = nullptr;
-        TextureMemo* shared_texture_memo = nullptr; // FEAT-SGT-083 (M3): when memo is a record's
         std::array<u64, 4> raw_sharp{};
         static_assert(sizeof(tsharp) == sizeof(raw_sharp));
         std::memcpy(raw_sharp.data(), &tsharp, sizeof(raw_sharp));
         const u32 memo_flags = TextureMemoFlags(image_desc, num_bindings);
         if (num_bindings <= 4 && stage.pgm_hash != 0xaa3822a3 && !r.FrameDumpCollecting()) {
-            if (retained_slots) {
-                // FEAT-SGT-083 (M3): the retained draw's own memo for this slot; when it holds
-                // another T#, the shared memo's answer is taken into it (then checked as there).
-                // (Sized for the whole draw in BindStages: no slot moves while bound.)
-                const u32 at = Ctx().texture_cursor++;
-                if (at < retained_slots->textures.size()) {
-                    memo = &retained_slots->textures[at];
-                    shared_texture_memo = &Ctx().texture_memos[TextureMemoSlot(raw_sharp, memo_flags)];
-                    const u64 now = registry->Generation() + unmap_generation;
-                    const bool same = memo->entry && memo->flags == memo_flags && memo->sharp == raw_sharp;
-                    if (same && memo->Generation() == now) {
-                        ++retained.counts[37]; // answered by the record as it is
-                    } else {
-                        // The shared memo's answer when it is this T#'s and current (or this
-                        // slot held another T#): taken into the record, then checked as there.
-                        const TextureMemo& shared = *shared_texture_memo;
-                        if (!same || (shared.entry && shared.flags == memo_flags &&
-                                      shared.sharp == raw_sharp && shared.Generation() == now)) {
-                            *memo = shared;
-                        }
-                        ++retained.counts[38];
-                    }
-                } else {
-                    memo = &Ctx().texture_memos[TextureMemoSlot(raw_sharp, memo_flags)];
-                }
-            } else {
+            {
                 const size_t memo_slot = TextureMemoSlot(raw_sharp, memo_flags);
                 memo = &Ctx().texture_memos[memo_slot];
                 { // PERF-GT7-421
@@ -1579,17 +1440,13 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             // dereferencing the old entry. Unmaps always invalidate it.
             if (memo->entry && memo->flags == memo_flags && memo->sharp == raw_sharp &&
                 memo->Generation() != registry->Generation() + unmap_generation) {
-                static const bool revalidate = [] {
-                    const char* env = std::getenv("SHADGT_NATIVE_TEXTURE_REVALIDATE");
-                    return !(env && env[0] == '0');
-                }();
                 const u64 registry_now = registry->Generation();
                 const u64 unmap_now = unmap_generation.load(std::memory_order_acquire);
                 const std::pair<VAddr, VAddr> range{memo->range_begin, memo->range_end};
                 // FEAT-SGT-084: first the range stamps (no lock, no 256 limit); the change log
                 // only for ranges they don't cover.
                 const bool by_range = Native::RangeMemosOn();
-                const int stamped = revalidate && by_range && memo->unmap_generation == unmap_now
+                const int stamped = by_range && memo->unmap_generation == unmap_now
                                         ? registry->UntouchedRange(memo->registry_generation,
                                                                    range.first, range.second)
                                         : -1;
@@ -1611,7 +1468,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                     }
                 }
                 if (stamped == 1 ||
-                    (stamped < 0 && revalidate && memo->unmap_generation == unmap_now &&
+                    (stamped < 0 && memo->unmap_generation == unmap_now &&
                      registry_now - memo->registry_generation <= 256 &&
                      registry->Untouched(memo->registry_generation, {&range, 1}))) {
                     if (stamped < 0) Native::MemoCount(Native::MemoTexLogYes);
@@ -1632,8 +1489,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 // sources clean), so none is called: 99% of 46,000 binds a frame in GT7's cockpit
                 // view. A large layered texture's change check is still made, once (SettlePicture
                 // makes it twice; the second finds the frame already checked).
-                const bool quiet = QuietTextureBinds() && !storage && read_clean_sources &&
-                                   !Common::DiagnosticsBuilt && !Native::OrderedTiming::Enabled() &&
+                const bool quiet = QuietTextureBinds() && !storage && !Common::DiagnosticsBuilt && !Native::OrderedTiming::Enabled() &&
                                    QuietPicture(*entry);
                 if (note) {
                     note->quiet &= quiet;
@@ -1665,9 +1521,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 } else if (storage) {
                     ApplyRewrite(*entry); // NAT-120
                     SyncDepthTwin(*entry); // FIX-212
-                    if (PartSyncOn()) {
-                        RefreshSources(*entry); // FIX-210: a store counts as writing all of it
-                    }
+                    RefreshSources(*entry); // FIX-210: a store counts as writing all of it
                 }
                 for (u32 i = 0; i < num_bindings; ++i) {
                     b.images.push_back({VK_NULL_HANDLE, memo->views[i], vk::ImageLayout::eGeneral});
@@ -1729,7 +1583,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             bind_null(3);
             continue;
         }
-        VideoCore::TextureCache::ImageDesc desc{tsharp, image_desc};
+        VideoCore::ImageDesc desc{tsharp, image_desc};
         const bool original_backing=HasImageBacking(desc.info.guest_address,desc.info.guest_size);
         const u64 original_address=desc.info.guest_address;
         const u32 original_first_mip=desc.view_info.range.base.level;
@@ -1827,14 +1681,9 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
         // depth stand-in for a depth compare): that only shows to a shader that reads it. From
         // 4 MB, as FIX-GT7-068: below, the zero-filled texture costs little and stays. The test
         // runs at each bind, so a texture whose memory is mapped later, or whose range a target
-        // is drawn into later, is made then. SHADGT_NATIVE_UNREADABLE_TEXTURES=0: as before.
-        READ_ONCE(bool, unreadable_textures_once);
-        const bool unreadable_textures = unreadable_textures_once([] {
-            const char* env = std::getenv("SHADGT_NATIVE_UNREADABLE_TEXTURES");
-            return !(env && env[0] == '0');
-        });
+        // is drawn into later, is made then.
         Native::ImageEntry* entry = nullptr;
-        if (unreadable_textures && !storage && desc.info.guest_size >= 4_MB) {
+        if (!storage && desc.info.guest_size >= 4_MB) {
             entry = registry->Find(desc.info, false, frame, false);
             if (!entry && NothingToRead(desc.info)) {
                 static std::atomic<u32> logged{};
@@ -1908,7 +1757,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             // (part of the textures' time; reported apart; OPT-001: on timed draws only)
             PhaseClock sources_clock{stats.phase_ns[4]};
             RefreshCleared(*entry, skipped); // NAT-104 (FIX-197: targets too)
-        } else if (PartSyncOn()) {
+        } else {
             RefreshSources(*entry); // FIX-210: a store counts as writing all of it
         }
         const auto fallback = image_desc.mip_fallback_mode;
@@ -1962,10 +1811,6 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 std::max(desc.info.guest_address + std::max<u64>(desc.info.guest_size, 1),
                          entry->info.guest_address + std::max<u64>(entry->info.guest_size, 1));
             Native::MemoCount(Native::MemoTexFull); // FEAT-SGT-084
-            if (shared_texture_memo) {
-                *shared_texture_memo = *memo; // FEAT-SGT-083 (M3): the other draws' answer too
-                ++retained.counts[44];
-            }
         }
         if (note) { // FEAT-SGT-087
             note->bound |= u64{1} << (&image_desc - stage.images.data());
@@ -1988,7 +1833,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
         add_write(memo && !cube ? memo_slots(*memo) : nullptr);
     }
     for (const auto& sampler : stage.samplers) {
-        auto ssharp = ReadBindingSampler(sampler, stage, copy_literal_samplers);
+        auto ssharp = ReadBindingSampler(sampler, stage);
         if (!ssharp.Valid() || (ssharp.border_color_type.Value() == AmdGpu::BorderColor::Custom &&
                                 regs.ta_bc_base.Address() == 0)) {
             ssharp = AmdGpu::Sampler{};
@@ -2036,20 +1881,9 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
 // rectangle where the car's cascade lit it, a dark band where the ground ended). A 1x1 depth image
 // at the far depth (1.0: nothing in front, as an absent shadow map means) now stands in for such
 // T#s; at 0, the strip of ground the matrix puts inside [0, 1] stayed a thin dark line across the
-// road. SHADGT_NATIVE_DEPTH_STAND_IN=0: null descriptors, as before.
-bool NativeRenderer::DepthStandInOn() {
-    READ_ONCE(bool, on_once);
-    const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_DEPTH_STAND_IN");
-        return !(env && env[0] == '0');
-    });
-    return on;
-}
+// road.
 
 vk::ImageView NativeRenderer::DepthStandIn(bool array, bool may_create) {
-    if (!DepthStandInOn()) {
-        return {};
-    }
     const u32 i = array ? 1 : 0;
     if (const VkImageView ready = depth_stand_in_handles[i].load(std::memory_order_acquire)) {
         return vk::ImageView{ready};
@@ -2102,136 +1936,13 @@ vk::ImageView NativeRenderer::DepthStandIn(bool array, bool may_create) {
     return vk::ImageView{handle};
 }
 
-void NativeRenderer::EnsureAheadArena() {
-    if (ahead_arena.tried) return;
-    ahead_arena.tried = true;
-    // PERF-GTS-377 (SHADGT_AHEAD_UPLOAD_MB, 0 = off): a race draw's constants (about 550 bytes,
-    // 25 to 34 MB a second) were hashed, copied to upload memory and copied again as a
-    // reference by the recorder at commit: about 1.0 us of the 8.2 us a draw costs it.
-    const char* env = std::getenv("SHADGT_AHEAD_UPLOAD_MB");
-    // PERF-GTS-407: 128 MB unless set (0 = off).
-    const u64 megabytes = env && *env ? std::strtoull(env, nullptr, 10) : 128;
-    if (megabytes == 0) return;
-    const u64 capacity = std::bit_ceil(std::clamp<u64>(megabytes, 16, 1024)) << 20;
-    auto buffer = device->CreateBuffer({
-        .size = capacity,
-        .usage = Native::Rhi::BufferUsageStorage | Native::Rhi::BufferUsageUniform |
-                 Native::Rhi::BufferUsageIndex | Native::Rhi::BufferUsageVertex |
-                 Native::Rhi::BufferUsageIndirect | Native::Rhi::BufferUsageTransferSrc,
-        .memory = Native::Rhi::MemoryKind::Upload,
-        .name = "native ahead upload",
-    });
-    if (!buffer || !buffer->Mapped()) {
-        LOG_WARNING(Render_Vulkan, "PERF-GTS-377: no {} MB ahead upload arena", capacity >> 20);
-        return;
-    }
-    const u64 segments = capacity >> AheadArena::SegmentBits;
-    ahead_arena.busy = std::make_unique<std::atomic<u64>[]>(segments);
-    for (u64 i = 0; i < segments; ++i) ahead_arena.busy[i].store(0, std::memory_order_relaxed);
-    ahead_arena.capacity = capacity;
-    ahead_arena.handle = vk::Buffer{Handle<VkBuffer_T>(buffer->NativeHandle())};
-    u8* const mapped = buffer->Mapped();
-    ahead_arena.buffer = std::move(buffer);
-    ahead_arena.mapped.store(mapped, std::memory_order_release);
-    LOG_INFO(Render_Vulkan, "PERF-GTS-377: job threads copy draw constants into a {} MB arena",
-             capacity >> 20);
-}
-
-bool NativeRenderer::AheadAllocate(u32 size, u64& position, u8*& data) {
-    auto& arena = ahead_arena;
-    u8* const mapped = arena.mapped.load(std::memory_order_acquire);
-    if (!mapped || size == 0 || size > (u64{1} << AheadArena::SegmentBits)) return false;
-    const u64 bytes = Common::AlignUp<u64>(size, AheadArena::Align);
-    const u64 capacity = arena.capacity;
-    u64 pos = 0, offset = 0;
-    for (u32 attempt = 0;; ++attempt) {
-        // The claim first, then the look at the segments (the recorder marks a segment first
-        // and then looks at the head): one of the two always sees the other.
-        pos = arena.head.fetch_add(bytes, std::memory_order_seq_cst);
-        offset = pos & (capacity - 1);
-        if (offset + bytes <= capacity) break; // else it straddles the end: claim again
-        if (attempt == 2) return false;
-    }
-    auto* const semaphore = r.scheduler.GetWorkSemaphore();
-    u64 known = semaphore->KnownGpuTick();
-    const u64 first = offset >> AheadArena::SegmentBits;
-    const u64 last = (offset + bytes - 1) >> AheadArena::SegmentBits;
-    const u64 lap = pos / capacity;
-    bool asked = false;
-    for (u64 segment = first; segment <= last; ++segment) {
-        // A segment's mark is the lap and the GPU tick of the last bytes bound in it. Bytes
-        // of this lap are other claims, beside this one: only an earlier lap's can lie under
-        // it. (Without the lap, the draws just bound in the segment being filled refused 30
-        // to 45% of the copies.)
-        const u64 mark = arena.busy[segment].load(std::memory_order_seq_cst);
-        if ((mark >> AheadArena::TickBits) >= lap) continue;
-        const u64 tick = mark & AheadArena::TickMask;
-        if (tick > known && !asked) {
-            semaphore->Refresh(); // the known tick is only as new as the last question
-            known = semaphore->KnownGpuTick();
-            asked = true;
-        }
-        if (tick > known) {
-            arena.refused.fetch_add(1, std::memory_order_relaxed);
-            return false; // the GPU has not run what was bound there
-        }
-    }
-    position = pos;
-    data = mapped + offset;
-    arena.copied.fetch_add(1, std::memory_order_relaxed);
-    return true;
-}
-
-bool NativeRenderer::AheadCommit(u64 position, u32 size, vk::DescriptorBufferInfo& info) {
-    auto& arena = ahead_arena;
-    if (!arena.buffer) return false;
-    const u64 bytes = Common::AlignUp<u64>(size, AheadArena::Align);
-    const u64 capacity = arena.capacity;
-    const u64 offset = position & (capacity - 1);
-    // The list being recorded binds them: the segments wait for the GPU to run it.
-    const u64 tick = r.scheduler.CurrentTick() + 1;
-    const u64 mark = ((position / capacity) << AheadArena::TickBits) |
-                     (tick & AheadArena::TickMask);
-    const u64 first = offset >> AheadArena::SegmentBits;
-    const u64 last = (offset + bytes - 1) >> AheadArena::SegmentBits;
-    for (u64 segment = first; segment <= last; ++segment) {
-        auto& busy = arena.busy[segment];
-        u64 seen = busy.load(std::memory_order_seq_cst);
-        while (seen < mark && !busy.compare_exchange_weak(seen, mark, std::memory_order_seq_cst)) {
-        }
-    }
-    // Claims only grow: once the head is a capacity past the position, a later claim may
-    // have the same offsets.
-    if (arena.head.load(std::memory_order_seq_cst) - position >= capacity) {
-        ++arena.stale;
-        return false;
-    }
-    info = vk::DescriptorBufferInfo{arena.handle, offset, size};
-    ++arena.bound;
-    return true;
-}
-
 static bool LongLivedSetsOn() {
     READ_ONCE(bool, on_once);
     const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_LONG_LIVED_SETS");
-        // PERF-GTS-407: on unless set to something else
-        const bool enabled = (!env || !*env || env[0] == '1') && !UiHires::Enabled();
+        // PERF-GTS-407: on, except with UiHires
+        const bool enabled = !UiHires::Enabled();
         if (enabled) Native::DeadHandles::enabled.store(true, std::memory_order_release);
         return enabled;
-    });
-    return on;
-}
-
-// PERF-GTS-398 (with SHADGT_PARALLEL_RECORDING=1; SHADGT_PARALLEL_LATE_BINDINGS=0: as before): a
-// draw recorded by a pass worker has its descriptor sets looked up by that worker. The
-// recorder did it for every such draw (PushBindings, 9.6% of its CPU time in a race at Tokyo
-// with 87% of the draws recorded by workers), and handed over the sets.
-static bool LateBindingsOn() {
-    READ_ONCE(bool, on_once);
-    const bool on = on_once([] {
-        const char* env = std::getenv("SHADGT_PARALLEL_LATE_BINDINGS");
-        return !(env && env[0] == '0') && ParallelRecordingRequested();
     });
     return on;
 }
@@ -2275,148 +1986,14 @@ void NativeRenderer::LongSetsUpkeep() {
     static thread_local std::vector<u64> dead;
     const bool some = Native::DeadHandles::Take(dead);
     if (some) g_buffer_size_epoch.fetch_add(1, std::memory_order_release); // PERF-SGT-020
-    if (skip_empty_long_sets_upkeep && !some && !long_sets_over_limit.load(std::memory_order_acquire)) {
+    if (!some && !long_sets_over_limit.load(std::memory_order_acquire)) {
         return;
     }
     std::unique_lock<std::mutex> lock{long_sets_mutex, std::defer_lock};
-    if (ParallelRecordingRequested() || binder) lock.lock(); // FEAT-SGT-022: the binder's too
+    if (binder) lock.lock(); // FEAT-SGT-022: the binder's too
     if (some) DropLongSets(dead);
     if (long_sets.entries.Size() > LongSetLimit || long_sets.unused_sets > 20000) FlushLongSets();
-    if (skip_empty_long_sets_upkeep) long_sets_over_limit.store(false, std::memory_order_release);
-}
-
-bool NativeRenderer::CanBindLate(const Pipeline& pipeline, DrawBindings& b) {
-    if (Common::BindlessOn()) return false; // FEAT-SGT-082: no sets
-    if (!LateBindingsOn() || !LongLivedSetsOn() || b.writes.empty()) return false;
-    if (!b.groups_ready) b.PrepareWriteGroups();
-    if (b.key_layout != pipeline.GetLayout()) b.PrepareDescriptorKeys(pipeline);
-    u32 offsets = 0;
-    bool any = false;
-    for (u32 index = 0; index < b.grouped_writes.size(); ++index) {
-        if (b.grouped_writes[index].empty() || index == pipeline.PushSet()) continue;
-        const u32 dynamic = pipeline.DynamicBuffers(index);
-        if (dynamic == 0 || !b.descriptor_keys[index].cacheable || !pipeline.SetLayout(index)) {
-            return false; // a set of the list's own cache: the recorder's
-        }
-        offsets += dynamic;
-        any = true;
-    }
-    return any && offsets <= 128;
-}
-
-void NativeRenderer::BindLateThunk(void* owner, void* prepared,
-        std::array<vk::DescriptorSet, Shader::Backend::MaxDescriptorSets>& sets,
-        std::array<u8, Shader::Backend::MaxDescriptorSets>& counts,
-        boost::container::static_vector<u32, 128>& offsets) {
-    static_cast<NativeRenderer*>(owner)->BindLate(*static_cast<PreparedDraw*>(prepared), sets,
-                                                  counts, offsets);
-}
-
-void NativeRenderer::BindLate(PreparedDraw& p,
-        std::array<vk::DescriptorSet, Shader::Backend::MaxDescriptorSets>& sets,
-        std::array<u8, Shader::Backend::MaxDescriptorSets>& counts,
-        boost::container::static_vector<u32, 128>& offsets) {
-    // As PushBindings does for a long-lived set, without the stream: the key without the
-    // offsets, the table, and on a miss a set written at once (it is bound right after, and
-    // another thread may find it in the table as soon as the lock is given up).
-    const Pipeline& pipeline = *p.pipeline;
-    DrawBindings& b = p.bindings;
-    const vk::Device vk_device = r.instance.GetDevice();
-    static thread_local std::vector<u64> key;
-    static thread_local std::vector<vk::WriteDescriptorSet> updates;
-    static thread_local std::vector<vk::DescriptorBufferInfo> infos;
-    static thread_local std::vector<u64> handles;
-    const auto fits = [](const vk::DescriptorBufferInfo& info) {
-        return info.buffer && info.range != VK_WHOLE_SIZE && info.offset <= 0xFFFFFFFFull;
-    };
-    for (u32 index = 0; index < b.grouped_writes.size() && index < sets.size(); ++index) {
-        const auto& writes = b.grouped_writes[index];
-        if (writes.empty() || index == pipeline.PushSet()) continue;
-        const u32 dynamic = pipeline.DynamicBuffers(index);
-        auto& prepared_key = b.descriptor_keys[index];
-        if (dynamic == 0 || offsets.size() + dynamic > offsets.capacity()) continue; // CanBindLate
-        prepared_key.RefreshBuffers<false>();
-        const auto& words = prepared_key.words;
-        const size_t at = offsets.size();
-        offsets.resize(at + dynamic, 0u);
-        key.assign(words.begin(), words.end());
-        for (const auto& entry : prepared_key.buffers) {
-            const u64 buffer = words[entry.word];
-            const u64 offset = words[entry.word + 1];
-            const u64 range = words[entry.word + 2];
-            if (entry.slot >= dynamic || buffer == 0 || range == VK_WHOLE_SIZE ||
-                offset > 0xFFFFFFFFull) {
-                continue;
-            }
-            offsets[at + entry.slot] = static_cast<u32>(offset);
-            key[entry.word + 1] = 0;
-        }
-        const XXH128_hash_t wide = XXH3_128bits(key.data(), key.size() * sizeof(u64));
-        counts[index] = static_cast<u8>(dynamic);
-        const vk::DescriptorSetLayout layout = pipeline.SetLayout(index);
-        const u64 layout_key = u64(VkDescriptorSetLayout(layout));
-        std::scoped_lock lock{long_sets_mutex};
-        if (const auto kept = long_sets.entries.Find(wide.low64, wide.high64)) {
-            sets[index] = kept;
-            ++long_sets.late_hits;
-            continue;
-        }
-        const vk::DescriptorSet set = MakeLongSet(layout);
-        if (!set) continue; // as a draw the recorder finds no set for: not bound
-        size_t buffer_count = 0;
-        for (const auto& write : writes) {
-            if (write.pBufferInfo) buffer_count += write.descriptorCount;
-        }
-        updates.clear();
-        infos.clear();
-        infos.reserve(buffer_count);
-        handles.clear();
-        handles.push_back(layout_key);
-        for (const auto& write : writes) {
-            auto update = write;
-            update.dstSet = set;
-            if (write.pBufferInfo) {
-                const size_t first = infos.size();
-                for (u32 n = 0; n < write.descriptorCount; ++n) {
-                    auto info = write.pBufferInfo[n];
-                    handles.push_back(u64(VkBuffer(info.buffer)));
-                    if (write.descriptorType == vk::DescriptorType::eStorageBuffer &&
-                        write.dstBinding + n < dynamic && fits(info)) {
-                        info.offset = 0;
-                    }
-                    infos.push_back(info);
-                }
-                if (write.descriptorType == vk::DescriptorType::eStorageBuffer) {
-                    update.descriptorType = vk::DescriptorType::eStorageBufferDynamic;
-                }
-                update.pBufferInfo = infos.data() + first;
-            } else if (write.pImageInfo) {
-                for (u32 n = 0; n < write.descriptorCount; ++n) {
-                    handles.push_back(u64(VkImageView(write.pImageInfo[n].imageView)));
-                    handles.push_back(u64(VkSampler(write.pImageInfo[n].sampler)));
-                }
-            }
-            updates.push_back(update);
-        }
-        vk_device.updateDescriptorSets(
-            vk::ArrayProxy<const vk::WriteDescriptorSet>{static_cast<u32>(updates.size()),
-                                                         updates.data()}, {});
-        // A handle of the set that died after the draw went into its packet: the recorder
-        // has dropped that handle's sets already and would not see this one. It is used for
-        // this draw and written again once the GPU ran the draw's list.
-        bool died = long_sets.dead_count - p.late_dead_seq > long_sets.dead_ring.size();
-        for (u64 n = p.late_dead_seq; !died && n < long_sets.dead_count; ++n) {
-            const u64 dead = long_sets.dead_ring[n % long_sets.dead_ring.size()];
-            died = std::ranges::find(handles, dead) != handles.end();
-        }
-        if (died || !StoreLongSet(wide.low64, wide.high64, layout, set, handles)) {
-            long_sets.retired.push_back({p.late_retire_tick, layout_key, set});
-            ++long_sets.late_not_kept;
-        } else {
-            ++long_sets.late_made;
-        }
-        sets[index] = set;
-    }
+    long_sets_over_limit.store(false, std::memory_order_release);
 }
 
 vk::DescriptorSet NativeRenderer::MakeLongSet(vk::DescriptorSetLayout layout) {
@@ -2455,32 +2032,6 @@ vk::DescriptorSet NativeRenderer::MakeLongSet(vk::DescriptorSetLayout layout) {
     return {};
 }
 
-bool NativeRenderer::AheadRetained(const PreparedDraw& p, size_t info_index,
-                                   const vk::DescriptorBufferInfo& info) {
-    // FIX-GTS-393: with SHADGT_AHEAD_UPLOAD_MB a prepared draw's constants are bound from the
-    // ahead arena (PERF-GTS-377), not from one of the list's upload chunks. Parallel recording
-    // only took a buffer info for upload memory when its buffer was one of those chunks, so
-    // with the arena on it refused every draw (742,275 of 840,428 in 10 s at Tokyo, all at
-    // this check). The arena's bytes hold as a chunk's do: the segments are marked with the
-    // tick of the list being recorded, and no thread writes there before the GPU ran it. The
-    // mark is made again here, for the list open now (a Splice since the commit opened a new
-    // one), and the position is checked against the head as at the commit.
-    const auto& arena = ahead_arena;
-    if (!arena.buffer || info.buffer != arena.handle || info.range == 0 ||
-        info.range == VK_WHOLE_SIZE) {
-        return false;
-    }
-    for (const auto& upload : p.uploads) {
-        if (upload.info != info_index || upload.size != info.range || upload.ahead == ~u64{0} ||
-            (upload.ahead & (arena.capacity - 1)) != info.offset) {
-            continue;
-        }
-        vk::DescriptorBufferInfo again;
-        return AheadCommit(upload.ahead, upload.size, again) && again.offset == info.offset;
-    }
-    return false;
-}
-
 bool NativeRenderer::StoreLongSet(u64 hash, u64 check, vk::DescriptorSetLayout layout,
                                   vk::DescriptorSet set, std::span<const u64> handles) {
     // FIX-GTS-503: a sampler dropped between the draw's lookups and here (its note possibly taken
@@ -2490,14 +2041,13 @@ bool NativeRenderer::StoreLongSet(u64 hash, u64 check, vk::DescriptorSetLayout l
         return false;
     }
     long_sets.entries.Insert(hash, check, u64(VkDescriptorSetLayout(layout)), set);
-    if (skip_empty_long_sets_upkeep && long_sets.entries.Size() == LongSetLimit + 1) {
+    if (long_sets.entries.Size() == LongSetLimit + 1) {
         long_sets_over_limit.store(true, std::memory_order_release);
     }
     // PERF-GTS-378: a list per handle (a multimap walked a handle they all hold at each insert).
     // FIX-SGT-044: the set goes once into each distinct handle's list, and a list is thinned by
     // ids and serials (Native::KeptSetUsers), so a pass always removes more than half of it.
-    // The ahead upload arena lives as long as the renderer and is left out.
-    long_sets.users.Add(hash, check, handles, u64(VkBuffer(ahead_arena.handle)));
+    long_sets.users.Add(hash, check, handles, 0);
     ++long_sets.made;
     return true;
 }
@@ -2518,7 +2068,6 @@ bool NativeRenderer::HoldsDroppedSampler(std::span<const u64> handles) {
 
 void NativeRenderer::DropLongSets(std::span<const u64> dead_handles) {
     for (const u64 handle : dead_handles) {
-        long_sets.dead_ring[long_sets.dead_count++ % long_sets.dead_ring.size()] = handle; // PERF-GTS-398
         // The open list may have bound the set: it is written again only after the GPU ran it.
         const u64 tick = r.scheduler.CurrentTick() + 1;
         const bool had_sets = long_sets.users.Drop(handle, [&](u64 hash, u64 check) {
@@ -2561,20 +2110,19 @@ void NativeRenderer::FlushLongSets() {
 
 static int RecorderBinderWanted() {
     // FEAT-SGT-022: PushBindings on a thread of its own, on by default (GT7 at Alsace: 55.0 to
-    // 57.2 fps); SHADGT_RECORDER_BINDER=0 off, =2 a drain after every job. Not with parallel
-    // recording (its captures and pending updates are the recorder's) nor with the descriptor
-    // diagnostics, whose counters the recorder reports.
+    // 57.2 fps); SHADGT_RECORDER_BINDER=0 off, =2 a drain after every job. Not with the
+    // descriptor diagnostics, whose counters the recorder reports.
     static const int wanted = [] {
         const char* env = std::getenv("SHADGT_RECORDER_BINDER");
         const bool asked = env && *env;
         const int mode = !asked ? 1 : env[0] == '1' || env[0] == '2' ? env[0] - '0' : 0;
         if (mode == 0) return 0;
-        const char* reuse_diag = std::getenv("SHADGT_DIAG_DESCRIPTOR_REUSE");
-        if (ParallelRecordingRequested() || DescriptorAllocDiagEnabled() ||
+        const char* reuse_diag = Common::DiagEnv("SHADGT_DIAG_DESCRIPTOR_REUSE");
+        if (DescriptorAllocDiagEnabled() ||
             (reuse_diag && reuse_diag[0] == '1')) {
             if (asked) {
                 LOG_WARNING(Render_Vulkan, "FEAT-SGT-022: SHADGT_RECORDER_BINDER is ignored with "
-                                           "parallel recording or the descriptor diagnostics");
+                                           "the descriptor diagnostics");
             }
             return 0;
         }
@@ -2703,23 +2251,20 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
         LOG_WARNING(Render_Vulkan, "FEAT-SGT-022: descriptor binds are made on a binder thread{}",
                     binder_mode == 2 ? ", one at a time (SHADGT_RECORDER_BINDER=2)" : "");
     }
-    if (bind_point == vk::PipelineBindPoint::eGraphics && !parallel_binding_capture) { // PERF-GT7-871
+    if (bind_point == vk::PipelineBindPoint::eGraphics) { // PERF-GT7-871
         if (const auto& graphics = static_cast<const GraphicsPipeline&>(pipeline); graphics.IsSharpStep()) NoteStepConstants(graphics, b, s.cmd);
     }
     namespace OT = Native::OrderedTiming;
     // FEAT-SGT-022: the binds of a draw whose bindings sit in a slot go to the binder; the
-    // command thread replays them where this placeholder is. Others (prepared draws, parallel
-    // captures) are made here, after the binder's.
+    // command thread replays them where this placeholder is. Others are made here, after the binder's.
     const bool in_slot = &b >= c.binding_slots.data() &&
                          &b < c.binding_slots.data() + c.binding_slots.size();
-    // A prepared draw's bindings live in it, kept until its jobs have run (FreePrepared).
-    const bool in_prepared = binding_prepared && &b == &binding_prepared->bindings;
     // The words go along with the job; the next draw puts its own into the stage.
     const u32 flats = std::exchange(b.num_flats, 0);
     for (u32 i = 0; i < flats; ++i) {
         std::swap(b.flats[i].words, b.flats[i].from->flattened_ud_buf);
     }
-    if (binder && (in_slot || in_prepared) && !parallel_binding_capture && s.cmd.Ring()) {
+    if (binder && in_slot && s.cmd.Ring()) {
         const u64 from = OT::Enabled() ? OT::Ticks() : 0;
         BindJob& job = binder->Next();
         if (OT::Enabled()) OT::NoteBinder(OT::BinderWaitTicks, OT::Ticks() - from);
@@ -2736,11 +2281,7 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
         job.inputs.flats = flats;
         NATIVE_DIAGNOSTIC(job.inputs.timed = t_timed); // PERF-SGT-335
         const u64 seq = binder->Push(aside);
-        if (in_slot) {
-            c.binding_jobs[&b - c.binding_slots.data()] = seq;
-        } else {
-            binding_prepared->binder_job = seq;
-        }
+        c.binding_jobs[&b - c.binding_slots.data()] = seq;
         auto* const owner = binder.get();
         s.cmd.ControlHeld([owner, seq, binds](Scheduler& scheduler) {
             owner->WaitDone(seq);
@@ -2852,11 +2393,9 @@ u64 NativeRenderer::BufferAddress(DrawBindings& b, vk::Buffer buffer) {
 void NativeRenderer::BeginTables(std::span<const Shader::Info* const> stages, DrawBindings& b) {
     // FEAT-SGT-094: (KeepPixel asked all this for a kept stage; a phase may turn since.)
     const bool kept = b.pixel.kept;
-    // Retained draws keep their own tables, made from the writes.
-    if (kept) {
-    } else if (!Common::BindlessOn() || !Native::DirectTablesOn() || RetainedDrawsOn() || binder) return;
+    if (!kept && (!Common::BindlessOn() || !Native::DirectTablesOn() || binder)) return;
 #if !defined(NDEBUG)
-    static const bool frozen = std::getenv("SHADGT_A82_FREEZE_CAPTURE") != nullptr;
+    static const bool frozen = Common::DiagEnv("SHADGT_A82_FREEZE_CAPTURE") != nullptr;
     if (frozen) return; // it swaps a buffer after the bind
 #endif
     BindlessHeap* const heap = BindlessHeap::Get(r.instance.GetDevice());
@@ -3159,7 +2698,7 @@ u32 NativeRenderer::PictureWords(PictureSets& sets, const PicturePlan& plan,
         if (at == PicturePlan::Literal) continue;
         AmdGpu::Sampler sampler;
         if (at == PicturePlan::Computed) {
-            sampler = ReadBindingSampler(stage.samplers[i], stage, copy_literal_samplers);
+            sampler = ReadBindingSampler(stage.samplers[i], stage);
         } else {
             std::memcpy(&sampler, flat + at, sizeof(sampler));
         }
@@ -3559,7 +3098,7 @@ void NativeRenderer::RecordPictureSet(PictureSets& sets, PictureSet* set, const 
     set->entries = u8(entries);
     set->strict_gen = note.strict_gen;
     const bool border = std::ranges::any_of(stage.samplers, [&](const auto& sampler) {
-        return ReadBindingSampler(sampler, stage, copy_literal_samplers).border_color_type.Value() ==
+        return ReadBindingSampler(sampler, stage).border_color_type.Value() ==
                AmdGpu::BorderColor::Custom;
     });
     set->Border() = border ? regs.ta_bc_base.Address() : PictureSet::NoBorder;
@@ -3638,14 +3177,13 @@ bool NativeRenderer::BindPictureSet(const Shader::Info& stage, const AmdGpu::Reg
 #if defined(NDEBUG)
     READ_ONCE(bool, allowed_once);
     const bool allowed = allowed_once([&] {
-        return !Common::DiagnosticsBuilt && QuietTextureBinds() && ReuseOn() &&
-                                !CheckerboardDiagOn();
+        return !Common::DiagnosticsBuilt && QuietTextureBinds() && !CheckerboardDiagOn();
     });
 #else
     static constexpr bool allowed = false; // debug builds watch every bind
 #endif
-    if (!allowed || !Native::PictureSetsOn() || !b.TablesOnly() || Ctx().active_slots ||
-        one_off_observer || !read_clean_sources || Native::OrderedTiming::Enabled() ||
+    if (!allowed || !Native::PictureSetsOn() || !b.TablesOnly() ||
+        one_off_observer || Native::OrderedTiming::Enabled() ||
         r.FrameDumpCollecting() || SceneTrace::Id()) {
         BindTextures(stage, regs, binding, b);
         return false;
@@ -3892,10 +3430,6 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
         if (bindless_pages && bindless_pages->Mapped()) {
             std::memset(bindless_pages->Mapped(), 0, 64_KB);
         }
-        if (ParallelRecordingRequested()) {
-            LOG_ERROR(Render_Vulkan, "FEAT-SGT-082: bindless mode does not support "
-                                     "SHADGT_PARALLEL_RECORDING=1 (pass workers bind sets)");
-        }
     });
     if (!heap || !heap->Valid() || !bindless_pages ||
         (!b.TablesOnly() && b.bindless_rows.size() != b.buffers.size()) ||
@@ -3942,7 +3476,7 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
         if (!stage.buffers.empty() && table.size() >= 12 && table[11] == 1) {
             // FIX-GT7-998: a guest address, read through the page table (SHADGT_FRAGMENT_IN_PLACE=0): the imported buffer that holds it.
             // Its shader reads a device address too (BufferRead), which is what the sharp view's row gets.
-            auto* const memory = r.buffer_cache.GetDirectMemory();
+            auto* const memory = r.GetDirectMemory();
             const u64 address = u64(table[8]) | u64(table[9]) << 32, size = std::min<u64>(table[10], RytyVr::kStepBytes);
             if (const auto view = memory && size != 0 ? memory->FindBuffer(address, size) : std::nullopt) {
                 told->buffer = view->first->Handle(), told->offset = view->second, told->size = size;
@@ -3971,7 +3505,7 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
         // PERF-GT7-992: a table the draw before uploaded in this list, unchanged since: `push` holds its place.
         const u32 clean = std::exchange(b.clean_sets, 0u);
         if (!settled) upload &= ~clean;
-        auto* const pages = r.buffer_cache.GetDirectMemory();
+        auto* const pages = r.GetDirectMemory();
         const u64 l1_table = pages ? pages->L1Address() : 0;
         const u64 zeros = bindless_pages->GpuAddress();
         for (u32 set = 0; set < Backend::MaxDescriptorSets; ++set) {
@@ -4006,56 +3540,9 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
             return;
         }
     }
-    // FEAT-SGT-083: a retained draw whose kept tables hold binds them as they are: no table
-    // built, no slot looked up, nothing uploaded. Else its flattened user data and tables are
-    // built and kept anew (below).
-    PreparedDraw* const kept =
-        binding_retained && &binding_retained->bindings == &b && !tells ? binding_retained : nullptr;
-    const u64 l1_address = r.buffer_cache.GetDirectMemory() ? r.buffer_cache.GetDirectMemory()->L1Address() : 0;
-    const auto inputs_of = [&] {
-        // What the tables are made of: buffers, rows, pictures and samplers.
-        std::array<u64, 3> parts{};
-        parts[0] = XXH3_64bits_withSeed(b.buffers.data(), b.buffers.size() * sizeof(b.buffers[0]), l1_address);
-        parts[1] = XXH3_64bits(b.bindless_rows.data(), b.bindless_rows.size() * sizeof(b.bindless_rows[0]));
-        static thread_local std::vector<u64> image_words;
-        image_words.clear();
-        for (const auto& image : b.images) {
-            image_words.push_back(u64(VkImageView(image.imageView)));
-            image_words.push_back(u64(VkSampler(image.sampler)));
-            image_words.push_back(u64(image.imageLayout));
-        }
-        parts[2] = XXH3_64bits(image_words.data(), image_words.size() * sizeof(u64));
-        return parts;
-    };
-    // FEAT-SGT-083: this table work's time, retained hits apart from the others.
-    struct PushTimer {
-        u64* total;
-        std::chrono::steady_clock::time_point start;
-        ~PushTimer() {
-            if (total) {
-                *total += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                  std::chrono::steady_clock::now() - start).count());
-            }
-        }
-    } push_timer{RetainedDrawsOn() && !pipeline.IsCompute() && !binding_retained_verify
-                     ? &retained.push_ns[kept || binding_retained_m3 ? 0 : 1] : nullptr,
-                 std::chrono::steady_clock::now()};
-    bool check_kept = false;
-    if (kept && PushKeptTables(*kept, b, inputs_of())) {
-        ++retained.counts[28];
-        if (!binding_retained_verify) {
-            bind_and_push();
-            return;
-        }
-        check_kept = true; // built again below and compared with what was kept
-    }
-    const bool keep_tables = kept && KeepFlats(*kept, pipeline, b);
-    if (kept && !check_kept) ++retained.counts[keep_tables ? 29 : 30];
-    const std::array<u64, 3> kept_inputs = keep_tables ? inputs_of() : std::array<u64, 3>{};
-
     const u64 zero_page = bindless_pages->GpuAddress();
     const u64 sink = zero_page + 32_KB;
-    auto* const memory = r.buffer_cache.GetDirectMemory();
+    auto* const memory = r.GetDirectMemory();
     const u64 l1 = memory ? memory->L1Address() : 0;
 
     // Each stage set's table: row 0 {L1, zero page}, row 1 {sink}, a row a buffer ({address,
@@ -4196,12 +3683,6 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
         tables[where[i].first][where[i].second] = slots[i];
     }
     if (b.direct_tables) VerifyTables(b, tables, used); // FEAT-SGT-085
-    // FEAT-SGT-083: a retained draw's tables go to its kept memory (the same words as last
-    // time: the block it has).
-    if (keep_tables && StoreKeptTables(*kept, b, tables, used, kept_inputs, check_kept)) {
-        bind_and_push();
-        return;
-    }
     if (!UploadTables(b, tables, used)) return;
     bind_and_push();
     if (tells && (used & (1u << PixelTable))) {
@@ -4331,253 +3812,35 @@ bool NativeRenderer::UploadTables(DrawBindings& b, std::span<const std::vector<u
     return true;
 }
 
-// FEAT-SGT-083: the retained draws' kept memory.
-namespace {
-u32 BlockPage(u32 block) {
-    return block >> 16;
-}
-u64 BlockOffset(u32 block) {
-    return u64((block >> 4) & 0xfff) << 8;
-}
-} // namespace
-
-u32 NativeRenderer::KeptAllocate(u32 bytes) {
-    auto& a = kept_arena;
-    u32 cls = 0;
-    while (cls < RetainedArena::Classes && (256u << cls) < bytes) ++cls;
-    if (cls == RetainedArena::Classes || bytes == 0) {
-        ++a.refused;
-        return ~0u;
-    }
-    while (!a.retiring.empty() && r.scheduler.IsFree(a.retiring.front().first)) {
-        const u32 block = a.retiring.front().second;
-        a.free[block & 15].push_back(block);
-        a.retiring.pop_front();
-    }
-    if (!a.free[cls].empty()) {
-        const u32 block = a.free[cls].back();
-        a.free[cls].pop_back();
-        ++a.blocks;
-        return block;
-    }
-    const u64 size = u64{256} << cls;
-    if (a.bump + size > RetainedArena::PageBytes) {
-        BindlessHeap* const heap = BindlessHeap::Get(r.instance.GetDevice());
-        if (a.pages.size() >= RetainedArena::MaxPages || !heap) {
-            ++a.refused;
-            return ~0u;
-        }
-        RetainedArena::Page page;
-        page.buffer = device->CreateBuffer({.size = RetainedArena::PageBytes,
-                                            .usage = Native::Rhi::BufferUsageStorage |
-                                                     Native::Rhi::BufferUsageUniform |
-                                                     Native::Rhi::BufferUsageDeviceAddress,
-                                            .memory = Native::Rhi::MemoryKind::Upload,
-                                            .name = "retained draw tables"});
-        if (!page.buffer || !page.buffer->Mapped()) {
-            ++a.refused;
-            return ~0u;
-        }
-        page.handle = vk::Buffer{Handle<VkBuffer_T>(page.buffer->NativeHandle())};
-        page.mapped = static_cast<u8*>(page.buffer->Mapped());
-        for (u32 w = 0; w < page.windows.size(); ++w) {
-            const u64 start = u64(w) * BindlessHeap::WindowStride;
-            page.windows[w] = heap->KeptWindow(
-                page.handle, start, std::min<u64>(BindlessHeap::WindowBytes, RetainedArena::PageBytes - start));
-            if (page.windows[w] == 0) {
-                ++a.refused; // (the window slots already taken stay unused)
-                return ~0u;
-            }
-        }
-        a.pages.push_back(std::move(page));
-        a.bump = 0;
-    }
-    const u32 block = u32(a.pages.size() - 1) << 16 | u32(a.bump >> 8) << 4 | cls;
-    a.bump += size;
-    ++a.blocks;
-    return block;
-}
-
-void NativeRenderer::KeptRetire(u32 block) {
-    if (block == ~0u) return;
-    // The list open now may read it: free once the GPU ran that list.
-    kept_arena.retiring.emplace_back(r.scheduler.CurrentTick() + 1, block);
-    --kept_arena.blocks;
-}
-
-bool NativeRenderer::KeepFlats(PreparedDraw& kept, const Pipeline& pipeline, DrawBindings& b) {
-    if (kept.uploads.empty()) {
-        return true;
-    }
-    if (kept.kept_flat_same && kept.kept_flats != ~0u) {
-        return true; // the commit left them bound where they are kept
-    }
-    const auto stages = pipeline.GetStages();
-    u32 total = 0;
-    for (const auto& upload : kept.uploads) {
-        total += u32(Common::AlignUp(u64(upload.size), 256));
-    }
-    // The kept tables point at the flats kept so far: built again from here on.
-    kept.kept_drop = ~u64{0};
-    const auto forget = [&] {
-        // (b's buffers may still name the old block: given back only after this list.)
-        KeptRetire(kept.kept_flats);
-        kept.kept_flats = ~0u;
-        kept.kept_flat.clear();
-        kept.kept_flat_same = false;
-    };
-    const u32 block = KeptAllocate(total);
-    if (block == ~0u) {
-        forget();
-        return false;
-    }
-    auto& page = kept_arena.pages[BlockPage(block)];
-    u64 at = BlockOffset(block);
-    kept.kept_flat.clear();
-    for (const auto& upload : kept.uploads) {
-        const Shader::Info* const stage =
-            upload.flat_stage >= 0 && size_t(upload.flat_stage) < stages.size() ? stages[upload.flat_stage]
-                                                                                : nullptr;
-        if (!stage || stage->flattened_ud_buf.size() * sizeof(u32) != upload.size ||
-            upload.info >= b.buffers.size()) {
-            KeptRetire(block);
-            forget();
-            return false;
-        }
-        const auto* bytes = reinterpret_cast<const u8*>(stage->flattened_ud_buf.data());
-        std::memcpy(page.mapped + at, bytes, upload.size);
-        kept.kept_flat.insert(kept.kept_flat.end(), bytes, bytes + upload.size);
-        b.buffers[upload.info] = vk::DescriptorBufferInfo{page.handle, at, upload.size};
-        at += Common::AlignUp(u64(upload.size), 256);
-    }
-    KeptRetire(kept.kept_flats);
-    kept.kept_flats = block;
-    kept.kept_flat_same = true;
-    return true;
-}
-
-bool NativeRenderer::PushKeptTables(PreparedDraw& kept, DrawBindings& b,
-                                    const std::array<u64, 3>& inputs) {
-    BindlessHeap* const heap = BindlessHeap::Get(r.instance.GetDevice());
-    auto& miss = retained.kept_miss;
-    if (kept.kept_tables == ~0u || !heap) {
-        ++miss[0];
-        return false;
-    }
-    if (!kept.uploads.empty() && !(kept.kept_flat_same && kept.kept_flats != ~0u)) {
-        ++miss[kept.kept_flats != ~0u ? 1 : 2];
-        return false;
-    }
-    for (u32 part = 0; part < inputs.size(); ++part) {
-        if (kept.kept_inputs[part] != inputs[part]) {
-            ++miss[3 + part];
-            return false;
-        }
-    }
-    if (!heap->SlotsHold(kept.kept_drop)) {
-        ++miss[6];
-        return false;
-    }
-    for (u32 set = 0; set < kept.kept_places.size(); ++set) {
-        if (kept.kept_sets & (1u << set)) b.push.SetBindlessTable(set, kept.kept_places[set]);
-    }
-    return true;
-}
-
-bool NativeRenderer::StoreKeptTables(PreparedDraw& kept, DrawBindings& b,
-                                     std::span<const std::vector<u32>> tables, u32 used,
-                                     const std::array<u64, 3>& inputs, bool check) {
-    BindlessHeap* const heap = BindlessHeap::Get(r.instance.GetDevice());
-    const u64 drop = heap ? heap->DropSequence() : 1;
-    if (!heap || (drop & 1)) {
-        return false;
-    }
-    static thread_local std::vector<u32> words;
-    words.clear();
-    u32 bytes = 0;
-    for (u32 set = 0; set < tables.size(); ++set) {
-        if (!(used & (1u << set))) continue;
-        words.insert(words.end(), tables[set].begin(), tables[set].end());
-        bytes += u32(Common::AlignUp(tables[set].size() * sizeof(u32), 16));
-    }
-    if (check && (kept.kept_sets != used || words != kept.kept_words)) {
-        ++retained.counts[31]; // the kept tables were not what they are made of now
-        static std::atomic<u32> logged{};
-        if (logged.fetch_add(1) < 16) {
-            LOG_WARNING(Render_Vulkan, "FEAT-SGT-083: retained draw {:#x}: kept tables differ "
-                        "from the tables built again ({} words, {} kept)",
-                        kept.retained_tag, words.size(), kept.kept_words.size());
-        }
-    }
-    if (kept.kept_tables == ~0u || kept.kept_sets != used || words != kept.kept_words) {
-        const u32 block = KeptAllocate(bytes);
-        if (block == ~0u) {
-            return false;
-        }
-        auto& page = kept_arena.pages[BlockPage(block)];
-        u64 at = BlockOffset(block);
-        for (u32 set = 0; set < tables.size(); ++set) {
-            if (!(used & (1u << set))) continue;
-            const u32 table_bytes = u32(tables[set].size() * sizeof(u32));
-            std::memcpy(page.mapped + at, tables[set].data(), table_bytes);
-            const u64 index = at / BindlessHeap::WindowStride;
-            kept.kept_places[set] = u64(page.windows[index]) | ((at - index * BindlessHeap::WindowStride) << 32);
-            at += Common::AlignUp(u64(table_bytes), 16);
-        }
-        KeptRetire(kept.kept_tables);
-        kept.kept_tables = block;
-        kept.kept_sets = used;
-        kept.kept_words = words;
-    }
-    kept.kept_drop = drop;
-    kept.kept_inputs = inputs;
-    for (u32 set = 0; set < kept.kept_places.size(); ++set) {
-        if (used & (1u << set)) b.push.SetBindlessTable(set, kept.kept_places[set]);
-    }
-    return true;
-}
-
 void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBindPoint bind_point,
                                       DrawBindings& b, BindPart& s, const CmdBuf& cmdbuf,
                                       const BindInputs& inputs) {
     for (u32 i = 0; i < inputs.flats; ++i) {
         std::memcpy(b.flats[i].to, b.flats[i].words.data(), b.flats[i].size);
     }
-    // PERF-GTS-375 (SHADGT_LONG_LIVED_SETS=1, with SHADGT_DYNAMIC_BUFFER_OFFSETS=1): sets with
+    // PERF-GTS-375 (with SHADGT_DYNAMIC_BUFFER_OFFSETS=1): sets with
     // dynamic offsets are kept across lists. A list has about 40 draws, so its own cache reused
     // 18% of them; 93% match a set of the last 10 s (DIAG-GTS-373).
     static const bool long_sets_on = LongLivedSetsOn();
-    // PERF-GTS-398: with parallel recording the table is the pass workers' too.
-    static const bool long_sets_shared = ParallelRecordingRequested();
-    // FEAT-SGT-022: and the binder's (locked as it is shared, without changing what is kept).
-    const bool long_sets_locked = long_sets_shared || binder != nullptr;
-    auto* pending_owner = inputs.on_binder ? nullptr : FindParallelRuntime(this);
-    if(!parallel_binding_capture && pending_owner)
-        pending_owner->descriptor_updates.Flush(r.instance.GetDevice(),PendingDescriptorUpdates::Serial);
+    // FEAT-SGT-022: the table is the binder's too (locked then, without changing what is kept).
+    const bool long_sets_locked = binder != nullptr;
     Native::SlowCallTrace<9> trace{t_timed, "descriptor-bindings",
         {"push-constants", "groups-keys", "push-descriptor", "hash-lookup", "allocate",
          "copy-writes", "update-descriptors", "store-key", "bind-set"}};
     if (bind_point == vk::PipelineBindPoint::eGraphics && !inputs.on_binder) {
         trace.AccumulateInto(stats.bind_phase_ns, stats.bind_phase_calls); // DIAG-GTS-372
     }
-    static const bool reuse_enabled = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_REUSE");
-        return !(env && env[0] == '0');
-    }();
-    const bool reuse = reuse_enabled && !parallel_binding_capture;
     if (inputs.invalidate) {
         s.binding_commands.Invalidate(); // FIX-GTS-420, in the order the binds were asked for
     }
-    if (reuse) {
-        s.binding_commands.Prepare(pipeline.GetLayout(), u32(bind_point), inputs.generation,
-                                   inputs.pipeline_epoch);
-    }
+    s.binding_commands.Prepare(pipeline.GetLayout(), u32(bind_point), inputs.generation,
+                               inputs.pipeline_epoch);
     const auto stage_flags =
         pipeline.IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
-    if (!parallel_binding_capture && (!reuse || !s.binding_commands.SamePush(inputs.push))) {
+    if (!s.binding_commands.SamePush(inputs.push)) {
         cmdbuf.pushConstants(pipeline.GetLayout(), stage_flags, 0u, sizeof(inputs.push),
                              &inputs.push);
-        if (reuse) s.binding_commands.NotePush(inputs.push);
+        s.binding_commands.NotePush(inputs.push);
     }
     if (b.writes.empty()) {
         return;
@@ -4587,7 +3850,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
     if (!b.groups_ready) b.PrepareWriteGroups();
     const auto& by_set = b.grouped_writes;
     // GFX-GT7-452: the sharp view's glass gets another picture than the one bound here.
-    if (!pipeline.IsCompute() && !parallel_binding_capture) {
+    if (!pipeline.IsCompute()) {
         if (const auto& glass = static_cast<const GraphicsPipeline&>(pipeline).Glass(); glass.layout) {
             for (const auto& write : by_set[glass.set]) {
                 if (write.dstBinding != glass.binding || !write.pImageInfo) continue;
@@ -4618,37 +3881,11 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
     const auto dynamic_offset_fits = [](const vk::DescriptorBufferInfo& info) {
         return info.buffer && info.range != VK_WHOLE_SIZE && info.offset <= 0xFFFFFFFFull;
     };
-    PendingDescriptorUpdates* pending=parallel_binding_capture && pending_owner ? &pending_owner->descriptor_updates : nullptr;
-    bool deferred=false;u64 staged_before=0;
-    if(pending) {
-        const auto check=[&] {
-            const auto buffers=std::span<const vk::DescriptorBufferInfo>{b.buffers.data(),b.buffers.size()};
-            const auto images=std::span<const vk::DescriptorImageInfo>{b.images.data(),b.images.size()};
-            if(parallel_binding_capture->counts_proven)
-                return pending->CheckCounts(parallel_binding_capture->ordinary_writes,parallel_binding_capture->ordinary_buffers,parallel_binding_capture->ordinary_images);
-            return parallel_binding_capture->write_structure_proven
-                ? pending->Check<true>(by_set,pipeline.PushSet(),buffers,images)
-                : pending->Check(by_set,pipeline.PushSet(),buffers,images);
-        };
-        auto admission=check();
-        if(admission==PendingDescriptorUpdates::Admission::Capacity) {
-            NATIVE_DIAGNOSTIC(++pending->overflow_draws);
-            pending->Flush(vk_device,PendingDescriptorUpdates::Capacity);
-            admission=check(); // revalidate all rows; capacity may have stopped the first scan
-        }
-        deferred=admission==PendingDescriptorUpdates::Admission::Yes;
-        if(!deferred) {
-            const bool overflow=admission==PendingDescriptorUpdates::Admission::Capacity;
-            if(!overflow)NATIVE_DIAGNOSTIC(++pending->unsupported_draws);
-            pending->Flush(vk_device,overflow?PendingDescriptorUpdates::Capacity:PendingDescriptorUpdates::Unsupported);
-        }
-        staged_before=pending->staged_rows;
-    }
     const bool alloc_diag = DescriptorAllocDiagEnabled();
     const unsigned alloc_kind = pipeline.IsCompute() ? 1 : 0;
     u32 alloc_misses = 0;
     if (alloc_diag && descriptor_alloc_owner != this) { descriptor_alloc_metrics = {}; std::fill_n(descriptor_bind_sets, 2, 0); std::fill_n(descriptor_bind_runs, 2, 0); std::fill_n(descriptor_bind_multi, 2, 0); descriptor_alloc_owner = this; }
-    try { for (u32 index = 0; index < by_set.size(); ++index) {
+    for (u32 index = 0; index < by_set.size(); ++index) {
         auto& writes = by_set[index];
         if (writes.empty()) {
             continue;
@@ -4663,7 +3900,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         auto& prepared_key = b.descriptor_keys[index];
         // Preparation hashed the complete key. Commit changes only buffer slots;
         // recompute the same XXH3 hash only when those values actually changed.
-        const bool key_changed = (!built_here || parallel_binding_capture || !SkipRedundantDescriptorWork()) &&
+        const bool key_changed = (!built_here) &&
                                  prepared_key.RefreshBuffers<false>();
         const auto& key = prepared_key.words;
         const bool cacheable = prepared_key.cacheable;
@@ -4672,7 +3909,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         u64 key_check = 0; // PERF-GTS-376: the other half of a dynamic set's 128-bit hash
         if (dynamic_buffers != 0) {
             // hashed below, without the offsets
-        } else if (cacheable && (key_changed || (SkipRedundantDescriptorWork() && prepared_key.hash == 0))) {
+        } else if (cacheable && (key_changed || (prepared_key.hash == 0))) {
             prepared_key.hash = Native::Parallel::AdaptiveXXH3(key.data(), key.size() * sizeof(u64));
             NATIVE_DIAGNOSTIC(++descriptor_hash_refreshed);
         } else if (cacheable) {
@@ -4690,8 +3927,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
             const char* env = std::getenv("SHADGT_DYNAMIC_RANGE_BUCKETS");
             return !(env && env[0] == '0');
         }();
-        const bool bucket_ranges = range_buckets_on && long_sets_on && !long_sets_shared &&
-                                   !pending && cacheable && dynamic_buffers != 0;
+        const bool bucket_ranges = range_buckets_on && long_sets_on && cacheable && dynamic_buffers != 0;
         if (dynamic_buffers != 0) {
             // PERF-GTS-374: the offsets go to the bind; the set is looked up without them.
             auto& offsets = dynamic_offsets[index];
@@ -4744,7 +3980,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         // DIAG-GTS-373 (SHADGT_DIAG_DESCRIPTOR_REUSE=1): what dynamic buffer offsets would buy.
         // Counts only; nothing recorded changes.
         static const bool reuse_diag = [] {
-            const char* env = std::getenv("SHADGT_DIAG_DESCRIPTOR_REUSE");
+            const char* env = Common::DiagEnv("SHADGT_DIAG_DESCRIPTOR_REUSE");
             return env && env[0] == '1';
         }();
         if (reuse_diag && cacheable && bind_point == vk::PipelineBindPoint::eGraphics) {
@@ -4773,7 +4009,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         // that is not found: whether the same key was made before, whether it names a view,
         // buffer or range never seen in a key, and which kinds of key words differ from the
         // nearest recent new key of the same layout. Counts only.
-        if (reuse_diag && bind_point == vk::PipelineBindPoint::eGraphics && !long_sets_shared) {
+        if (reuse_diag && bind_point == vk::PipelineBindPoint::eGraphics) {
             if (!cacheable) {
                 ++stats.miss_diag_counts[0];
             } else if (dynamic_buffers == 0 || !long_sets_on) {
@@ -4867,12 +4103,6 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
                 }
             }
         }
-        // PERF-GTS-396: for a draw captured for a parallel pass too. They were left out, so
-        // every draw a worker recorded had its sets made and written anew by the recorder (25
-        // descriptor rows a draw, 55,000 to 93,000 sets reused in 10 s at Tokyo where the
-        // serial recorder reuses a million): 11.5 us a draw for 5.6. The worker binds a kept
-        // set with its offsets as the recorder does (FIX-GTS-394); a new one's rows are
-        // staged and written before the pass is handed over, and before any serial draw.
         bool long_lived = long_sets_on && dynamic_buffers != 0 && cacheable;
         // PERF-GTS-398: held from the lookup until the new set is in the table.
         std::unique_lock<std::mutex> long_lock{long_sets_mutex, std::defer_lock};
@@ -4896,19 +4126,12 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         trace.Next(4);
         const u64 layout_key = u64(VkDescriptorSetLayout(layout));
         vk::DescriptorSet set{};
-        if(parallel_binding_capture && parallel_binding_capture->ahead && !long_lived) {
-            auto* ahead=parallel_binding_capture->ahead;
-            if(ahead->pipeline_layout==pipeline.GetLayout() && ahead->layouts[index]==layout && ahead->sets[index]) {
-                set=ahead->sets[index];++ahead->used_sets;ahead->context->used_sets.fetch_add(1,std::memory_order_relaxed);parallel_binding_capture->ahead_used=true;
-            }
-        }
-        const bool ahead_hit=bool(set);
         if (long_lived) {
             set = MakeLongSet(layout);
             if (!set) long_lived = false; // as before, from the list's pools
         }
         if(!set)set=s.descriptor_reserve.Take(layout_key);
-        const bool reserve_hit=bool(set) && !ahead_hit;
+        const bool reserve_hit=bool(set);
         if(reserve_hit)NATIVE_DIAGNOSTIC(++stats.descriptor_reserve_hits);
         if (alloc_diag) { if (reserve_hit) ++descriptor_alloc_metrics.reserve_hits[alloc_kind]; else if(!set) ++alloc_misses; }
         if(!set) {
@@ -4967,25 +4190,8 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         // A miss needs mutable destinations. Hits and push sets borrow the original
         // writes directly; never leave a destination handle in per-draw storage.
         trace.Next(5);
-        // PERF-GTS-398: a set a worker may find in the table is written before it is put
-        // there, not staged or batched (a worker would bind it unwritten).
-        const bool write_now = long_lived && long_sets_shared;
-        if(deferred && !write_now) {
-            pending->Stage(writes,set);
-            // FIX-GTS-394: the staged rows too are written as dynamic buffers at offset 0 (as
-            // the rows below are). They were staged as plain storage buffers at their offsets,
-            // into a set whose layout has dynamic ones (SHADGT_DYNAMIC_BUFFER_OFFSETS=1).
-            if(dynamic_buffers!=0)for(size_t u=pending->nw-writes.size();u<pending->nw;++u) {
-                auto& row=pending->writes[u];
-                if(!row.pBufferInfo || row.descriptorType!=vk::DescriptorType::eStorageBuffer)continue;
-                row.descriptorType=vk::DescriptorType::eStorageBufferDynamic;
-                auto* const infos=pending->buffers.data()+(row.pBufferInfo-pending->buffers.data()); // Stage's copies
-                for(u32 n=0;n<row.descriptorCount;++n)
-                    if(row.dstBinding+n<dynamic_buffers && dynamic_offset_fits(infos[n]))infos[n].offset=0;
-            }
-        }
-        else Native::AppendDescriptorUpdates(writes,set,updates);
-        if (dynamic_buffers != 0 && (!deferred || write_now)) {
+        Native::AppendDescriptorUpdates(writes, set, updates);
+        if (dynamic_buffers != 0) {
             // PERF-GTS-374: written as dynamic buffers at offset 0 (the bind gives the offset).
             for (size_t u = updates.size() - writes.size(); u < updates.size(); ++u) {
                 auto& update = updates[u];
@@ -5010,13 +4216,6 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
                 update.pBufferInfo = dynamic_infos.data() + first;
             }
         }
-        if (write_now) {
-            const size_t rows = writes.size();
-            vk_device.updateDescriptorSets(
-                vk::ArrayProxy<const vk::WriteDescriptorSet>{static_cast<u32>(rows),
-                                                             updates.data() + (updates.size() - rows)}, {});
-            updates.resize(updates.size() - rows);
-        }
         trace.Next(7);
         if (long_lived) {
             static thread_local std::vector<u64> handles;
@@ -5038,36 +4237,8 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
             }
         } else if (cacheable) s.descriptor_sets.Store(key_hash, descriptor_key, set);
         sets[index] = set;
-    }} catch(...) {
-        // A partially built immediate draw may already have published earlier sets.
-        // Keep its borrowed payload alive until all such writes have been applied.
-        if(pending) {
-            pending->Flush(vk_device,PendingDescriptorUpdates::Exception);
-            if(!updates.empty()) {vk_device.updateDescriptorSets(updates,{});NATIVE_DIAGNOSTIC(++pending->actual_calls);}
-        }
-        throw;
     }
     if (alloc_diag) descriptor_alloc_metrics.Draw(alloc_kind, alloc_misses);
-    if(parallel_binding_capture) {
-        if(deferred && pending->staged_rows!=staged_before)NATIVE_DIAGNOSTIC(++pending->logical_draws);
-        if(!updates.empty()) {trace.Next(6);vk_device.updateDescriptorSets(updates,{});
-            if(pending){NATIVE_DIAGNOSTIC(++pending->actual_calls);NATIVE_DIAGNOSTIC(++pending->logical_draws);NATIVE_DIAGNOSTIC(++pending->immediate_draws);}}
-        // FIX-GTS-394: the offsets the worker binds each dynamic set with. A draw with more
-        // of them than a packet holds loses that set, and is recorded by the recorder.
-        auto& capture=*parallel_binding_capture;
-        capture.dynamic_counts={};capture.dynamic_offsets.clear();
-        for(u32 index=0;index<sets.size();++index) {
-            const auto& offsets=dynamic_offsets[index];
-            if(!sets[index] || offsets.empty())continue;
-            if(offsets.size()>capture.dynamic_offsets.capacity()-capture.dynamic_offsets.size()) {
-                sets[index]=vk::DescriptorSet{};continue;
-            }
-            capture.dynamic_counts[index]=static_cast<u8>(offsets.size());
-            capture.dynamic_offsets.insert(capture.dynamic_offsets.end(),offsets.begin(),offsets.end());
-        }
-        capture.sets=sets;
-        return;
-    }
     std::array<vk::DescriptorSet, Shader::Backend::MaxDescriptorSets> bind_run{};
     u32 bind_first = 0, bind_count = 0;
     const auto flush_bind_run = [&] {
@@ -5076,36 +4247,20 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         cmdbuf.bindDescriptorSets(bind_point, pipeline.GetLayout(), bind_first,
                                   vk::ArrayProxy<const vk::DescriptorSet>{bind_count, bind_run.data()}, {});
         if (alloc_diag) { descriptor_bind_sets[alloc_kind] += bind_count; ++descriptor_bind_runs[alloc_kind]; if (bind_count > 1) ++descriptor_bind_multi[alloc_kind]; }
-        if (reuse) {
-            for (u32 i = 0; i < bind_count; ++i)
-                s.binding_commands.NoteSet(bind_first + i, bind_run[i]);
-        }
+        for (u32 i = 0; i < bind_count; ++i)
+            s.binding_commands.NoteSet(bind_first + i, bind_run[i]);
         bind_count = 0;
     };
-    // PERF-GTS-371 (SHADGT_ASYNC_DESCRIPTOR_UPDATES=1): a race draw allocates and writes about two
-    // new descriptor sets (1,040,164 sets for 514,080 draws in 10 s, 3% reused), each write a
-    // driver call on the recorder. The sets are new, so nothing binds them before the binds
-    // recorded below: the writes go into the command ring ahead of those binds and are made by
-    // the command thread (5 to 7% busy) when it replays them.
-    static const bool async_updates = [] {
-        const char* env = std::getenv("SHADGT_ASYNC_DESCRIPTOR_UPDATES");
-        return env && env[0] == '1';
-    }();
     Native::CommitDescriptorBatch(updates,sets,pipeline.PushSet(),by_set,
         [&](const auto& all) {
             trace.Next(6);
-            const vk::ArrayProxy<const vk::WriteDescriptorSet> proxy{u32(all.size()), all.data()};
-            if (async_updates && cmdbuf.updateDescriptorSets(vk_device, proxy)) {
-                NATIVE_DIAGNOSTIC(++stats.descriptor_async_updates);
-                return;
-            }
             vk_device.updateDescriptorSets(all,{});
         },
         [&](u32 index,const auto& writes) {
             static thread_local std::vector<u64> signature;
             signature.clear();
-            bool cacheable = reuse;
-            if (reuse) for (const auto& write : writes) {
+            bool cacheable = true;
+            for (const auto& write : writes) {
                 if (write.pNext || write.pTexelBufferView ||
                     (bool(write.pBufferInfo) == bool(write.pImageInfo))) {
                     cacheable = false;
@@ -5133,7 +4288,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
             flush_bind_run();
             trace.Next(2);cmdbuf.pushDescriptorSetKHR(bind_point,pipeline.GetLayout(),index,writes);
             if (cacheable) s.binding_commands.NotePushed(index, signature);
-            else if (reuse) s.binding_commands.ForgetSet(index);
+            else s.binding_commands.ForgetSet(index);
         },
         [&](u32 index,vk::DescriptorSet set) {
             if (const auto& offsets = dynamic_offsets[index]; !offsets.empty()) {
@@ -5142,10 +4297,10 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
                 trace.Next(8);
                 cmdbuf.bindDescriptorSets(bind_point, pipeline.GetLayout(), index, set,
                     vk::ArrayProxy<const u32>{static_cast<u32>(offsets.size()), offsets.data()});
-                if (reuse) s.binding_commands.ForgetSet(index);
+                s.binding_commands.ForgetSet(index);
                 return;
             }
-            if (reuse && s.binding_commands.SameSet(index, set)) return;
+            if (s.binding_commands.SameSet(index, set)) return;
             if (bind_count && index != bind_first + bind_count) flush_bind_run();
             if (!bind_count) bind_first = index;
             bind_run[bind_count++] = set;

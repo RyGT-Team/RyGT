@@ -31,7 +31,6 @@ static OrbisImeParamExtended g_ime_dlg_extended{};
 static bool g_ime_dlg_has_extended = false;
 static bool g_ime_dlg_result_committed = false;
 static bool g_ime_dlg_sw_version_cached = false;
-static u32 g_ime_dlg_sw_version_hex = 0;
 static OrbisImeExtKeyboardFilter g_ime_dlg_ext_keyboard_filter = nullptr;
 static Libraries::UserService::OrbisUserServiceUserId g_ime_dlg_ext_keyboard_filter_user_id =
     Libraries::UserService::ORBIS_USER_SERVICE_USER_ID_INVALID;
@@ -282,7 +281,6 @@ static u32 GetCompiledSdkVersion() {
         Libraries::Kernel::SwVersionStruct sw{};
         sw.struct_size = sizeof(sw);
         if (Libraries::Kernel::sceKernelGetSystemSwVersion(&sw) == ORBIS_OK) {
-            g_ime_dlg_sw_version_hex = sw.hex_representation;
         }
         g_ime_dlg_sw_version_cached = true;
     }
@@ -1051,24 +1049,6 @@ static Error SetupDialogState(OrbisImeDialogParam* param, OrbisImeParamExtended*
     return Error::OK;
 }
 
-static Error InitDialogCommon(OrbisImeDialogParam* param, OrbisImeParamExtended* extended,
-                              bool internal) {
-    if (param == nullptr) {
-        LOG_ERROR(Lib_ImeDialog, "param is null");
-        return Error::INVALID_ADDRESS;
-    }
-    if (g_ime_dlg_client != nullptr || g_ime_dlg_status != OrbisImeDialogStatus::None) {
-        LOG_ERROR(Lib_ImeDialog, "busy (status={})", (u32)g_ime_dlg_status);
-        return Error::BUSY;
-    }
-
-    const Error vret = ValidateImeDialogParam(param, extended, internal);
-    if (vret != Error::OK) {
-        return vret;
-    }
-
-    return SetupDialogState(param, extended, internal);
-}
 
 Error PS4_SYSV_ABI sceImeDialogInit(OrbisImeDialogParam* param, OrbisImeParamExtended* extended) {
     LOG_INFO(Lib_ImeDialog, "Init called, param={}, extended={}", static_cast<void*>(param),

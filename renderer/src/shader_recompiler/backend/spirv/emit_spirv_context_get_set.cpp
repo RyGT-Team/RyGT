@@ -85,8 +85,7 @@ Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset) {
     }
 }
 
-// PERF-GTS-473: a read of a direct-eligible buffer is described as parts (the SSBO read captured
-// by value), so that EmitDirectLoads can put the reads of one buffer behind a single branch.
+// PERF-GTS-473: a read of a direct-eligible buffer is described as parts (the SSBO read captured by value).
 static Id SingleDirectValue(std::span<const Id> values) {
     return values[0];
 }
@@ -818,75 +817,6 @@ Id EmitLoadBufferU64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
         address = ctx.OpIAdd(ctx.U32[1], address, offset);
     }
     return ctx.BufferRead(handle, PointerType::U64, address, ctx.U64);
-}
-
-std::optional<u32> GroupableDirectLoad(const EmitContext& ctx, const IR::Inst& inst) {
-    switch (inst.GetOpcode()) {
-    case IR::Opcode::ReadConstBuffer:
-    case IR::Opcode::LoadBufferU32:
-    case IR::Opcode::LoadBufferU32x2:
-    case IR::Opcode::LoadBufferU32x3:
-    case IR::Opcode::LoadBufferU32x4:
-    case IR::Opcode::LoadBufferF32:
-    case IR::Opcode::LoadBufferF32x2:
-    case IR::Opcode::LoadBufferF32x3:
-    case IR::Opcode::LoadBufferF32x4:
-    case IR::Opcode::LoadBufferU64:
-        break;
-    case IR::Opcode::LoadBufferU8:
-        if (!Sirit::ValidId(ctx.physical_pointer_type_u8)) {
-            return std::nullopt;
-        }
-        break;
-    case IR::Opcode::LoadBufferU16:
-        if (!Sirit::ValidId(ctx.physical_pointer_type_u16)) {
-            return std::nullopt;
-        }
-        break;
-    default:
-        return std::nullopt;
-    }
-    if (!inst.Arg(0).IsImmediate()) {
-        return std::nullopt;
-    }
-    const u32 handle = inst.Arg(0).U32();
-    if (!ctx.CanGroupDirectLoads(handle)) {
-        return std::nullopt;
-    }
-    return handle;
-}
-
-DirectLoadDesc DescribeDirectLoad(EmitContext& ctx, IR::Inst* inst) {
-    const u32 handle = inst->Arg(0).U32();
-    const Id address = ctx.Def(inst->Arg(1));
-    switch (inst->GetOpcode()) {
-    case IR::Opcode::ReadConstBuffer:
-        return DescribeReadConstBuffer(ctx, handle, address);
-    case IR::Opcode::LoadBufferU8:
-        return DescribeLoadBufferU8(ctx, handle, address);
-    case IR::Opcode::LoadBufferU16:
-        return DescribeLoadBufferU16(ctx, handle, address);
-    case IR::Opcode::LoadBufferU32:
-        return DescribeLoadBufferB32xN<1, PointerType::U32>(ctx, handle, address);
-    case IR::Opcode::LoadBufferU32x2:
-        return DescribeLoadBufferB32xN<2, PointerType::U32>(ctx, handle, address);
-    case IR::Opcode::LoadBufferU32x3:
-        return DescribeLoadBufferB32xN<3, PointerType::U32>(ctx, handle, address);
-    case IR::Opcode::LoadBufferU32x4:
-        return DescribeLoadBufferB32xN<4, PointerType::U32>(ctx, handle, address);
-    case IR::Opcode::LoadBufferU64:
-        return DescribeLoadBufferU64(ctx, handle, address);
-    case IR::Opcode::LoadBufferF32:
-        return DescribeLoadBufferB32xN<1, PointerType::F32>(ctx, handle, address);
-    case IR::Opcode::LoadBufferF32x2:
-        return DescribeLoadBufferB32xN<2, PointerType::F32>(ctx, handle, address);
-    case IR::Opcode::LoadBufferF32x3:
-        return DescribeLoadBufferB32xN<3, PointerType::F32>(ctx, handle, address);
-    case IR::Opcode::LoadBufferF32x4:
-        return DescribeLoadBufferB32xN<4, PointerType::F32>(ctx, handle, address);
-    default:
-        UNREACHABLE_MSG("PERF-GTS-473: {} is not a direct buffer read", inst->GetOpcode());
-    }
 }
 
 Id EmitLoadBufferF32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {

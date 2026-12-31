@@ -22,14 +22,13 @@ public:
     static constexpr U PageSize=U{1}<<PageBits;
     static constexpr U WordCount=U{1}<<(AddressBits-PageBits-6);
     static constexpr U StorageBytes=WordCount*sizeof(U);
-    explicit ImportedPageCoverage(bool summarize = false)
+    ImportedPageCoverage()
         : words{std::make_unique<std::atomic<U>[]>(WordCount)},
-          full_words{summarize ? std::make_unique<std::atomic<U>[]>((WordCount + 63) / 64)
-                               : nullptr} {}
+          full_words{std::make_unique<std::atomic<U>[]>((WordCount + 63) / 64)} {} // PERF-SGT-224
     class Invalidation {
     public:
         explicit Invalidation(ImportedPageCoverage& owner):owner{owner} {
-            const auto old=owner.epoch.fetch_add(1,std::memory_order_acq_rel);
+            [[maybe_unused]] const auto old=owner.epoch.fetch_add(1,std::memory_order_acq_rel);
             assert((old&1)==0);
         }
         ~Invalidation(){owner.epoch.fetch_add(1,std::memory_order_release);}
@@ -46,7 +45,7 @@ public:
         const auto before=epoch.load(std::memory_order_acquire);
         if(before&1)return false;
         const U first=address>>PageBits,last=(address+size-1)>>PageBits;
-        if (size / (64 * PageSize) < 8 || !full_words) {
+        if (size / (64 * PageSize) < 8) {
             for (U word = first >> 6; word <= (last >> 6); ++word) {
                 if (!AllSet(words[word], Mask(word, first, last))) return false;
             }
@@ -101,7 +100,6 @@ private:
             if constexpr(Add)words[word].fetch_or(mask,std::memory_order_release);
             else words[word].fetch_and(~mask,std::memory_order_release);
         }
-        if (!full_words) return;
         U lo = first >> 6, hi = (last >> 6) + 1;
         if constexpr (Add) {
             if (words[lo].load(std::memory_order_relaxed) != ~U{0}) ++lo;

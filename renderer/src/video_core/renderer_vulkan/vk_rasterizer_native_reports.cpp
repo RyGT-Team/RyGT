@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's mirror verification, frame dumps and reports, moved from vk_rasterizer_native.cpp.
+#include "common/diagnostics.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -6,7 +7,7 @@ namespace Vulkan {
 
 u64 NativeRenderer::MirrorVerifyBudget() {
     static const u64 budget = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_MIRROR_VERIFY");
+        const char* env = Common::DiagEnv("SHADGT_NATIVE_MIRROR_VERIFY");
         return env && *env ? std::strtoull(env, nullptr, 10) * 1_MB : u64{0};
     }();
     return budget;
@@ -787,13 +788,6 @@ static void ReportOrderedFraction(u64 frame) {
                  per_frame(t.binder[OT::BinderJobs]), per_frame(t.binder[OT::BinderInline]),
                  per_frame(t.binder[OT::BinderDrains]), ms(t.binder[OT::BinderWaitTicks]));
     }
-    LOG_INFO(Render_Vulkan,
-             "DIAG-SGT-023 prepared draws a frame (OPT-010): found {:.1f}, none {:.1f}, used {:.1f}, "
-             "rejected for pipeline {:.1f}, user data {:.1f}, unmap {:.1f}, images {:.1f}, buffers "
-             "{:.1f}, dropped after the vertices {:.1f}",
-             per_frame(t.prepared[0]), per_frame(t.prepared[1]), per_frame(t.prepared[7]),
-             per_frame(t.prepared[2]), per_frame(t.prepared[3]), per_frame(t.prepared[4]),
-             per_frame(t.prepared[5]), per_frame(t.prepared[6]), per_frame(t.prepared[8]));
     t = {};
     last_frame = frame;
     last_ticks = ticks;
@@ -961,10 +955,7 @@ void NativeRenderer::Report() {
              "place), "
              "memo hits textures {}/{} buffers {} (OPT-002/003), vertex ranges in the "
              "previous one's mirror {} (OPT-004), vertex records skipped {} (OPT-005), "
-             "prepared draws (OPT-010): {} used, {} without one, rejected (pipeline/user "
-             "data/unmap/images/buffers) {}, made on job threads {} ({:.2f} us each, {} could "
-             "not, {} replaced, {} stale), vertices from them {} ({} not), pipelines from "
-             "them {} (OPT-012), record parts "
+             "record parts "
              "barrier/begin/dynamic/vertex/pipeline/bindings/draw/notes {}, "
              "fill shaders {}, targets rewritten by clears/uploads/partial clears/fills "
              "{}/{}/{}/{} (NAT-120/124/132), "
@@ -997,13 +988,7 @@ void NativeRenderer::Report() {
              stats.mirrors_dropped, stats.mirrors_evicted, stats.mirror_over_budget,
              stats.mirror_refresh_pages, dynamic_granules.size(), stats.texture_memo_hits,
              stats.texture_lookups, stats.buffer_memo_hits, stats.vertex_near,
-             stats.vertex_skipped, stats.prepared_used, stats.prepared_missing,
-             fmt::join(stats.prepared_rejected, "/"), prepare_stats.made.load(),
-             prepare_stats.made.load() ? prepare_stats.ns.load() / 1000.0 / prepare_stats.made.load()
-                                       : 0.0,
-             prepare_stats.failed.load(), prepare_stats.replaced.load(),
-             prepare_stats.stale.load(), stats.prepared_vertices,
-             stats.prepared_vertices_rejected, stats.prepared_installed,
+             stats.vertex_skipped,
              [&] {
                  std::string text;
                  for (u32 i = 0; i < stats.record_ns.size(); ++i) {
@@ -1077,176 +1062,8 @@ void NativeRenderer::Report() {
                  Ctx().stream.chunks.size(), free_chunks.size(), retiring_chunks.size(),
                  registry->Count(), registry_stats.evicted.load(), retired_views.size(), upload_free_bytes);
     }
-    LOG_INFO(Render_Vulkan, "NAT: flat uploads reused={} uploaded={} bytes_saved={} bytes_hashed={} reference_bytes_copied={} upload_bytes={} reuse_enabled={} retained_reference_bytes={}",
-             stats.flat_upload_hits, stats.flat_upload_misses, stats.flat_upload_bytes_saved,
-             stats.flat_upload_bytes_hashed, stats.flat_upload_reference_bytes, stats.flat_upload_bytes_uploaded,
-             FlatUploadReuseEnabled(), UploadMemoFor(this).RetainedBytes());
-    stats.flat_upload_hits = stats.flat_upload_misses = stats.flat_upload_bytes_saved = 0;
-    stats.flat_upload_bytes_hashed = stats.flat_upload_reference_bytes = stats.flat_upload_bytes_uploaded = 0;
-    if (ParallelEligibilityEnabled() && parallel_eligibility_owner==this) {
-        auto& probe=parallel_eligibility_stats; probe.Flush();
-        LOG_INFO(Render_Vulkan, "PARALLEL-ELIGIBILITY-DIAG observed={} upper_bound={} run_counts_1_2_4_8_16_32_64plus={}/{}/{}/{}/{}/{}/{} draws_per_bucket={}/{}/{}/{}/{}/{}/{}; not proof of safe worker recording",
-            probe.observed,probe.eligible,probe.runs[0],probe.runs[1],probe.runs[2],probe.runs[3],probe.runs[4],probe.runs[5],probe.runs[6],
-            probe.eligible_draws_in_runs[0],probe.eligible_draws_in_runs[1],probe.eligible_draws_in_runs[2],probe.eligible_draws_in_runs[3],probe.eligible_draws_in_runs[4],probe.eligible_draws_in_runs[5],probe.eligible_draws_in_runs[6]);
-        LOG_INFO(Render_Vulkan,"PARALLEL-ELIGIBILITY-DIAG independent_filters race={} nonindexed={} single_color={} no_clear={} no_depth={} no_descriptors={} no_storage={} no_feedback={}",
-            probe.race,probe.nonindexed,probe.single_color,probe.no_clear,probe.no_depth,probe.no_descriptors,probe.no_storage,probe.no_feedback);
-        probe={};
-    }
-    if(auto* sidecar=FindParallelRuntime(this)) {
-        for(u32 mode=0;mode<sidecar->record_partition.size();++mode) {
-            const auto& p=sidecar->record_partition[mode];
-            LOG_INFO(Render_Vulkan,"PARALLEL-RECORD-PARTITION mode_at_entry={} nominal_sample_rate=1/16 admission_samples={} admission_ns={} tail_samples={} tail_ns={} chunk_samples={} chunk_ns={} report_samples={} report_ns={} end_calls={} end_ns={} (end is inclusive and overlaps other scopes; chunk may include Splice/Drain; report sample completes after this log)",mode,p[0].count,p[0].wall_ns,p[1].count,p[1].wall_ns,p[2].count,p[2].wall_ns,p[3].count,p[3].wall_ns,p[4].count,p[4].wall_ns);
-        }
-        sidecar->record_partition={};
-        LOG_INFO(Render_Vulkan,"PARALLEL-PRODUCER-CPU cumulative structure={} vertex={} snapshot={} actions={} upload_lookups={} stage_schemas={} stage_lookups={} clip_fast={} direct_table_cache_hits={}",sidecar->producer_structure_hits,sidecar->producer_vertex_hits,sidecar->producer_snapshot_hits,sidecar->producer_action_hits,sidecar->producer_upload_lookup_hits,sidecar->producer_stage_schema_hits,sidecar->producer_stage_lookup_hits,sidecar->clip_fast_hits,sidecar->direct_table_cache_hits);
-        const auto& batch=sidecar->descriptor_updates;
-        LOG_INFO(Render_Vulkan,"PARALLEL-DESCRIPTOR-BATCH cumulative logical_draws={} actual_calls={} staged_rows={} immediate_draws={} overflow_draws={} unsupported_draws={} high_rows={} pending_rows={} flush_end={} flush_serial={} flush_abandoned={} flush_capacity={} flush_unsupported={} flush_exception={}",
-            batch.logical_draws,batch.actual_calls,batch.staged_rows,batch.immediate_draws,batch.overflow_draws,batch.unsupported_draws,batch.high_rows,batch.nw,batch.flushes[PendingDescriptorUpdates::EndPass],batch.flushes[PendingDescriptorUpdates::Serial],batch.flushes[PendingDescriptorUpdates::Abandoned],batch.flushes[PendingDescriptorUpdates::Capacity],batch.flushes[PendingDescriptorUpdates::Unsupported],batch.flushes[PendingDescriptorUpdates::Exception]);
-        sidecar->FinishSerialEligibleRun();
-        LOG_INFO(Render_Vulkan,"PARALLEL-SERIAL-ELIGIBLE runs_1={} runs_2_3={} runs_4_7={} runs_8plus={} max={} (serial bypass excludes unexamined draws; report boundaries split runs)",
-            sidecar->serial_eligible_runs[0],sidecar->serial_eligible_runs[1],sidecar->serial_eligible_runs[2],sidecar->serial_eligible_runs[3],sidecar->serial_eligible_run_max);
-        sidecar->serial_eligible_runs={};sidecar->serial_eligible_run_max=0;
-        if(sidecar->whole_samples) {
-            LOG_INFO(Render_Vulkan,"PARALLEL-WHOLE-PREFLIGHT sampled={} wall_ns={} max_ns={} cpu_samples={} cpu_100ns={} (1/128, enabled mode only)",
-                sidecar->whole_samples,sidecar->whole_wall_ns,sidecar->whole_max_ns,sidecar->whole_cpu_samples,sidecar->whole_cpu_100ns);
-            sidecar->whole_samples=sidecar->whole_wall_ns=sidecar->whole_max_ns=sidecar->whole_cpu_samples=sidecar->whole_cpu_100ns=0;
-        }
-        if(PreparedSampledProofRequested()) {
-            LOG_INFO(Render_Vulkan,"PARALLEL-PREPARED-VIEW attempts={} accepted={} fallback={}",sidecar->prepared_view_attempts,sidecar->prepared_view_accepted,sidecar->prepared_view_fallbacks);
-            sidecar->prepared_view_attempts=sidecar->prepared_view_accepted=sidecar->prepared_view_fallbacks=0;
-            if(sidecar->prepared_proof_context){const auto state=sidecar->prepared_proof_context->state.load(std::memory_order_seq_cst);
-                LOG_INFO(Render_Vulkan,"PARALLEL-PREPARED-VIEW-STATE mode={} generation={} active={}",bool(state&1),state>>1,sidecar->prepared_proof_context->active.load(std::memory_order_seq_cst));}
-        }
-        if(ParallelGateDiagEnabled()) {
-#if !defined(NDEBUG)
-            const auto streaming=sidecar->coordinator->TakeStreamStats();
-            LOG_INFO(Render_Vulkan,"PARALLEL-DRAW-STREAM started={} published={} worker_started={} passes_with_early_work={} early_draws={} start_rejected={} (early work completed before stream seal)",
-                streaming.started,streaming.published,streaming.worker_started,streaming.passes_with_early_work,streaming.early_draws,streaming.start_rejected);
-#endif
-            const auto top=sidecar->gates.Top();u64 shown=0;
-            for(const auto& slot:top) if(slot.count) {shown+=slot.count;LOG_INFO(Render_Vulkan,"PARALLEL-GATE-DIAG mask={:#x} count={}",slot.mask,slot.count);}
-            const auto& gates=sidecar->gates;
-            LOG_INFO(Render_Vulkan,"PARALLEL-GATE-DIAG observed={} shown={} other={} overflow={} unstable={}",
-                gates.observed,shown,gates.observed-shown-gates.overflow-gates.unstable,gates.overflow,gates.unstable);
-            LOG_INFO(Render_Vulkan,"PARALLEL-GATE-LEGEND 0=race 1=shaderpatch 2=trace 3=native-view 4=alias 5=color-count 6=clear 7=depth 8=index-quad 9=composition 10=vertex-buffers 11=vertex-attributes 12=index-buffer 13=prepared-owner 14=stage-tess 15=attribute-known 16=resource-key-known 17=translation 18=fetch 19=direct-dma 20=fmask-storage-image 21=shader-clock 22=buffer-write 23=draw-write 24=descriptor-check 25=deep-unexamined 26=serial-scope-unexamined");
-            LOG_INFO(Render_Vulkan,"PARALLEL-CAPTURED-VERTEX counts_0_1_2to3_4to7_8to15_16to31_32={}/{}/{}/{}/{}/{}/{} sum={} (captured draws only)",
-                sidecar->captured_vertex_counts[0],sidecar->captured_vertex_counts[1],sidecar->captured_vertex_counts[2],sidecar->captured_vertex_counts[3],sidecar->captured_vertex_counts[4],sidecar->captured_vertex_counts[5],sidecar->captured_vertex_counts[6],sidecar->captured_vertex_sum);
-            sidecar->captured_vertex_counts={};sidecar->captured_vertex_sum=0;
-            const auto& vp=sidecar->view_proof_stats;
-            LOG_INFO(Render_Vulkan,"PARALLEL-VIEW-PROOF queries={} first_hits={} index_hits={} walks={} fallbacks={} overflows={} wanted_builds={} wanted_overflows={} filtered_views={} (enabled proof only)",vp.queries,vp.first_hits,vp.index_hits,vp.walks,vp.fallbacks,vp.overflows,vp.wanted_builds,vp.wanted_overflows,vp.filtered_views);
-            sidecar->view_proof_stats={};
-            sidecar->gates={};
-        }
-        if(sidecar->ahead_context) {const auto& a=*sidecar->ahead_context;const auto batch=a.pools.GetStats();
-            LOG_INFO(Render_Vulkan,"PARALLEL-PRODUCER-DESC mode={} preparing={} attempts={} ready={} used={} unused={} failures={} capacity={} allocation_calls={} allocated_sets={} spare_hits={} discarded_groups={} purged_spares={} used_sets={} unused_sets={} (cumulative; failures include busy/driver, capacity includes unsupported/cap)",
-                a.mode.load(std::memory_order_acquire),a.active.load(std::memory_order_acquire),a.attempts.load(),a.ready.load(),a.used.load(),a.unused.load(),a.failures.load(),a.capacity.load(),batch.calls,batch.sets_allocated,batch.spare_hits,batch.discarded,batch.purged,a.used_sets.load(),a.unused_sets.load());}
-        u64 sampler_entries=0;
-        if(ParallelGateDiagEnabled()){std::scoped_lock sampler_lock{sampler_mutex};sampler_entries=samplers.size();}
-        if(sidecar->view_sample.draws) {auto& v=sidecar->view_sample;const auto& q=v.proof;
-            LOG_INFO(Render_Vulkan,"PARALLEL-VIEW-SAMPLE draws={} queried_draws={} image_infos={} sampled_entries={} queries={} first_hits={} index_hits={} walks={} fallbacks={} late_fallbacks={} overflows={} wanted_builds={} wanted_overflows={} filtered_views={} entries_0_1_2_4_8_16_32_64_128_129plus={}/{}/{}/{}/{}/{}/{}/{}/{}/{} (1/128 descriptor-safe draws; entry cardinality weighted by existing map lookups)",
-                v.draws,v.queried_draws,v.image_infos,v.sampled_entries,q.queries,q.first_hits,q.index_hits,q.walks,q.fallbacks,q.fallbacks>=v.queried_draws?q.fallbacks-v.queried_draws:0,q.overflows,q.wanted_builds,q.wanted_overflows,q.filtered_views,
-                v.cardinality[0],v.cardinality[1],v.cardinality[2],v.cardinality[3],v.cardinality[4],v.cardinality[5],v.cardinality[6],v.cardinality[7],v.cardinality[8],v.cardinality[9]);
-            const auto sequence=v.sequence;v={};v.sequence=sequence;
-        }
-        static constexpr std::array whole_phase_names{"fast-screen","vertex","stage","attachments-alias-index","descriptor-schema-prefix","descriptor-row-final","push-snapshot","transition"};
-        for(u32 i=0;i<sidecar->whole_phases.size();++i) {const auto& t=sidecar->whole_phases[i];
-            if(t.count)LOG_INFO(Render_Vulkan,"PARALLEL-WHOLE-PHASE phase={} samples={} wall_ns={} wall_max_ns={} (1/128 considered; sequential slices nested in whole preflight, timer overhead included)",whole_phase_names[i],t.count,t.wall_ns,t.wall_max);
-        }
-        sidecar->whole_phases={};
-        if(ParallelProofPhaseEnabled()) {
-            LOG_INFO(Render_Vulkan,"PARALLEL-PROOF-PHASE-LEGEND 0=buffer-write-group 1=sampler-descriptor 2=sampled-view-descriptor 3=push-snapshot 4=upload-lookup 5=chunk-scan 6=direct-slot 7=readonly-slot 8=clip-slot; each subphase count is per invocation (including early clip probes), wall overlaps outer phases and includes timer overhead");
-            for(u32 i=0;i<sidecar->proof_phases.size();++i) {const auto& t=sidecar->proof_phases[i];
-                LOG_INFO(Render_Vulkan,"PARALLEL-PROOF-PHASE phase={} samples={} wall_ns={} wall_max_ns={}",i,t.count,t.wall_ns,t.wall_max);
-            }
-            sidecar->proof_phases={};
-        }
-        if(ParallelGateDiagEnabled()) {
-            const auto timing=sidecar->coordinator->TakeCoordinatorTimingProbes();
-            static constexpr std::array timing_names{"rotation","admission","queue-submit","drain","drain-wait","collect"};
-static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::PassCoordinator::TimingPhase::Count), "timing_names size mismatch");
-            for(std::size_t i=0;i<timing.phases.size();++i) {
-                const auto& t=timing.phases[i];
-                LOG_INFO(Render_Vulkan,"PARALLEL-COORD-TIMING phase={} count={} failed={} wall_ns={} window_s={:.3f} current_worker_mode={} (owner-thread; admission includes queue-submit; nested phases must not be added)",
-                    timing_names[i],t.count,t.failed,t.ns,seconds,sidecar->applied_mode.Enabled());
-            }
-            const auto cost=Native::Parallel::TakeRecordingCostProbes();
-            const u64 named=cost.validate_ns+cost.pipeline_bind_ns+cost.vertex_bind_ns+cost.descriptor_bind_ns+cost.draw_call_ns;
-            const u64 residual=cost.total_pass_ns>named?cost.total_pass_ns-named:0;
-            LOG_INFO(Render_Vulkan,"PARALLEL-RECORD-COST passes={} failed={} draws={} total_pass_ns_sum={} validate_ns={} pipeline_bind_ns={} vertex_bind_ns={} descriptor_bind_ns={} draw_call_ns={} residual_ns={} pipeline_changes={} vertex_changes={} set_bind_calls={} window_s={:.3f} (process-wide completed-pass wall sums; overlaps across threads; excludes merge lock; not critical-path or GPU time; clocks included)",
-                cost.pass_count,cost.failure_count,cost.draw_count,cost.total_pass_ns,cost.validate_ns,cost.pipeline_bind_ns,cost.vertex_bind_ns,cost.descriptor_bind_ns,cost.draw_call_ns,residual,cost.pipeline_change_count,cost.vertex_change_count,cost.descriptor_flush_count,seconds);
-        }
-        const auto admission=sidecar->coordinator->TakeAdmissionDiag();
-        const auto report_rejections=[&](const char* kind,const auto& v) {
-            LOG_INFO(Render_Vulkan,"PARALLEL-ADMISSION-REJECT kind={} failed={} zero_epoch={} epoch_mismatch={} node_cap={} validation={} invalid={} overflow={} charge={} budget_count={} budget_bytes={}",kind,v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9]);
-        };
-        report_rejections("small",admission.small_rejected);report_rejections("large",admission.large_rejected);report_rejections("prefix",admission.prefix_rejected);
-        LOG_INFO(Render_Vulkan,"PARALLEL-ADMISSION small_attempts={} small_accepted={} small_submit_failed={} small_exceptions={} large_attempts={} large_accepted={} large_submit_failed={} large_exceptions={} prefix_attempts={} prefix_accepted={} prefix_exceptions={} partial_drain={} partial_large={}",admission.small_attempts,admission.small_accepted,admission.small_submit_failed,sidecar->small_admission_exceptions,admission.large_attempts,admission.large_accepted,admission.large_submit_failed,sidecar->large_admission_exceptions,admission.prefix_attempts,admission.prefix_accepted,admission.prefix_exceptions,admission.partial_drain,admission.partial_large);
-        const auto& budget=admission.budget;
-        LOG_INFO(Render_Vulkan,"PARALLEL-BUDGET current_count={} current_bytes={} max_count={} max_bytes={} interval_peak_count={} interval_peak_bytes={}",budget.count,budget.bytes,budget.max_count,budget.max_bytes,budget.peak_count,budget.peak_bytes);
-        const auto& rotation=sidecar->rotation_diag;const auto& sizes=sidecar->pass_size_hist;
-        LOG_INFO(Render_Vulkan,"PARALLEL-ROTATION attempts={} success={} invalid={} preflight={} acquire={} command={} prefix={} exception={} pass_sizes_0_1_2_3_4_5_6_7_8plus={},{},{},{},{},{},{},{},{}",rotation.attempts,rotation.success,rotation.invalid,rotation.preflight,rotation.acquire,rotation.command,rotation.prefix,rotation.exception,sizes[0],sizes[1],sizes[2],sizes[3],sizes[4],sizes[5],sizes[6],sizes[7],sizes[8]);
-        sidecar->rotation_diag={};sidecar->pass_size_hist={};sidecar->small_admission_exceptions=sidecar->large_admission_exceptions=0;
-        const auto workers=sidecar->coordinator->TakeStats();
-        if(sidecar->coordinator->TransferEnabled()) {const auto transfer=sidecar->coordinator->TakeTransferStats();
-            LOG_INFO(Render_Vulkan,"PARALLEL-TRANSFER-PASSES attempts={} success={} fallback={}",transfer.success+transfer.fallback,transfer.success,transfer.fallback);}
-        const auto groups=sidecar->coordinator->TakeGroupStats();
-        LOG_INFO(Render_Vulkan,"PARALLEL-SERIAL-SPLIT attempts={} success={} first_draws={}",sidecar->serial_split_attempts,sidecar->serial_split_success,sidecar->serial_split_first_draws);
-        sidecar->serial_split_attempts=sidecar->serial_split_success=sidecar->serial_split_first_draws=0;
-        if(ParallelGateDiagEnabled()) for(unsigned reason=0;reason<3;++reason) {
-            const auto& p=groups.passes[reason];const auto& d=groups.draws[reason];
-            LOG_INFO(Render_Vulkan,"PARALLEL-BATCH-GROUP reason={} passes1to8={},{},{},{},{},{},{},{} draws1to8plus={},{},{},{},{},{},{},{} lead_samples={} lead_ns={} lead_max_ns={}",reason,p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8],d[1],d[2],d[3],d[4],d[5],d[6],d[7],d[8],groups.lead_samples,groups.lead_ns,groups.lead_max_ns);
-        }
-        {
-            const auto& f=sidecar->descriptor_fail_reasons;
-            LOG_INFO(Render_Vulkan,"PARALLEL-DESCRIPTOR-FAIL preloop={} pnext={} buffer_slice={} buffer_unproved={} image_slice={} sampler_invalid={} sampler_unknown={} image_invalid={} image_unknown={} snapshot={} batch_invalidated={} samples={}",
-                f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9],f[10],sidecar->descriptor_samples);
-            sidecar->descriptor_fail_reasons={};sidecar->descriptor_samples=0;
-        }
-        LOG_INFO(Render_Vulkan,"PARALLEL-BUFFER-PREFIX attempts={} accepted={} fallback={} coherence_miss={} invalidations={}",sidecar->buffer_prefix_attempts,sidecar->buffer_prefix_accepts,sidecar->buffer_prefix_fallbacks,sidecar->buffer_prefix_coherence_misses,sidecar->buffer_prefix_invalidations);
-        sidecar->buffer_prefix_attempts=sidecar->buffer_prefix_accepts=sidecar->buffer_prefix_fallbacks=sidecar->buffer_prefix_coherence_misses=sidecar->buffer_prefix_invalidations=0;
-        if(sidecar->native_upload_attempts)LOG_INFO(Render_Vulkan,"PARALLEL-NATIVE-UPLOAD attempts={} accepted={} fallback={} uploads_skipped={} (proof accepted after final validation, not queue admission)",sidecar->native_upload_attempts,sidecar->native_upload_accepts,sidecar->native_upload_fallbacks,sidecar->native_upload_skipped);
-        sidecar->native_upload_attempts=sidecar->native_upload_accepts=sidecar->native_upload_fallbacks=sidecar->native_upload_skipped=0;
-        if(sidecar->native_vi_attempts)LOG_INFO(Render_Vulkan,"PARALLEL-NATIVE-VI attempts={} accepted={} fallback={} vertex_bindings_skipped={} (proof accepted after final validation, not queue admission)",sidecar->native_vi_attempts,sidecar->native_vi_accepts,sidecar->native_vi_fallbacks,sidecar->native_vi_skipped);
-        sidecar->native_vi_attempts=sidecar->native_vi_accepts=sidecar->native_vi_fallbacks=sidecar->native_vi_skipped=0;
-        if(sidecar->image_bitmap_draws)LOG_INFO(Render_Vulkan,"PARALLEL-IMAGE-BITMAP draws={} sealed_rows={} (proof available before final validation)",sidecar->image_bitmap_draws,sidecar->image_bitmap_rows);
-        sidecar->image_bitmap_draws=sidecar->image_bitmap_rows=0;
-        LOG_INFO(Render_Vulkan,"PARALLEL-IMAGE-BATCH draws={} infos={} fallbacks={} invalidations={}",sidecar->image_batch_draws,sidecar->image_batch_infos,sidecar->image_batch_fallbacks,sidecar->image_batch_invalidations);
-        sidecar->image_batch_draws=sidecar->image_batch_infos=sidecar->image_batch_fallbacks=sidecar->image_batch_invalidations=0;
-        {
-            const auto& f=sidecar->readonly_guard_failures;
-            const auto& k=sidecar->readonly_special_kinds;
-            LOG_INFO(Render_Vulkan,"PARALLEL-READONLY-GUARDS missing_stage={} special={} written={} zero_base={} zero_size={} size_ge_1g={} address_limit={} special_guest={} special_flatbuf={} special_pagetable={} special_fault={} special_gds={} special_shared={} special_clip={} special_direct_table={} special_other={}",
-                f[0],f[1],f[2],f[3],f[4],f[5],f[6],k[0],k[1],k[2],k[3],k[4],k[5],k[6],k[7],k[8]);
-            sidecar->readonly_guard_failures={};sidecar->readonly_special_kinds={};
-        }
-        LOG_INFO(Render_Vulkan,"PARALLEL-RECORD-DIAG absent_sampled_attempts={} absent_sampled_accepted={} absent_sampled_rejected={} sampled_null_view={} sampled_nonnull_sampler={} sampled_nongeneral={} sampled_canonical_null={} absent_mode0_attempts={} absent_mode0_accepted={} absent_mode0_rejected={} natural_preclosed={} natural_captured={} natural_serial_fallback={} natural_binding_skip={} sampler_entries={} sampler_proof_hits={} sampler_proof_misses={} sampler_scan_steps={} sampler_scan_positives={} proof_table_builds={} proof_table_hits={} extended_clear_rejected={} fast_rejected={} no_pass_room_rejected={} serial_scope_bypassed={} owner_slot_pressure={} eligible_in_serial_scope_examined={} eligible_in_active_scope={} eligible_at_boundary={} vertex_candidates={} vertex_preflight={} vertex_backing_pass={} vertex_bad_structure={} vertex_bad_binding={} vertex_bad_pnext={} vertex_unknown_backing={} vertex_direct_ranges={} vertex_direct_attempts={} vertex_direct_matches={} descriptor_readonly_attempts={} descriptor_readonly_regions={} descriptor_readonly_imports={} descriptor_readonly_uncontained={} descriptor_readonly_unmatched={} descriptor_clip_nulls={} direct_slot_attempts={} direct_slot_accepted={} considered={} eligible={} resource_key_unknown={} buffer_present={} alias_rejected={} descriptor_rejected={} missing_sets={} preflight_samples={} preflight_wall_ns={} preflight_cpu_samples={} preflight_cpu_100ns={} passes={} draws={} queued={} synchronous={} worker_jobs={} worker_wall_ns_sum={} worker_cpu_100ns={} worker_cpu_samples={} peak_workers={} worker_recorded_passes={} worker_recorded_draws={} small_groups_submitted={} small_groups_synchronous={} small_passes={} small_submitted_draws={} drain_wall_ns={} coordinator_cpu_100ns={} coordinator_cpu_samples={} pending={} inflight={}",
-            sidecar->absent_sampled_attempts,sidecar->absent_sampled_accepted,sidecar->absent_sampled_rejected,sidecar->sampled_null_view,sidecar->sampled_nonnull_sampler,sidecar->sampled_nongeneral,sidecar->sampled_canonical_null,sidecar->absent_mode0_attempts,sidecar->absent_mode0_accepted,sidecar->absent_mode0_rejected,sidecar->natural_preclosed,sidecar->natural_captured,sidecar->natural_serial_fallback,sidecar->natural_binding_skip,sampler_entries,sidecar->sampler_proof_hits,sidecar->sampler_proof_misses,sidecar->sampler_scan_steps,sidecar->sampler_scan_positives,sidecar->proof_table_builds,sidecar->proof_table_hits,sidecar->extended_clear_rejected,sidecar->fast_rejected,sidecar->no_pass_room_rejected,sidecar->serial_scope_bypassed,sidecar->owner_slot_pressure,sidecar->eligible_in_serial_scope,sidecar->eligible_in_active_scope,sidecar->eligible_at_boundary,sidecar->vertex_candidates,sidecar->vertex_preflight_draws,sidecar->vertex_backing_pass,sidecar->vertex_bad_structure,sidecar->vertex_bad_binding,sidecar->vertex_bad_pnext,sidecar->vertex_unknown_backing,sidecar->vertex_direct_ranges,sidecar->vertex_direct_attempts,sidecar->vertex_direct_matches,sidecar->descriptor_readonly_attempts,sidecar->descriptor_readonly_regions,sidecar->descriptor_readonly_imports,sidecar->descriptor_readonly_uncontained,sidecar->descriptor_readonly_unmatched,sidecar->descriptor_clip_nulls,sidecar->direct_slot_attempts,sidecar->direct_slot_accepted,sidecar->considered,sidecar->eligible,sidecar->unknown_resource_key,sidecar->buffer_rejected,sidecar->alias_rejected,sidecar->descriptor_rejected,sidecar->missing_sets,sidecar->preflight_samples,sidecar->preflight_wall_ns,sidecar->preflight_cpu_samples,sidecar->preflight_cpu_100ns,sidecar->passes,sidecar->draws,sidecar->queued,sidecar->synchronous,workers.jobs,workers.wall_ns,workers.cpu_100ns,workers.cpu_samples,workers.peak,workers.recorded_passes,workers.recorded_draws,workers.small_groups_submitted,workers.small_groups_synchronous,workers.small_passes,workers.small_submitted_draws,sidecar->drain_ns,sidecar->coordinator_cpu_100ns,sidecar->coordinator_cpu_samples,
-            sidecar->coordinator->PendingNodes(),sidecar->coordinator->InFlightNodes());
-        if(sidecar->inline_continuations)LOG_INFO(Render_Vulkan,"PARALLEL-INLINE-CONTINUATION synchronous={}",sidecar->inline_continuations);
-        sidecar->inline_continuations=0;
-        constexpr std::array<const char*,3> closure_origins{"split","preclosed","other"};
-        constexpr std::array<const char*,2> closure_outcomes{"queued","synchronous"};
-        for(u32 origin=0;origin<3;++origin) {
-            const auto& c=sidecar->pass_closure;
-            for(u32 outcome=0;outcome<2;++outcome) {
-                const auto& buckets=c.sizes[origin][outcome];
-                if(std::ranges::any_of(buckets,[](u64 n){return n!=0;}))
-                    LOG_INFO(Render_Vulkan,"PARALLEL-PASS-CLOSURE origin={} outcome={} sizes_0_1_2to3_4to7_8to31_32to255_256={} (queued means coordinator accepted)",closure_origins[origin],closure_outcomes[outcome],fmt::join(buckets,"/"));
-            }
-            const auto& reasons=c.reasons[origin];
-            if(c.empty_aborts[origin] || std::ranges::any_of(reasons,[](u64 n){return n!=0;}))
-                LOG_INFO(Render_Vulkan,"PARALLEL-PASS-REASONS origin={} other_fast_ineligible_notrendering_target_full_missing={} empty_aborts={} (first short-circuit reason)",closure_origins[origin],fmt::join(reasons,"/"),c.empty_aborts[origin]);
-        }
-        sidecar->pass_closure.sizes={};sidecar->pass_closure.reasons={};sidecar->pass_closure.empty_aborts={};
-        LOG_INFO(Render_Vulkan,"PARALLEL-READONLY-HINT range_hits={} range_misses={} region_hits={} region_misses={}",
-            sidecar->readonly_range_hint_hits,sidecar->readonly_range_hint_misses,sidecar->readonly_region_hint_hits,sidecar->readonly_region_hint_misses);
-        sidecar->readonly_range_hint_hits=sidecar->readonly_range_hint_misses=sidecar->readonly_region_hint_hits=sidecar->readonly_region_hint_misses=0;
-        sidecar->absent_sampled_attempts=sidecar->absent_sampled_accepted=sidecar->absent_sampled_rejected=sidecar->sampled_null_view=sidecar->sampled_nonnull_sampler=sidecar->sampled_nongeneral=sidecar->sampled_canonical_null=sidecar->absent_mode0_attempts=sidecar->absent_mode0_accepted=sidecar->absent_mode0_rejected=sidecar->natural_preclosed=sidecar->natural_captured=sidecar->natural_serial_fallback=sidecar->natural_binding_skip=sidecar->sampler_proof_hits=sidecar->sampler_proof_misses=sidecar->sampler_scan_steps=sidecar->sampler_scan_positives=sidecar->proof_table_builds=sidecar->proof_table_hits=sidecar->extended_clear_rejected=sidecar->fast_rejected=sidecar->no_pass_room_rejected=sidecar->serial_scope_bypassed=sidecar->owner_slot_pressure=sidecar->eligible_in_serial_scope=sidecar->eligible_in_active_scope=sidecar->eligible_at_boundary=sidecar->vertex_candidates=sidecar->vertex_preflight_draws=sidecar->vertex_backing_pass=sidecar->vertex_bad_structure=sidecar->vertex_bad_binding=sidecar->vertex_bad_pnext=sidecar->vertex_unknown_backing=sidecar->vertex_direct_ranges=sidecar->vertex_direct_attempts=sidecar->vertex_direct_matches=sidecar->descriptor_readonly_attempts=sidecar->descriptor_readonly_regions=sidecar->descriptor_readonly_imports=sidecar->descriptor_readonly_uncontained=sidecar->descriptor_readonly_unmatched=sidecar->descriptor_clip_nulls=sidecar->direct_slot_attempts=sidecar->direct_slot_accepted=sidecar->passes=sidecar->draws=sidecar->queued=sidecar->synchronous=sidecar->considered=sidecar->eligible=sidecar->unknown_resource_key=sidecar->buffer_rejected=sidecar->alias_rejected=sidecar->descriptor_rejected=sidecar->missing_sets=sidecar->preflight_samples=sidecar->preflight_wall_ns=sidecar->preflight_cpu_100ns=sidecar->preflight_cpu_samples=sidecar->drain_ns=sidecar->coordinator_cpu_100ns=sidecar->coordinator_cpu_samples=0;
-    }
-    LOG_INFO(Render_Vulkan, "NAT: descriptor allocation calls={} reserve hits={} unused={}; "
-             "update calls left to the command thread {} (PERF-GTS-371)",
-             stats.descriptor_allocate_calls, stats.descriptor_reserve_hits, Ctx().stream.bind->descriptor_reserve.SpareCount(),
-             stats.descriptor_async_updates);
+    LOG_INFO(Render_Vulkan, "NAT: descriptor allocation calls={} reserve hits={} unused={}",
+             stats.descriptor_allocate_calls, stats.descriptor_reserve_hits, Ctx().stream.bind->descriptor_reserve.SpareCount());
     if (DescriptorAllocDiagEnabled() && descriptor_alloc_owner == this) {
         const auto& m=descriptor_alloc_metrics;
         for (u32 kind=0;kind<2;++kind) LOG_INFO(Render_Vulkan,
@@ -1265,8 +1082,7 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
         descriptor_alloc_metrics={};
     }
     stats.descriptor_allocate_calls = stats.descriptor_reserve_hits = 0;
-    stats.descriptor_async_updates = 0;
-    if (stats.bind_phase_calls != 0 || stats.commit_phase_calls != 0) {
+    if (stats.bind_phase_calls != 0) {
         const auto us = [](const auto& ns, uint64_t calls) {
             std::string text;
             for (const auto value : ns) {
@@ -1278,20 +1094,8 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
         LOG_INFO(Render_Vulkan,
                  "DIAG-GTS-372 (10 s): us a timed draw in bindings push-constants/groups-keys/"
                  "push-descriptor/hash-lookup/allocate/copy-writes/update-descriptors/store-key/"
-                 "bind-set {} ({} calls); in prepared commit stage-validation/image-freshness/"
-                 "sort-cpu-writes/buffer-freshness/refresh-regions/upload-data/"
-                 "image-rewrite-sources/push-data {} ({} calls)",
-                 us(stats.bind_phase_ns, stats.bind_phase_calls), stats.bind_phase_calls,
-                 us(stats.commit_phase_ns, stats.commit_phase_calls), stats.commit_phase_calls);
-    }
-    if (ahead_arena.buffer) {
-        LOG_INFO(Render_Vulkan,
-                 "PERF-GTS-377 (10 s): draw constants copied by job threads: {} copies, {} bound "
-                 "by the recorder, {} written over before their draw (copied at commit), {} "
-                 "copies refused (the GPU still needed the space)",
-                 ahead_arena.copied.exchange(0), ahead_arena.bound, ahead_arena.stale,
-                 ahead_arena.refused.exchange(0));
-        ahead_arena.bound = ahead_arena.stale = 0;
+                 "bind-set {} ({} calls)",
+                 us(stats.bind_phase_ns, stats.bind_phase_calls), stats.bind_phase_calls);
     }
     {
     std::scoped_lock long_lock{long_sets_mutex};
@@ -1304,15 +1108,8 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
                  long_sets.flushes, long_sets.entries.Size(), long_sets.pools.size(),
                  long_sets.retired.size());
     }
-    if (long_sets.late_hits + long_sets.late_made + long_sets.late_not_kept != 0) {
-        LOG_INFO(Render_Vulkan,
-                 "PERF-GTS-398 (10 s): sets looked up by pass workers: {} reused, {} made, {} "
-                 "made and not kept (a handle of theirs had died)",
-                 long_sets.late_hits, long_sets.late_made, long_sets.late_not_kept);
-    }
     long_sets.hits = long_sets.made = long_sets.dropped = long_sets.flushes = 0;
     long_sets.rewritten = 0;
-    long_sets.late_hits = long_sets.late_made = long_sets.late_not_kept = 0;
     }
     if (stats.reuse_diag_sets != 0) {
         const auto pct = [&](uint64_t n) { return 100.0 * double(n) / double(stats.reuse_diag_sets); };
@@ -1420,24 +1217,8 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
                  stats.mirror_retaken_bytes / 1048576.0, stats.mirror_largest / 1048576.0);
     }
     stats.mirrors_regrown = stats.mirror_retaken_bytes = stats.mirror_largest = 0;
-    if (stats.image_check_calls != 0) {
-        std::string text;
-        for (const auto value : stats.image_check_ns) {
-            text += fmt::format("{}{:.3f}", text.empty() ? "" : "/",
-                                double(value) / 1000.0 / double(stats.image_check_calls));
-        }
-        LOG_INFO(Render_Vulkan,
-                 "DIAG-GTS-379 (10 s): us a timed draw in the picture checks stored/last-use/"
-                 "layers/rewrite/depth-twin/small-rewrite/sources {} ({} draws, {:.2f} pictures "
-                 "a draw)",
-                 text, stats.image_check_calls,
-                 double(stats.image_check_pictures) / double(stats.image_check_calls));
-    }
-    stats.image_check_ns = {};
-    stats.image_check_calls = stats.image_check_pictures = 0;
     stats.bind_phase_ns = {};
-    stats.commit_phase_ns = {};
-    stats.bind_phase_calls = stats.commit_phase_calls = 0;
+    stats.bind_phase_calls = 0;
     stats.descriptor_reuses = stats.descriptor_allocations = 0;
     LOG_INFO(Render_Vulkan, "DESC-HASH: {} prepared hashes reused, {} refreshed after buffer changes",
              descriptor_hash_reused, descriptor_hash_refreshed);
@@ -1483,16 +1264,6 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
     if (stats.one_off_waits != 0) {
         LOG_INFO(Render_Vulkan, "FIX-198: {} draws into pictures not drawn lately waited for their "
                  "new pipeline", std::exchange(stats.one_off_waits, 0));
-    }
-    if (const u64 opened = fault_ahead_pages.exchange(0); opened != 0) {
-        LOG_INFO(Render_Vulkan, "PERF-GT7-030: {} write faults in region chunks written lately "
-                 "opened {} more pages with them; FIX-GT7-018: {} left shut under a picture",
-                 fault_ahead_faults.exchange(0), opened, fault_ahead_pictures.exchange(0));
-    }
-    if (downloaded_with_copy != 0) {
-        LOG_INFO(Render_Vulkan, "FIX-GT7-020: {} region pages a picture's download wrote had a "
-                 "copy from before ({} opened by PERF-GT7-030): copied in whole",
-                 std::exchange(downloaded_with_copy, 0), std::exchange(downloaded_ahead, 0));
     }
     if (RyDiag::Enabled()) {
         if (std::string text = FaultPagesText(); !text.empty()) {
@@ -1553,10 +1324,6 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
     stats.timed_draws = 0;
     stats.texture_memo_hits = stats.texture_lookups = stats.buffer_memo_hits = 0;
     stats.vertex_near = stats.vertex_skipped = 0;
-    stats.prepared_used = stats.prepared_missing = 0;
-    stats.prepared_rejected = {};
-    stats.prepared_vertices = stats.prepared_vertices_rejected = 0;
-    stats.prepared_installed = 0;
     ++stats_reset_generation;
     LOG_INFO(Render_Vulkan, "Snapshot upload memo: {} hits, {} misses, {} bytes saved",
              stats.snapshot_memo_hits, stats.snapshot_memo_misses, stats.snapshot_upload_bytes_saved);
@@ -1606,116 +1373,36 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
     stats.snapshot_direct_attempts = stats.snapshot_direct_hits = stats.snapshot_direct_faults = stats.snapshot_direct_bytes = 0;
     stats.snapshot_memo_hits = stats.snapshot_memo_misses = stats.snapshot_upload_bytes_saved = 0;
     stats.record_ns = {};
-    {
-        // DIAG-GTS-401: why draws reach the recorder without a usable prepared draw.
-        std::array<u64, 10> why{};
-        u64 any = 0;
-        for (size_t i = 0; i < why.size(); ++i) any += why[i] = prepare_stats.why[i].exchange(0);
-        std::array<u64, 4> image_no{};
-        for (size_t i = 0; i < image_no.size(); ++i) {
-            any += image_no[i] = stats.prepared_image_no[i];
-            stats.prepared_image_no[i] = 0;
-        }
-        const u64 buffer_changed = stats.prepared_buffer_no[0];
-        const u64 buffer_lost = stats.prepared_buffer_no[1];
-        stats.prepared_buffer_no[0] = stats.prepared_buffer_no[1] = 0;
-        prepare_stats.missing_logged.store(0, std::memory_order_relaxed);
 #if !defined(NDEBUG)
-        {
-            // DIAG-GTS-402: the pictures behind those counts, the ten most frequent.
-            std::vector<std::pair<u64, PrepareStats::Missing>> rows;
-            {
-                std::scoped_lock missing_lock{prepare_stats.missing_mutex};
-                rows.assign(prepare_stats.missing.begin(), prepare_stats.missing.end());
-                prepare_stats.missing.clear();
-            }
-            std::ranges::sort(rows, [](const auto& a, const auto& b) {
-                return a.second.count > b.second.count;
-            });
-            u64 all = 0;
-            for (const auto& row : rows) all += row.second.count;
-            std::string text;
-            for (size_t i = 0; i < rows.size() && i < 10; ++i) {
-                const auto& [address, miss] = rows[i];
-                text += fmt::format(" | {:#x}+{:#x} x{} last {}x{} layers {} levels {}{} in {} "
-                                    "sizes, frames {}-{}, program {:#x}",
-                                    address, miss.bytes, miss.count, miss.width, miss.height,
-                                    miss.layers, miss.levels, miss.depth ? " depth" : "",
-                                    miss.sizes, miss.first_frame, miss.last_frame, miss.program);
-            }
-            if (const u64 left = prepare_stats.left_missing.exchange(0);
-                left + stats.prepared_pictures_made != 0) {
-                LOG_INFO(Render_Vulkan, "PERF-GTS-403 (10 s): job threads left {} pictures for "
-                         "the recorder; it filled {} in at commit", left,
-                         stats.prepared_pictures_made);
-                stats.prepared_pictures_made = 0;
-            }
-            {
-                // DIAG-GTS-411: after several track loads the recorder refreshed 40 times the
-                // region pages (1.6 million in 10 s, 5.4 s of its time) with most of them
-                // unchanged. Which regions, and what marked their pages as written.
-                std::vector<std::pair<VAddr, DiagRegionRefresh>> top(diag_region_refresh.begin(),
-                                                                     diag_region_refresh.end());
-                diag_region_refresh.clear();
-                std::ranges::sort(top, [](const auto& a, const auto& b) {
-                    return a.second.pages > b.second.pages;
-                });
-                std::string list;
-                for (size_t i = 0; i < top.size() && i < 6; ++i) {
-                    list += fmt::format(" {:#x}+{:.1f}MB: {} pages in {} refreshes;", top[i].first,
-                                        (top[i].second.end - top[i].first) / 1048576.0,
-                                        top[i].second.pages, top[i].second.refreshes);
-                }
-                std::array<u64, 6> marks{};
-                for (size_t i = 0; i < marks.size(); ++i) {
-                    marks[i] = diag_region_marks[i].exchange(0, std::memory_order_relaxed);
-                }
-                LOG_INFO(Render_Vulkan,
-                         "DIAG-GTS-411 (10 s): pages marked written: CPU write faults {}, unwatched "
-                         "ahead of a fault {} ({} of both in regions), new mappings {}, pictures "
-                         "copied back {}, picture memory over a region {}; {} regions refreshed, "
-                         "most pages:{}",
-                         marks[0], marks[1], marks[5], marks[2], marks[3], marks[4], top.size(),
-                         list);
-            }
-            if (!rows.empty()) {
-                LOG_INFO(Render_Vulkan, "DIAG-GTS-402 (10 s): {} misses over {} picture "
-                         "addresses on job threads (frame now {}):{}", all, rows.size(), frame,
-                         text);
-            }
-            std::vector<std::pair<u64, u64>> down(prepare_stats.turned_down_at.begin(),
-                                                  prepare_stats.turned_down_at.end());
-            prepare_stats.turned_down_at.clear();
-            std::ranges::sort(down, [](const auto& a, const auto& b) { return a.second > b.second; });
-            std::string down_text;
-            for (size_t i = 0; i < down.size() && i < 8; ++i) {
-                down_text += fmt::format(" {:#x} x{}", down[i].first, down[i].second);
-            }
-            if (!down.empty()) {
-                LOG_INFO(Render_Vulkan, "DIAG-GTS-402 (10 s): prepared draws turned down for a "
-                         "picture change beginning at ({} addresses):{}", down.size(), down_text);
-            }
+    {
+        // DIAG-GTS-411: after several track loads the recorder refreshed 40 times the
+        // region pages (1.6 million in 10 s, 5.4 s of its time) with most of them
+        // unchanged. Which regions, and what marked their pages as written.
+        std::vector<std::pair<VAddr, DiagRegionRefresh>> top(diag_region_refresh.begin(),
+                                                             diag_region_refresh.end());
+        diag_region_refresh.clear();
+        std::ranges::sort(top, [](const auto& a, const auto& b) {
+            return a.second.pages > b.second.pages;
+        });
+        std::string list;
+        for (size_t i = 0; i < top.size() && i < 6; ++i) {
+            list += fmt::format(" {:#x}+{:.1f}MB: {} pages in {} refreshes;", top[i].first,
+                                (top[i].second.end - top[i].first) / 1048576.0,
+                                top[i].second.pages, top[i].second.refreshes);
         }
-#endif
-        if (any + buffer_changed + buffer_lost != 0) {
-            LOG_INFO(Render_Vulkan,
-                     "DIAG-GTS-401 (10 s): job threads could not prepare: buffer kind {}, buffer "
-                     "cut short {}, region must grow {}, written buffer without a region {}, "
-                     "buffer not imported {}, composition texture {}, long array or grass {}, "
-                     "depth stand-in not made {}, picture not made yet {}, storage picture {}. "
-                     "Prepared draws turned down for their pictures: picture made {}, pictures "
-                     "evicted {}, picture reused {}, log too short {}. For their buffers: range "
-                     "changed {}, log too short {}",
-                     why[0], why[1], why[2], why[3], why[4], why[5], why[6], why[7], why[8],
-                     why[9], image_no[1], image_no[2], image_no[3], image_no[0], buffer_changed,
-                     buffer_lost);
+        std::array<u64, 6> marks{};
+        for (size_t i = 0; i < marks.size(); ++i) {
+            marks[i] = diag_region_marks[i].exchange(0, std::memory_order_relaxed);
         }
+        LOG_INFO(Render_Vulkan,
+                 "DIAG-GTS-411 (10 s): pages marked written: CPU write faults {}, unwatched "
+                 "ahead of a fault {} ({} of both in regions), new mappings {}, pictures "
+                 "copied back {}, picture memory over a region {}; {} regions refreshed, "
+                 "most pages:{}",
+                 marks[0], marks[1], marks[5], marks[2], marks[3], marks[4], top.size(),
+                 list);
     }
-    prepare_stats.made = 0;
-    prepare_stats.failed = 0;
-    prepare_stats.replaced = 0;
-    prepare_stats.stale = 0;
-    prepare_stats.ns = 0;
+#endif
     stats.gathers = stats.gathered_bytes = stats.writebacks = 0;
     stats.region_binds = stats.regions_made = stats.region_refreshes = 0;
     stats.fill_shaders = stats.rewrite_clears = stats.rewrite_uploads = 0;

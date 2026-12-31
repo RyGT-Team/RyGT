@@ -5,6 +5,7 @@
 
 #include <cstdlib>
 
+#include "common/diagnostics.h"
 #include "common/game_title.h"
 #include "ryty_gpu/gt7_stars.h"
 #include "ryty_gpu/ryty_vr.h"
@@ -31,7 +32,7 @@ bool SkipStars(u64 vertex_shader, const u32* user_data, u32 first, u32 count, St
         return false;
     }
     static const bool sharp = [] {
-        const char* const env = std::getenv("SHADGT_VR_STAR_SKIP_SHARP");
+        const char* const env = Common::DiagEnv("SHADGT_VR_STAR_SKIP_SHARP");
         return !(env && env[0] == '0') && FocusWanted();
     }();
     return NoStarSeen(user_data, first, count, sharp, seen);

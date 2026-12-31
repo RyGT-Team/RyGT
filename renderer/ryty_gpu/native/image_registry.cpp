@@ -453,12 +453,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
             // layer inside a larger one of the same format (scratch-pool reuse with other
             // formats or samples broke the race minimaps).
             ImageEntry* largest = nullptr;
-            // SHADGT_NATIVE_SHARED_TARGETS=0 turns it off (diagnosis).
-            static const bool shared_targets = [] {
-                const char* env = std::getenv("SHADGT_NATIVE_SHARED_TARGETS");
-                return !(env && env[0] == '0');
-            }();
-            const bool plain = shared_targets && info.num_samples == 1 && !info.props.is_depth &&
+            const bool plain = info.num_samples == 1 && !info.props.is_depth &&
                                info.resources.levels == 1 && info.resources.layers == 1;
             for (auto it = first; plain && it != last; ++it) {
                 const auto& c = it->second->info;
@@ -518,29 +513,19 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
             // layers, read as D32 with 2 to 11; they were uploaded from memory, which never holds
             // what the GPU drew, and nothing had a shadow. Of the depth targets there (GT7 also
             // draws a 5-layer one at that address), the one drawn last.
-            static const bool depth_textures = [] {
-                const char* env = std::getenv("SHADGT_NATIVE_DEPTH_TEXTURES"); // FIX-206 off: =0
-                return !(env && env[0] == '0');
-            }();
             // FEAT-SGT-189: a depth array the game drew with fewer layers than the texture that
             // samples it describes (GT7's near shadow cascades: 3 drawn, sampled as 4, with a
             // scene below the output) is still that depth: without it the texture was made from
             // guest memory (zeros) and the near shadows were wrong up to the cascade's edge.
             // The view then has the drawn layers; a later layer index clamps to the last.
-            // SHADGT_DEPTH_FEWER_LAYERS=0: as before.
-            static const bool fewer_layers = [] {
-                const char* env = std::getenv("SHADGT_DEPTH_FEWER_LAYERS");
-                return !(env && env[0] == '0');
-            }();
             ImageEntry* depth = nullptr;
             for (auto it = first; it != last; ++it) {
                 const auto& cached = it->second->info;
                 const bool layers_ok =
                     cached.resources.layers >= info.resources.layers ||
-                    (fewer_layers && cached.resources.layers > 1 && cached.size == info.size &&
+                    (cached.resources.layers > 1 && cached.size == info.size &&
                      cached.pitch == info.pitch && cached.resources.levels == info.resources.levels);
                 if (cached.props.is_depth && cached.num_bits == info.num_bits &&
-                    (depth_textures || !info.props.is_depth) &&
                     !it->second->reused.load(std::memory_order_relaxed) &&
                     layers_ok &&
                     CompatibleLayerStrides(cached, info) &&
@@ -559,43 +544,6 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
 #endif
                 depth->last_use.store(frame, std::memory_order_relaxed);
                 return depth;
-            }
-        }
-        if (!render_target && !info.props.is_depth) {
-            // FIX-219: a colour texture that reads the first layers of a layered target of its own
-            // layout (size, mips, format, pitch, tiling): the target itself, viewed through those
-            // layers, as NAT-040 does for depth. GT7 draws every object's reflection probe into a
-            // 64x64 B10G11R11 target of 7 mips and 2048 layers, and the car shaders read it as
-            // 1464 layers: no target had that layout, the texture was uploaded from memory, which
-            // never holds what the GPU drew, and parts of the cars reflected black (blocks on
-            // the car in the race start's close-ups). SHADGT_NATIVE_LAYER_VIEWS=1: on.
-            static const bool layer_views = [] {
-                const char* env = std::getenv("SHADGT_NATIVE_LAYER_VIEWS");
-                return env && env[0] == '1'; // off unless asked: it did not fix what it was made for
-            }();
-            ImageEntry* layered = nullptr;
-            for (auto it = first; layer_views && it != last; ++it) {
-                const auto& c = it->second->info;
-                if (!it->second->from_cpu && it->second->image &&
-                    !it->second->reused.load(std::memory_order_relaxed) && !c.props.is_depth &&
-                    c.resources.layers > info.resources.layers &&
-                    c.resources.levels == info.resources.levels &&
-                    c.size.width == info.size.width && c.size.height == info.size.height &&
-                    c.size.depth == info.size.depth && c.pitch == info.pitch &&
-                    c.tile_mode == info.tile_mode && c.num_bits == info.num_bits &&
-                    c.num_samples == info.num_samples && c.pixel_format == info.pixel_format &&
-                    c.PackedOrdersCompatible(info) &&
-                    (!layered || it->second->write_version.load(std::memory_order_relaxed) >
-                                     layered->write_version.load(std::memory_order_relaxed))) {
-                    layered = it->second.get();
-                }
-            }
-            if (layered) {
-#ifndef NDEBUG
-                ++stats.hits;
-#endif
-                layered->last_use.store(frame, std::memory_order_relaxed);
-                return layered;
             }
         }
 #ifndef NDEBUG
@@ -743,11 +691,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
             }
         }
         result = entry.get();
-        static const bool remember_fills = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_FILL_NEW_TARGETS");
-            return !(env && env[0] == '0');
-        }();
-        if (render_target && info.num_samples == 1 && remember_fills) {
+        if (render_target && info.num_samples == 1) {
             if (auto fill = recent_fills.Find(info.guest_address, info.guest_size, frame)) {
                 result->rewrite = ImageEntry::Rewrite::Clear;
                 result->rewrite_pattern = fill->pattern;
@@ -788,11 +732,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
                 superseded.push_back({info.guest_address, &old, frame});
             }
         }
-        static const bool depth_twin_hint = [] {
-            const char* value = std::getenv("SHADGT_DEPTH_TWIN_HINT"); // PERF-SGT-216
-            return !(value && value[0] == '0' && value[1] == '\0');
-        }();
-        if (depth_twin_hint && render_target) {
+        if (render_target) {
             bool possible = false;
             for (auto it = first; it != last; ++it) {
                 auto& other = *it->second;
@@ -864,7 +804,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
         // (diagnosis) SHADGT_NATIVE_ZERO_NEW_TARGETS=1: a new target starts as zeros instead.
         // =<hex lo>-<hex hi>: only targets starting in that range.
         static const std::pair<VAddr, VAddr> zero_range = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_ZERO_NEW_TARGETS");
+            const char* env = Common::DiagEnv("SHADGT_NATIVE_ZERO_NEW_TARGETS");
             if (!env || !*env) {
                 return std::pair<VAddr, VAddr>{};
             }
@@ -943,7 +883,7 @@ void ImageRegistry::NoteChanges(std::span<const std::pair<VAddr, VAddr>> ranges,
     std::scoped_lock lock{changes_mutex};
     const u64 next = generation.load(std::memory_order_relaxed) + 1;
     for (const auto& [begin, end] : ranges) {
-        changes[change_count++ % changes.size()] = {next, begin, end, kind};
+        changes[change_count++ % changes.size()] = {next, begin, end};
         // FEAT-SGT-084: stamped before the generation is published (UntouchedRange); a range
         // of 4 GB or more stamps every slot.
         const u64 first = begin >> StampShift, last = (std::max(end, begin + 1) - 1) >> StampShift;
@@ -971,24 +911,12 @@ bool ImageRegistry::Untouched(u64 since, std::span<const std::pair<VAddr, VAddr>
             if (change.generation <= since) {
                 return true;
             }
-            if (overlaps(change)) {
-                untouched_no[change.kind >= 1 && change.kind <= 3 ? change.kind : 1].fetch_add(
-                    1, std::memory_order_relaxed); // DIAG-GTS-401
-                untouched_no_begin.store(change.begin, std::memory_order_relaxed); // DIAG-GTS-402
-                return false;
-            }
+            if (overlaps(change)) return false;
         }
         // Every change kept is newer: the log reaches back far enough only if none was lost.
-        if (change_count > changes.size()) {
-            untouched_no[0].fetch_add(1, std::memory_order_relaxed); // DIAG-GTS-401
-        }
         return change_count <= changes.size();
     };
-    static const bool single_range = [] {
-        const char* value = std::getenv("SHADGT_SINGLE_IMAGE_HISTORY"); // PERF-SGT-222
-        return !(value && value[0] == '0' && value[1] == '\0');
-    }();
-    if (single_range && ranges.size() == 1) {
+    if (ranges.size() == 1) {
         const auto [begin, end] = ranges.front();
         return scan([begin, end](const Change& change) {
             return change.begin < end && change.end > begin;
@@ -1000,44 +928,6 @@ bool ImageRegistry::Untouched(u64 since, std::span<const std::pair<VAddr, VAddr>
         }
         return false;
     });
-}
-
-bool ImageRegistry::UntouchedHolding(u64 since, std::span<const std::pair<VAddr, VAddr>> ranges,
-                                     std::span<const std::pair<VAddr, VAddr>> held) {
-    if (generation.load(std::memory_order_acquire) == since) {
-        return true;
-    }
-    std::scoped_lock lock{changes_mutex};
-    const u64 kept = std::min<u64>(change_count, changes.size());
-    for (u64 i = 0; i < kept; ++i) {
-        const Change& change = changes[(change_count - 1 - i) % changes.size()];
-        if (change.generation <= since) {
-            return true;
-        }
-        if (change.kind == 2) {
-            // An evicted picture is gone for whoever held it, and for nobody else: a lookup
-            // that answered with another picture still answers with that one.
-            for (const auto& [begin, end] : held) {
-                if (change.begin == begin && change.end == end) {
-                    untouched_no[2].fetch_add(1, std::memory_order_relaxed);
-                    untouched_no_begin.store(change.begin, std::memory_order_relaxed);
-                    return false;
-                }
-            }
-            continue;
-        }
-        for (const auto& [begin, end] : ranges) {
-            if (change.begin < end && change.end > begin) {
-                untouched_no[change.kind == 3 ? 3 : 1].fetch_add(1, std::memory_order_relaxed);
-                untouched_no_begin.store(change.begin, std::memory_order_relaxed);
-                return false;
-            }
-        }
-    }
-    if (change_count > changes.size()) {
-        untouched_no[0].fetch_add(1, std::memory_order_relaxed);
-    }
-    return change_count <= changes.size();
 }
 
 bool ImageRegistry::HasImageAt(VAddr address) {
@@ -1077,13 +967,9 @@ SourcePlace PlaceOf(const VideoCore::ImageInfo& target, const VideoCore::ImageIn
     // and the scene samples the BC6H texture. Without a place the texture read guest memory,
     // which only the GPU had written: zeros, a black background in the editor and in every photo.
     // The copy then counts in source texels, one per block (Vulkan's rule between compressed and
-    // uncompressed formats). SHADGT_NATIVE_BLOCK_TARGETS=0: as before.
+    // uncompressed formats).
     if (texture.props.is_block && !target.props.is_block) {
-        static const bool block_targets = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_BLOCK_TARGETS");
-            return !(env && env[0] == '0');
-        }();
-        const s32 mip = block_targets ? texture.BlockLevelOf(target) : -1;
+        const s32 mip = texture.BlockLevelOf(target);
         if (mip < 0) {
             return {};
         }
@@ -1120,13 +1006,8 @@ SourcePlace PlaceOf(const VideoCore::ImageInfo& target, const VideoCore::ImageIn
     // championship course maps resolve into the scratch pool's target at 0x100a0b0000, and when
     // that was a 256x256 pyramid left by another pass, their 200x180 texture found no place and
     // read guest memory: whatever colours it held, then a black square, with the map in the target.
-    // SHADGT_NATIVE_CROP_OF_MIPS=0: as before.
-    static const bool crop_of_mips = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_CROP_OF_MIPS");
-        return !(env && env[0] == '0');
-    }();
     if (target.guest_address == texture.guest_address &&
-        (target.resources.levels == 1 || crop_of_mips) && texture.resources.levels == 1 &&
+        texture.resources.levels == 1 &&
         texture.resources.layers <= target.resources.layers && target.pitch == texture.pitch &&
         target.tile_mode == texture.tile_mode && target.array_mode == texture.array_mode &&
         ((target.micro_tiled_mips ^ texture.micro_tiled_mips) & 1u) == 0 &&
@@ -1160,13 +1041,9 @@ SourcePlace PlaceOf(const VideoCore::ImageInfo& target, const VideoCore::ImageIn
     // drawing each level as its own target sized to its extent (345x248, 172x124, ...) while the
     // texture that samples the pyramid is 690x493, 690x479 or 690x496 (levels 345x246, 172x123,
     // ...): no level was found, the blurred levels read guest memory (zeros) and the blurred
-    // background came out black. The copy is the mip's size. SHADGT_NATIVE_PADDED_MIPS=0: as before.
-    static const bool padded_mips = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_PADDED_MIPS");
-        return !(env && env[0] == '0');
-    }();
-    if (const s32 mip = target.MipOf(texture, padded_mips); mip >= 0) {
-        const s32 layer = target.SliceOf(texture, mip, padded_mips);
+    // background came out black. The copy is the mip's size.
+    if (const s32 mip = target.MipOf(texture, true); mip >= 0) {
+        const s32 layer = target.SliceOf(texture, mip, true);
         if (layer < 0 || u32(layer) >= std::max<u32>(texture.resources.layers, 1)) {
             return {};
         }
@@ -1206,14 +1083,6 @@ SourcePlace PartOf(const VideoCore::ImageInfo& part, const VideoCore::ImageInfo&
     return {mip, layer, part.size.width, part.size.height};
 }
 
-bool ImageRegistry::SmallRewritesOn() {
-    static const bool on = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_SMALL_REWRITES");
-        return !(env && env[0] == '0');
-    }();
-    return on;
-}
-
 bool ImageRegistry::RewrittenSmall(ImageEntry& entry) {
     // FIX-202: a storage buffer much larger than a texture is often a scratch pool written in
     // part (NAT-129 ignores it: GT Sport's would upload every texture in it at each dispatch).
@@ -1221,7 +1090,7 @@ bool ImageRegistry::RewrittenSmall(ImageEntry& entry) {
     // region the write went to: GT7 computes the driver's lighting into 4x4 RGBA16F textures
     // with one dispatch over a larger buffer, and when the texture was first used before that
     // dispatch it kept the garbage memory held then (Inf and NaN): the driver glowed in a random
-    // colour for the whole session, half the launches. SHADGT_NATIVE_SMALL_REWRITES=0: ignored.
+    // colour for the whole session, half the launches.
     const u64 rewritten = entry.gpu_rewritten.load(std::memory_order_relaxed);
     if (rewritten <= entry.rewrite_seen) {
         return false;
@@ -1245,14 +1114,6 @@ int ImageRegistry::LayersDifferingFromUpload(const ImageEntry& entry) const {
     // (LayerHashState), which does not expose them: not known here.
     (void)entry;
     return -1;
-}
-
-bool TargetPartsOn() {
-    static const bool on = [] {
-        const char* env = std::getenv("SHADGT_NATIVE_TARGET_PARTS");
-        return !(env && env[0] == '0');
-    }();
-    return on;
 }
 
 void ImageRegistry::IndexEntry(ImageEntry& entry) {
@@ -1343,7 +1204,7 @@ void ImageRegistry::LinkTarget(ImageEntry& target) {
             // as black silhouettes. A target that is a mip or layers of another is its source
             // from then on, as for textures (NAT-104/111): copied in before the other's next read.
             if (&entry == &target || entry.reused.load(std::memory_order_relaxed) ||
-                !entry.image || !TargetPartsOn()) {
+                !entry.image) {
                 return;
             }
             ImageEntry* whole = &entry;
@@ -1370,19 +1231,12 @@ void ImageRegistry::LinkTarget(ImageEntry& target) {
             if (place.mip < 0) {
                 return;
             }
-            // (diagnosis) SHADGT_NATIVE_TARGET_PARTS=2: only layered wholes; =3: only 2D ones.
-            static const char parts_mode = [] {
-                const char* env = std::getenv("SHADGT_NATIVE_TARGET_PARTS");
-                return env && *env ? env[0] : '1';
-            }();
             // (diagnosis) SHADGT_NATIVE_TARGET_PARTS_ONLY=<hex address>: only that whole.
             static const VAddr parts_only = [] {
-                const char* env = std::getenv("SHADGT_NATIVE_TARGET_PARTS_ONLY");
+                const char* env = Common::DiagEnv("SHADGT_NATIVE_TARGET_PARTS_ONLY");
                 return env && *env ? VAddr(std::strtoull(env, nullptr, 16)) : VAddr{0};
             }();
-            if ((parts_mode == '2' && whole->info.resources.layers <= 1) ||
-                (parts_mode == '3' && whole->info.resources.layers > 1) ||
-                (parts_only != 0 && whole->info.guest_address != parts_only)) {
+            if (parts_only != 0 && whole->info.guest_address != parts_only) {
                 return;
             }
             {
@@ -1652,7 +1506,7 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
         Shard& shard = shards[(first + i) % NumShards];
         std::unique_lock lock{shard.mutex};
         for (auto it = shard.images.begin(); it != shard.images.end();) {
-            // OPT-010: one a job thread found since the scan stays.
+            // One another thread found since the scan stays.
             if (gone.contains(it->second.get()) &&
                 it->second->last_use.load(std::memory_order_relaxed) < before) {
                 taken.push_back(std::move(it->second));
@@ -1731,7 +1585,7 @@ u32 ImageRegistry::EvictListed(std::span<const ImageEntry* const> listed, u64 be
         const auto [first, last] = shard.images.equal_range(wanted->info.guest_address);
         for (auto it = first; it != last; ++it) {
             if (it->second.get() != wanted) continue;
-            // OPT-010: one a job thread found since stays.
+            // One another thread found since stays.
             if (wanted->last_use.load(std::memory_order_relaxed) < before) {
                 taken.push_back(std::move(it->second));
                 shard.images.erase(it);
@@ -1999,24 +1853,6 @@ bool ImageRegistry::MemoryUnchanged(const ImageEntry& entry) {
     return hash == entry.content_hash;
 }
 
-static bool LayerSamplesEnabled() {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_LAYER_SAMPLES");
-        return !(env && env[0] == '0');
-    });
-    return enabled;
-}
-
-static bool LayerWholeHashEnabled() {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_LAYER_HASH");
-        return !(env && env[0] == '0');
-    });
-    return enabled;
-}
-
 namespace {
 // PERF-GTS-452: one thread that runs the layer checks, so the recorder does not hash them.
 class LayerHashWorker {
@@ -2056,23 +1892,13 @@ private:
     std::deque<std::function<void()>> queue;
 };
 
-bool LayerHashAsyncEnabled() {
-    READ_ONCE(bool, enabled_once);
-    const bool enabled = enabled_once([] {
-        const char* env = std::getenv("SHADGT_NATIVE_LAYER_HASH_ASYNC");
-        return !(env && env[0] == '0');
-    });
-    return enabled;
-}
 } // namespace
 
 bool ImageRegistry::LayersRewritten(ImageEntry& entry, u64 frame) {
-    const bool samples = LayerSamplesEnabled();
-    const bool whole = LayerWholeHashEnabled();
     const u64 size = entry.info.guest_size;
     const u32 layers = entry.info.resources.layers;
     auto& shared = *entry.layer_hash;
-    if (!samples || !entry.from_cpu || layers < 16 || size <= (4ull << 20) ||
+    if (!entry.from_cpu || layers < 16 || size <= (4ull << 20) ||
         size % layers != 0 || entry.gpu_backing_written.load(std::memory_order_acquire) ||
         !memory_clamp) return false;
     // PERF-GTS-452: a change the background check found since the last look.
@@ -2094,13 +1920,6 @@ bool ImageRegistry::LayersRewritten(ImageEntry& entry, u64 frame) {
     const auto hash = [address, layer_size](u32 layer, u64 offset, u64 bytes) {
         return Core::HashGuestBytes(address + layer * layer_size + offset, bytes);
     };
-    if (!LayerHashAsyncEnabled()) {
-        shared.checked_frame.store(frame, std::memory_order_relaxed);
-        std::scoped_lock lock{shared.mutex};
-        const bool changed = shared.state.Changed(layers, layer_size, frame, hash, samples, whole);
-        if (changed) MarkStale(entry, Stale::CpuWrite);
-        return changed;
-    }
     // At most one check in flight per texture; the recorder only posts it. Found changes are
     // applied at the texture's next use (a frame later, as the rotating whole-layer hashes
     // already take several frames to cover an array).
@@ -2108,11 +1927,10 @@ bool ImageRegistry::LayersRewritten(ImageEntry& entry, u64 frame) {
     shared.checked_frame.store(frame, std::memory_order_relaxed);
     const u64 generation = shared.generation.load(std::memory_order_acquire);
     std::shared_ptr<LayerHashShared> keep = entry.layer_hash;
-    const bool posted = LayerHashWorker::Get().Post([keep, layers, layer_size, frame, samples,
-                                                     whole, generation, hash] {
+    const bool posted = LayerHashWorker::Get().Post([keep, layers, layer_size, frame, generation, hash] {
         {
             std::scoped_lock lock{keep->mutex};
-            const bool changed = keep->state.Changed(layers, layer_size, frame, hash, samples, whole);
+            const bool changed = keep->state.Changed(layers, layer_size, frame, hash, true, true);
             if (changed && keep->generation.load(std::memory_order_acquire) == generation) {
                 keep->changed.store(true, std::memory_order_release);
             }
@@ -2160,7 +1978,7 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
             if (!exact && size > 2 * std::max<u64>(entry.info.guest_size, 1)) {
                 // FIX-202: a small texture is uploaded again at its next use instead (see
                 // ImageRegistry::RewrittenSmall).
-                if (entry.info.guest_size <= SmallRewriteSize && SmallRewritesOn()) {
+                if (entry.info.guest_size <= SmallRewriteSize) {
                     u64 seen = entry.gpu_rewritten.load(std::memory_order_relaxed);
                     while (seen < clock && !entry.gpu_rewritten.compare_exchange_weak(
                                                seen, clock, std::memory_order_relaxed)) {
@@ -2221,24 +2039,18 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
                 // for "unchanged" and never uploaded, and the texture kept the fill. GT7's main
                 // menu reads its sky tables from memory a race's fill covers: they stayed zero,
                 // and after a race the menu's ground and buildings were black until the game
-                // closed, whatever the time of day. SHADGT_NATIVE_FILL_FORGETS_HASH=0: as before.
-                static const bool forget_hash = [] {
-                    const char* env = std::getenv("SHADGT_NATIVE_FILL_FORGETS_HASH");
-                    return !(env && env[0] == '0');
-                }();
-                if (forget_hash) {
-                    entry.content_hash = 0;
+                // closed, whatever the time of day.
+                entry.content_hash = 0;
 #ifndef NDEBUG
-                    static std::atomic<u32> logged{};
-                    if (const u32 n = logged++; n < 40 || n % 2000 == 0) {
-                        LOG_INFO(Render_Vulkan,
-                                 "FIX-GT7-059: texture {:#x} {}x{} filled by {:#x}+{:#x} with {:#x} "
-                                 "({} so far)",
-                                 entry.info.guest_address, entry.info.size.width,
-                                 entry.info.size.height, address, size, (*pattern)[0], n + 1);
-                    }
-#endif
+                static std::atomic<u32> logged{};
+                if (const u32 n = logged++; n < 40 || n % 2000 == 0) {
+                    LOG_INFO(Render_Vulkan,
+                             "FIX-GT7-059: texture {:#x} {}x{} filled by {:#x}+{:#x} with {:#x} "
+                             "({} so far)",
+                             entry.info.guest_address, entry.info.size.width,
+                             entry.info.size.height, address, size, (*pattern)[0], n + 1);
                 }
+#endif
                 return;
             }
             bool made_of_targets;
@@ -2252,14 +2064,10 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
             // are). GT7's compute shaders write pictures as buffers into the scratch pool other
             // passes drew into before (0x100a0b0000), and the texture read there kept showing an
             // older target's picture: the far scenery of the replay's depth-of-field shots was
-            // black. SHADGT_NATIVE_REWRITE_MADE_OF_TARGETS=0: such writes are ignored, as before.
-            static const bool rewrite_made_of_targets = [] {
-                const char* env = std::getenv("SHADGT_NATIVE_REWRITE_MADE_OF_TARGETS");
-                return !(env && env[0] == '0');
-            }();
+            // black.
             const bool whole = address <= entry.info.guest_address &&
                                address + size >= entry.info.guest_address + entry.info.guest_size;
-            if (made_of_targets && whole && rewrite_made_of_targets) {
+            if (made_of_targets && whole) {
                 u64 seen = entry.foreign_clock.load(std::memory_order_relaxed);
                 while (seen < clock && !entry.foreign_clock.compare_exchange_weak(
                                            seen, clock, std::memory_order_relaxed)) {
@@ -2769,11 +2577,7 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
         // region the GPU wrote, and its last hash still tells CPU writes apart. Hashing them
         // all read ~3 GB a second of guest memory on the recorder in GT7's races (compute
         // output sampled as textures, written several times a frame).
-        static const bool hash_forced = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_HASH_FORCED"); // PERF-108 off: =1
-            return env && env[0] == '1';
-        }();
-        const bool skip_hash = forced && entry->from_cpu && !hash_forced;
+        const bool skip_hash = forced && entry->from_cpu;
         if ((size <= HashedSize || !entry->from_cpu) && !skip_hash && memory_clamp &&
             memory_clamp(info.guest_address, size) == size) {
             // FIX-160: a safe read (see MemoryUnchanged).
@@ -2998,7 +2802,7 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
         }
         trace.Next(13);
         list.CopyBufferToImage(linear, entry->image.get(), copies);
-        if (LayerSamplesEnabled() && entry->from_cpu && info.resources.layers >= 16 && size > HashedSize &&
+        if (entry->from_cpu && info.resources.layers >= 16 && size > HashedSize &&
             size % info.resources.layers == 0 &&
             !entry->gpu_backing_written.load(std::memory_order_acquire) && !zero_texture &&
             memory_clamp && memory_clamp(info.guest_address, size) == size &&
@@ -3011,7 +2815,7 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
                     const u64 at = layer * layer_size + offset;
                     return source ? XXH3_64bits(source->Mapped() + at, bytes) :
                                     Core::HashGuestBytes(info.guest_address + at, bytes);
-                }, LayerWholeHashEnabled());
+                }, true);
             shared.generation.fetch_add(1, std::memory_order_acq_rel); // PERF-GTS-452
             shared.changed.store(false, std::memory_order_release);
         } else {
@@ -3052,26 +2856,6 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
             }
         }
 #endif
-        // FIX-218: an upload replaces what the texture's targets had copied in (NAT-104), but those
-        // were only copied again once a target was drawn anew (NAT-111). GT7's driver fill
-        // rewrites its scratch pool before each pass, and the textures over its post-processing
-        // pyramid and the car close-ups were uploaded from that (zero) memory and kept it: black
-        // blocks on the car during the race start. They take their targets' pictures again at
-        // their next use. SHADGT_NATIVE_SOURCES_AFTER_UPLOAD=1: on.
-        static const bool sources_after_upload = [] {
-            const char* env = std::getenv("SHADGT_NATIVE_SOURCES_AFTER_UPLOAD");
-            return env && env[0] == '1'; // off unless asked: it did not fix what it was made for
-        }();
-        if (sources_after_upload) {
-            bool has_sources;
-            {
-                std::scoped_lock lock{entry->sources_mutex};
-                has_sources = !entry->sources.empty();
-            }
-            if (has_sources) {
-                entry->sources_dirty.store(true, std::memory_order_relaxed);
-            }
-        }
         ++entry->total_uploads;
 #ifndef NDEBUG
         ++entry->upload_count;
@@ -3294,20 +3078,15 @@ bool ImageRegistry::RecordDownload(Rhi::CommandList& list, ImageEntry& entry, co
             copy.buffer_offset += linear_offset;
         }
         list.CopyImageToBuffer(entry.image.get(), batch->scratch.get(), copies);
-        // PERF-SGT-178 (SHADGT_WRITEBACK_KEEP_PADDING=1, off by default): the padding the
+        // PERF-SGT-178: the padding the
         // re-tiling leaves unwritten comes from a copy in video memory, made at the picture's
         // first write-back, instead of being read from guest memory before every write-back.
         // Those bytes are inside the picture's own memory, which the write-back overwrites anyway.
-        static const bool keep = [] {
-            const char* env = std::getenv("SHADGT_WRITEBACK_KEEP_PADDING");
-            return !(env && env[0] == '0' && env[1] == 0);
-        }();
-        if (keep && entry.download_padding && entry.download_padding->Size() >= size) {
+        if (entry.download_padding && entry.download_padding->Size() >= size) {
             list.CopyBuffer(entry.download_padding.get(), 0, batch->scratch.get(), tiled_offset, size);
         } else {
             list.CopyBuffer(&out, out_offset, batch->scratch.get(), tiled_offset, size);
-            if (keep &&
-                (!entry.download_padding || entry.download_padding->Size() < size)) {
+            if (!entry.download_padding || entry.download_padding->Size() < size) {
                 auto made = device.CreateBuffer({.size = size,
                     .usage = Rhi::BufferUsageTransferSrc | Rhi::BufferUsageTransferDst,
                     .memory = Rhi::MemoryKind::DeviceLocal, .name = "native write-back padding"});

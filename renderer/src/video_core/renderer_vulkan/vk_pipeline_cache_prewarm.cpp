@@ -132,19 +132,16 @@ static u64 SwitchesHash() {
         "AMD_BARYCENTRIC_ALL", "AMD_EXPLICIT_VERTEX", "AMD_NAN_RULES",
         "AMD_SINGLE_SAMPLE_BARYCENTRIC", "AMD_VERTEX_ORDER", "BINDLESS_CONSTANTS",
         "BINDLESS_WALK_BRANCH",
-        "BRANCH_OFF_DESCRIPTORS",
         "BUFFER_JUNK_FILTER", "DEPTH_CLIP_CONTROL", "DEPTH_MIN_OFFSET", "DIRECT",
-        "DIRECT_LOAD_GROUPS", "DISCARD_KILL", "FLOAT64", "FLOAT_ATOMIC_EXACT", "FMASK_KEY",
-        "FP32_IMAGE_ATOMICS", "FP64_IMMEDIATES", "FRAGMENT_IN_PLACE", "GARBAGE_VSHARP_PLAIN",
-        "HDR_PAPER_WHITE_NITS", "INTERP_BY_ATTRIBUTE", "INVARIANT_POSITION", "JOINED_MAD", "JOINED_PIXEL_MATH",
+        "DISCARD_KILL", "FLOAT64", "FLOAT_ATOMIC_EXACT",
+        "FP32_IMAGE_ATOMICS", "FP64_IMMEDIATES", "FRAGMENT_IN_PLACE",
+        "HDR_PAPER_WHITE_NITS", "INTERP_BY_ATTRIBUTE", "JOINED_MAD", "JOINED_PIXEL_MATH",
         "LANE_READ_UNBRANCH",
-        "LDS_BARRIERS", "LEARNED_DIRECT", "LOOP_CAP", "MANUAL_INTERP", "MANUAL_INTERP_ALL", "MED3_NAN",
-        "MSAA_ARRAY_SAMPLE", "NAN_TRACE", "NATIVE", "NATIVE_CUBE", "NEO_PIXEL_RATE", "NEO_SAMPLE0",
-        "NEO_SDWA_CMP", "NULL_UNKNOWN_BUFFER_FORMAT", "ORDER_COMPACT", "QUAD_CONTROL",
+        "LDS_BARRIERS", "LEARNED_DIRECT", "LOOP_CAP", "MANUAL_INTERP", "MANUAL_INTERP_ALL",
+        "NAN_TRACE", "NATIVE", "NATIVE_CUBE", "NEO_PIXEL_RATE", "NEO_SAMPLE0",
+        "ORDER_COMPACT", "QUAD_CONTROL",
         "RELAXED_FLOAT", "SHARED_RANGE_CHECKS", "TESSELLATION", "TESS_ATTR_PAD", "TESS_IN_PLACE", "TESS_LDS_EMULATION",
-        "TESS_LDS_SPREAD",
         "TESS_OPTIMIZE", // PERF-GT7-750
-        "UNNORMALIZED_MIP",
         "VERTEX_IN_PLACE", "VERTEX_ORDER", "WIDE_CONSTANTS", "WIDE_CONSTANTS_LEAST",
         "VR_FOCUS", "VR_PLACES", // GFX-GT7-371 patches the pixel shaders
         "VR_INTERFACE_AA", // FEAT-GT7-730
@@ -155,8 +152,8 @@ static u64 SwitchesHash() {
         "GAME", "KEEP_DIRECT_TRANSLATIONS", "RETRANSLATE", "SHADER_STORE", "SHADER_STORE_TAG",
         // Pipeline creation: layouts, libraries or whole pipelines, shader objects, features.
         "AMD_CACHED_FRAGMENT_SETS", "AMD_PIPELINE_POLICY", "AMD_WHOLE_TESSELLATION", "DISABLE_PERF",
-        "DYNAMIC_BUFFER_OFFSETS", "GPL", "NEO_COVERAGE_TRUNCATE", "NO_LIBRARIES",
-        "NVIDIA_CACHED_FRAGMENT_SETS", "PIPELINE_LTO", "PUSH_DESCRIPTORS", "SAMPLE_LOCATIONS",
+        "DYNAMIC_BUFFER_OFFSETS", "NEO_COVERAGE_TRUNCATE", "NO_LIBRARIES",
+        "NVIDIA_CACHED_FRAGMENT_SETS", "PUSH_DESCRIPTORS", "SAMPLE_LOCATIONS",
         "SAMPLE_LOCATIONS_2X", "SHADER_OBJECT", "SHADER_OBJECT_TESS", "SIMULATE_GPU",
         "SIMULATE_SKIP", "SO_HASH_MASK", "SO_HASH_TERMS", "SO_HASH_VALUE", "SO_INDEPENDENT",
         "SO_LINK", "SO_SKIP", "SO_SKIP_HASHES", "SO_WITHOUT_MAINT11", "WHOLE_GEOMETRY",
@@ -1065,19 +1062,10 @@ bool PipelineCache::PreservesDepthOutput() const {
 // no pipeline and, in keep-going mode, was skipped while it was rebuilt: GT Sport's transmission
 // screen popped on every visit (bisected to the ryty-gpu merge that brought FIX-GTS-468 in;
 // SHADGT_PRECOMPILE_KEEP=-1 removed it). Its rebuild is a driver-cache hit of a few ms, so such a
-// draw waits for it. SHADGT_REBUILD_WAIT=0: skipped as before. Lookup mutex held.
-static bool RebuildWaitOn() {
-    static const bool on = [] {
-        const char* env = std::getenv("SHADGT_REBUILD_WAIT");
-        return !(env && env[0] == '0');
-    }();
-    return on;
-}
+// draw waits for it. Lookup mutex held.
 
 void PipelineCache::NoteReleased(const GraphicsPipelineKey& key) {
-    if (RebuildWaitOn()) {
-        released_graphics.try_emplace(key, u8{1});
-    }
+    released_graphics.try_emplace(key, u8{1});
 }
 
 bool PipelineCache::CacheHas(const GraphicsPipelineKey& key) const {
@@ -1187,7 +1175,6 @@ u32 PipelineCache::NeverSkippedReason(
 
 u32 PipelineCache::WaitReason() {
     // DIAG-GTS-515: in the order of the skip condition (GetGraphicsPipeline).
-    if (LegacyWaits()) return 0;
     if (WritesMemory(S().infos)) return 1;
     if (const u32 rule = NeverSkippedReason(S().infos); rule != 0) return 2 + rule;
     if (MenusWait()) return 2;

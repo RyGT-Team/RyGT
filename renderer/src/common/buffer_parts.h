@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "common/diagnostics.h"
 #include "common/read_once.h"
 #include <atomic>
 #include <cstdint>
@@ -29,7 +30,7 @@ inline std::uint32_t BufferParts() {
     READ_ONCE(std::uint32_t, env_once);
     const std::uint32_t env = env_once([] {
         const auto off = [](const char* name) {
-            const char* v = std::getenv(name);
+            const char* v = Common::DiagEnv(name);
             return v && v[0] == '0';
         };
         if (off("SHADGT_BUFFER_PLAN")) return 0u;

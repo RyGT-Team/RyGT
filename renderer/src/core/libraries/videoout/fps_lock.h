@@ -12,10 +12,10 @@
 namespace Libraries::VideoOut {
 
 constexpr bool FastFlipsEnabled(const char* env, std::optional<bool> config,
-                                bool native_renderer, bool frame_generation) {
+                                bool frame_generation) {
     if (env && *env) return env[0] == '1';
     if (config) return *config;
-    return native_renderer && !frame_generation;
+    return !frame_generation;
 }
 
 constexpr std::chrono::nanoseconds FastFlipInterval(std::chrono::nanoseconds vblank, int rate) {

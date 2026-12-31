@@ -6,8 +6,6 @@
 
 constexpr u32 UF11_EXPONENT_SHIFT = 6;
 constexpr u32 UF10_EXPONENT_SHIFT = 5;
-constexpr u32 RGB9E5_MANTISSA_BITS = 9;
-constexpr u32 RGB9E5_EXP_BIAS = 1;
 constexpr u32 F32_INFINITY = 0x7f800000;
 
 namespace NumberUtils {

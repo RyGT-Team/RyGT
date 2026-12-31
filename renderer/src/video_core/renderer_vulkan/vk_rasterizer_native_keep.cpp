@@ -68,14 +68,13 @@ bool NativeRenderer::KeepAllowed() const {
 #if defined(NDEBUG)
     static const bool allowed = Common::BindlessOn() && !Common::DiagnosticsBuilt &&
                                 !RytyVr::BindlessPairs() && // PERF-GT7-1155: a kept stage's words would not be each draw's own
-                                !ParallelRecordingRequested() &&
-                                !RetainedDrawsOn() && SnapshotBelow() == 0;
+                                SnapshotBelow() == 0;
 #else
     static constexpr bool allowed = false; // debug builds watch every bind
 #endif
     using std::memory_order_relaxed;
-    return allowed && Native::g_keep_draws.load(memory_order_relaxed) && !binder && !Ctx().active_slots &&
-           !one_off_observer && read_clean_sources && !widen_flat && !per_frame_drop_due &&
+    return allowed && Native::g_keep_draws.load(memory_order_relaxed) && !binder &&
+           !one_off_observer && !widen_flat && !per_frame_drop_due &&
            Native::DirectTablesOn() &&
            Native::PictureSetsOn() && (Common::BufferParts() & Common::BufferPlans) &&
            !Native::g_direct_tables_verify.load(memory_order_relaxed) &&

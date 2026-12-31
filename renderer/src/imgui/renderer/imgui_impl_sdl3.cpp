@@ -821,7 +821,7 @@ static void UpdateGamepadButton(SdlData* bd, ImGuiIO& io, ImGuiKey key,
                                 SDL_GamepadButton button_no) {
     // FIX-GT7-004: from the copy the event thread keeps.
     const u32 buttons = g_pad_buttons.load(std::memory_order_relaxed);
-    io.AddKeyEvent(key, button_no >= 0 && button_no < 32 && (buttons >> button_no & 1) != 0);
+    io.AddKeyEvent(key, button_no >= 0 && int(button_no) < 32 && (buttons >> button_no & 1) != 0);
 }
 
 static inline float Saturate(float v) {

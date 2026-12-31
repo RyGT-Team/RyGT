@@ -317,7 +317,7 @@ target_link_libraries(shadps4_image_resource_test PRIVATE GTest::gtest_main fmt:
 gtest_discover_tests(shadps4_image_resource_test)
 
 add_executable(shadps4_shader_program_test test_shader_program.cpp stubs/perf_monitor_stub.cpp
-    ${CMAKE_SOURCE_DIR}/src/common/read_capture.cpp)
+    ${CMAKE_SOURCE_DIR}/src/common/guest_read.cpp)
 # FIX-SGT-478
 target_include_directories(shadps4_shader_program_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})
 target_link_libraries(shadps4_shader_program_test PRIVATE
@@ -429,12 +429,6 @@ target_compile_features(shadps4_exit_save_registry_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_exit_save_registry_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_exit_save_registry_test)
 
-add_executable(shadps4_image_aliasing_test test_image_aliasing.cpp)
-target_include_directories(shadps4_image_aliasing_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(shadps4_image_aliasing_test PRIVATE
-    GTest::gtest_main fmt::fmt Boost::headers Vulkan::Headers)
-gtest_discover_tests(shadps4_image_aliasing_test)
-
 add_executable(shadps4_image_mips_test test_image_mips.cpp
     ${CMAKE_SOURCE_DIR}/src/video_core/texture_cache/image_info.cpp
     ${CMAKE_SOURCE_DIR}/src/video_core/texture_cache/host_compatibility.cpp
@@ -484,12 +478,6 @@ target_compile_features(shadgt_eyes_patch_test PRIVATE cxx_std_23)
 target_link_libraries(shadgt_eyes_patch_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadgt_eyes_patch_test)
 
-add_executable(shadps4_uploaded_pages_test test_uploaded_pages.cpp)
-target_include_directories(shadps4_uploaded_pages_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(shadps4_uploaded_pages_test PRIVATE cxx_std_23)
-target_link_libraries(shadps4_uploaded_pages_test PRIVATE GTest::gtest_main tsl::robin_map)
-gtest_discover_tests(shadps4_uploaded_pages_test)
-
 # PERF-GT7-057, FIX-GT7-080/081/087: the probe filter's same-texel key and run.
 add_executable(shadps4_same_texel_test test_same_texel.cpp)
 target_include_directories(shadps4_same_texel_test PRIVATE ${CMAKE_SOURCE_DIR}/src
@@ -510,12 +498,6 @@ target_include_directories(shadps4_build_queue_test PRIVATE ${CMAKE_SOURCE_DIR}/
 target_compile_features(shadps4_build_queue_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_build_queue_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_build_queue_test)
-
-add_executable(shadps4_driver_cache_file_test test_driver_cache_file.cpp)
-target_include_directories(shadps4_driver_cache_file_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(shadps4_driver_cache_file_test PRIVATE cxx_std_23)
-target_link_libraries(shadps4_driver_cache_file_test PRIVATE GTest::gtest_main)
-gtest_discover_tests(shadps4_driver_cache_file_test)
 
 add_executable(shadgt_precompile_record_test test_precompile_record.cpp) # FIX-SGT-440
 target_include_directories(shadgt_precompile_record_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -547,32 +529,6 @@ target_include_directories(shadps4_spirv_check_test PRIVATE ${CMAKE_SOURCE_DIR}/
 target_compile_features(shadps4_spirv_check_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_spirv_check_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_spirv_check_test)
-
-add_executable(shadps4_parallel_hasher_test test_parallel_hasher.cpp)
-target_include_directories(shadps4_parallel_hasher_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(shadps4_parallel_hasher_test PRIVATE cxx_std_23)
-target_link_libraries(shadps4_parallel_hasher_test PRIVATE GTest::gtest_main xxHash::xxhash)
-gtest_discover_tests(shadps4_parallel_hasher_test)
-
-add_executable(shadps4_hot_page_prehasher_test test_hot_page_prehasher.cpp)
-target_include_directories(shadps4_hot_page_prehasher_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(shadps4_hot_page_prehasher_test PRIVATE cxx_std_23)
-target_link_libraries(shadps4_hot_page_prehasher_test PRIVATE GTest::gtest_main xxHash::xxhash
-                      tsl::robin_map)
-gtest_discover_tests(shadps4_hot_page_prehasher_test)
-
-add_executable(shadps4_fault_download_ranges_test test_fault_download_ranges.cpp)
-target_include_directories(shadps4_fault_download_ranges_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(shadps4_fault_download_ranges_test PRIVATE cxx_std_23)
-target_link_libraries(shadps4_fault_download_ranges_test PRIVATE GTest::gtest_main)
-gtest_discover_tests(shadps4_fault_download_ranges_test)
-
-add_executable(shadps4_read_capture_test test_read_capture.cpp
-               ${CMAKE_SOURCE_DIR}/src/common/read_capture.cpp)
-target_include_directories(shadps4_read_capture_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(shadps4_read_capture_test PRIVATE cxx_std_23)
-target_link_libraries(shadps4_read_capture_test PRIVATE GTest::gtest_main xxHash::xxhash)
-gtest_discover_tests(shadps4_read_capture_test)
 
 add_executable(shadps4_fps_lock_test test_fps_lock.cpp)
 target_include_directories(shadps4_fps_lock_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})
@@ -762,14 +718,6 @@ target_include_directories(shadgt_coverage_reduction_test PRIVATE ${CMAKE_SOURCE
 target_compile_features(shadgt_coverage_reduction_test PRIVATE cxx_std_23)
 target_link_libraries(shadgt_coverage_reduction_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadgt_coverage_reduction_test)
-
-# FIX-GTS-492: a prepared draw ends with the command memory it was made from.
-add_executable(shadgt_prepared_lifetime_test test_prepared_lifetime.cpp)
-target_include_directories(shadgt_prepared_lifetime_test PRIVATE ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(shadgt_prepared_lifetime_test PRIVATE cxx_std_23)
-target_link_libraries(shadgt_prepared_lifetime_test PRIVATE GTest::gtest_main)
-gtest_discover_tests(shadgt_prepared_lifetime_test)
 
 add_executable(shadgt_unique_function_test test_unique_function.cpp)
 target_include_directories(shadgt_unique_function_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -984,7 +932,7 @@ set(GCN_TEST_SOURCES
     ${CMAKE_SOURCE_DIR}/src/video_core/amdgpu/resource.h
 
     # Minimal common support
-    ${CMAKE_SOURCE_DIR}/src/common/read_capture.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/guest_read.cpp
     ${CMAKE_SOURCE_DIR}/src/common/path_util.cpp
     ${CMAKE_SOURCE_DIR}/src/common/assert.cpp
     ${CMAKE_SOURCE_DIR}/src/common/error.cpp
@@ -995,7 +943,7 @@ set(GCN_TEST_SOURCES
     ${CMAKE_SOURCE_DIR}/src/common/ntapi.cpp
     ${CMAKE_SOURCE_DIR}/src/common/decoder.cpp
     ${CMAKE_SOURCE_DIR}/src/common/signal_context.cpp
-    ${CMAKE_SOURCE_DIR}/src/common/read_capture.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/guest_read.cpp
 
     # Stubs that replace dependencies
     stubs/common_stub.cpp
@@ -1036,6 +984,8 @@ add_executable(shadps4_settings_test ${SETTINGS_TEST_SOURCES})
 add_executable(shadps4_ngs2_test ${NGS2_TEST_SOURCES})
 add_executable(shadps4_gcn_test ${GCN_TEST_SOURCES})
 # PERF-SGT-477, 479: the forms behind switches that are read once.
+add_test(NAME bindless_reads_fragment_walk COMMAND shadps4_gcn_test --gtest_filter=BindlessReads.*)
+set_tests_properties(bindless_reads_fragment_walk PROPERTIES ENVIRONMENT "SHADGT_FRAGMENT_IN_PLACE=0")
 add_test(NAME bindless_reads_switched COMMAND shadps4_gcn_test --gtest_filter=BindlessReads.*)
 set_tests_properties(bindless_reads_switched PROPERTIES ENVIRONMENT
     "SHADGT_BINDLESS=1;SHADGT_JOINED_MAD=1")
@@ -1257,8 +1207,8 @@ target_link_libraries(shadgt_wave64_guard_regression PRIVATE fmt::fmt Boost::hea
     Vulkan::Headers magic_enum::magic_enum half::half tsl::robin_map)
 add_test(NAME wave64_guard_regression COMMAND shadgt_wave64_guard_regression)
 
-# Standalone CPU checks for immutable Native descriptors and vertex-state reuse.
-foreach(kind grouping vertex_input prepared_keys)
+# Standalone CPU checks for immutable Native descriptors.
+foreach(kind grouping prepared_keys)
     add_executable(native_${kind}_test native_descriptors/test_${kind}.cpp)
     target_compile_features(native_${kind}_test PRIVATE cxx_std_20)
     target_include_directories(native_${kind}_test PRIVATE ${CMAKE_SOURCE_DIR}/src)

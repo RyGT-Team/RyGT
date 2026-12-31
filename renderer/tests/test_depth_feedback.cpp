@@ -28,12 +28,6 @@ TEST(DepthFeedback, StencilTestWithKeepOpsDoesNotWrite) {
     EXPECT_FALSE(Native::StencilMayWrite(true, false, 0, 0, 0, 3, 3, 3, 0xff, 0xff));
 }
 
-TEST(DepthFeedback, TransitionAndSnapshotBothBlockAheadReuse) {
-    EXPECT_FALSE(Native::BlocksParallelFeedback(false, false));
-    EXPECT_TRUE(Native::BlocksParallelFeedback(true, false));
-    EXPECT_TRUE(Native::BlocksParallelFeedback(false, true));
-}
-
 TEST(DepthFeedback, SnapshotCoversDepthStencilMipsAndLayers) {
     const auto copies = Native::DepthSnapshotCopies(16, 8, 3, 2, true);
     ASSERT_EQ(copies.size(), 6u);
