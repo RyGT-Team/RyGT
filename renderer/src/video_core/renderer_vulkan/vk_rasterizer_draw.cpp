@@ -100,34 +100,11 @@ void Rasterizer::Finish() {
     scheduler.Finish();
 }
 
-static void RecheckTonemapConstants() {
-    for (auto& check : g_tonemap_checks) {
-        if (check.checks_left == 0) {
-            continue;
-        }
-        --check.checks_left;
-        const auto* now = reinterpret_cast<const u32*>(check.address);
-        u32 changed{};
-        for (u32 i = 0; i < check.used.size(); ++i) {
-            changed += now[i] != check.used[i];
-        }
-        LOG_WARNING(Render_Vulkan,
-                    "Tonemap constants recheck {} at {:#x} (pass {}): {} dwords changed; "
-                    "used [4..7]={:08x} {:08x} {:08x} {:08x} [47]={:08x}, now [4..7]={:08x} "
-                    "{:08x} {:08x} {:08x} [47]={:08x}",
-                    check.id, check.address, 2 - check.checks_left, changed, check.used[4],
-                    check.used[5], check.used[6], check.used[7], check.used[47], now[4], now[5],
-                    now[6], now[7], now[47]);
-    }
-    std::erase_if(g_tonemap_checks, [](const auto& check) { return check.checks_left == 0; });
-}
-
 void Rasterizer::WhenGpuDone(Common::UniqueFunction<void>&& func) {
     scheduler.DeferPriorityOperation(std::move(func));
 }
 
 void Rasterizer::OnSubmit() {
-    RecheckTonemapConstants();
     pipeline_cache.TrimUnusedPipelines();
     runtime.TickFrame();
 }

@@ -660,8 +660,7 @@ extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int key);
 // one before it (GT Sport's one white frame after a car is picked) is saved with its neighbour.
 // SHADGT_FLASH_WATCH=2 watches only what reaches the screen (no read-back of the game's frames,
 // which changes the timing on the draw queue).
-// DIAG-137: game frames prepared for the screen, in recording order (frame boundaries for the
-// per-frame draw sets, SHADGT_LOG_DRAW_SET=2).
+// DIAG-137: game frames prepared for the screen, in recording order.
 std::atomic<u64> g_prepared_frames{0};
 
 #ifndef NDEBUG

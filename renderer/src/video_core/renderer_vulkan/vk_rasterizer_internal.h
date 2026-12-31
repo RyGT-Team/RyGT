@@ -70,7 +70,6 @@
 namespace Vulkan {
 
 #ifdef RYTY_GPU
-bool RytyGtsInRace();
 bool RytyGtsMenuCaptureAvailable(); // ryty_game_patch.cpp
 #endif
 
@@ -100,199 +99,11 @@ inline namespace RasterizerShared {
 inline thread_local bool t_selecting_ahead = false;
 } // namespace RasterizerShared
 
-
-// FIX-111: set while PrepareBuffersAhead only asks IsComputeImageCopy/MetaClear/ImageClear.
-inline thread_local bool t_special_dry_run = false;
-
-// PERF-039: the per-draw history behind DIAG-041/043 (the thumbnail investigation) and the
-// empty-binding notes it carries cost every draw a record, image lookups and a lock. It is kept
-// only with SHADGT_DIAG_HISTORY=1.
-inline bool DiagHistoryEnabled() {
-    static const bool enabled = [] {
-        const char* env = Common::DiagEnv("SHADGT_DIAG_HISTORY");
-        return env && env[0] == '1';
-    }();
-    return enabled;
-}
-
 extern std::atomic<u64> g_prepared_frames; // DIAG-137, vk_presenter.cpp
-inline namespace RasterizerShared {
-
-// DIAG-080 (SHADGT_LOG_DRAW_SET=1): every second, the vertex/pixel shader pairs drawn, with how
-// many of their draws were recorded and how many were dropped (no pipeline yet, or resources not
-// bound), written to user/log/draw_set.txt. For finding effects that never reach the screen.
-struct DrawSetEntry {
-    u32 drawn{};
-    u32 no_pipeline{};
-    u32 no_resources{};
-    u32 indirect{};
-    u32 prim{}, instances{}, indices{}, width{}, height{}, format{}, blend{}, targets{};
-};
-struct DrawShape {
-    u32 prim{}, instances{}, indices{}, width{}, height{}, format{}, blend{}, targets{};
-};
-inline thread_local DrawShape t_draw_shape{};
-inline std::mutex g_draw_set_mutex;
-inline std::map<std::pair<u64, u64>, DrawSetEntry> g_draw_set;
-inline std::chrono::steady_clock::time_point g_draw_set_start{};
-inline FILE* g_draw_set_file{};
-
-inline bool DrawSetPerFrame() {
-    static const bool enabled = [] {
-        const char* env = Common::DiagEnv("SHADGT_LOG_DRAW_SET");
-        return env && env[0] == '2';
-    }();
-    return enabled;
-}
-
-void NoteDrawKey(std::pair<u64, u64> key, int outcome);
-
-inline void NoteDrawKey(std::pair<u64, u64> key, int outcome) {
-    std::scoped_lock lock{g_draw_set_mutex};
-    const auto now = std::chrono::steady_clock::now();
-    if (g_draw_set_start == std::chrono::steady_clock::time_point{}) {
-        g_draw_set_start = now;
-        g_draw_set_file = std::fopen("user/log/draw_set.txt", "w");
-    }
-    static auto window = now;
-    // DIAG-137 (SHADGT_LOG_DRAW_SET=2): one line per game frame instead: its number and the
-    // pairs drawn in it.
-    if (DrawSetPerFrame()) {
-        static u64 frame = 0;
-        const u64 current = g_prepared_frames.load(std::memory_order_relaxed);
-        if (current != frame && g_draw_set_file) {
-            std::fprintf(g_draw_set_file, "F %llu", static_cast<unsigned long long>(frame));
-            for (const auto& [pair, e] : g_draw_set) {
-                std::fprintf(g_draw_set_file, " %08llx:%08llx:%u",
-                             static_cast<unsigned long long>(pair.first & 0xffffffff),
-                             static_cast<unsigned long long>(pair.second & 0xffffffff), e.drawn);
-            }
-            std::fputc('\n', g_draw_set_file);
-            g_draw_set.clear();
-            frame = current;
-        }
-        auto& e = g_draw_set[key];
-        if (outcome == 0) ++e.drawn;
-        return;
-    }
-    if (now - window >= std::chrono::seconds{1} && g_draw_set_file) {
-        const double t = std::chrono::duration<double>(now - g_draw_set_start).count();
-        for (const auto& [pair, e] : g_draw_set) {
-            std::fprintf(g_draw_set_file, "%.0f %016llx %016llx %u %u %u %u\n", t,
-                         static_cast<unsigned long long>(pair.first),
-                         static_cast<unsigned long long>(pair.second), e.drawn, e.no_pipeline,
-                         e.no_resources, e.indirect);
-            std::fprintf(g_draw_set_file, "  shape %u %u %u %ux%u fmt %u blend %u targets %u\n",
-                         e.prim, e.instances, e.indices, e.width, e.height, e.format, e.blend,
-                         e.targets);
-        }
-        std::fflush(g_draw_set_file);
-        g_draw_set.clear();
-        window = now;
-    }
-    auto& e = g_draw_set[key];
-    e.prim = t_draw_shape.prim;
-    e.instances = std::max(e.instances, t_draw_shape.instances);
-    e.indices = std::max(e.indices, t_draw_shape.indices);
-    e.width = t_draw_shape.width;
-    e.height = t_draw_shape.height;
-    e.format = t_draw_shape.format;
-    e.blend = t_draw_shape.blend;
-    e.targets = t_draw_shape.targets;
-    if (outcome == 0) ++e.drawn;
-    else if (outcome == 1) ++e.no_pipeline;
-    else if (outcome == 3) ++e.indirect;
-    else ++e.no_resources;
-}
-} // namespace RasterizerShared
-
-
-void NoteMenuBarDraw(u64 vs, u64 ps); // FIX-127
-inline thread_local bool t_frosted_rt = false; // DIAG-139: the draw renders the bar's blur
-
-#ifdef RYTY_GPU
-bool RytyGtsInRace();
-#endif
-
-// DIAG-011: constants the traced tonemap draw used, re-checked after later submissions.
-struct TonemapConstantCheck {
-    VAddr address{};
-    std::array<u32, 76> used{};
-    u32 checks_left{};
-    u64 id{};
-};
-inline std::vector<TonemapConstantCheck> g_tonemap_checks;
-
 extern std::atomic<u64> g_defer_readbacks; // DIAG-068
 extern std::atomic<u64> g_defer_address;
 extern std::atomic<u64> g_defer_order;
 extern std::atomic<u64> g_defer_unflushed; // D5
-
-// DIAG-129 (SHADGT_DIAG_DIRECT_HAZARD=1): ranges recently bound as written, checked against the
-// ranges the GPU reads in place. An overlap means an in-place read can see bytes a shader wrote
-// into a cached copy that guest memory does not have yet.
-inline bool DirectHazardDiag() {
-    static const bool enabled = [] {
-        const char* env = Common::DiagEnv("SHADGT_DIAG_DIRECT_HAZARD");
-        return env && env[0] == '1';
-    }();
-    return enabled;
-}
-struct WrittenRange {
-    VAddr address;
-    u64 size;
-    u64 hash;
-};
-inline std::mutex g_written_mutex;
-inline std::array<WrittenRange, 4096> g_written_ranges{};
-inline void CheckInPlaceHazard(const char* what, VAddr address, u64 size, u64 reader) {
-    std::scoped_lock lk{g_written_mutex};
-    static std::unordered_set<u64> seen;
-    for (const auto& w : g_written_ranges) {
-        if (w.size == 0 || w.address >= address + size || address >= w.address + w.size) {
-            continue;
-        }
-        const u64 key = reader * 31 + w.hash;
-        if (seen.size() < 400 && seen.insert(key).second) {
-            LOG_WARNING(Render_Vulkan,
-                        "DIAG-129: {} read in place {:#x}+{:#x} by {:#x} overlaps written "
-                        "{:#x}+{:#x} by {:#x}",
-                        what, address, size, reader, w.address, w.size, w.hash);
-        }
-        return;
-    }
-}
-inline namespace RasterizerShared {
-
-constexpr u32 FineBits = 10;
-constexpr u32 CoarseBits = 20;
-constexpr u64 RecentWriteMs = 250;
-inline std::array<std::atomic<u64>, 1u << 20> g_fine_writes{};
-inline std::array<std::atomic<u64>, 1u << 14> g_coarse_writes{};
-inline u32 NowMs() {
-    return u32(std::chrono::duration_cast<std::chrono::milliseconds>(
-                   std::chrono::steady_clock::now().time_since_epoch())
-                   .count());
-}
-inline bool RecentWritesEnabled() {
-    static const bool enabled = Common::PerfFeatureEnabled(145);
-    return enabled;
-}
-template <size_t N>
-bool AnyRecent(const std::array<std::atomic<u64>, N>& table, u32 bits, VAddr address, u64 size,
-               u32 now) {
-    const u64 first = address >> bits;
-    const u64 last = (address + size - 1) >> bits;
-    for (u64 block = first; block <= last; ++block) {
-        const u64 entry = table[block % N].load(std::memory_order_relaxed);
-        if ((entry >> 32) == block && u32(now - u32(entry)) < RecentWriteMs) {
-            return true;
-        }
-    }
-    return false;
-}
-} // namespace RasterizerShared
-
 
 #ifdef RYTY_GPU
 bool RytyGtsInRace(); // FIX-110, ryty_game_patch.cpp
@@ -303,39 +114,6 @@ inline bool RytyGtsInRace() {
     return false;
 }
 #endif
-
-// FIX-124: outside races buffers are not read in place. GT Sport's car screens still showed a
-// blown-out car or a white dashboard panel every few seconds with FIX-122/123 (no cause found
-// yet; it needs small and large ranges read in place together). The menus run at 60 fps either
-// way; races keep the direct reads. -DisablePerf 146 reads in place everywhere.
-// FIX-127: GT Sport's menu top bar (ps 0x90b5dcdd, its frosted glass: drawn in every menu, the race
-// preview and the pause menu, never while driving) also turns in-place reads off, and with them
-// the fence waits (FIX-125): on the race preview, a race already, the bar's frosted glass came out
-// dark every other frame on Lance's PC (exclusive fullscreen at 240 Hz) even with FIX-126.
-// -DisablePerf 149 leaves the race preview to FIX-126 alone.
-inline std::atomic<u32> g_menu_bar_ms{0};
-inline void NoteMenuBarDraw(u64 vs, u64 ps) {
-    if ((ps & 0xffffffff) == 0x90b5dcdd) {
-        g_menu_bar_ms.store(NowMs() | 1, std::memory_order_relaxed);
-    }
-}
-inline bool MenuBarShown() {
-    static const bool enabled = Common::PerfFeatureEnabled(149);
-    const u32 last = g_menu_bar_ms.load(std::memory_order_relaxed);
-    return enabled && last != 0 && u32(NowMs() - last) < 500;
-}
-
-
-inline bool WrittenRecently(VAddr address, u64 size) {
-    if (!RecentWritesEnabled() || size == 0) {
-        return false;
-    }
-    const u32 now = NowMs();
-    if (size <= (u64{64} << 10)) {
-        return AnyRecent(g_fine_writes, FineBits, address, size, now);
-    }
-    return AnyRecent(g_coarse_writes, CoarseBits, address, size, now);
-}
 
 #ifdef RYTY_GPU
 // FIX-419-GTS (follows shadgt7's fence batching): GT7's two labels its job threads spin on are
@@ -404,20 +182,4 @@ inline bool HeldLabelFlushNow() {
            (mode == 2 && HeldLabelAbArm() == 0);
 }
 #endif
-
-// DIAG-017: bindings on the page that precedes every device loss in GT Sport.
-inline bool ShouldTraceCrashPage(VAddr address) {
-#ifndef NDEBUG
-    static constexpr VAddr TracedBegin = 0x3f80000000;
-    static constexpr VAddr TracedEnd = TracedBegin + 0x10000;
-    if (address < TracedBegin || address >= TracedEnd) {
-        return false;
-    }
-    static std::atomic<u64> count{};
-    const u64 n = ++count;
-    return n <= 64 || n % 1000 == 0;
-#else
-    return false;
-#endif
-}
 } // namespace Vulkan

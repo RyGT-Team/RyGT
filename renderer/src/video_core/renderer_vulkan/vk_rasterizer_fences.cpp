@@ -312,19 +312,6 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
     // and writes counters consumed by the CPU: early compute fences let the guest recycle those
     // inputs or read stale particle counters, which stretched spark geometry.
     const bool direct_hold = native != nullptr;
-    if (direct_hold && MenuBarShown()) {
-        // DIAG-141: fences held while the menu bar is on screen.
-        static const bool diag = [] {
-            const char* env = Common::DiagEnv("SHADGT_DIAG_FROSTED");
-            return env && env[0] == '1';
-        }();
-        static std::atomic<u32> n{};
-        if (diag) {
-            if (const u32 c = ++n; c <= 20 || c % 1000 == 0) {
-                LOG_WARNING(Render_Vulkan, "DIAG-141: fence {} held while the menu bar shows", c);
-            }
-        }
-    }
 #ifdef RYGT_VR_DEV
     if (compute_queue && RyVr::g_compute_not_held.load(std::memory_order_relaxed)) {
         return false;
