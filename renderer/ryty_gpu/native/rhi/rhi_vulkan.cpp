@@ -34,6 +34,7 @@
 #include "ryty_gpu/native/rhi/completed_resource_worker.h"
 #include "ryty_gpu/native/rhi/copy_regions.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/address_labels.h"
 #include "video_core/renderer_vulkan/buffer_families.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -1147,6 +1148,7 @@ std::unique_ptr<Buffer> VulkanDevice::CreateBuffer(const BufferDesc& asked) {
     struct AllocationResult {
       VkResult result;
     };
+    const Vulkan::AddressLabels::Scope label{desc.name}; // DIAG-SGT-586
     // PERF-GTS-364: recycled upload buffers go into the reserved memory first.
     const VmaPool reserve =
         recycle_bytes && desc.memory == MemoryKind::Upload ? UploadReserve(buffer_ci, alloc_ci) : VK_NULL_HANDLE;
@@ -1584,6 +1586,8 @@ std::unique_ptr<Image> VulkanDevice::CreateImageFrom(const VkImageCreateInfo& im
         .priority = depth_target || pure_target || desc.render_target ? Vulkan::TargetMemoryPriority
                                                                       : Vulkan::NormalMemoryPriority}; // FIX-SGT-542
     alloc_ci.pool = Vulkan::SmallImageAllocationPool(allocator, image_ci, alloc_ci);
+    const Vulkan::AddressLabels::Scope label{desc.name, image_ci.extent.width, image_ci.extent.height, image_ci.arrayLayers,
+                                             image_ci.mipLevels, u32(image_ci.format)}; // DIAG-SGT-586
     VkImage image{};
     VmaAllocation allocation{};
     struct AllocationResult {

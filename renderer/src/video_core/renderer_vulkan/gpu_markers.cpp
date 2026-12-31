@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "video_core/renderer_vulkan/gpu_markers.h"
+#include "video_core/renderer_vulkan/address_labels.h"
 
 #include <algorithm>
 #include <array>
@@ -742,8 +743,9 @@ struct Binding {
     s64 ms;
     u32 object_type;
     bool bound, internal;
+    AddressLabels::Label label{}; // DIAG-SGT-586
 };
-constexpr size_t BindingCount = 1u << 20;
+constexpr size_t BindingCount = 1u << 19;
 std::mutex g_bindings_mutex;
 std::vector<Binding> g_bindings;
 size_t g_next_binding = 0;
@@ -763,6 +765,7 @@ VKAPI_ATTR vk::Bool32 VKAPI_CALL AddressCallback(
             entry.object = data->pObjects[0].objectHandle;
             entry.object_type = static_cast<u32>(data->pObjects[0].objectType);
         }
+        if (entry.bound) entry.label = AddressLabels::t_label;
         std::scoped_lock lock{g_bindings_mutex};
         if (g_bindings.size() < BindingCount) {
             g_bindings.push_back(entry);
@@ -805,11 +808,15 @@ void ReportAddress(u64 address) {
     const s64 now = NowMs();
     const size_t count = g_bindings.size();
     const auto log = [&](const char* what, const Binding& b) {
+        const auto& l = b.label;
+        const std::string made = l.name[0] ? fmt::format(" [{} {}x{} layers {} mips {} format {} guest {:#x}]", l.name, l.width,
+                                                         l.height, l.layers, l.mips, l.format, l.guest)
+                                           : std::string{};
         LOG_CRITICAL(Render_Vulkan,
-                     "DIAG-GT7-300:   {} {:.3f} s ago: {} {:#x}+{:#x}, {} {:#x}{}", what,
+                     "DIAG-GT7-300:   {} {:.3f} s ago: {} {:#x}+{:#x}, {} {:#x}{}{}", what,
                      double(now - b.ms) / 1000.0, b.bound ? "bound" : "unbound", b.base, b.size,
                      vk::to_string(static_cast<vk::ObjectType>(b.object_type)), b.object,
-                     b.internal ? " (internal)" : "");
+                     b.internal ? " (internal)" : "", made);
     };
     LOG_CRITICAL(Render_Vulkan, "DIAG-GT7-300: {:#x}, among {} address reports:", address, count);
     u32 shown = 0;

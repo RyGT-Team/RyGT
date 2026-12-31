@@ -17,6 +17,7 @@
 #include "common/diagnostics.h"
 #include "common/logging/log.h"
 #include "common/ryty_config.h"
+#include "video_core/renderer_vulkan/address_labels.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -472,6 +473,8 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     alloc_ci.pool = Vulkan::SmallImageAllocationPool(allocator, image_ci_unsafe, alloc_ci);
     VkImage unsafe_image{};
     VmaAllocationInfo alloc_info{};
+    const Vulkan::AddressLabels::Scope label{"cache image", image_ci.extent.width, image_ci.extent.height, image_ci.arrayLayers,
+                                             image_ci.mipLevels, u32(image_ci.format)}; // DIAG-SGT-586
     VkResult result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image,
                                      &allocation, &alloc_info);
     if (result != VK_SUCCESS && alloc_ci.pool) {

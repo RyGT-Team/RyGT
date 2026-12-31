@@ -31,6 +31,13 @@ bool TryGrowCompileWorkers(Workers& workers, unsigned width, Factory&& factory) 
         return false;
     }
 }
+// FIX-SGT-585: whether one more build may run beside `running`. A catch-up, a backlog and the start screen's boost run more
+// builds at once than usual, and each takes memory in the driver: every one above `usual` asks for `each_mb` of free RAM on
+// top of `keep_mb`. The usual ones always run. keep_mb 0: no check.
+constexpr bool ExtraBuildFits(unsigned running, unsigned usual, unsigned long long free_ram_mb, unsigned long long keep_mb,
+                              unsigned long long each_mb = 256) {
+    return keep_mb == 0 || running < usual || free_ram_mb >= keep_mb + (running + 1 - usual) * each_mb;
+}
 struct CompilerWorkerBudget {
     // Concurrent tessellation compiles exhausted system commit in NVIDIA LLVM.
     // Share one admission limit between dispatch and direct driver calls.

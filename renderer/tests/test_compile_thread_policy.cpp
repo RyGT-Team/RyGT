@@ -20,6 +20,20 @@ static int TestHome(ULONG process, ULONG home) {
     if (!SetProcessDefaultCpuSets(GetCurrentProcess(), &process, 1)) return 20;
     if (own() != usual) return 21; // only between two jobs
     Common::FollowCompileHome(true);
+    // FIX-SGT-587
+    if (Common::HybridCpu()) {
+        if (own() != usual) return 30;
+        Common::ReleaseCompileCores();
+        if (!own().empty()) return 31;
+        if (!SetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0)) return 32;
+        Common::SetCompileHome({});
+        Common::SetCompileHome(race);
+        Common::FollowCompileHome(false);
+        if (!own().empty()) return 33;
+        Common::SetCompileHome({});
+        std::puts("hybrid compile selection preserved and released");
+        return 0;
+    }
     if (own() != race.builders) return 22;
     Common::ReleaseCompileCores();
     if (!own().empty()) return 23;
@@ -65,8 +79,13 @@ int main() {
     if (!GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(data.data()),bytes,&bytes,GetCurrentProcess(),0)) return 2;
     const auto* first=reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(data.data());
     const ULONG selected=first->CpuSet.Id;
-    if (std::getenv("SHADGT_POLICY_TEST_HOME"))
+    if (std::getenv("SHADGT_POLICY_TEST_HOME")) {
+        if (first->Size >= bytes) {
+            std::puts("no second CPU set; home check skipped");
+            return 0;
+        }
         return TestHome(selected, reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(data.data() + first->Size)->CpuSet.Id);
+    }
     if (std::getenv("SHADGT_POLICY_TEST_LATE")) {
         _putenv_s("SHADGT_COMPILE_CORES","0");
         _putenv_s("SHADGT_CORE_OWNERS","2");

@@ -83,6 +83,7 @@ extern char** environ; // FIX-SGT-255
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/kernel/process.h"
+#include "core/libraries/system/systemservice.h"
 #include "core/memory.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/info.h"
@@ -909,20 +910,21 @@ private:
 // reserve (2048 by default, 0 = no check), SHADGT_COMPILE_BUILD_MB=<n> the share (1024).
 class CompileMemoryGate {
 public:
-    void Enter() {
-        if (ReserveMb() == 0) {
+    /// `usual`: how many builds run whatever RAM is free (FIX-SGT-585).
+    void Enter(u32 usual) {
+        if (ReserveMb() == 0 && ExtraRamMb() == 0) {
             running.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         std::unique_lock lk{mutex};
-        if (running.load(std::memory_order_relaxed) > 0 && !Fits()) {
+        if (running.load(std::memory_order_relaxed) > 0 && !Fits(usual)) {
             // A waiting build owns nothing yet (shared libraries are claimed while a build runs,
             // PERF-GT7-041), so running builds never wait for it. The cap is only a safety net,
             // and lets one waiter through a second, so a burst of waiters doesn't start at once.
             constexpr auto MaxWait = std::chrono::seconds{30};
             const auto start = std::chrono::steady_clock::now();
             bool fits = false;
-            while (!(fits = running.load(std::memory_order_relaxed) == 0 || Fits())) {
+            while (!(fits = running.load(std::memory_order_relaxed) == 0 || Fits(usual))) {
                 const auto now = std::chrono::steady_clock::now();
                 if (now - start >= MaxWait && now - last_forced >= std::chrono::seconds{1}) {
                     last_forced = now;
@@ -952,15 +954,16 @@ public:
 
 private:
     /// Under the mutex: room for one more build beside those running.
-    bool Fits() {
+    bool Fits(u32 usual) {
 #ifdef _WIN32
         MEMORYSTATUSEX memory{sizeof(memory)};
         if (!GlobalMemoryStatusEx(&memory)) return true;
         free_commit_mb = memory.ullAvailPageFile >> 20;
         free_phys_mb = memory.ullAvailPhys >> 20;
         const u64 running_now = running.load(std::memory_order_relaxed);
-        return free_commit_mb + PageFileGrowthMb(memory.ullTotalPhys >> 20) >=
-               ReserveMb() + (running_now + 1) * BuildMb();
+        if (!ExtraBuildFits(u32(running_now), usual, free_phys_mb, ExtraRamMb())) return false; // FIX-SGT-585
+        return ReserveMb() == 0 || free_commit_mb + PageFileGrowthMb(memory.ullTotalPhys >> 20) >=
+                                       ReserveMb() + (running_now + 1) * BuildMb();
 #else
         return true;
 #endif
@@ -1051,6 +1054,10 @@ private:
     }
     static u64 ReserveMb() {
         static const u64 mb = EnvMb("SHADGT_COMPILE_RESERVE_MB", 2048);
+        return mb;
+    }
+    static u64 ExtraRamMb() { // FIX-SGT-585
+        static const u64 mb = EnvMb("SHADGT_COMPILE_EXTRA_RAM_MB", 2048);
         return mb;
     }
     static u64 BuildMb() {
@@ -1327,7 +1334,8 @@ private:
                                                           : Common::ThreadPriority::Normal);
             }
             {
-                memory_gate.Enter(); // FIX-SGT-146
+                // FIX-SGT-146; FIX-SGT-585: the start screen has the memory to itself.
+                memory_gate.Enter(Libraries::SystemService::IsSplashVisible() ? ~0u : NumWorkers());
                 SCOPE_EXIT { memory_gate.Leave(); };
                 job();
             }
@@ -1398,6 +1406,12 @@ struct PipelineCache::PipelineBuild {
     // FIX-SGT-411: a build of a draw with a shader new to this session, counted for the compile
     // notice until it is built or cancelled (not while a built one waits for its draw).
     NewShaderWork new_shader_work;
+    WaitingBuild waiting; ///< FIX-SGT-585: from when draws skip it until a worker starts it
+    void SetAsync() {
+        async = true;
+        waiting.Take();
+        if (started.load()) waiting.Release(); // a worker was first
+    }
 };
 
 using Shader::HwStage;

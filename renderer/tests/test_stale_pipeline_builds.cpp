@@ -9,6 +9,7 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include "video_core/renderer_vulkan/build_queue.h"
+#include "video_core/renderer_vulkan/compiler_worker_budget.h"
 #include "video_core/renderer_vulkan/stale_pipeline_builds.h"
 
 using namespace std::chrono_literals;
@@ -21,6 +22,7 @@ struct Build {
     std::shared_future<void> done;
     std::atomic<long long> last_skip_ms{};
     unsigned required_waiters{};
+    Vulkan::WaitingBuild waiting;
 };
 long long Ms(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(t.time_since_epoch()).count();
@@ -54,6 +56,45 @@ TEST(StalePipelineBuilds, ExpiresAsyncBuildsNoDrawAskedForLately) {
     EXPECT_EQ(jobs.count(0), 1u) << "the current key stays";
 }
 
+// FIX-SGT-585
+TEST(StalePipelineBuilds, CountsTheBuildsThatWait) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto before = Vulkan::g_waiting_builds.load();
+    std::unordered_map<int, std::shared_ptr<Build>> jobs;
+    for (int i = 1; i <= 4; ++i) {
+        auto job = std::make_shared<Build>();
+        job->async = true;
+        job->queued = now - 60s;
+        job->last_skip_ms = Ms(now - (i <= 2 ? 3s : 1s));
+        job->waiting.Take();
+        job->waiting.Take(); // counted once
+        jobs.emplace(i, std::move(job));
+    }
+    EXPECT_EQ(Vulkan::g_waiting_builds.load(), before + 4);
+    std::vector<std::shared_ptr<Build>> dropped;
+    EXPECT_EQ(Vulkan::ExpireIdleAsyncBuilds(jobs, 0, now, 2000ms, [&](std::shared_ptr<Build>&& b) { dropped.push_back(std::move(b)); }), 2u);
+    ASSERT_EQ(dropped.size(), 2u);
+    EXPECT_TRUE(dropped[0] && dropped[1]) << "the caller gets them, to free them elsewhere";
+    EXPECT_EQ(Vulkan::g_waiting_builds.load(), before + 2) << "a dropped build waits no longer, though it still exists";
+    jobs[3]->waiting.Release(); // a worker started it
+    EXPECT_EQ(Vulkan::g_waiting_builds.load(), before + 1);
+    jobs.clear();
+    dropped.clear();
+    EXPECT_EQ(Vulkan::g_waiting_builds.load(), before);
+}
+
+// FIX-SGT-585
+TEST(StalePipelineBuilds, BuildsBeyondTheUsualAskForFreeRam) {
+    using Vulkan::ExtraBuildFits;
+    EXPECT_TRUE(ExtraBuildFits(5, 6, 100, 2048)) << "the usual ones always run";
+    EXPECT_FALSE(ExtraBuildFits(6, 6, 1700, 2048)) << "the free RAM of the crashes";
+    EXPECT_FALSE(ExtraBuildFits(6, 6, 2303, 2048));
+    EXPECT_TRUE(ExtraBuildFits(6, 6, 2304, 2048));
+    EXPECT_FALSE(ExtraBuildFits(7, 6, 2304, 2048)) << "each extra one asks for its own";
+    EXPECT_TRUE(ExtraBuildFits(15, 6, 4608, 2048));
+    EXPECT_TRUE(ExtraBuildFits(15, 6, 100, 0)) << "0: no check";
+    EXPECT_TRUE(ExtraBuildFits(15, ~0u, 100, 2048)) << "the start screen";
+}
 // FIX-SGT-395
 TEST(StalePipelineBuilds, DropsFinishedBuildsNoDrawTook) {
     const auto now = std::chrono::steady_clock::now();

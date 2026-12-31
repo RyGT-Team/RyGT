@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <future>
+#include <utility>
 
 namespace Vulkan {
 // The lookup mutex serializes the map, draw promotion and this scan. The atomic claim also
@@ -14,6 +15,9 @@ bool CancelUnstartedPipeline(Build& build) {
     if (build.started.exchange(true)) return false;
     if constexpr (requires { build.new_shader_work.Release(); }) {
         build.new_shader_work.Release(); // FIX-SGT-411: a cancelled build is not compiling
+    }
+    if constexpr (requires { build.waiting.Release(); }) {
+        build.waiting.Release(); // FIX-SGT-585
     }
     build.promise.set_value();
     return true;
@@ -43,10 +47,11 @@ std::size_t ExpireStaleAheadBuilds(Map& pending, const Key& current,
 // draw has skipped for `idle` (or, never skipped, since it was queued) and no worker has started
 // is cancelled and leaves the map; a draw that needs it again starts it anew, as the first time.
 // Not the current key, nor one a draw waits for outside the lookup lock (required_waiters).
-template <typename Map, typename Key>
+// FIX-SGT-585: `drop(build)` gets each one, so its copies can be freed on another thread.
+template <typename Map, typename Key, typename Drop>
 std::size_t ExpireIdleAsyncBuilds(Map& pending, const Key& current,
                                   std::chrono::steady_clock::time_point now,
-                                  std::chrono::milliseconds idle) {
+                                  std::chrono::milliseconds idle, Drop&& drop) {
     using std::chrono::duration_cast;
     using std::chrono::milliseconds;
     if (idle.count() <= 0) return 0;
@@ -63,10 +68,18 @@ std::size_t ExpireIdleAsyncBuilds(Map& pending, const Key& current,
             ++it;
             continue;
         }
+        auto dropped = it->second; // (the game's map hands its values out as const)
         it = pending.erase(it);
+        drop(std::move(dropped));
         ++cancelled;
     }
     return cancelled;
+}
+template <typename Map, typename Key>
+std::size_t ExpireIdleAsyncBuilds(Map& pending, const Key& current,
+                                  std::chrono::steady_clock::time_point now,
+                                  std::chrono::milliseconds idle) {
+    return ExpireIdleAsyncBuilds(pending, current, now, idle, [](auto&&) {});
 }
 
 // FIX-SGT-395: a build finished in the background is installed only when a draw of its key comes

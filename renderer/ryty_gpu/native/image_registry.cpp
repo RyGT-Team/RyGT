@@ -31,6 +31,7 @@ bool RytyWideScene(); // WIDE-001 (ryty_game_patch.cpp)
 #include "ryty_gpu/native/gpu_checkpoints.h"
 #include "ryty_gpu/native/slow_call_trace.h"
 #include "video_core/amdgpu/tiling.h"
+#include "video_core/renderer_vulkan/address_labels.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/texture_cache/tiling_specialization.h"
 #include "video_core/texture_cache/packed_float.h"
@@ -686,6 +687,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
 #ifdef RYGT_VR_DEV
     const auto make_from = std::chrono::steady_clock::now(); // DIAG-GT7-931
 #endif
+    const Vulkan::AddressLabels::Scope label{render_target ? "target" : "texture", 0, 0, 0, 0, 0, info.guest_address}; // DIAG-SGT-586
     if (image_factory) {
         MadeImage made = image_factory(info, render_target);
         entry->image = std::move(made.image);

@@ -70,6 +70,30 @@ private:
     std::atomic<bool> held{};
 };
 
+/// FIX-SGT-585: builds of skipped draws that no worker has started yet, all together.
+inline std::atomic<u32> g_waiting_builds{0};
+
+/// One of them. Take and Release may come from different threads, in any order of calls; both are idempotent.
+class WaitingBuild {
+public:
+    WaitingBuild() = default;
+    ~WaitingBuild() {
+        Release();
+    }
+    WaitingBuild(const WaitingBuild&) = delete;
+    WaitingBuild& operator=(const WaitingBuild&) = delete;
+
+    void Take() {
+        if (!held.exchange(true)) g_waiting_builds.fetch_add(1, std::memory_order_relaxed);
+    }
+    void Release() {
+        if (held.exchange(false)) g_waiting_builds.fetch_sub(1, std::memory_order_relaxed);
+    }
+
+private:
+    std::atomic<bool> held{};
+};
+
 /// FIX-SGT-411: new-shader work is going on, or ended within the last second.
 inline bool NewShaderWorkRecent(std::chrono::steady_clock::time_point now) {
     if (g_new_shader_work.load(std::memory_order_relaxed) != 0) {

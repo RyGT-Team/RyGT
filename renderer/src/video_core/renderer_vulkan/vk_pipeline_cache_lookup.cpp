@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: PipelineCache's graphics and compute pipeline lookup, moved from vk_pipeline_cache.cpp.
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
+#include "video_core/renderer_vulkan/shader_work.h"
 
 namespace Vulkan {
 
@@ -7,6 +8,42 @@ namespace Vulkan {
 static void NoteSkippedDraw() {
     g_last_skip_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
                          std::memory_order_relaxed);
+}
+
+// FIX-SGT-585: drops the queued builds no draw has asked for in `idle`. Their copies are freed on the cleanup thread.
+std::size_t PipelineCache::DropIdleBuilds(std::chrono::steady_clock::time_point now, std::chrono::milliseconds idle) {
+    std::vector<std::shared_ptr<PipelineBuild>> dropped;
+    const auto count = ExpireIdleAsyncBuilds(pending_builds, S().graphics_key, now, idle,
+                                             [&](std::shared_ptr<PipelineBuild>&& build) { dropped.push_back(std::move(build)); });
+    if (!dropped.empty()) PipelineRetirementWorker().Enqueue([dropped = std::move(dropped)] {});
+    return count;
+}
+
+// FIX-SGT-585 (RyGT #514): with many cars scrolled past, builds were queued faster than they were made. On a Radeon 610M in
+// a PC with 16 GB, AMD's driver crashed in a build, or the GPU was lost, after some 3,000 pipelines in four runs of four;
+// with builds dropped after 2 s, 17,000 went through. So no more than SHADGT_BUILD_QUEUE_MAX (512; 0: no limit) builds of
+// skipped draws wait. At the limit those no draw asked for in the last second go first. If all are still asked for, a new
+// one is not queued: its draw is skipped as if it were, and asks again in the next frame, so nothing on screen is lost.
+// The preparation tour's builds are made for no later draw (FEAT-SGT-385), so none of them is refused.
+bool PipelineCache::BuildQueueFull() {
+    static const u32 limit = [] {
+        const char* env = std::getenv("SHADGT_BUILD_QUEUE_MAX");
+        return env && *env ? u32(std::strtoul(env, nullptr, 10)) : 512u;
+    }();
+    if (limit == 0 || g_waiting_builds.load(std::memory_order_relaxed) < limit || g_tour_yields.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - queue_full_dropped >= std::chrono::milliseconds{100}) {
+        queue_full_dropped = now;
+        const auto dropped = DropIdleBuilds(now, std::chrono::seconds{1});
+        if (now - queue_full_logged >= std::chrono::seconds{10}) {
+            queue_full_logged = now;
+            LOG_INFO(Render_Vulkan, "FIX-SGT-585: {} builds of skipped draws wait, the most allowed; {} no longer asked for dropped",
+                     limit, dropped);
+        }
+    }
+    return g_waiting_builds.load(std::memory_order_relaxed) >= limit;
 }
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipelineUnlocked(
@@ -177,11 +214,11 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             stale_ahead_checked = now;
             ExpireStaleAheadBuilds(pending_builds, S().graphics_key, now);
             // FIX-SGT-277: async builds no draw asked for lately. SHADGT_ASYNC_BUILD_IDLE_S
-            // (10 by default; 0 keeps them all, as before).
+            // (2 by default since FIX-SGT-585, 10 before; 0 keeps them all).
             static const auto async_idle = [] {
                 const char* env = std::getenv("SHADGT_ASYNC_BUILD_IDLE_S");
                 return std::chrono::milliseconds{
-                    (env && *env ? std::max<long long>(0, std::strtoll(env, nullptr, 10)) : 10) * 1000};
+                    (env && *env ? std::max<long long>(0, std::strtoll(env, nullptr, 10)) : 2) * 1000};
             }();
             // FEAT-SGT-385: the preparation tour's builds are made for no later draw: a car it
             // loaded is gone after a second or so, and its builds wait behind hundreds of others
@@ -197,7 +234,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                 build_workers->NotifyAll(); // the queue's order changed
             }
             if (const auto dropped = tour_builds ? 0
-                                                 : ExpireIdleAsyncBuilds(pending_builds, S().graphics_key, now, async_idle)) {
+                                                 : DropIdleBuilds(now, async_idle)) {
                 static std::atomic<u64> total{};
                 static std::chrono::steady_clock::time_point last_log{};
                 total += dropped;
@@ -205,9 +242,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                     last_log = now;
                     LOG_INFO(Render_Vulkan,
                              "FIX-SGT-277: {} pipeline builds dropped, no draw asked for them for {} s "
-                             "({} in all; {} build jobs left)",
+                             "({} in all; {} build jobs left, {} of skipped draws)",
                              dropped, async_idle.count() / 1000, total.load(),
-                             g_build_jobs.load(std::memory_order_relaxed));
+                             g_build_jobs.load(std::memory_order_relaxed), g_waiting_builds.load(std::memory_order_relaxed));
                 }
             }
         }
@@ -223,7 +260,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         if (!ready && S().graphics_key.num_color_attachments <= AmdGpu::NUM_COLOR_BUFFERS) {
             if (pending == pending_builds.end()) {
                 auto build = StartPipelineBuild(false);
-                build->async = true;
+                build->SetAsync();
                 pending_builds[S().graphics_key] = build;
             }
             fallback_nested = true;
@@ -343,6 +380,16 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
 #endif
             NoteSkippedDraw();
             NoteAsyncSkip(pending->second, true);
+            return nullptr;
+        }
+        // FIX-SGT-585: only a draw that would be skipped anyway. One waited for, one whose picture was read while it was
+        // skipped, the HUD's and one the driver's cache has are queued whatever waits.
+        if (pending == pending_builds.end() && BuildQueueFull() && AsyncPipelines() && !LegacyWaits() && !WritesMemory(S().infos) &&
+            !NeverSkipped(S().infos) && !MenusWait() && !t_promote_skipped && !(wait_for_shaders && OneOffBounded()) &&
+            !DrawsIntoDisplay() && !CacheHas(S().graphics_key)) {
+            NoteSkippedDraw();
+            catch_up_skips.fetch_add(1, std::memory_order_relaxed);
+            ShaderWork::skipped.fetch_add(1, std::memory_order_relaxed);
             return nullptr;
         }
     }
@@ -639,7 +686,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                 NoteStoredWait(took, status == std::future_status::ready); // PERF-GT7-810
                 return status;
             }() != std::future_status::ready) {
-            build->async = true;
+            build->SetAsync();
             pending_builds[S().graphics_key] = build;
             graphics_pipelines.erase(it);
 #ifndef NDEBUG

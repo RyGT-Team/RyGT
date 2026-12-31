@@ -86,6 +86,7 @@ bool TestBuildsAgain(const GraphicsPipelineKey& key) {
 
 void PipelineCache::FinishBuild(PipelineBuild& build) {
     if (!build.started.exchange(true)) {
+      build.waiting.Release(); // FIX-SGT-585
       ShaderCapture::TourStepScope tour_step{build.tour_step}; // FEAT-SGT-324
       // FIX-SGT-411: built or failed, no longer new-shader work (a built one may wait for its draw).
       SCOPE_EXIT { build.new_shader_work.Release(); };
@@ -236,6 +237,15 @@ void PipelineCache::PromoteSkippedBuild(const std::shared_ptr<PipelineBuild>& bu
 #endif
 }
 
+bool PipelineCache::DrawsIntoDisplay() const { // FIX-SGT-585: the HUD (FIX-SGT-279)
+#ifdef RYTY_GPU
+    const auto& cb0 = Regs().color_buffers[0];
+    return cb0 && Ryty::IsDisplayAddress(cb0.Address());
+#else
+    return false;
+#endif
+}
+
 #ifdef RYTY_GPU
 void PipelineCache::PromoteHudBuild(const std::shared_ptr<PipelineBuild>& build) {
     // FIX-SGT-279: in a race a draw goes on without its new pipeline and is skipped until a worker
@@ -254,8 +264,7 @@ void PipelineCache::PromoteHudBuild(const std::shared_ptr<PipelineBuild>& build)
     if (!on || !build_workers || build->started.load(std::memory_order_acquire)) {
         return;
     }
-    const auto& cb0 = Regs().color_buffers[0];
-    if (!cb0 || !Ryty::IsDisplayAddress(cb0.Address()) || build->promoted.exchange(true)) {
+    if (!DrawsIntoDisplay() || build->promoted.exchange(true)) {
         return;
     }
     QueueBuild(build, BuildQueue::Kind::Urgent);
@@ -545,8 +554,9 @@ void PipelineCache::QueueBuild(const std::shared_ptr<PipelineBuild>& build, Buil
     if (!build_workers) {
         build_workers = std::make_unique<PipelineBuildWorkers>();
     }
-    auto job = [this, build] {
-        if (!build->started.load()) {
+    // FIX-SGT-585: a dropped build's job stays queued until a worker takes it, with nothing in it: the job doesn't keep the build.
+    auto job = [this, waiting = std::weak_ptr<PipelineBuild>{build}] {
+        if (const auto build = waiting.lock(); build && !build->started.load()) {
             FinishBuild(*build);
         }
     };

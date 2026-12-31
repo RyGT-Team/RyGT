@@ -29,6 +29,7 @@
 #include "common/path_util.h"
 #include "core/emulator_settings.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/address_labels.h"
 #include "video_core/renderer_vulkan/gpu_markers.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #ifdef RYTY_GPU
@@ -226,7 +227,7 @@ std::vector<const char*> GetInstanceExtensions(Frontend::WindowSystemType window
 
     const char* const stop_names = std::getenv("SHADGT_STOP_NAMES"); // PERF-SGT-483: CmdBuf::StopNamesOn
     if (enable_debug_utils || (stop_names && stop_names[0] == '1') ||
-        GpuMarkers::Requested()) { // DIAG-GT7-300: address reports
+        AddressLabels::Wanted()) { // DIAG-GT7-300, DIAG-SGT-586: address reports
         extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     }
 #ifdef RYTY_GPU

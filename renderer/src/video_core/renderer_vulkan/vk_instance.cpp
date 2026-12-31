@@ -32,6 +32,7 @@
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/buffer_families.h"
 #include "video_core/renderer_vulkan/card_writes.h"
+#include "video_core/renderer_vulkan/address_labels.h"
 #include "video_core/renderer_vulkan/gpu_markers.h"
 #include "video_core/renderer_vulkan/gpu_memory_placement.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
@@ -1255,7 +1256,7 @@ bool Instance::CreateDevice() {
 #ifdef RYTY_GPU
     if (CardTrail::Wanted() && !GpuMarkers::Requested()) add_extension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME); // DIAG-GT7-737
 #endif
-    if (GpuMarkers::Requested()) {
+    if (AddressLabels::Wanted()) { // DIAG-SGT-586: with or without the markers
         address_reports =
             physical_device
                 .getFeatures2<vk::PhysicalDeviceFeatures2,
@@ -1266,6 +1267,8 @@ bool Instance::CreateDevice() {
         if (address_reports) {
             GpuMarkers::ListenToAddresses(*instance);
         }
+    }
+    if (GpuMarkers::Requested()) {
         gpu_markers = add_extension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
         if (gpu_markers) {
             const auto coherent_chain =
@@ -2529,7 +2532,7 @@ void Instance::WriteDeviceFault() const {
                 LOG_CRITICAL(Render_Vulkan, "DIAG-206: address {:#x} (precision {:#x}): {}",
                              address.reportedAddress, address.addressPrecision,
                              type < std::size(types) ? types[type] : "?");
-                if (GpuMarkers::WorkOn()) {
+                if (AddressLabels::Wanted()) {
                     GpuMarkers::ReportAddress(address.reportedAddress); // DIAG-GT7-300
                 }
             }

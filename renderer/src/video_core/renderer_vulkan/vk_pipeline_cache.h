@@ -396,6 +396,10 @@ private:
     void NoteAsyncSkip(const std::shared_ptr<PipelineBuild>& build, bool again);
     void PromoteSkippedBuild(const std::shared_ptr<PipelineBuild>& build); // FIX-SGT-048
     void PromoteHudBuild(const std::shared_ptr<PipelineBuild>& build);     // FIX-SGT-279
+    bool DrawsIntoDisplay() const;
+    std::size_t DropIdleBuilds(std::chrono::steady_clock::time_point now, std::chrono::milliseconds idle); // FIX-SGT-585
+    bool BuildQueueFull();
+    std::chrono::steady_clock::time_point queue_full_dropped{}, queue_full_logged{};
     void PromoteTranslations(u64 hash, Shader::HwStage hw_stage, Shader::SwStage sw_stage,
                              const Shader::RuntimeInfo& runtime_info,
                              const Shader::Backend::Bindings& binding); // FIX-SGT-048
