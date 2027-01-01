@@ -10,6 +10,7 @@ release here and `Version.cs` disagree.
 ## Unreleased
 
 * FEAT-GT7-1312: GT7 US 1.73 supports Chinese (Traditional and Simplified) alongside Thai: Set up now writes the full US 1.73 language list `US,FR,JP,BP,MS,TW,CN` (and `,TH` when Thai is selected) after converting, and the Game language list shows a Set up hint for both Chinese choices and Thai. Existing conversions need Set up once more before Chinese works.
+* FIX-GT7-1313: the launcher's Game language choice is copied to General.console_language, so the runtime's trophy table, its CJK overlay/toast text and the default save title follow the selected language. Existing configs without the value are filled in once from system_language; an explicit console_language is left alone.
 * FEAT-GT7-1311: the Display page's list "Renderer" has Native (Multithreaded), which draws the long parts of a picture with
   three processor threads instead of one (`SHADGT_RECORDERS=3`); GT7 has this list now, too. NVIDIA cards only, not in a
   headset, in GT Sport in races and experimental: no gain there so far. One thread stays the default in both games; the

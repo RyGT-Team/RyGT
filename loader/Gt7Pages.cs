@@ -681,7 +681,13 @@ namespace RyGT
             language.SelectedIndexChanged += delegate
             {
                 refreshLanguageHint();
-                try { WriteSetting("General", "system_language", language.SelectedIndex.ToString()); }
+                try
+                {
+                    WriteSetting("General", "system_language", language.SelectedIndex.ToString());
+                    // FIX-GT7-1313: the runtime's trophy table and ImGui CJK fonts read General.console_language
+                    // (EmulatorSettings), not RYGT_SYSTEM_LANGUAGE. Keep the two in step.
+                    WriteSetting("General", "console_language", language.SelectedIndex);
+                }
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
             };
             row.Controls.Add(label);
@@ -1583,6 +1589,7 @@ namespace RyGT
             WriteSetting("GPU", "native_renderer", true);
             WriteSetting("GPU", "readbacks_mode", 2);
             if (!LoadConfig().ContainsKey("General")) WriteSetting("General", "show_splash", true);
+            SyncConsoleLanguage();
             // Photos: where the game's gallery Export writes pictures (FEAT-GT7-161), made now so
             // players find it in the ryGT7 folder.
             // GAME-005: GT7's saves are in user/savedata/CUSA24769 (the runtime moves a folder's old _sd and
@@ -1604,7 +1611,26 @@ namespace RyGT
             DefaultSetting("GPU", "precompile_shaders", false);
             DefaultSetting("General", "show_splash", true);
             DefaultSetting("General", "player_names", "Player 1,Player 2");
+            SyncConsoleLanguage();
             DefaultSetting("Input", "background_controller_input", true);
+        }
+
+        /// <summary>
+        /// FIX-GT7-1313: Older configs have General.system_language but no General.console_language: the runtime
+        /// defaults console_language to 1, so trophies stay English and CJK trophy names draw as '?'.
+        /// Add the numeric override once, matching the selected game language. An existing explicit
+        /// console_language is left alone.
+        /// </summary>
+        void SyncConsoleLanguage()
+        {
+            var config = LoadConfig();
+            object stored;
+            var general = config.TryGetValue("General", out stored) ? stored as Dictionary<string, object> : null;
+            if (general != null && general.ContainsKey("console_language")) return;
+            int language;
+            if (!int.TryParse(ReadStringSetting("General", "system_language", "1"), out language) ||
+                language < 0 || language > 30) language = 1;
+            WriteSetting("General", "console_language", language);
         }
 
 
