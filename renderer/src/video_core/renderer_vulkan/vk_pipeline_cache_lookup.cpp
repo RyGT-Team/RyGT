@@ -243,13 +243,15 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             stale_ahead_checked = now;
             ExpireStaleAheadBuilds(pending_builds, S().graphics_key, now);
             // FIX-SGT-277: async builds no draw asked for lately. SHADGT_ASYNC_BUILD_IDLE_S
-            // (2 since FIX-SGT-585, 10 before; 0 keeps them all). PERF-SGT-605: 10 again, 2 while memory is short.
+            // (2 since FIX-SGT-585, 10 before; 0 keeps them all). PERF-SGT-605: 2 only while memory
+            // is short; else all are kept, in a race too: those on screen are built first
+            // (BuildOnScreen), and the others are ready when their car comes back.
             const auto async_idle = [now] {
                 static const long long asked = [] {
                     const char* env = std::getenv("SHADGT_ASYNC_BUILD_IDLE_S");
                     return env && *env ? std::max<long long>(0, std::strtoll(env, nullptr, 10)) : -1;
                 }();
-                return std::chrono::milliseconds{(asked >= 0 ? asked : BuildMemoryShort(now) ? 2 : 10) * 1000};
+                return std::chrono::milliseconds{(asked >= 0 ? asked : BuildMemoryShort(now) ? 2 : 0) * 1000};
             }();
             // FEAT-SGT-385: the preparation tour's builds are made for no later draw: a car it
             // loaded is gone after a second or so, and its builds wait behind hundreds of others
