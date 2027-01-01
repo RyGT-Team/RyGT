@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 // PERF-SGT-441: the shader store's translations (.spv) and their shader info (.meta) are kept as
@@ -38,6 +39,22 @@ inline constexpr std::size_t MaxBlobSize = 256u << 20;
 /// size, or one above MaxBlobSize.
 [[nodiscard]] bool Decompress(std::span<const std::uint8_t> frame, std::vector<std::uint8_t>& out);
 
+/// PERF-SGT-608: SPIR-V's words sorted by what they are (commands, types, constants, results, values), a value as how far back it was
+/// made, in as few bytes as it takes: the same zstd makes 40 % less of it (GT7: 20.1 KB a shader, 12.0). Empty for what is no whole
+/// SPIR-V module, or would not come back word for word. Starts with SortedMagic, as no raw blob does.
+inline constexpr std::uint32_t SortedMagic = 0x31535352u; // "RSS1"
+[[nodiscard]] std::vector<std::uint8_t> SortSpirv(std::span<const std::uint8_t> bytes);
+/// Back again. False (out cleared) for what SortSpirv did not make.
+[[nodiscard]] bool UnsortSpirv(std::span<const std::uint8_t> sorted, std::vector<std::uint8_t>& out);
+[[nodiscard]] inline bool IsSorted(std::span<const std::uint8_t> bytes) {
+    std::uint32_t magic{};
+    if (bytes.size() < sizeof(magic)) return false;
+    std::memcpy(&magic, bytes.data(), sizeof(magic));
+    return magic == SortedMagic;
+}
+/// SHADGT_STORE_SORTED: 0 writes SPIR-V as it is, for a store a build without PERF-SGT-608 shall read too.
+[[nodiscard]] bool WriteSorted();
+
 /// A stored blob as its readers want it: a frame is decompressed in place, a raw blob is left as
 /// it is. False (v cleared) for a frame that can't be read or whose size doesn't fit T.
 template <typename T>
@@ -46,7 +63,13 @@ template <typename T>
                                               v.size() * sizeof(T)};
     if (!IsCompressed(bytes)) return true;
     std::vector<std::uint8_t> plain;
-    if (!Decompress(bytes, plain) || plain.size() % sizeof(T) != 0) {
+    bool good = Decompress(bytes, plain);
+    if (good && IsSorted(plain)) {
+        std::vector<std::uint8_t> words;
+        good = UnsortSpirv(plain, words);
+        plain = std::move(words);
+    }
+    if (!good || plain.size() % sizeof(T) != 0) {
         v.clear();
         return false;
     }
@@ -99,6 +122,11 @@ template <typename T>
     const std::span<const std::uint8_t> bytes{reinterpret_cast<const std::uint8_t*>(v.data()),
                                               v.size() * sizeof(T)};
     if (level > 0 && !bytes.empty()) {
+        if (WriteSorted()) {
+            if (const auto sorted = SortSpirv(bytes); !sorted.empty()) {
+                if (auto frame = Compress(sorted, level); !frame.empty()) return frame;
+            }
+        }
         if (auto frame = Compress(bytes, level); !frame.empty()) return frame;
     }
     return {bytes.begin(), bytes.end()};

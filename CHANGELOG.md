@@ -5,6 +5,7 @@ log and the existing documentation.
 
 ## Unreleased
 
+* PERF-SGT-608: new entries of the shader store take 40% less space on the drive: a shader's words are sorted by kind before they are compressed, and reading one takes as long as before. Old entries stay in use. RyGT versions from before translate the new ones again (`SHADGT_STORE_SORTED=0`: written as before).
 * FIX-SGT-604: the graphics card no longer draws with another draw's shader. RyGT shares finished parts of shaders and told them apart by a number the driver gives each shader, which it gives again to another one once the first is released. The mix-up could lose the graphics card while shaders were compiled, most of all during the shader preparation and in the dealerships. They are told apart by their code now.
 * DIAG-SGT-601: the crash report also says how many compute jobs were left out because their shader was not built yet, and names the last eight with their time; at log level Info the same line comes at the normal end of a game. In a race such jobs are skipped, and later work may use what they would have written.
 * DIAG-SGT-596: a crash or a lost graphics card now leaves a line in `stderr.log` with the memory in use: the game with the graphics driver, free RAM, video memory and the shaders still waiting to be compiled. At log level Info the minute before is written too. `SHADGT_MEMORY_LOG=0` turns it off.
