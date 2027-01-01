@@ -1,3 +1,5 @@
+#include "ryty_gpu/gt7_menu_layout.h"
+#include "ryty_gpu/gt7_pause_backdrop.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "common/read_once.h"
@@ -319,6 +321,140 @@ void NativeRenderer::CaptureNativeFsr(const GraphicsPipeline& pipeline, const Ta
         LOG_INFO(Render_Vulkan, "NATIVE-FSR: capture frame {} fs {:#x} accepted {} resolved {:#x}",
             captured_frame, fs->pgm_hash, captured, resolved->image->NativeHandle());
 #endif
+}
+
+// FIX-GT7-914
+bool NativeRenderer::BindGt7Result(const GraphicsPipeline& pipeline, const Targets& targets,
+                                   DrawBindings& b, GtsSceneBinding& binding, bool scaled) {
+    const auto* fs = pipeline.GetStages()[u32(Shader::SwStage::Fragment)];
+    if (!fs || !targets.colors[0] || targets.state.num_color_attachments != 1) return false;
+    const bool resolve = fs->pgm_hash == 0xe6bed1ca;
+    if (!resolve && !Gt7PauseBackdrop::IsLibraryShader(fs->pgm_hash, Gt7PauseBackdrop::FragmentHash))
+        return false;
+
+    const auto& layout = RytyUpscale::DlssLayout();
+    auto scene = layout.scene;
+    const auto output = layout.output;
+    const bool tall = output.width * 9 < output.height * 16 &&
+                      Gt7MenuLayout::Is16By10(RytyDisplayAspect());
+    if (!Common::IsGt7() || !scene.width || scene.width >= output.width ||
+        scene.height >= output.height || UiHires::Wide() ||
+        (!tall && output.width * 9 != output.height * 16))
+        return false;
+
+    const auto& dst = targets.colors[0]->info;
+    const auto& regs = r.liverpool->DrawRegs();
+    const auto format = vk::Format::eA2B10G10R10UnormPack32;
+    auto& result = gt7_result;
+    const bool panel = dst.pixel_format == vk::Format::eR16G16B16A16Sfloat;
+    const bool early_panel = panel && !resolve && result.frame != frame;
+    if (early_panel) {
+        const auto& vp = regs.viewports[0];
+        if (targets.state.width != 2 * targets.state.height ||
+            vp.xoffset != vp.xscale || vp.yoffset != -vp.yscale ||
+            vp.xscale <= 0.f || vp.yscale >= 0.f) return false;
+    } else if (resolve || panel) {
+        if (!result.scene) return false;
+        scene.width = result.scene->info.size.width;
+    } else {
+        if (!tall && dst.size.width < scene.width && dst.size.width == scene.height * 16 / 9)
+            scene.width = dst.size.width;
+        if (result.scene && result.scene->info.size.width != scene.width) return false;
+    }
+    const auto scene_image = [&](const auto& info) {
+        return info.pixel_format == format && info.size.width == scene.width &&
+               info.size.height == scene.height;
+    };
+    const bool current = result.frame == frame && result.display == fsr_display_address;
+    if (resolve) {
+        if (!current || result.resolved || !scaled || dst.guest_address != result.display ||
+            regs.num_indices != 3 || b.sampled.size() != 2 ||
+            !std::ranges::any_of(b.sampled, [&](const auto* e) {
+                return e && e->info.guest_address == result.scratch && scene_image(e->info);
+            })) return false;
+    } else {
+        if (regs.num_indices != 4 || b.sampled.size() != 1 || dst.guest_address == fsr_display_address)
+            return false;
+        if (panel) {
+            if (!early_panel && (!current || !result.resolved || dst.guest_address != result.scratch))
+                return false;
+            if (regs.color_target_mask.GetMask(0) != 7 ||
+                std::abs(regs.viewports[0].xscale) * 2 != targets.state.width ||
+                std::abs(regs.viewports[0].yscale) * 4 != targets.state.height) return false;
+        } else if (!scene_image(dst) || regs.color_target_mask.GetMask(0) != 15 ||
+                   std::abs(regs.viewports[0].xscale) * 2 != scene.width ||
+                   std::abs(regs.viewports[0].yscale) * 2 != scene.height) {
+            return false;
+        }
+    }
+
+    const auto source = std::ranges::find_if(b.sampled, [&](const auto* e) {
+        return e && e->info.guest_address == fsr_display_address && e->info.pixel_format == format &&
+               e->info.size.width == output.width && e->info.size.height == output.height;
+    });
+    if (source == b.sampled.end()) return false;
+    const auto* src = *source;
+    const u64 version = src->write_version.load(std::memory_order_relaxed);
+    if (resolve && version != result.version) return false;
+    vk::DescriptorImageInfo* slot{};
+    VideoCore::ImageViewInfo info{};
+    {
+        std::scoped_lock lock{views_mutex};
+        const auto found = views.find(src);
+        if (found == views.end()) return false;
+        for (const auto& record : found->second) {
+            for (auto& image : b.images) {
+                if (image.imageView != *record.view) continue;
+                if (slot || record.use != ViewUse::Sampled) return false;
+                slot = &image;
+                info = record.info;
+            }
+        }
+    }
+    if (!slot) return false;
+
+    auto& picture = panel ? result.panel : result.scene;
+    if (!picture) picture = MakeHudPicture(*src, panel ? output : scene);
+    if (!picture) return false;
+    const auto view = View(*picture, info, ViewUse::Sampled);
+    if (!view) return false;
+    if (!resolve) {
+        GlobalBarrier();
+        const vk::Image from{Handle<VkImage_T>(src->image->NativeHandle())};
+        const vk::Image to{Handle<VkImage_T>(picture->image->NativeHandle())};
+        Begin().cmd.Invoke([from, to, scene, output, panel](vk::CommandBuffer cmd) {
+            std::array<vk::ImageBlit, 4> regions{};
+            const u32 count = panel ? 4 : 1;
+            for (u32 i = 0; i < count; ++i) {
+                auto& blit = regions[i];
+                blit.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+                blit.dstSubresource = blit.srcSubresource;
+                const bool right = i & 1, bottom = i & 2;
+                blit.srcOffsets[0] = vk::Offset3D{right ? s32(output.width) - 1 : 0,
+                                                  bottom ? s32(output.height) - 1 : 0, 0};
+                blit.srcOffsets[1] = vk::Offset3D{s32(output.width), s32(output.height), 1};
+                blit.dstOffsets[0] = vk::Offset3D{right ? s32(scene.width) : 0,
+                                                  bottom ? s32(scene.height) : 0, 0};
+                blit.dstOffsets[1] = vk::Offset3D{s32(scene.width) + right, s32(scene.height) + bottom, 1};
+            }
+            cmd.blitImage(from, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral,
+                          count, regions.data(), vk::Filter::eLinear);
+        });
+        GlobalBarrier();
+        if (!panel) {
+            result.frame = frame;
+            result.display = fsr_display_address;
+            result.scratch = dst.guest_address;
+            result.version = version;
+            result.resolved = false;
+        }
+    } else {
+        result.resolved = true;
+    }
+    binding = {slot, *slot};
+    slot->imageView = view;
+    b.key_layout = nullptr;
+    return true;
 }
 
 bool NativeRenderer::BeginNativeFsr(const GraphicsPipeline& pipeline, Targets& targets,

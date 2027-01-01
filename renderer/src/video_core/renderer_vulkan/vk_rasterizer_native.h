@@ -1972,6 +1972,15 @@ private:
                     bool& use_game_taa);
     struct FsrComposition;
     std::unique_ptr<FsrComposition> fsr_composition;
+    // FIX-GT7-914
+    struct {
+        std::shared_ptr<TemporalScratchImage> scene, panel;
+        VAddr display{}, scratch{};
+        u64 frame = ~u64{}, version{};
+        bool resolved{};
+    } gt7_result;
+    bool BindGt7Result(const GraphicsPipeline& pipeline, const Targets& targets, DrawBindings& b,
+                       GtsSceneBinding& binding, bool scaled);
     u64 fsr_display_frame = ~u64{};
     VAddr fsr_display_address{};
     std::string fsr_display_backend;
