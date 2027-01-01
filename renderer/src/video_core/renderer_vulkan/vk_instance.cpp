@@ -30,6 +30,7 @@
 #include "core/libraries/kernel/process.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/spirv_check.h"
 #include "video_core/renderer_vulkan/buffer_families.h"
 #include "video_core/renderer_vulkan/card_writes.h"
 #include "video_core/renderer_vulkan/address_labels.h"
@@ -624,6 +625,13 @@ bool Instance::CreateDevice() {
     // Optional
     maintenance_5 = add_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
     maintenance_8 = add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
+    { // PERF-SGT-606: not for a card that only plays another one
+        const auto chain = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceShaderFmaFeaturesKHR>();
+        const char* const simulated = std::getenv("SHADGT_SIMULATE_GPU");
+        short_fma = !(simulated && *simulated) && chain.get<vk::PhysicalDeviceShaderFmaFeaturesKHR>().shaderFmaFloat32 && add_extension(VK_KHR_SHADER_FMA_EXTENSION_NAME);
+        g_short_fma.store(short_fma, std::memory_order_relaxed);
+        LOG_INFO(Render_Vulkan, "PERF-SGT-606: multiply-adds by OpFmaKHR: {}", short_fma ? "yes" : "no");
+    }
     // PERF-210 (SHADGT_ANTI_LAG=1): AMD Anti-Lag, see AntiLagUpdate.
     if (const char* env = std::getenv("SHADGT_ANTI_LAG"); env && env[0] == '1') {
         const auto chain = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
@@ -1699,6 +1707,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceMaintenance8FeaturesKHR{
             .maintenance8 = true,
         },
+        vk::PhysicalDeviceShaderFmaFeaturesKHR{
+            .shaderFmaFloat32 = true,
+        },
         vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT{
             .attachmentFeedbackLoopLayout = true,
         },
@@ -1839,6 +1850,9 @@ bool Instance::CreateDevice() {
     }
     if (!maintenance_8) {
         device_chain.unlink<vk::PhysicalDeviceMaintenance8FeaturesKHR>();
+    }
+    if (!short_fma) {
+        device_chain.unlink<vk::PhysicalDeviceShaderFmaFeaturesKHR>();
     }
     if (!attachment_feedback_loop) {
         device_chain.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>();

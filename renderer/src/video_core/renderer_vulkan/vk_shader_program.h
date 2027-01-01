@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 #include <boost/container/small_vector.hpp>
 #include "shader_recompiler/specialization.h"
@@ -24,6 +25,9 @@ struct Program {
         /// FIX-SGT-396: its module was read from the store, which can read it again. FIX-SGT-572: one
         /// translated in this session is asked of the store when it could go (ReleaseIdleStoredModules).
         bool reloadable{};
+        bool unloaded{}; ///< PERF-SGT-607: let go of while pipelines of it stay
+        /// PERF-SGT-607: when a draw last asked for it; zero: none has.
+        std::chrono::steady_clock::time_point asked{};
         /// PERF-GT7-058: the inputs it last matched with, as StageSpecialization::PackInputs packs
         /// them; R7 confirms it again from these when they are the same.
         struct SpecInputs {

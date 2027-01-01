@@ -477,6 +477,13 @@ if (WIN32)
 endif()
 gtest_discover_tests(shadgt_object_views_test)
 
+# PERF-SGT-606: a module's NoContraction decorations through one group.
+add_executable(shadps4_small_spirv_test test_small_spirv.cpp)
+target_include_directories(shadps4_small_spirv_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadps4_small_spirv_test PRIVATE cxx_std_23)
+target_link_libraries(shadps4_small_spirv_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadps4_small_spirv_test)
+
 # PERF-GT7-1155: shaders that draw both eyes at once, with sets and with bindless.
 add_executable(shadgt_eyes_patch_test test_eyes_patch.cpp)
 target_include_directories(shadgt_eyes_patch_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})

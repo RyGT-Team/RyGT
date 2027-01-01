@@ -908,6 +908,19 @@ private:
     void ReleasePrewarmModules(bool interim = false); ///< interim: during the start screen (PERF-GT7-812)
     /// Batches of retired pipelines that wait for the GPU before they reach the cleanup worker.
     std::atomic<u32> deferred_retirements{};
+    /// PERF-SGT-607: modules let go of while their pipelines stay, and those a draw needed again.
+    void NoteModuleBack(std::chrono::steady_clock::duration took);
+    u64 modules_unloaded = 0, modules_back = 0, modules_back_us = 0;
+    void UnloadBuiltModules(std::chrono::steady_clock::time_point now);
+    struct {
+        std::vector<size_t> programs;
+        size_t next = 0;
+        u64 builds = 0;
+        bool again = false;
+        std::chrono::steady_clock::time_point begun{};
+        std::chrono::steady_clock::duration longest{};
+    } unload_round;
+    std::vector<std::unique_ptr<Shader::Info>> infos_without_code; ///< of shaders the store could not give back
     /// FIX-SGT-396: pipelines or builds went since the last release of idle store-read modules.
     bool stored_modules_dirty{};
     void ReleaseIdleStoredModules();

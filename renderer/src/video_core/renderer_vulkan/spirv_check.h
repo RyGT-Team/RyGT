@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -15,6 +16,8 @@ namespace Vulkan {
 /// magic, instructions whose word counts end exactly at the end of the data, and OpFunctionEnd
 /// last (modules end with their last function). A file cut short when a session was killed while
 /// storing it fails this.
+/// PERF-SGT-606: nor is one of use with multiply-adds by OpFmaKHR where the card or its driver, which may be others now, has none.
+inline std::atomic<bool> g_short_fma{false}; ///< set with the device, before anything is read
 inline bool IsCompleteSpirv(std::span<const u32> words) {
     constexpr u32 Magic = 0x07230203;
     constexpr u32 HeaderWords = 5;
@@ -30,6 +33,9 @@ inline bool IsCompleteSpirv(std::span<const u32> words) {
             return false;
         }
         last_opcode = words[at] & 0xFFFF;
+        if (last_opcode == 17 && count == 2 && words[at + 1] == 6030 && !g_short_fma.load(std::memory_order_relaxed)) {
+            return false; // OpCapability FMAKHR
+        }
         at += count;
     }
     return last_opcode == OpFunctionEnd;

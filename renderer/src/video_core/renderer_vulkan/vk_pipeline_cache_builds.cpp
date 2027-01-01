@@ -43,6 +43,7 @@ std::shared_ptr<PipelineCache::PipelineBuild> PipelineCache::MakePipelineBuild()
         copy.user_data = build->user_data[stage];
         build->infos[stage] = &copy;
         build->canonical[stage] = S().infos[stage];
+        build->code_use.Take(*S().infos[stage], stage); // PERF-SGT-607
     }
     build->runtime_infos = S().runtime_infos;
     if (S().fetch_shader) {
@@ -90,6 +91,10 @@ void PipelineCache::FinishBuild(PipelineBuild& build) {
       ShaderCapture::TourStepScope tour_step{build.tour_step}; // FEAT-SGT-324
       // FIX-SGT-411: built or failed, no longer new-shader work (a built one may wait for its draw).
       SCOPE_EXIT { build.new_shader_work.Release(); };
+      SCOPE_EXIT { // PERF-SGT-607
+          build.code_use.Release();
+          g_builds_finished.fetch_add(1, std::memory_order_relaxed);
+      };
       const bool diag = DiagPrecompile();
       const auto diag_start = std::chrono::steady_clock::now();
       if (diag) ++g_diag_in_flight;

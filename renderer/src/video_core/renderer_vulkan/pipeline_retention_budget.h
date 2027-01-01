@@ -53,6 +53,14 @@ constexpr bool ReleasesIdleModules(std::optional<bool> setting, bool system_pres
     return setting ? *setting : system_pressure && !race_spared;
 }
 
+// PERF-SGT-607: whether a shader module may go although pipelines made of it stay: they don't need it any more, only a build does.
+// `building`: one of its builds isn't done. `asked`: when a draw last asked for the shader, or a pipeline of it was last drawn
+// (nothing: never). What is on screen asks every frame, also while its build waits, so it stays.
+template <typename Time>
+constexpr bool ModuleMayGo(bool building, const std::optional<Time>& asked, Time now, typename Time::duration keep) {
+    return !building && (!asked || now - *asked >= keep);
+}
+
 // FIX-SGT-524: the time a race is paused does not count as time a pipeline went unused. What was drawn when the pause began is
 // drawn again when it ends; retired meanwhile, it was built anew while its draws were skipped.
 class PausedRace {

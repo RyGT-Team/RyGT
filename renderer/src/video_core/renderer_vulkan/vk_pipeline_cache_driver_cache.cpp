@@ -406,6 +406,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     profile.direct_buffers =
         VideoCore::DirectMemory::Enabled() && instance.IsExternalMemoryHostSupported();
     profile.bindless = Common::BindlessOn(); // FEAT-SGT-082
+    profile.short_fma = instance.IsShortFma(); // PERF-SGT-606
     // PERF-GTS-479: buffers earlier runs never read in place, read before any translation.
     // FIX-SGT-202: only with SHADGT_LEARNED_DIRECT=1.
     if (profile.direct_buffers && !Shader::DirectLearning::Enabled()) {

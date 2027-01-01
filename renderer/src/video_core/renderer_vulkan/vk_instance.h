@@ -597,6 +597,11 @@ public:
         return nvidia_driver;
     }
 
+    /// VK_KHR_shader_fma for 32-bit floats (PERF-SGT-606).
+    bool IsShortFma() const {
+        return short_fma;
+    }
+
     /// FIX-188: what the renderer does on Intel alone, by part. FEAT-SGT-563: with
     /// SHADGT_SIMULATE_GPU=arc a part is left out by naming it in SHADGT_SIMULATE_SKIP ("intel-list").
     struct IntelParts {
@@ -927,6 +932,7 @@ private:
     bool shader_atomic_float2{};
     bool workgroup_memory_explicit_layout{};
     bool maintenance_5{};
+    bool short_fma{}; ///< PERF-SGT-606
     bool maintenance_8{};
     bool anti_lag{};
     bool pipeline_binary{}; // BIN-001

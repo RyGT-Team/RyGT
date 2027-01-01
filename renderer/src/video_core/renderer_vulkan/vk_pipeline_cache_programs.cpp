@@ -685,6 +685,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
                 if (auto& fetch = permutation.spec.fetch_shader_data; !fetch.Empty()) {
                     S().fetch_shader = &fetch;
                 }
+                permutation.asked = retention_now; // PERF-SGT-607
                 return std::make_tuple(&info, permutation.module,
                                        HashCombine(params.hash, last_match));
             }
@@ -766,9 +767,13 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
         if (permutation.stored) {
             // PERF-032: a stored translation matched; its SPIR-V is read now.
             permutation.stored = false;
+            const bool unloaded = std::exchange(permutation.unloaded, false); // PERF-SGT-607
+            const auto load_start = unloaded ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             permutation.module = LoadStoredModule(params.hash, perm_idx);
+            if (unloaded) NoteModuleBack(std::chrono::steady_clock::now() - load_start);
             permutation.reloadable = static_cast<bool>(permutation.module); // FIX-SGT-396
             if (!permutation.module) {
+                if (unloaded) infos_without_code.push_back(std::move(permutation.info)); // built pipelines still name it
                 permutation.info.reset();
                 if (memo_usable) {
                     stop_replay(perm_idx + 1);
@@ -789,6 +794,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
             memo.flats.assign(flats.begin(), flats.end());
         }
         last_match = perm_idx; // R7
+        permutation.asked = retention_now; // PERF-SGT-607
         if (!memo_usable) NoteSearch(hw_stage, SearchLoopMatched); // DIAG-SGT-024
         if (!memo_usable && SpecFastMode()) RecordSpecInputs(permutation, info, runtime_info, binding);
         if (!info.attribute_flags_known && IsTessEmulatedDraw()) {
