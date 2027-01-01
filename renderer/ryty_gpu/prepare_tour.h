@@ -114,4 +114,19 @@ inline End HowItEnds(bool whole, bool cut, bool stopped_before) {
     return cut || !stopped_before ? End::Again : End::GiveUp;
 }
 
+/// FIX-SGT-588: whether a rise of GT7's race flag (GAME-002) is the menu's idle demo rather than a
+/// race the player entered. A pre-race screen or track load inside a race's app can leave org_race
+/// idle long enough (>15 s) for GAME-002 to drop and consume the race-app marker while the tour is
+/// still held for the circuit's page (FIX-SGT-426); the next rise is that race, never an idle demo.
+inline bool IsIdleDemoRise(bool race_app_active, bool held_for_place,
+                           std::int64_t race_app_written, std::int64_t race_app_seen) {
+    return !race_app_active && !held_for_place && race_app_written <= race_app_seen;
+}
+
+/// FIX-SGT-588: whether an open preparation tour slice must pause its all-core translation/compile
+/// boost and step attribution, both during a race and while held for a circuit's event page.
+inline bool ShouldPauseTour(bool slice_open, bool in_race, bool held_for_place) {
+    return slice_open && (in_race || held_for_place);
+}
+
 } // namespace PrepareTour

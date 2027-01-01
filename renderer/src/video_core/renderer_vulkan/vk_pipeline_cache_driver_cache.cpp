@@ -711,10 +711,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 #endif
     // PERF-GT7-028: up to half the logical CPUs translate shaders; the
     // independent heavy-driver-compile admission limit remains in force.
-    // FEAT-SGT-316: a preparation run (SHADGT_PREPARE_SHADERS=1) translates on every logical CPU.
-    if (const u32 count = ShaderCapture::Enabled()
-                              ? std::max(2u, std::thread::hardware_concurrency())
-                              : std::clamp(std::thread::hardware_concurrency() / 2, 2u, 8u);
+    // FIX-SGT-588: always start with the usual gameplay count so FEAT-SGT-401's SetWide(true/false)
+    // widens to every logical CPU only while the preparation tour runs in menus and drops back
+    // during races (starting with hardware_concurrency() made every worker "usual" so SetWide(false)
+    // never throttled translations in a race).
+    if (const u32 count = std::clamp(std::thread::hardware_concurrency() / 2, 2u, 8u);
         Common::PerfFeatureEnabled(102)) {
         translate_workers =
             std::make_unique<TranslateWorkers>(profile, instance.GetDevice(), count,

@@ -6154,7 +6154,8 @@ void WatchPrepareRace() {
         g_tour_race_app.store(false, std::memory_order_relaxed);
     }
     flag_was_up = flag_up;
-    const bool racing = state.slice.open && TourInRace();
+    // FIX-SGT-588: pause the all-core boost while held on a circuit's event page too (FIX-SGT-426).
+    const bool racing = PrepareTour::ShouldPauseTour(state.slice.open, TourInRace(), TourHeldForPlace());
     if (racing != g_prepare_racing) {
         g_prepare_racing = racing;
         Vulkan::ShaderCapture::HoldTranslations(!racing);
@@ -6908,8 +6909,10 @@ void NoteGt7Race(bool race, const char* why) {
     }
     Vulkan::RacePreload::Race(race); // PERF-GT7-810
     if (race) {
-        const bool demo = !g_tour_race_app.load(std::memory_order_relaxed) &&
-                          RaceAppWritten() <= g_race_app_seen.load(std::memory_order_relaxed);
+        // FIX-SGT-588: a rise while still held for a circuit's event page is that race, not idle demo.
+        const bool demo = PrepareTour::IsIdleDemoRise(
+            g_tour_race_app.load(std::memory_order_relaxed), TourHeldForPlace(),
+            RaceAppWritten(), g_race_app_seen.load(std::memory_order_relaxed));
         g_idle_demo.store(demo, std::memory_order_relaxed);
         if (demo) {
             std::fprintf(stderr, "[patch] FEAT-SGT-387: no race's app started since the menus: the "

@@ -117,4 +117,50 @@ TEST(PrepareTourEnd, StoppedShortTwiceIsLeft) {
     EXPECT_EQ(PrepareTour::HowItEnds(false, false, true), End::GiveUp);
 }
 
+// FIX-SGT-588: race-pause state transitions for GT7 shader preparation.
+TEST(PrepareTourRacePause, IdleDemoOnlyFromMenusWithoutRaceContext) {
+    // True idle demo: no race app, not held for a place's page, no newer race-app file.
+    EXPECT_TRUE(PrepareTour::IsIdleDemoRise(false, false, 100, 100));
+    EXPECT_TRUE(PrepareTour::IsIdleDemoRise(false, false, 90, 100));
+    // Active race app or newer marker is a real race.
+    EXPECT_FALSE(PrepareTour::IsIdleDemoRise(true, false, 100, 100));
+    EXPECT_FALSE(PrepareTour::IsIdleDemoRise(false, false, 101, 100));
+    // Pre-race load/menu >15s timeout while still held on a circuit's page: never an idle demo.
+    EXPECT_FALSE(PrepareTour::IsIdleDemoRise(false, true, 100, 100));
+}
+
+TEST(PrepareTourRacePause, PauseHoldsInRaceAndOnPlacePage) {
+    EXPECT_FALSE(PrepareTour::ShouldPauseTour(false, true, true));
+    EXPECT_FALSE(PrepareTour::ShouldPauseTour(true, false, false));
+    EXPECT_TRUE(PrepareTour::ShouldPauseTour(true, true, false));
+    EXPECT_TRUE(PrepareTour::ShouldPauseTour(true, false, true));
+    EXPECT_TRUE(PrepareTour::ShouldPauseTour(true, true, true));
+}
+
+TEST(PrepareTourRacePause, AutomaticIdleDemoKeepsTourRunningWhileRealRaceAndPreRacePause) {
+    // Legitimate automatic idle demo from menus: GAME-002 rises with no race app and not held for
+    // a circuit's page -> classified as idle demo -> TourInRace stays false -> tour keeps running.
+    const bool idle_demo = PrepareTour::IsIdleDemoRise(false, false, 100, 100);
+    EXPECT_TRUE(idle_demo);
+    const bool tour_in_race_during_demo = (/*flag_up=*/true && !idle_demo) || /*race_app=*/false;
+    EXPECT_FALSE(PrepareTour::ShouldPauseTour(/*slice_open=*/true, tour_in_race_during_demo,
+                                              /*held_for_place=*/false));
+
+    // Pre-race screen on a circuit's page (held_for_place=true, race flag down): tour pauses.
+    EXPECT_TRUE(PrepareTour::ShouldPauseTour(/*slice_open=*/true, /*in_race=*/false,
+                                             /*held_for_place=*/true));
+
+    // Real race after >15s on pre-race screen (race_app cleared, seen caught up, held_for_place=true):
+    // NOT an idle demo -> TourInRace becomes true -> tour stays paused through the race.
+    const bool real_race_demo = PrepareTour::IsIdleDemoRise(false, true, 100, 100);
+    EXPECT_FALSE(real_race_demo);
+    const bool tour_in_race_during_real = (/*flag_up=*/true && !real_race_demo);
+    EXPECT_TRUE(PrepareTour::ShouldPauseTour(/*slice_open=*/true, tour_in_race_during_real,
+                                             /*held_for_place=*/true));
+
+    // Back in menus after leaving the circuit page: tour resumes.
+    EXPECT_FALSE(PrepareTour::ShouldPauseTour(/*slice_open=*/true, /*in_race=*/false,
+                                              /*held_for_place=*/false));
+}
+
 } // namespace
