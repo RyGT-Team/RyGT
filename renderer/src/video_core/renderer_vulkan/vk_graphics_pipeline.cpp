@@ -270,9 +270,9 @@ private:
 // the process went from 11 GB to 100 GB in seconds and the driver's compiler ran out of memory.
 // Admit one heavy compile at a time: two simultaneous builds exhausted system
 // commit inside NVIDIA LLVM. -DisablePerf 79 disables this final driver-call gate.
-// PERF-172 (GT7): SHADGT_TESS_BUILDS=N (2..16, default 16 since PERF-SGT-272, 4 before) lets
-// up to N tessellated pipelines build at once while the process commits under half the RAM and
-// 4 GB stay free, two otherwise (GT7's unoptimized tessellated pipelines, FIX-057/PERF-081, held
+// PERF-172 (GT7): SHADGT_TESS_BUILDS=N (2..64, no limit of its own by default since PERF-SGT-605) lets
+// up to N tessellated pipelines build at once while 4 GB of commit are free (PERF-SGT-605; it was under
+// half the RAM committed and 4 GB of it free), two otherwise (GT7's unoptimized tessellated pipelines, FIX-057/PERF-081, held
 // its cars back two at a time). SHADGT_TESS_BUILDS=1: the shared one-at-a-time gate above applies.
 class HeavyBuildGate {
 public:
@@ -344,22 +344,17 @@ private:
         }
 #ifdef _WIN32
         MEMORYSTATUSEX status{.dwLength = sizeof(MEMORYSTATUSEX)};
-        PROCESS_MEMORY_COUNTERS_EX counters{};
-        if (GlobalMemoryStatusEx(&status) &&
-            K32GetProcessMemoryInfo(GetCurrentProcess(),
-                                    reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
-                                    sizeof(counters))) {
-            const bool tight = counters.PrivateUsage > status.ullTotalPhys / 2 ||
-                               status.ullAvailPhys < (4ull << 30);
-            if (tight) {
+        if (GlobalMemoryStatusEx(&status)) {
+            const u32 limit = TessBuildsAtOnce(asked, status.ullAvailPageFile >> 20);
+            if (limit != asked) {
                 static std::atomic<bool> logged{};
                 if (!logged.exchange(true)) {
                     LOG_WARNING(Render_Vulkan,
-                                "PERF-172: memory is tight ({} MB committed, {} MB free); "
+                                "PERF-172: memory is tight ({} MB commit free); "
                                 "tessellated pipelines build two at a time",
-                                counters.PrivateUsage >> 20, status.ullAvailPhys >> 20);
+                                status.ullAvailPageFile >> 20);
                 }
-                return 2;
+                return limit;
             }
         }
 #endif

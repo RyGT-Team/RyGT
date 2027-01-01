@@ -197,3 +197,34 @@ TEST(StalePipelineBuilds, CancelledQueuedClosureBecomesANoopAndCompletesWaiter) 
     EXPECT_EQ(compiled, 0u);
     EXPECT_NO_THROW(future.get());
 }
+
+// PERF-SGT-605
+TEST(StalePipelineBuilds, CommitReallyFreeHoldsBuildsBack) {
+    using Vulkan::CommitLeavesRoom;
+    EXPECT_TRUE(CommitLeavesRoom(0, 6, 0)) << "one always runs";
+    EXPECT_FALSE(CommitLeavesRoom(1, 6, 2047));
+    EXPECT_TRUE(CommitLeavesRoom(5, 6, 2048)) << "the usual ones";
+    EXPECT_FALSE(CommitLeavesRoom(6, 6, 4095));
+    EXPECT_TRUE(CommitLeavesRoom(30, 6, 4096));
+}
+
+// PERF-SGT-605
+TEST(StalePipelineBuilds, FreeCommitSaysHowManyMayWait) {
+    using Vulkan::BuildsMayWait;
+    EXPECT_EQ(BuildsMayWait(40960), 18432u);
+    EXPECT_EQ(BuildsMayWait(12288), 4096u);
+    EXPECT_EQ(BuildsMayWait(6144), 1024u);
+    EXPECT_EQ(BuildsMayWait(5120), 512u);
+    EXPECT_EQ(BuildsMayWait(4096), 512u) << "what is on screen still gets its pipelines";
+    EXPECT_EQ(BuildsMayWait(0), 512u);
+    EXPECT_EQ(BuildsMayWait(~0ull), 1u << 20) << "not known";
+}
+
+// PERF-SGT-605
+TEST(StalePipelineBuilds, TessellatedBuildsGoByCommit) {
+    using Vulkan::TessBuildsAtOnce;
+    EXPECT_EQ(TessBuildsAtOnce(64, 4096), 64u);
+    EXPECT_EQ(TessBuildsAtOnce(64, 4095), 2u);
+    EXPECT_EQ(TessBuildsAtOnce(2, 0), 2u);
+    EXPECT_EQ(TessBuildsAtOnce(0, 0), 0u) << "the shared gate";
+}

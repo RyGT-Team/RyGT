@@ -363,7 +363,11 @@ void PipelineCache::ReadAhead(const DrawIndirectParams params, bool restore) {
         if (pending_builds.contains(S().graphics_key)) {
             return false;
         }
-        pending_builds.emplace(S().graphics_key, StartPipelineBuild(false));
+        // PERF-SGT-605: not beyond what may wait (its draw asks again), and counted, which only skipped draws' builds were.
+        if (BuildQueueFull()) return false;
+        const auto ahead = StartPipelineBuild(false);
+        ahead->NoteWaiting();
+        pending_builds.emplace(S().graphics_key, ahead);
 #ifndef NDEBUG
         if (auto* trace = KeyTrace()) trace->Ahead(S().graphics_key, KeyTracePrograms(S().infos),
                                                    S().draw_indirect_params.is_indirect,
@@ -556,7 +560,11 @@ void PipelineCache::BuildQueuedStates(const DrawIndirectParams params, bool rest
             }
             return true;
         }
-        pending_builds.emplace(S().graphics_key, StartPipelineBuild(false));
+        // PERF-SGT-605: not beyond what may wait (its draw asks again), and counted, which only skipped draws' builds were.
+        if (BuildQueueFull()) return true;
+        const auto ahead = StartPipelineBuild(false);
+        ahead->NoteWaiting();
+        pending_builds.emplace(S().graphics_key, ahead);
 #ifndef NDEBUG
         if (auto* trace = KeyTrace()) trace->Ahead(S().graphics_key, KeyTracePrograms(S().infos),
                                                    S().draw_indirect_params.is_indirect,

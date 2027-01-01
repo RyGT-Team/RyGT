@@ -22,9 +22,6 @@ std::optional<bool> PlayBuildMemorySetting() {
     }();
     return setting;
 }
-bool PlayBuildMemory() {
-    return PlayBuildMemorySetting().value_or(false);
-}
 } // namespace
 
 void PipelineCache::ReleaseCompletedPipelineOwners(std::vector<std::shared_ptr<const void>> owners) {
@@ -85,10 +82,10 @@ void PipelineCache::TrimUnusedPipelines() {
     const auto now = steady_clock::now();
     if (now - retention_last_scan < milliseconds{250}) return;
     retention_last_scan = now;
-    // FIX-GTS-468: system RAM counts too. Driver pipeline memory is mostly there, and with
-    // 16 GB the splash precompile's pipelines filled it while video memory still had room.
-    bool ram_pressure = false;
-    bool commit_pressure = false; // FIX-SGT-275
+    // FIX-SGT-275: commit (RAM plus page file) counts too: with little left the game is about to fail an allocation.
+    // PERF-SGT-605: free RAM no longer does (FIX-GTS-468): Windows pages out what isn't used (an RTX 4070 went on with
+    // 205 MB of it).
+    bool commit_pressure = false;
     u64 ram_available = 0;
     u64 commit_available = 0;
     bool spares_race = true; // FIX-SGT-524
@@ -102,13 +99,11 @@ void PipelineCache::TrimUnusedPipelines() {
 #endif
         ram_available = ram.ullAvailPhys;
         commit_available = ram.ullAvailPageFile; // commit left, despite the name
-        ram_pressure = SystemRamUnderPressure(ram.ullAvailPhys, ram.ullTotalPhys);
         commit_pressure = SystemCommitUnderPressure(ram.ullAvailPageFile, ram.ullTotalPageFile);
-        spares_race = !ram_pressure && !SystemCommitNearlyGone(ram.ullAvailPageFile, ram.ullTotalPageFile);
+        spares_race = !SystemCommitNearlyGone(ram.ullAvailPageFile, ram.ullTotalPageFile);
     }
 #endif
-    // FIX-SGT-275: RAM or commit; both mean the game is about to page or fail an allocation.
-    const bool system_pressure = ram_pressure || commit_pressure;
+    const bool system_pressure = commit_pressure;
     race_preload.commit_short.store(commit_pressure, std::memory_order_relaxed); // PERF-GT7-810
     // Retain reusable pipelines until the live device-local budget needs headroom.
     // VMA allocation totals omit driver-owned pipeline memory; query the driver.
@@ -158,7 +153,7 @@ void PipelineCache::TrimUnusedPipelines() {
         return seconds{env && *env ? std::max<long long>(1, std::strtoll(env, nullptr, 10)) : 120};
     }();
     // FIX-SGT-275: the 120 s are for video memory, where an 8 GB GPU is under pressure all the
-    // time. Under RAM or commit pressure everything seen in the last two minutes stayed: scrolling
+    // time. Under commit pressure everything seen in the last two minutes stayed: scrolling
     // through Brand Central's cars and then racing kept every one of their pipelines, commit grew
     // to the limit and the game paged and crashed. There a pipeline goes after 10 s unused
     // (SHADGT_PIPELINE_IDLE_RAM_S); a draw that needs it again rebuilds it from the driver cache.
@@ -220,30 +215,38 @@ void PipelineCache::TrimUnusedPipelines() {
         const char* env = std::getenv("SHADGT_BUILT_UNCLAIMED_S");
         return seconds{env && *env ? std::max<long long>(0, std::strtoll(env, nullptr, 10)) : 60};
     }();
-    if (built_idle.count() != 0 && PlayBuildMemory()) { // FIX-SGT-404
-        const auto unclaimed_idle = system_pressure ? std::min(built_idle, idle_ram) : built_idle;
+    // PERF-SGT-605: whatever the memory, and sooner once commit runs short, before builds are slowed down for it (4 GB). They stayed
+    // until the preparation's next step otherwise: 35,594 after scrolling through Brand Central, 12.5 GB that came back at once. The
+    // driver's cache has them if a draw asks again. Once a second: with thousands waiting a look at all of them takes a while.
+    const bool commit_short = FreeCommitMb() < DropUnclaimedBelowMb;
+    static steady_clock::time_point unclaimed_looked{};
+    static steady_clock::duration unclaimed_longest{};
+    if (built_idle.count() != 0 && PlayBuildMemorySetting().value_or(true) && now - unclaimed_looked >= seconds{1}) { // FIX-SGT-404
+        unclaimed_looked = now;
+        const auto unclaimed_idle = system_pressure || commit_short ? std::min(built_idle, idle_ram) : built_idle;
         const size_t dropped = ExpireUnclaimedBuiltPipelines(
             pending_builds, S().graphics_key, now, duration_cast<milliseconds>(unclaimed_idle),
-            retire_batch - std::min(retire_batch, retired.size()),
+            size_t{256} - std::min(size_t{256}, retired.size()),
             [&](const GraphicsPipelineKey& key, const std::shared_ptr<PipelineBuild>& build) {
                 NoteReleased(key); // FIX-GTS-498
                 retired.emplace_back(build);
             });
+        unclaimed_longest = std::max(unclaimed_longest, steady_clock::now() - now);
         if (dropped != 0) {
             stored_modules_dirty = true;
             static u64 dropped_total = 0;
             if ((dropped_total += dropped) % 1024 < dropped) {
-                LOG_INFO(Render_Vulkan, "FIX-SGT-395: {} built pipelines no draw took dropped, {} builds pending",
-                         dropped_total, pending_builds.size());
+                LOG_INFO(Render_Vulkan, "FIX-SGT-395: {} built pipelines no draw took dropped, {} builds pending; longest look {:.1f} ms",
+                         dropped_total, pending_builds.size(), duration<double, std::milli>(unclaimed_longest).count());
             }
         }
     }
-    // FIX-SGT-396: then, in a later pass than any retirement (the stage-library cache keys
-    // libraries by module handle: a module is destroyed only once the pipelines built from it are),
+    // FIX-SGT-396: then, in a later pass than any retirement (a module is destroyed only
+    // once the pipelines built from it are),
     // store-read modules and programs nothing uses any more go back to the stored state. At most
     // every 5 s, after pipelines or builds went. FEAT-SGT-392: during the preparation tour too, whatever
     // FIX-SGT-404 says: its showroom pass held 26,000 programs after 140 loads (about 12 MB a load).
-    // FIX-SGT-572: with any setting while RAM or commit runs low. The driver keeps a copy of every
+    // FIX-SGT-572: with any setting while commit runs low. The driver keeps a copy of every
     // module's SPIR-V: 45,586 of them, 3.7 GB, after five hours of GT7 on a Radeon 610M.
     static steady_clock::time_point stored_released_at{};
     if (stored_modules_dirty &&
@@ -353,11 +356,11 @@ void PipelineCache::TrimUnusedPipelines() {
     // FIX-SGT-275: commit left and the destruction backlog (deferred until the GPU is done, then
     // the cleanup worker), so a run shows whether destroying keeps up with retiring.
     LOG_INFO(Render_Vulkan, "Pipeline memory pressure: {} MiB used / {} MiB budget, "
-             "{} MiB reserve, {} MiB RAM free{}, {} MiB commit left{}; retired {} unused "
+             "{} MiB reserve, {} MiB RAM free, {} MiB commit left{}; retired {} unused "
              "pipelines, {} cached, {} stored never drawn; {} deferred, {} awaiting destruction",
              usage_bytes >> 20, budget_bytes >> 20,
              PipelineRetentionReserve(budget_bytes) >> 20, ram_available >> 20,
-             ram_pressure ? " (RAM pressure)" : "", commit_available >> 20,
+             commit_available >> 20,
              commit_pressure ? " (commit pressure)" : "", count,
              graphics_pipelines.size() + compute_pipelines.size(), prewarm_unclaimed.size(),
              scheduler.PendingOperationCount(), PipelineRetirementWorker().PendingCount());

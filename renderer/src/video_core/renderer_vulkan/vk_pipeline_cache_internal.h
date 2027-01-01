@@ -908,6 +908,21 @@ private:
 // one always runs, each further one only while the system's free commit (RAM plus page file
 // left) stays above a reserve plus a share per build. SHADGT_COMPILE_RESERVE_MB=<n> sets the
 // reserve (2048 by default, 0 = no check), SHADGT_COMPILE_BUILD_MB=<n> the share (1024).
+// PERF-SGT-605: the free commit (MB), looked at again every 100 ms. Under the lookup lock.
+inline u64 FreeCommitMb() {
+#ifdef _WIN32
+    static std::chrono::steady_clock::time_point looked{};
+    static u64 free_mb = ~u64{0};
+    if (const auto now = std::chrono::steady_clock::now(); now - looked >= std::chrono::milliseconds{100}) {
+        looked = now;
+        MEMORYSTATUSEX memory{sizeof(memory)};
+        free_mb = GlobalMemoryStatusEx(&memory) ? memory.ullAvailPageFile >> 20 : ~u64{0};
+    }
+    return free_mb;
+#else
+    return ~u64{0};
+#endif
+}
 class CompileMemoryGate {
 public:
     /// `usual`: how many builds run whatever RAM is free (FIX-SGT-585).
@@ -962,8 +977,9 @@ private:
         free_phys_mb = memory.ullAvailPhys >> 20;
         const u64 running_now = running.load(std::memory_order_relaxed);
         if (!ExtraBuildFits(u32(running_now), usual, free_phys_mb, ExtraRamMb())) return false; // FIX-SGT-585
-        return ReserveMb() == 0 || free_commit_mb + PageFileGrowthMb(memory.ullTotalPhys >> 20) >=
-                                       ReserveMb() + (running_now + 1) * BuildMb();
+        return ReserveMb() == 0 ||
+               (CommitLeavesRoom(u32(running_now), usual, free_commit_mb) && // PERF-SGT-605
+                free_commit_mb + PageFileGrowthMb(memory.ullTotalPhys >> 20) >= ReserveMb() + (running_now + 1) * BuildMb());
 #else
         return true;
 #endif
@@ -1056,8 +1072,8 @@ private:
         static const u64 mb = EnvMb("SHADGT_COMPILE_RESERVE_MB", 2048);
         return mb;
     }
-    static u64 ExtraRamMb() { // FIX-SGT-585
-        static const u64 mb = EnvMb("SHADGT_COMPILE_EXTRA_RAM_MB", 2048);
+    static u64 ExtraRamMb() { // FIX-SGT-585; PERF-SGT-605: off, Windows pages out what isn't used
+        static const u64 mb = EnvMb("SHADGT_COMPILE_EXTRA_RAM_MB", 0);
         return mb;
     }
     static u64 BuildMb() {
@@ -1406,11 +1422,14 @@ struct PipelineCache::PipelineBuild {
     // FIX-SGT-411: a build of a draw with a shader new to this session, counted for the compile
     // notice until it is built or cancelled (not while a built one waits for its draw).
     NewShaderWork new_shader_work;
-    WaitingBuild waiting; ///< FIX-SGT-585: from when draws skip it until a worker starts it
-    void SetAsync() {
-        async = true;
+    WaitingBuild waiting; ///< FIX-SGT-585: from when draws skip it, or it is read ahead (PERF-SGT-605), until a worker starts it
+    void NoteWaiting() {
         waiting.Take();
         if (started.load()) waiting.Release(); // a worker was first
+    }
+    void SetAsync() {
+        async = true;
+        NoteWaiting();
     }
 };
 
@@ -2019,12 +2038,12 @@ inline HsWaitWindow& HsWindow() {
 
 // FIX-GTS-468: how many precompiled pipelines no draw used stay built after the precompile
 // (SHADGT_PRECOMPILE_KEEP; the most recently used ones, as the precompile builds those first).
-// PERF-SGT-040: 2048 by default (1024 before), so fewer of a session's pipelines are released and
-// rebuilt from the driver's cache when a draw needs them again.
+// PERF-SGT-605: none by default (2048 since PERF-SGT-040). A race loads what it needs itself while it loads (PERF-GT7-810): with none
+// kept, 3,467 of 3,467 were there before its start (RTX 4070, 2.3 to 3.6 ms each on 8 workers), and GT7 took 1.2 GB less after the splash.
 inline u64 PrecompileKeep() {
     static const u64 keep = [] {
         const char* env = std::getenv("SHADGT_PRECOMPILE_KEEP");
-        if (!env || !*env) return u64{2048};
+        if (!env || !*env) return u64{0};
         const long long value = std::strtoll(env, nullptr, 10);
         return value < 0 ? ~u64{0} : u64(value);
     }();
