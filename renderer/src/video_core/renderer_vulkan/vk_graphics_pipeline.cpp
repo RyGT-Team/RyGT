@@ -454,6 +454,29 @@ private:
     }};
 };
 
+// FIX-SGT-576: what of a pipeline linked from libraries is left with the driver when RyGT lets go of the pipeline
+// (SHADGT_KEEP_SHADER_PARTS). Radeons other than RDNA2 (which get whole pipelines) lose the device to a read of an
+// address no memory of ours was ever at, after pipelines were retired: RAM pressure in Brand Central (RyGT #514), the
+// preparation tour (#289). 0: nothing, as before; 1: the shared shader libraries; 2: the vertex input and fragment
+// output libraries as well; 3: the linked pipeline too. They stay until the game ends, and no later pipeline finds
+// them: a library's key holds the handles of its shader modules, and the driver uses those again.
+static u32 KeptShaderParts() {
+    static const u32 level = [] {
+        const char* env = std::getenv("SHADGT_KEEP_SHADER_PARTS");
+        const u32 value = env && env[0] >= '0' && env[0] <= '3' && env[1] == 0 ? u32(env[0] - '0') : 0u;
+        if (value != 0) LOG_WARNING(Render_Vulkan, "FIX-SGT-576: shader parts stay with the driver (level {})", value);
+        return value;
+    }();
+    return level;
+}
+static void NoteKeptPart(u32 kind) {
+    static std::array<std::atomic<u64>, 3> kept{};
+    if (const u64 count = kept[kind].fetch_add(1, std::memory_order_relaxed) + 1; count % 1024 == 0) {
+        LOG_INFO(Render_Vulkan, "FIX-SGT-576: {} {} kept", count,
+                 kind == 0 ? "shared shader libraries" : kind == 1 ? "libraries of one pipeline" : "linked pipelines");
+    }
+}
+
 // PERF-018: shader stage libraries (pre-rasterization and fragment shader) of runtime
 // pipelines, shared by every pipeline whose stages, layout and stage state are the same. Many new
 // pipelines differ from an earlier one only in blending, targets or vertex input, so they reuse
@@ -473,7 +496,13 @@ public:
         bool created = false;
         const auto create = [&] {
             created = true;
-            return std::make_shared<vk::UniquePipeline>(factory(), device);
+            return Owner{new vk::UniquePipeline(factory(), device), [](vk::UniquePipeline* library) {
+                             if (*library && KeptShaderParts() >= 1) { // FIX-SGT-576
+                                 static_cast<void>(library->release());
+                                 NoteKeptPart(0);
+                             }
+                             delete library;
+                         }};
         };
         if (!share) return {create(), false};
         const bool joining = libraries.Pending({device, key}).valid();
@@ -2470,6 +2499,18 @@ GraphicsPipeline::~GraphicsPipeline() {
     }
     if (const VkPipeline optimized = optimized_pipeline.exchange(VK_NULL_HANDLE)) {
         instance.GetDevice().destroyPipeline(optimized);
+    }
+    if (library_link && KeptShaderParts() >= 2) { // FIX-SGT-576
+        for (auto& library : library_link->owned_libraries) {
+            if (library) {
+                static_cast<void>(library.release());
+                NoteKeptPart(1);
+            }
+        }
+        if (KeptShaderParts() >= 3 && pipeline) {
+            static_cast<void>(pipeline.release());
+            NoteKeptPart(2);
+        }
     }
 }
 
