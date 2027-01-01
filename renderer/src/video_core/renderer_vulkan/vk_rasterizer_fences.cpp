@@ -56,19 +56,36 @@ void NoteHeldLabelAbFlip() {
         // The presenter thread only: the averaged flip interval decides (see HeldLabelMode).
         static s64 last_ns = 0;
         static double average_ms = 0.0;
+        static HeldLabelLagGate gate{};
         const s64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
                                .count();
         if (last_ns != 0) {
             const double ms = double(now_ns - last_ns) / 1e6;
             average_ms = average_ms == 0.0 ? ms : average_ms * 0.75 + ms * 0.25;
+            const auto gpu_lag_ms = HeldLabelGpuLagMs(now_ns);
             const bool slow = g_held_slow_frames.load(std::memory_order_relaxed);
-            if (slow != (slow ? average_ms > 33.0 : average_ms > 50.0)) {
-                g_held_slow_frames.store(!slow, std::memory_order_relaxed);
+            const bool want =
+                HeldLabelLagGateEnabled()
+                    ? gate.Update(average_ms, gpu_lag_ms.value_or(0.0), gpu_lag_ms.has_value(),
+                                  now_ns)
+                    : (slow ? average_ms > HeldLabelLagGate::FlipSlowExitMs
+                            : average_ms > HeldLabelLagGate::FlipSlowEnterMs);
+            if (slow != want) {
+                g_held_slow_frames.store(want, std::memory_order_relaxed);
                 static u32 logged = 0;
                 if (logged++ < 20) {
-                    LOG_INFO(Render_Vulkan, "FIX-SGT-273: held fences {} (frames at {:.0f} ms)",
-                             slow ? "batched again" : "sent at once", average_ms);
+                    if (gpu_lag_ms.has_value()) {
+                        LOG_INFO(Render_Vulkan,
+                                 "PERF-SGT-558 / FIX-SGT-273: held fences {} (frames at {:.0f} ms, "
+                                 "GPU submit lag {:.1f} ms)",
+                                 want ? "sent at once" : "batched again", average_ms, *gpu_lag_ms);
+                    } else {
+                        LOG_INFO(Render_Vulkan,
+                                 "PERF-SGT-558 / FIX-SGT-273: held fences {} (frames at {:.0f} ms, "
+                                 "GPU submit lag stale)",
+                                 want ? "sent at once" : "batched again", average_ms);
+                    }
                 }
             }
         }
@@ -520,6 +537,13 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
     const auto deferred_at = std::chrono::steady_clock::now();
 #endif
 #ifdef RYTY_GPU
+    // PERF-SGT-558: sample the scheduler tick (1 in 8 fences) so the completion callback can
+    // compute true vkQueueSubmit-to-completion GPU lag independent of deferred submission wait.
+    const u64 held_lag_tick =
+        (HeldLabelMode() == 1 && HeldLabelLagGateEnabled() &&
+         (g_held_lag_sample_seq.fetch_add(1, std::memory_order_relaxed) & 7u) == 0)
+            ? scheduler.CurrentTick()
+            : 0;
     auto mapping_token = Common::GuestMappingWritebackGate().Capture(address, value.empty() ? 8 : value.size());
 #endif
 #ifdef RYTY_GPU
@@ -529,7 +553,8 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
     scheduler.DeferSignal(
         [this, address,
 #ifdef RYTY_GPU
-         mapping_token = std::move(mapping_token), async_before, async_queue, counted = native && native->Async(),
+         mapping_token = std::move(mapping_token), async_before, async_queue,
+         counted = native && native->Async(), held_lag_tick,
 #endif
 #ifndef NDEBUG
          deferred_at,
@@ -548,6 +573,12 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
 #ifdef RYTY_GPU
             if (counted) {
                 graphics_fences_ran.fetch_add(1, std::memory_order_release);
+            }
+            if (held_lag_tick != 0) {
+                if (const s64 submit_ns = scheduler.SubmitTimeNs(held_lag_tick); submit_ns != 0) {
+                    const s64 done_ns = HeldLabelSteadyNs();
+                    NoteHeldLabelFenceLatency(done_ns - submit_ns, done_ns);
+                }
             }
 #endif
 #ifndef NDEBUG

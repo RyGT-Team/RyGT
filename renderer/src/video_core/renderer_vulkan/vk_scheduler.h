@@ -598,6 +598,18 @@ public:
         return work_semaphore.CurrentTick();
     }
 
+    /// PERF-SGT-558: returns the steady_clock timestamp (ns) when `tick` was handed to
+    /// vkQueueSubmit, or 0 if not recorded or overwritten in the ring.
+    [[nodiscard]] s64 SubmitTimeNs(u64 tick) const noexcept {
+        const auto& slot = submit_stamps[tick & (SubmitStampSlots - 1)];
+        if (slot.tick.load(std::memory_order_acquire) != tick) {
+            return 0;
+        }
+        const s64 ns = slot.ns.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return slot.tick.load(std::memory_order_relaxed) == tick ? ns : 0;
+    }
+
     /// Returns true when a tick has been triggered by the GPU.
     [[nodiscard]] bool IsFree(u64 tick) noexcept {
         if (work_semaphore.IsFree(tick)) {
@@ -736,6 +748,13 @@ private:
     u64 handed = 0; ///< the last value given to the card
     std::jthread hold_thread;
     std::atomic<u64> submitted_tick{};
+    // PERF-SGT-558: lock-free ring of actual vkQueueSubmit timestamps indexed by tick.
+    struct SubmitStamp {
+        std::atomic<u64> tick{0};
+        std::atomic<s64> ns{0};
+    };
+    static constexpr size_t SubmitStampSlots = 256;
+    std::array<SubmitStamp, SubmitStampSlots> submit_stamps{};
     std::atomic<u64> replayed_commands{};
     std::atomic<u64> replay_busy_ns{};
 #ifndef NDEBUG

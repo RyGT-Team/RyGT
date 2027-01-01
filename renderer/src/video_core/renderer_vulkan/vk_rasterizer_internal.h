@@ -419,6 +419,47 @@ inline int HeldLabelMode() {
 
 inline std::atomic<bool> g_held_slow_frames{false};
 
+// PERF-SGT-558 (SHADGT_HELD_LABEL_LAG_GATE=0: off): gate FIX-SGT-273's immediate held-label flush
+// on true submit-to-completion GPU lag (measured from vkQueueSubmit to fence completion, sampled
+// 1 in 8 fences) so slow flips on a CPU-bound fast GPU do not trigger an immediate-flush storm,
+// while latching ON until frames recover <=33 ms so slow GPUs never oscillate.
+inline bool HeldLabelLagGateEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADGT_HELD_LABEL_LAG_GATE");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+
+inline std::atomic<u64> g_held_gpu_lag_us{0};
+inline std::atomic<s64> g_held_gpu_lag_sample_ns{0};
+inline std::atomic<u64> g_held_lag_sample_seq{0};
+
+inline s64 HeldLabelSteadyNs() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+inline void NoteHeldLabelFenceLatency(s64 elapsed_ns, s64 now_ns) noexcept {
+    if (elapsed_ns < 0) return;
+    // Clamp one-off shader-compile or load stalls so EWMA recovers within a couple of frames.
+    const u64 sample_us = std::min<u64>(static_cast<u64>(elapsed_ns / 1000), 500'000u);
+    const u64 prev = g_held_gpu_lag_us.load(std::memory_order_relaxed);
+    const u64 next = prev == 0 ? sample_us : (prev * 7 + sample_us) / 8;
+    g_held_gpu_lag_us.store(next, std::memory_order_relaxed);
+    g_held_gpu_lag_sample_ns.store(now_ns, std::memory_order_relaxed);
+}
+
+inline std::optional<double> HeldLabelGpuLagMs(s64 now_ns) noexcept {
+    const s64 sample_ns = g_held_gpu_lag_sample_ns.load(std::memory_order_relaxed);
+    if (sample_ns == 0 || now_ns < sample_ns ||
+        now_ns - sample_ns > HeldLabelLagGate::LagStaleNs) {
+        return std::nullopt;
+    }
+    return static_cast<double>(g_held_gpu_lag_us.load(std::memory_order_relaxed)) / 1000.0;
+}
+
 inline u32 HeldLabelAbArm() { // 0: the "on" arm, 1: the "off" arm
     const s64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                        std::chrono::steady_clock::now().time_since_epoch())

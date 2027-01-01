@@ -908,6 +908,16 @@ void Scheduler::HandOver(Held& list) {
         std::scoped_lock lk{submit_mutex};
         // FIX-SGT-481: before the calls, so that one which never returns counts as a stuck GPU.
         work_semaphore.NoteSubmitted(signal_value);
+        // PERF-SGT-558: record actual vkQueueSubmit time for submit-to-completion lag tracking.
+        {
+            const s64 submit_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch())
+                                      .count();
+            auto& slot = submit_stamps[signal_value & (SubmitStampSlots - 1)];
+            slot.tick.store(0, std::memory_order_release);
+            slot.ns.store(submit_ns, std::memory_order_relaxed);
+            slot.tick.store(signal_value, std::memory_order_release);
+        }
         ImGui::Core::TextureManager::Submit();
         auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
         if (submit_result == vk::Result::eErrorDeviceLost) {
