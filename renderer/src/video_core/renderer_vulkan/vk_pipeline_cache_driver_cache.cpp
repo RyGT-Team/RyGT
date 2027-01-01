@@ -751,8 +751,7 @@ PipelineCache::~PipelineCache() {
         // PERF-GT7-118: the modules the readers made that no draw took.
         std::scoped_lock lk{prefetched_mutex};
         for (const auto& [key, module] : prefetched_modules) {
-            ForgetModuleCode(instance.GetDevice(), module);
-            instance.GetDevice().destroyShaderModule(module);
+            DestroyModule(instance.GetDevice(), module); // FIX-SGT-609
         }
         prefetched_modules.clear();
         prefetched_order.clear();

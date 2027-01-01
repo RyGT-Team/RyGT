@@ -21,6 +21,7 @@
 #include "common/logging/log.h"
 #include "common/ryty_config.h"
 #include "core/emulator_settings.h"
+#include "video_core/renderer_vulkan/held_modules.h"
 #include "video_core/renderer_vulkan/early_depth.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "common/bindless_switch.h"
@@ -217,6 +218,28 @@ void ForgetModuleCode(vk::Device device, vk::ShaderModule module) {
     std::scoped_lock lock{code_mutex};
     if (const auto it = module_code.find(static_cast<VkDevice>(device)); it != module_code.end())
         it->second.erase(static_cast<VkShaderModule>(module));
+}
+
+namespace {
+HeldModules<VkShaderModule>& Held() {
+    static auto* const held = new HeldModules<VkShaderModule>; // libraries may outlive every static
+    return *held;
+}
+} // namespace
+
+void DestroyModule(vk::Device device, vk::ShaderModule module) {
+    ForgetModuleCode(device, module);
+    if (module && Held().LetGo(static_cast<VkShaderModule>(module))) device.destroyShaderModule(module);
+}
+
+ModuleHold::ModuleHold(vk::Device device_, std::vector<vk::ShaderModule> modules_) : device{device_}, modules{std::move(modules_)} {
+    for (const auto module : modules) Held().Hold(static_cast<VkShaderModule>(module));
+}
+
+ModuleHold::~ModuleHold() {
+    for (const auto module : modules) {
+        if (Held().Release(static_cast<VkShaderModule>(module))) device.destroyShaderModule(module);
+    }
 }
 
 void ClearModuleCode(vk::Device device) {

@@ -1058,8 +1058,7 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
         for (auto& m : program->modules) {
             if (m.module == module) {
                 const auto& d = instance.GetDevice();
-                ForgetModuleCode(d, m.module);
-                d.destroyShaderModule(m.module);
+                DestroyModule(d, m.module); // FIX-SGT-609
                 m.module = CompileSPV(spv_code, d, instance.IsShaderObjectEnabled());
                 new_module = m.module;
             }

@@ -451,8 +451,7 @@ void PipelineCache::ReleasePrewarmModules(bool interim) {
     const vk::Device device = instance.GetDevice();
     auto destroy = [device, doomed = std::move(doomed)] {
         for (const auto module : doomed) {
-            ForgetModuleCode(device, module);
-            device.destroyShaderModule(module);
+            DestroyModule(device, module); // FIX-SGT-609
         }
     };
     // The GPU never uses a module; the wait only keeps it behind pipelines that wait themselves. The game
@@ -562,8 +561,7 @@ void PipelineCache::ReleaseIdleStoredModules() {
     scheduler.DeferOperation([device, doomed = std::move(doomed)]() mutable {
         PipelineRetirementWorker().Enqueue([device, doomed = std::move(doomed)] {
             for (const auto module : doomed) {
-                ForgetModuleCode(device, module);
-                device.destroyShaderModule(module);
+                DestroyModule(device, module); // FIX-SGT-609
             }
         });
     });
@@ -575,7 +573,8 @@ void PipelineCache::ReleaseIdleStoredModules() {
 void PipelineCache::UnloadBuiltModules(std::chrono::steady_clock::time_point now) {
     const std::chrono::steady_clock::duration keep = UnloadAfter();
     if (keep.count() == 0 || instance.IsShaderObjectEnabled()) return; // shader objects are made of them at a draw
-    // AMD's driver reads a module again when a link compiles a library of it anew (RyGT #514): not there until FIX-SGT-609 is in.
+    // Not on AMD until it has been tried there: its driver reads a module again when a link compiles a library of it anew (RyGT #514).
+    // FIX-SGT-609 keeps the modules of living libraries, so less would go.
     if (instance.GetDriverID() == vk::DriverId::eAmdProprietary || instance.GetDriverID() == vk::DriverId::eAmdOpenSource) return;
     // A patched module is not what the store has, and an archive is still being written.
     if (EmulatorSettings.IsPatchShaders() || EmulatorSettings.IsPipelineCacheArchived()) return;
@@ -639,8 +638,7 @@ void PipelineCache::UnloadBuiltModules(std::chrono::steady_clock::time_point now
     scheduler.DeferOperation([device, doomed = std::move(doomed)]() mutable {
         PipelineRetirementWorker().Enqueue([device, doomed = std::move(doomed)] {
             for (const auto module : doomed) {
-                ForgetModuleCode(device, module);
-                device.destroyShaderModule(module);
+                DestroyModule(device, module); // FIX-SGT-609
             }
         });
     });
