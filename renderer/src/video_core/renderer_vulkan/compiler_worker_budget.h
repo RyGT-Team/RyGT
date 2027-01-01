@@ -38,6 +38,12 @@ constexpr bool ExtraBuildFits(unsigned running, unsigned usual, unsigned long lo
                               unsigned long long each_mb = 256) {
     return keep_mb == 0 || running < usual || free_ram_mb >= keep_mb + (running + 1 - usual) * each_mb;
 }
+// PERF-SGT-605: whether the queue of pipeline builds has to be held short: less than 6 GB of RAM or 8 GB of commit (RAM
+// plus page file) free. Once short, it stays so until 1 GB more of each is free, so the limits don't flap.
+constexpr bool MemoryShortForBuilds(unsigned long long free_ram_mb, unsigned long long free_commit_mb, bool was_short) {
+    const unsigned long long margin = was_short ? 1024 : 0;
+    return free_ram_mb < 6144 + margin || free_commit_mb < 8192 + margin;
+}
 struct CompilerWorkerBudget {
     // Concurrent tessellation compiles exhausted system commit in NVIDIA LLVM.
     // Share one admission limit between dispatch and direct driver calls.

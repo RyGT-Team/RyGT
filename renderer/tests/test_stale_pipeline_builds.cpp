@@ -197,3 +197,15 @@ TEST(StalePipelineBuilds, CancelledQueuedClosureBecomesANoopAndCompletesWaiter) 
     EXPECT_EQ(compiled, 0u);
     EXPECT_NO_THROW(future.get());
 }
+
+// PERF-SGT-605
+TEST(StalePipelineBuilds, TheQueueIsHeldShortOnlyWhileMemoryIsShort) {
+    using Vulkan::MemoryShortForBuilds;
+    EXPECT_FALSE(MemoryShortForBuilds(6144, 8192, false));
+    EXPECT_TRUE(MemoryShortForBuilds(6143, 30000, false)) << "RAM";
+    EXPECT_TRUE(MemoryShortForBuilds(30000, 8191, false)) << "commit";
+    EXPECT_TRUE(MemoryShortForBuilds(7167, 30000, true)) << "short until 1 GB more is free";
+    EXPECT_TRUE(MemoryShortForBuilds(30000, 9215, true));
+    EXPECT_FALSE(MemoryShortForBuilds(7168, 9216, true));
+    EXPECT_TRUE(MemoryShortForBuilds(0, 0, false)) << "not known";
+}

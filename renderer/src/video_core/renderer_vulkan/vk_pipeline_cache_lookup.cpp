@@ -19,6 +19,30 @@ std::size_t PipelineCache::DropIdleBuilds(std::chrono::steady_clock::time_point 
     return count;
 }
 
+// PERF-SGT-605: whether memory is short, looked at again every 250 ms (MemoryShortForBuilds). Under the lookup lock.
+static bool BuildMemoryShort(std::chrono::steady_clock::time_point now) {
+#ifdef _WIN32
+    static std::chrono::steady_clock::time_point checked{};
+    static bool is_short = true;
+    if (now - checked < std::chrono::milliseconds{250}) return is_short;
+    const bool first = checked == std::chrono::steady_clock::time_point{};
+    checked = now;
+    MEMORYSTATUSEX memory{sizeof(memory)};
+    const bool known = GlobalMemoryStatusEx(&memory) != 0;
+    const u64 ram = known ? memory.ullAvailPhys >> 20 : 0, commit = known ? memory.ullAvailPageFile >> 20 : 0;
+    const bool now_short = MemoryShortForBuilds(ram, commit, is_short && !first);
+    if (first || now_short != is_short) {
+        LOG_INFO(Render_Vulkan, "PERF-SGT-605: {} MB RAM and {} MB commit free: the compile queue is {}", ram, commit,
+                 now_short ? "held short" : "not limited");
+    }
+    return is_short = now_short;
+#else
+    return true;
+#endif
+}
+
+// PERF-SGT-605: the limits below hold only while memory is short. They were made when the GPU was lost over long queues
+// for a reason nobody knew; FIX-SGT-604 found it (draws got another shader's library), and memory is what is left.
 // FIX-SGT-585 (RyGT #514): with many cars scrolled past, builds were queued faster than they were made. On a Radeon 610M in
 // a PC with 16 GB, AMD's driver crashed in a build, or the GPU was lost, after some 3,000 pipelines in four runs of four;
 // with builds dropped after 2 s, 17,000 went through. So no more than SHADGT_BUILD_QUEUE_MAX (512; 0: no limit) builds of
@@ -30,10 +54,15 @@ bool PipelineCache::BuildQueueFull() {
         const char* env = std::getenv("SHADGT_BUILD_QUEUE_MAX");
         return env && *env ? u32(std::strtoul(env, nullptr, 10)) : 512u;
     }();
+    static const bool fixed = [] {
+        const char* env = std::getenv("SHADGT_BUILD_QUEUE_MAX");
+        return env && *env;
+    }();
     if (limit == 0 || g_waiting_builds.load(std::memory_order_relaxed) < limit || g_tour_yields.load(std::memory_order_relaxed)) {
         return false;
     }
     const auto now = std::chrono::steady_clock::now();
+    if (!fixed && !BuildMemoryShort(now)) return false;
     if (now - queue_full_dropped >= std::chrono::milliseconds{100}) {
         queue_full_dropped = now;
         const auto dropped = DropIdleBuilds(now, std::chrono::seconds{1});
@@ -214,11 +243,13 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             stale_ahead_checked = now;
             ExpireStaleAheadBuilds(pending_builds, S().graphics_key, now);
             // FIX-SGT-277: async builds no draw asked for lately. SHADGT_ASYNC_BUILD_IDLE_S
-            // (2 by default since FIX-SGT-585, 10 before; 0 keeps them all).
-            static const auto async_idle = [] {
-                const char* env = std::getenv("SHADGT_ASYNC_BUILD_IDLE_S");
-                return std::chrono::milliseconds{
-                    (env && *env ? std::max<long long>(0, std::strtoll(env, nullptr, 10)) : 2) * 1000};
+            // (2 since FIX-SGT-585, 10 before; 0 keeps them all). PERF-SGT-605: 10 again, 2 while memory is short.
+            const auto async_idle = [now] {
+                static const long long asked = [] {
+                    const char* env = std::getenv("SHADGT_ASYNC_BUILD_IDLE_S");
+                    return env && *env ? std::max<long long>(0, std::strtoll(env, nullptr, 10)) : -1;
+                }();
+                return std::chrono::milliseconds{(asked >= 0 ? asked : BuildMemoryShort(now) ? 2 : 10) * 1000};
             }();
             // FEAT-SGT-385: the preparation tour's builds are made for no later draw: a car it
             // loaded is gone after a second or so, and its builds wait behind hundreds of others
