@@ -908,6 +908,14 @@ private:
 // one always runs, each further one only while the system's free commit (RAM plus page file
 // left) stays above a reserve plus a share per build. SHADGT_COMPILE_RESERVE_MB=<n> sets the
 // reserve (2048 by default, 0 = no check), SHADGT_COMPILE_BUILD_MB=<n> the share (1024).
+// PERF-SGT-605: until when (steady clock, ms) commit counts as short: 2 s after the gate last had no room for a build.
+inline std::atomic<s64> g_commit_short_until_ms{0};
+inline s64 BuildClockMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+inline bool CommitShort() {
+    return BuildClockMs() < g_commit_short_until_ms.load(std::memory_order_relaxed);
+}
 class CompileMemoryGate {
 public:
     /// `usual`: how many builds run whatever RAM is free (FIX-SGT-585).
@@ -962,8 +970,10 @@ private:
         free_phys_mb = memory.ullAvailPhys >> 20;
         const u64 running_now = running.load(std::memory_order_relaxed);
         if (!ExtraBuildFits(u32(running_now), usual, free_phys_mb, ExtraRamMb())) return false; // FIX-SGT-585
-        return ReserveMb() == 0 || free_commit_mb + PageFileGrowthMb(memory.ullTotalPhys >> 20) >=
-                                       ReserveMb() + (running_now + 1) * BuildMb();
+        const bool room = ReserveMb() == 0 || free_commit_mb + PageFileGrowthMb(memory.ullTotalPhys >> 20) >=
+                                                  ReserveMb() + (running_now + 1) * BuildMb();
+        if (!room) g_commit_short_until_ms.store(BuildClockMs() + 2000, std::memory_order_relaxed); // PERF-SGT-605
+        return room;
 #else
         return true;
 #endif
@@ -1056,8 +1066,8 @@ private:
         static const u64 mb = EnvMb("SHADGT_COMPILE_RESERVE_MB", 2048);
         return mb;
     }
-    static u64 ExtraRamMb() { // FIX-SGT-585
-        static const u64 mb = EnvMb("SHADGT_COMPILE_EXTRA_RAM_MB", 2048);
+    static u64 ExtraRamMb() { // FIX-SGT-585; PERF-SGT-605: off, Windows pages out what isn't used
+        static const u64 mb = EnvMb("SHADGT_COMPILE_EXTRA_RAM_MB", 0);
         return mb;
     }
     static u64 BuildMb() {

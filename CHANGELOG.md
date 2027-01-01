@@ -5,6 +5,7 @@ log and the existing documentation.
 
 ## Unreleased
 
+* PERF-SGT-605: shaders are compiled without the limits that were put in against lost graphics cards, as FIX-SGT-604 found the cause. Any number may wait, none is dropped, and free RAM no longer holds the compilers back; those on screen still go first. Only when Windows can't give more memory, page file included, do the limits of FIX-SGT-585 come back. AMD cards get their work in batches of 512 commands again, like all others (`SHADGT_BATCH_COMMANDS=64`: as before).
 * FIX-SGT-604: the graphics card no longer draws with another draw's shader. RyGT shares finished parts of shaders and told them apart by a number the driver gives each shader, which it gives again to another one once the first is released. The mix-up could lose the graphics card while shaders were compiled, most of all during the shader preparation and in the dealerships. They are told apart by their code now.
 * DIAG-SGT-601: the crash report also says how many compute jobs were left out because their shader was not built yet, and names the last eight with their time; at log level Info the same line comes at the normal end of a game. In a race such jobs are skipped, and later work may use what they would have written.
 * DIAG-SGT-596: a crash or a lost graphics card now leaves a line in `stderr.log` with the memory in use: the game with the graphics driver, free RAM, video memory and the shaders still waiting to be compiled. At log level Info the minute before is written too. `SHADGT_MEMORY_LOG=0` turns it off.
