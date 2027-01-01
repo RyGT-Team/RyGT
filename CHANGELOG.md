@@ -5,6 +5,7 @@ log and the existing documentation.
 
 ## Unreleased
 
+* FEAT-SGT-511: Wet road reflections at 16x, 32x and 64x make the mirrored picture larger on GT7 1.71 too. The place in the game's code was 4 bytes off, so the log said "unsupported executable" and the picture stayed 512x256.
 * FIX-SGT-609: on AMD cards the game no longer crashes in `amdvlk64.dll` while shaders are compiled, most of all with little RAM free. RyGT unloaded a shader once the parts made of it were done, as Vulkan allows, but AMD's driver reads it again when it puts such parts together. It stays now until they are gone. The driver could also take another shader's code from that place, which may be behind lost graphics cards too.
 * FIX-SGT-604: the graphics card no longer draws with another draw's shader. RyGT shares finished parts of shaders and told them apart by a number the driver gives each shader, which it gives again to another one once the first is released. The mix-up could lose the graphics card while shaders were compiled, most of all during the shader preparation and in the dealerships. They are told apart by their code now.
 * DIAG-SGT-601: the crash report also says how many compute jobs were left out because their shader was not built yet, and names the last eight with their time; at log level Info the same line comes at the normal end of a game. In a race such jobs are skipped, and later work may use what they would have written.
