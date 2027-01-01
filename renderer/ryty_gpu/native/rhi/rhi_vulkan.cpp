@@ -16,6 +16,7 @@
 #include <string_view>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <bit>
 #include <deque>
 #include <functional>
@@ -54,6 +55,7 @@
 #endif
 
 #include "ryty_gpu/native/debug_memory.h"
+#include "ryty_gpu/native/freed_memory.h"
 
 namespace Native::Rhi {
 #ifdef RYGT_VR_DEV
@@ -308,6 +310,7 @@ public:
     u32 recycle_usage = 0;
     MemoryKind recycle_memory = MemoryKind::DeviceLocal;
     bool recycle_reserved = false; // PERF-GTS-367: allocated in the upload copy reserve
+    bool fills = false; // DIAG-SGT-586: the GPU may fill it
 };
 
 class VulkanImage final : public Image {
@@ -582,7 +585,7 @@ public:
                              std::function<u64()> completed) override;
     void RecordPendingImageInit(CommandList& list) override;
     bool PendingImageInit() override {
-        return init_work.Any(init_mutex, pending_init);
+        return garbage_waits.load(std::memory_order_acquire) || init_work.Any(init_mutex, pending_init);
     }
 
     /// Destroys GPU objects once the GPU has run the lists recorded so far. Those are submitted
@@ -647,6 +650,37 @@ public:
         std::scoped_lock lock{retire_mutex};
         retired.push_back({now + 2, std::move(destroy)});
     }
+    /// DIAG-SGT-586: Retire, but once the GPU should be done with it, it stays a while longer (filled by `spoil`). It is retired
+    /// again after that, as the GPU may still be filling it.
+    void RetireFreed(FreedMemory::Kind kind, u64 bytes, std::function<void()> spoil, std::function<void()> destroy) {
+        if (!FreedMemory::Holds(kind)) {
+            Retire(std::move(destroy));
+            return;
+        }
+        Retire([this, kind, bytes, spoil = std::move(spoil), destroy = std::move(destroy)] {
+            if (FreedMemory::closing.load(std::memory_order_acquire)) {
+                destroy();
+                return;
+            }
+            if (FreedMemory::Get().garbage && spoil) spoil();
+            FreedMemory::Later(kind, bytes, [this, destroy] {
+                if (FreedMemory::closing.load(std::memory_order_acquire)) destroy();
+                else Retire(std::function<void()>{destroy});
+            });
+        });
+    }
+    /// Filled where the next list begins.
+    void Spoil(vk::Image image, vk::ImageAspectFlags aspect) {
+        std::scoped_lock lock{init_mutex};
+        spoiled_images.emplace_back(image, aspect);
+        garbage_waits.store(true, std::memory_order_release);
+    }
+    void Spoil(vk::Buffer buffer) {
+        std::scoped_lock lock{init_mutex};
+        spoiled_buffers.push_back(buffer);
+        garbage_waits.store(true, std::memory_order_release);
+    }
+    void RecordGarbage(Vulkan::CmdBuf cmd);
     u64 CompletedTick() const {
         if (external_completed) {
             return external_completed(); // PERF-SGT-496
@@ -696,6 +730,9 @@ public:
     vk::CommandPool init_pool;
     std::deque<std::pair<u64, vk::CommandBuffer>> init_used; // (tick, buffer)
     std::vector<std::pair<vk::Image, vk::ImageAspectFlags>> pending_init;
+    std::vector<std::pair<vk::Image, vk::ImageAspectFlags>> spoiled_images; // DIAG-SGT-586, under init_mutex
+    std::vector<vk::Buffer> spoiled_buffers;
+    std::atomic<bool> garbage_waits{false};
     // Retain a non-owning wrapper for the scheduler's semaphore until this
     // device finishes its timing thread and deferred-resource collection.
     std::unique_ptr<VulkanFence> external_fence_owner;
@@ -743,10 +780,21 @@ VulkanBuffer::~VulkanBuffer() {
         // PERF-GTS-362: kept for the next upload copy once the GPU is done with it.
         device.Retire([owner = &device, kept = VulkanDevice::RecycledBuffer{
                            buffer, allocation, mapped, address, recycle_bytes, recycle_usage,
-                           recycle_memory, recycle_reserved}] { owner->Recycle(kept); });
+                           recycle_memory, recycle_reserved}] {
+            if (FreedMemory::Get().garbage && kept.mapped) std::memset(kept.mapped, int(FreedMemory::Garbage & 0xff), kept.bytes); // DIAG-SGT-586
+            owner->Recycle(kept);
+        });
         return;
     }
-    device.Retire([dev = device.device, alloc = device.allocator, buffer = buffer,
+    // DIAG-SGT-586: imported memory is the caller's, who may give it away next: never held, never filled.
+    device.RetireFreed(allocation ? FreedMemory::Buffers : FreedMemory::Kind{}, size, [owner = &device, buffer = buffer, allocation = allocation, mapped = mapped, size = size, fills = fills] {
+        if (mapped) {
+            std::memset(mapped, int(FreedMemory::Garbage & 0xff), size);
+            vmaFlushAllocation(owner->allocator, allocation, 0, VK_WHOLE_SIZE);
+        } else if (fills) {
+            owner->Spoil(buffer);
+        }
+    }, [dev = device.device, alloc = device.allocator, buffer = buffer,
                    allocation = allocation, memory = memory] {
 #ifndef NDEBUG
         const auto destroy_start = std::chrono::steady_clock::now();
@@ -772,8 +820,21 @@ VulkanBuffer::~VulkanBuffer() {
 #endif
     });
 }
+/// DIAG-SGT-586: block-compressed pictures can't be cleared.
+static bool Clears(const ImageDesc& desc) {
+    const auto format = static_cast<VkFormat>(ToVk(desc.format));
+    return (desc.usage & ImageUsageTransferDst) != 0 && !(format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && format <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
+}
 VulkanImage::~VulkanImage() {
-    device.Retire([alloc = device.allocator, image = image, allocation = allocation] {
+    u64 held_bytes = 0;
+    if (FreedMemory::Holds(FreedMemory::Pictures) && allocation) {
+        VmaAllocationInfo held{};
+        vmaGetAllocationInfo(device.allocator, allocation, &held);
+        held_bytes = held.size;
+    }
+    device.RetireFreed(FreedMemory::Pictures, held_bytes, [owner = &device, image = image, clears = Clears(desc), aspect = AspectOf(ToVk(desc.format))] {
+        if (clears) owner->Spoil(image, aspect);
+    }, [alloc = device.allocator, image = image, allocation = allocation] {
 #ifndef NDEBUG
         const auto destroy_start = std::chrono::steady_clock::now();
 #endif
@@ -889,6 +950,7 @@ VulkanDevice::~VulkanDevice() {
 #endif
     std::ignore = device.waitIdle();
     Collect();
+    FreedMemory::Close(); // DIAG-SGT-586
     completed_resources.DrainAndStop();
     for (auto& retired_object : retired) {
         retired_object.destroy();
@@ -1218,6 +1280,7 @@ std::unique_ptr<Buffer> VulkanDevice::CreateBuffer(const BufferDesc& asked) {
 #ifdef RYGT_VR_DEV
     DebugMemory::Note(allocator, buffer, info);
 #endif
+    made->fills = bool(usage & vk::BufferUsageFlagBits::eTransferDst); // DIAG-SGT-586
     if (recycle_bytes) {
         made->recycle_bytes = recycle_bytes;
         made->recycle_usage = desc.usage;
@@ -1493,7 +1556,35 @@ void VulkanDevice::RecordImageInit(Vulkan::CmdBuf cmd,
     images.clear();
 }
 
+void VulkanDevice::RecordGarbage(Vulkan::CmdBuf cmd) { // DIAG-SGT-586
+    std::vector<std::pair<vk::Image, vk::ImageAspectFlags>> images;
+    std::vector<vk::Buffer> buffers;
+    {
+        std::scoped_lock lock{init_mutex};
+        images.swap(spoiled_images);
+        buffers.swap(spoiled_buffers);
+        garbage_waits.store(false, std::memory_order_release);
+    }
+    if (images.empty() && buffers.empty()) return;
+    const vk::MemoryBarrier2 all{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                                 .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                                 .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                                 .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
+    const vk::DependencyInfo dependency{.memoryBarrierCount = 1, .pMemoryBarriers = &all};
+    cmd.pipelineBarrier2(dependency);
+    for (const vk::Buffer buffer : buffers) cmd.fillBuffer(buffer, 0, VK_WHOLE_SIZE, FreedMemory::Garbage);
+    const vk::ClearColorValue bright{std::array<float, 4>{8.0e8f, 0.0f, 8.0e8f, 1.0f}};
+    const vk::ClearDepthStencilValue middle{0.5f, 0xff};
+    for (const auto& [image, aspect] : images) {
+        const vk::ImageSubresourceRange whole{aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+        if (aspect & vk::ImageAspectFlagBits::eColor) cmd.clearColorImage(image, vk::ImageLayout::eGeneral, bright, whole);
+        else cmd.clearDepthStencilImage(image, vk::ImageLayout::eGeneral, middle, whole);
+    }
+    cmd.pipelineBarrier2(dependency);
+}
+
 void VulkanDevice::RecordPendingImageInit(CommandList& list) {
+    if (garbage_waits.load(std::memory_order_acquire)) RecordGarbage(static_cast<VulkanCommandList&>(list).C());
     std::vector<std::pair<vk::Image, vk::ImageAspectFlags>> images;
     {
         std::scoped_lock lock{init_mutex};
