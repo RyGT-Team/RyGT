@@ -54,6 +54,8 @@ namespace RyGT
                 new Row { Action = "Throttle", Label = "Throttle pedal", Analog = true },
                 new Row { Action = "Brake", Label = "Brake pedal", Analog = true },
                 new Row { Action = "Clutch", Label = "Clutch pedal", Analog = true },
+                // FEAT-RT-192: the same optional analog handbrake row in the GT Sport window.
+                new Row { Action = "Handbrake", Label = "Handbrake", Analog = true },
                 new Row { Action = "R1", Label = "Shift up (right paddle, R1)" },
                 new Row { Action = "L1", Label = "Shift down (left paddle, L1)" },
                 new Row { Action = "Cross", Label = "Cross (confirm)" },
@@ -409,7 +411,9 @@ namespace RyGT
                 baseHats = deviceOrder.ToDictionary(id => id, id => (int[])devices[id].Hats.Clone());
                 detectUntil = DateTime.Now.AddSeconds(10);
                 status.Text = row.Analog
-                    ? "Now " + (row.Action == "Steering" ? "turn the wheel well to the RIGHT" : "press the " + row.Label.ToLowerInvariant() + " all the way") + "..."
+                    ? "Now " + (row.Action == "Steering" ? "turn the wheel well to the RIGHT"
+                        : row.Action == "Handbrake" ? "pull the handbrake all the way"
+                        : "press the " + row.Label.ToLowerInvariant() + " all the way") + "..."
                     : "Now press the button for " + row.Label + "...";
             }
         }

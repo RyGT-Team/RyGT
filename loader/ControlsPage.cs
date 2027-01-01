@@ -2203,6 +2203,12 @@ namespace RyGT
         {
             to.Controls.Add(new Heading("Wheel"));
             AddPicker(to, Wheel.Role.Device, "My wheel is");
+            // FEAT-RT-192: optional analog handbrake, detected like the pedal axes.
+            to.Controls.Add(Tip(ActionRow("Handbrake", "Detect", delegate
+            {
+                Pick("Handbrake");
+                if (wheel.Detecting == null) StartRebind();
+            }), "Optional analog handbrake lever or pedal axis. Click Detect and pull it all the way; the binding is saved as Handbrake = JOYAXIS:<n> in ryty-input.ini. The game only receives the handbrake when \"Game sees\" is set to a Fanatec or a MOZA."));
             to.Controls.Add(Tip(new SettingRow("Rotation", WheelSlider(90, 2880, 10, (char)0xB0 + "", () => wheel.Rotation, v => wheel.Rotation = v)),
                 "Degrees, as set in your wheel's software."));
             to.Controls.Add(Note(Restart));
