@@ -3635,6 +3635,26 @@ const ArcadeSite kPrepareTourSites[] = {
     {"gt7/menu/system/projects.swift", "Finalize", 35, 1, 2, 0, MakeTourSceneRelease, 0, 0, 12, 3, 9, 38},
 };
 
+// FEAT-GT7-821: GT7 1.73's SceneFaceEvent.LoadStage has 123 instructions (was 113), 10 locals
+// (was 9) and its final RETURN is at 121 (was 111).  The other four sites keep their counts
+// and insertion points.  Matching is by exact header values, so the two versions need their
+// own arrays and the game's version picks one.
+const ArcadeSite kPrepareTourSites173[] = {
+    {"gt7/menu/common_events/SceneFaceEvent.swift", "ExecChangeCarCommand", 33, 4, 1, 26, MakePrepareTour,
+     3, 0, 12, kPrepareLocals, kPrepareStatics},
+    {"gt7/menu/common_events/SceneFaceEvent.swift", "LoadStage", 123, 10, 3, 121, MakePrepareTour,
+     6, 0, 12, kPrepareLocals, kPrepareStatics, 56},
+    {"gt7/menu/app/mapview/events/MapFaceEvent.swift", "loadScene", 94, 8, 5, 92, MakePrepareTour,
+     5, 0, 12, kPrepareLocals, kPrepareStatics, 56},
+    {"gt7/menu/system/projects.swift", "Initialize", 130, 20, 1, 128, MakeTourScene, 0, 0, 12, 4, 9, 56},
+    {"gt7/menu/system/projects.swift", "Finalize", 35, 1, 2, 0, MakeTourSceneRelease, 0, 0, 12, 3, 9, 38},
+};
+
+std::span<const ArcadeSite> PrepareTourSites() {
+    return Gt7Is173() ? std::span<const ArcadeSite>{kPrepareTourSites173}
+                      : std::span<const ArcadeSite>{kPrepareTourSites};
+}
+
 #ifdef RYGT_VR_DEV
 // TEST-GT7-947 (test builds): RYGT_TEST_RACE=<course label>,<condition>[,<difficulty>] goes from the game's boot
 // straight into loading the Quick Race that World Circuits would start, with the garage's current car. The
@@ -4414,7 +4434,7 @@ u64 ReadScriptCopy(ScriptCopy& copy, u8* to, u64 size) {
             }
         }
         if (g_prepare_tour) {
-            ArcadeScriptPatch patch{data, kPrepareTourSites};
+            ArcadeScriptPatch patch{data, PrepareTourSites()};
             std::vector<u8> changed;
             if (patch.Run(changed)) {
                 std::fprintf(stderr,
