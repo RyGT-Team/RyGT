@@ -147,6 +147,8 @@ void NativeRenderer::Splice(std::source_location where) {
     s.gather_bytes = 0; // FIX-SGT-282
     device->Collect(); // objects the GPU finished with (staging buffers of uploads)
     s.wrapped_list.reset();
+    NoteSplicedCommands(boundary_signal, s.commands); // PERF-SGT-606
+    s.commands = 0;
     s.list = nullptr;
     s.cmd = CmdBuf{};
     s.rendering = false;

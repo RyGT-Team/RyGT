@@ -31,6 +31,8 @@ namespace AmdGpu {
 template <typename Job, u32 JobsAChunk = 16, u32 MaxChunks = 32>
 class DrawSection {
 public:
+    static constexpr u32 ChunkJobs = JobsAChunk;
+    static constexpr u32 MaxChunksCount = MaxChunks;
     static constexpr u32 MaxJobs = JobsAChunk * MaxChunks;
 
     struct alignas(64) Chunk {

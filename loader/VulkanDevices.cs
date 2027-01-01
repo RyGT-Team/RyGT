@@ -91,6 +91,12 @@ namespace RyGT
             return false;
         }
 
+        /// Whether the game runs on a GPU that supports multi-recorder sections (NVIDIA or AMD).
+        internal static bool PlaysOnMultithreadedGpu(IList<VulkanDevice> devices, string uuid, int index)
+        {
+            return PlaysOnNvidia(devices, uuid, index) || PlaysOnRadeon(devices, uuid, index);
+        }
+
         public static List<VulkanDevice> Enumerate()
         {
             IntPtr instance = IntPtr.Zero, application = IntPtr.Zero, devices = IntPtr.Zero;

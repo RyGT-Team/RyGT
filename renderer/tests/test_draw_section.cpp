@@ -15,6 +15,7 @@
 
 #include "video_core/amdgpu/draw_section.h"
 #include "video_core/amdgpu/regs_delta.h"
+#include "video_core/renderer_vulkan/section_batch.h"
 
 namespace {
 
@@ -351,6 +352,274 @@ TEST(DrawSection, EveryRecorderHasTheRegistersOfItsDraws) {
         }
         since.OrInto(dirty); // the main recorder's next draw brings what the others' chunks had
     }
+}
+
+// PERF-SGT-606: regression tests for FIX-SGT-573 command batching inside multi-recorder sections.
+
+TEST(SectionBatchPlan, EnforcesAmd64LimitAcrossLongSharedPassesAndPriorUnsent) {
+    using Vulkan::SectionBatchPlan;
+    using Vulkan::SectionBatchAudit;
+
+    for (const u32 limit : {16u, 24u, 32u, 48u, 64u, 128u, 512u}) {
+        for (const u32 prior : {0u, 1u, 4u, 15u, 16u, 32u, 48u, 49u, 63u, 64u}) {
+            if (prior > limit) continue;
+            const auto plan = SectionBatchPlan::Make(limit, 16u, 32u, prior);
+            EXPECT_GE(plan.first_chunks, 1u);
+            EXPECT_GE(plan.next_chunks, 1u);
+            EXPECT_LE(plan.EffectivePrior() + plan.first_chunks * 16u, limit)
+                << "limit=" << limit << " prior=" << prior;
+            EXPECT_LE(plan.next_chunks * 16u, limit) << "limit=" << limit;
+            if (prior + 16u > limit && prior > 0) {
+                EXPECT_TRUE(plan.flush_before) << "limit=" << limit << " prior=" << prior;
+                EXPECT_EQ(plan.EffectivePrior(), 0u);
+            } else {
+                EXPECT_FALSE(plan.flush_before) << "limit=" << limit << " prior=" << prior;
+                EXPECT_EQ(plan.EffectivePrior(), prior);
+            }
+
+            // Simulate a full 512-draw shared pass (32 chunks of 16, mixing direct & indirect draws)
+            // plus partial final chunks and subsequent ordinary draws.
+            for (const u32 total_draws : {0u, 1u, 16u, 48u, 64u, 65u, 128u, 250u, 320u, 512u}) {
+                std::vector<u32> chunks;
+                u32 left = total_draws;
+                while (left != 0) {
+                    const u32 n = std::min(left, 16u);
+                    chunks.push_back(n);
+                    left -= n;
+                }
+                std::array<u32, 32> batch_draws{};
+                const u32 used = plan.SumBatchDraws(chunks, batch_draws);
+                EXPECT_EQ(used, plan.BatchCount(static_cast<u32>(chunks.size())));
+                EXPECT_LE(used, plan.MaxBatches());
+
+                SectionBatchAudit audit{};
+                u32 accounted_draws = 0;
+                if (plan.flush_before) {
+                    EXPECT_FALSE(audit.RecordSubmit(prior, limit, false));
+                }
+                u32 trailing_unsent = 0;
+                for (u32 b = 0; b < used; ++b) {
+                    accounted_draws += batch_draws[b];
+                    const u32 cmds = (b == 0 ? plan.EffectivePrior() : 0u) + batch_draws[b];
+                    EXPECT_LE(cmds, limit) << "limit=" << limit << " prior=" << prior
+                                           << " draws=" << total_draws << " batch=" << b;
+                    if (b + 1 < used) {
+                        EXPECT_FALSE(audit.RecordSubmit(cmds, limit, true));
+                    } else if (cmds >= limit) {
+                        EXPECT_FALSE(audit.RecordSubmit(cmds, limit, true));
+                        trailing_unsent = 0;
+                    } else {
+                        trailing_unsent = cmds;
+                    }
+                }
+                EXPECT_EQ(accounted_draws, total_draws);
+
+                // Subsequent ordinary draws after CloseSection must also honor `limit` with trailing_unsent.
+                for (u32 ord = 0; ord < 80; ++ord) {
+                    ++trailing_unsent;
+                    if (trailing_unsent >= limit) {
+                        EXPECT_FALSE(audit.RecordSubmit(trailing_unsent, limit, false));
+                        trailing_unsent = 0;
+                    }
+                }
+                if (trailing_unsent > 0) {
+                    EXPECT_FALSE(audit.RecordSubmit(trailing_unsent, limit, false));
+                }
+                EXPECT_EQ(audit.Peek().over_limit, 0u);
+                EXPECT_LE(audit.Peek().max_commands, limit);
+            }
+        }
+    }
+}
+
+TEST(SectionBatchPlan, Nvidia512KeepsSingleSubListWithoutOverhead) {
+    using Vulkan::SectionBatchPlan;
+    const auto plan = SectionBatchPlan::Make(512u, 16u, 32u, 0u);
+    EXPECT_FALSE(plan.flush_before);
+    EXPECT_EQ(plan.first_chunks, 32u);
+    EXPECT_EQ(plan.next_chunks, 32u);
+    EXPECT_EQ(plan.MaxBatches(), 1u);
+    EXPECT_EQ(plan.BatchCount(32u), 1u);
+    EXPECT_TRUE(plan.IsBatchStart(0u));
+    for (u32 c = 1; c < 32; ++c) {
+        EXPECT_FALSE(plan.IsBatchStart(c));
+        EXPECT_EQ(plan.BatchOfChunk(c), 0u);
+    }
+}
+
+TEST(SectionBatchPlan, AuditDetectsUnpatchedBypassAndTracksHistogram) {
+    using Vulkan::SectionBatchAudit;
+    SectionBatchAudit audit{};
+    EXPECT_FALSE(audit.RecordSubmit(48, 64, true));
+    EXPECT_FALSE(audit.RecordSubmit(64, 64, true));
+    EXPECT_TRUE(audit.RecordSubmit(320, 64, true)); // reproduces unpatched #488 bypass
+    EXPECT_TRUE(audit.RecordSubmit(512, 64, true));
+    const auto snap = audit.Take();
+    EXPECT_EQ(snap.submits, 4u);
+    EXPECT_EQ(snap.section_submits, 4u);
+    EXPECT_EQ(snap.over_limit, 2u);
+    EXPECT_EQ(snap.max_commands, 512u);
+    EXPECT_EQ(snap.total_commands, 48u + 64u + 320u + 512u);
+    EXPECT_EQ(snap.hist[2], 1u); // 33..48
+    EXPECT_EQ(snap.hist[3], 1u); // 49..64
+    EXPECT_EQ(snap.hist[6], 2u); // 257..512
+    EXPECT_EQ(audit.Peek().submits, 0u);
+}
+
+/// Multi-recorder concurrent simulation with AMD 64-command sub-list rotation, mixed direct/indirect
+/// draws, mid-section cuts, async-compute retirement tick tracking, and strict state invalidation
+/// whenever a chunk begins a new secondary command list (even if taken by the same recorder).
+TEST(SectionBatchPlan, MultiRecorderSubListRotationPreservesOrderStateAndRetireTicks) {
+    using BigSection = AmdGpu::DrawSection<u32, 16, 32>;
+    using Vulkan::SectionBatchPlan;
+    using Vulkan::SectionBatchAudit;
+
+    constexpr u32 Limit = 64;
+    constexpr u32 Helpers = 2; // 3 recorders total
+    std::mt19937 rng{20261231};
+    SectionBatchAudit audit{};
+    u64 current_tick = 100;
+
+    for (u32 round = 0; round < 60; ++round) {
+        const u32 prior = rng() % 65; // 0..64 unsent before OpenSection
+        const auto plan = SectionBatchPlan::Make(Limit, 16u, 32u, prior);
+        if (plan.flush_before) {
+            EXPECT_FALSE(audit.RecordSubmit(prior, Limit, false));
+            ++current_tick;
+        }
+        const u64 open_tick = current_tick;
+
+        BigSection section;
+        section.Open(Helpers);
+        const u32 total_draws = (round % 5 == 0) ? 512u : (32u + rng() % 481u);
+        std::vector<u32> expected_order;
+        expected_order.reserve(total_draws);
+        for (u32 d = 0; d < total_draws; ++d) {
+            // Mix direct (bit 31 = 0) and indirect (bit 31 = 1) draw tags.
+            const u32 tag = d | ((d % 7 == 0) ? (1u << 31) : 0u);
+            expected_order.push_back(tag);
+            section.Push(u32(tag));
+        }
+        section.Close();
+
+        struct RecordedChunk {
+            std::vector<u32> draws;
+            bool invalidated_state = false;
+        };
+        std::array<std::vector<RecordedChunk>, Helpers + 1> rings;
+        for (auto& r : rings) r.reserve(BigSection::MaxChunksCount);
+        section.Begin(BigSection::Way::Shared);
+
+        const auto record_worker = [&](u32 who) {
+            u32 last_chunk = ~0u - 1;
+            auto take_next = [&]() -> BigSection::Chunk* {
+                if (who == 0) {
+                    // Cut occasionally mid-section on main recorder to test partial sections + TakeAlone.
+                    const bool cut_now = (round % 7 == 3) && (last_chunk != ~0u - 1) && (last_chunk >= 5);
+                    return section.TakeOrCut([cut_now] { return cut_now; });
+                }
+                return section.Take();
+            };
+            while (auto* chunk = take_next()) {
+                const bool must_invalidate =
+                    (chunk->number != last_chunk + 1) || plan.IsBatchStart(chunk->number);
+                RecordedChunk rec{};
+                rec.invalidated_state = must_invalidate;
+                for (u32 i = 0; i < chunk->count; ++i) rec.draws.push_back(chunk->jobs[i]);
+                const u64 idx = rings[who].size();
+                rings[who].push_back(std::move(rec));
+                last_chunk = chunk->number;
+                section.Finish(*chunk, &rings[who], idx, idx + 1);
+            }
+        };
+
+        std::vector<std::vector<u32>> sub_lists(plan.MaxBatches());
+        std::vector<bool> sub_list_has_fresh_state(plan.MaxBatches(), false);
+        std::thread replay_thread([&] {
+            u32 current_batch = 0;
+            for (u32 number = 0;; ++number) {
+                auto* chunk = section.WaitChunk(number);
+                if (!chunk) break;
+                const u32 batch = plan.BatchOfChunk(number);
+                if (batch != current_batch) {
+                    ASSERT_EQ(batch, current_batch + 1);
+                    current_batch = batch;
+                }
+                const auto& ring = *static_cast<const std::vector<RecordedChunk>*>(chunk->ring);
+                const auto& rec = ring[chunk->from];
+                if (plan.IsBatchStart(number)) {
+                    EXPECT_TRUE(rec.invalidated_state)
+                        << "round=" << round << " chunk=" << number << " batch=" << batch;
+                    sub_list_has_fresh_state[batch] = rec.invalidated_state;
+                }
+                for (u32 tag : rec.draws) sub_lists[batch].push_back(tag);
+            }
+            section.Replayed();
+        });
+
+        std::thread h1([&] { if (section.Join() == BigSection::Way::Shared) record_worker(1); section.Leave(); });
+        std::thread h2([&] { if (section.Join() == BigSection::Way::Shared) record_worker(2); section.Leave(); });
+        record_worker(0);
+        const u32 shared_chunks = section.WaitRecorded();
+        replay_thread.join();
+        h1.join();
+        h2.join();
+
+        std::vector<u32> chunk_counts(shared_chunks);
+        for (u32 i = 0; i < shared_chunks; ++i) chunk_counts[i] = section.DrawsOf(i);
+        std::array<u32, 32> batch_draws{};
+        const u32 used_batches = plan.SumBatchDraws(chunk_counts, batch_draws);
+
+        std::vector<u32> observed_order;
+        observed_order.reserve(total_draws);
+        for (u32 b = 0; b < used_batches; ++b) {
+            EXPECT_EQ(sub_lists[b].size(), batch_draws[b]);
+            if (batch_draws[b] > 0) {
+                EXPECT_TRUE(sub_list_has_fresh_state[b]);
+            }
+            for (u32 tag : sub_lists[b]) observed_order.push_back(tag);
+            const u32 cmds = (b == 0 ? plan.EffectivePrior() : 0u) + batch_draws[b];
+            EXPECT_LE(cmds, Limit);
+            if (b + 1 < used_batches) {
+                EXPECT_FALSE(audit.RecordSubmit(cmds, Limit, true));
+                ++current_tick;
+            }
+        }
+        const u64 final_tick = current_tick;
+        // Async compute & resource retirement must cover every sub-batch of this section.
+        EXPECT_EQ(final_tick, open_tick + used_batches - 1);
+
+        // Drain any remaining chunks taken alone after a mid-section cut.
+        u32 unsent = (used_batches == 1 ? plan.EffectivePrior() : 0u) + batch_draws[used_batches - 1];
+        if (unsent >= Limit) {
+            EXPECT_FALSE(audit.RecordSubmit(unsent, Limit, true));
+            unsent = 0;
+            ++current_tick;
+        }
+        while (auto* chunk = section.TakeAlone([] {})) {
+            for (u32 i = 0; i < chunk->count; ++i) {
+                observed_order.push_back(chunk->jobs[i]);
+                if (++unsent >= Limit) {
+                    EXPECT_FALSE(audit.RecordSubmit(unsent, Limit, false));
+                    unsent = 0;
+                    ++current_tick;
+                }
+            }
+            section.Through(*chunk);
+        }
+        if (unsent > 0) {
+            EXPECT_FALSE(audit.RecordSubmit(unsent, Limit, false));
+            ++current_tick;
+        }
+        section.Leave();
+        ASSERT_TRUE(section.Idle());
+        EXPECT_EQ(observed_order, expected_order) << "round=" << round;
+    }
+
+    const auto snap = audit.Take();
+    EXPECT_GT(snap.section_submits, 0u);
+    EXPECT_EQ(snap.over_limit, 0u);
+    EXPECT_LE(snap.max_commands, Limit);
 }
 
 } // namespace

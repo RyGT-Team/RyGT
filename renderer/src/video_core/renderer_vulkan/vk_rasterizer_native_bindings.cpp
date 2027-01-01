@@ -280,7 +280,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             switch (desc.buffer_type) {
             case Shader::BufferType::GdsBuffer:
                 info = {Handle<VkBuffer_T>(gds->NativeHandle()), 0, gds->Size()};
-                gds_ticks[size_t(in_async)] = r.scheduler.CurrentTick(); // PERF-SGT-500
+                gds_ticks[size_t(in_async)] = RecordingTick(); // PERF-SGT-500
                 break;
             case Shader::BufferType::Flatbuf: {
                 const u32 size = static_cast<u32>(stage.flattened_ud_buf.size() * sizeof(u32));
@@ -2189,7 +2189,7 @@ bool NativeRenderer::AheadCommit(u64 position, u32 size, vk::DescriptorBufferInf
     const u64 capacity = arena.capacity;
     const u64 offset = position & (capacity - 1);
     // The list being recorded binds them: the segments wait for the GPU to run it.
-    const u64 tick = r.scheduler.CurrentTick() + 1;
+    const u64 tick = RecordingTick() + 1;
     const u64 mark = ((position / capacity) << AheadArena::TickBits) |
                      (tick & AheadArena::TickMask);
     const u64 first = offset >> AheadArena::SegmentBits;
@@ -2520,7 +2520,7 @@ void NativeRenderer::DropLongSets(std::span<const u64> dead_handles) {
     for (const u64 handle : dead_handles) {
         long_sets.dead_ring[long_sets.dead_count++ % long_sets.dead_ring.size()] = handle; // PERF-GTS-398
         // The open list may have bound the set: it is written again only after the GPU ran it.
-        const u64 tick = r.scheduler.CurrentTick() + 1;
+        const u64 tick = RecordingTick() + 1;
         const bool had_sets = long_sets.users.Drop(handle, [&](u64 hash, u64 check) {
             vk::DescriptorSet set{};
             u64 layout = 0;
@@ -2543,7 +2543,7 @@ void NativeRenderer::DropLongSets(std::span<const u64> dead_handles) {
 
 void NativeRenderer::FlushLongSets() {
     // The open list may bind these sets: the pools are reset once the GPU ran it.
-    const u64 tick = r.scheduler.CurrentTick() + 1;
+    const u64 tick = RecordingTick() + 1;
     {
         std::scoped_lock pool_lock{pool_mutex};
         for (const auto pool : long_sets.pools) {
@@ -2823,7 +2823,7 @@ u64 ImageHandle(const vk::DescriptorImageInfo& info) {
 u64 NativeRenderer::SettleHeap(BindlessHeap& heap) {
     bool died = false;
     // As Slots: the open list may read a dropped slot, so it frees after that list ran.
-    const u64 sequence = heap.Settle(r.scheduler.CurrentTick() + 1, died);
+    const u64 sequence = heap.Settle(RecordingTick() + 1, died);
     if (died) g_buffer_size_epoch.fetch_add(1, std::memory_order_release); // buffers died too
     return sequence;
 }
@@ -2834,7 +2834,7 @@ u32 NativeRenderer::HeapSlot(BindlessHeap& heap, u64 handle, u32 kind) {
     slot = 0;
     const u64 start = Native::MemoCountsOn() ? __rdtsc() : 0; // FEAT-SGT-086
     const u8 wanted = u8(kind);
-    if (heap.Slots({&handle, 1}, {&wanted, 1}, {&slot, 1}, r.scheduler.CurrentTick() + 1,
+    if (heap.Slots({&handle, 1}, {&wanted, 1}, {&slot, 1}, RecordingTick() + 1,
                    [this](u64 tick) { return r.scheduler.IsFree(tick); })) {
         g_buffer_size_epoch.fetch_add(1, std::memory_order_release); // buffers died too
     }
@@ -4188,7 +4188,7 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
     // Destroyed views and samplers leave the heap before the lookup (their handle values may
     // come back for new objects); a thread's own answers serve while none died.
     // (Both ways compared: from the heap's own map, so that a kept slot is not checked by itself.)
-    if (heap->Slots(handles, kinds, slots, r.scheduler.CurrentTick() + 1,
+    if (heap->Slots(handles, kinds, slots, RecordingTick() + 1,
                     [this](u64 tick) { return r.scheduler.IsFree(tick); }, b.verify_tables)) {
         g_buffer_size_epoch.fetch_add(1, std::memory_order_release); // buffers died too
     }
@@ -4230,7 +4230,7 @@ void NativeRenderer::CheckUploaded(const DrawBindings& b, u32 sets, bool pushed,
             std::fprintf(stderr, "[vr] repeat table check: %s, set %u word %zu (%s%s)\n", what, set, word, pushed ? "drawn" : "not drawn", told ? ", told to the sharp view" : "");
         }
     };
-    const bool same_list = t_uploaded_tables.tick == r.scheduler.CurrentTick() + 1;
+    const bool same_list = t_uploaded_tables.tick == RecordingTick() + 1;
     for (u32 set = 0; set < b.tables.size(); ++set) {
         if (!(sets & (1u << set))) continue;
         const auto& table = b.tables[set];
@@ -4279,10 +4279,11 @@ bool NativeRenderer::UploadTables(DrawBindings& b, std::span<const std::vector<u
         VkBuffer buffer = VK_NULL_HANDLE;
         u64 index = ~0ull;
         u64 tick = 0;
+        u64 serial = 0;
         u32 slot = 0;
     };
     static thread_local OpenWindow window;
-    const u64 list_tick = r.scheduler.CurrentTick() + 1;
+    const u64 list_tick = RecordingTick() + 1;
     for (u32 set = 0; set < Backend::MaxDescriptorSets; ++set) {
         if (!(used & (1u << set))) continue;
         const u32 bytes = u32(tables[set].size() * sizeof(u32));
@@ -4302,7 +4303,8 @@ bool NativeRenderer::UploadTables(DrawBindings& b, std::span<const std::vector<u
         }
         std::memcpy(data, tables[set].data(), bytes);
         const u64 index = offset / BindlessHeap::WindowStride;
-        if (window.buffer != VkBuffer(buffer) || window.index != index || window.tick != list_tick) {
+        if (window.buffer != VkBuffer(buffer) || window.index != index || window.tick != list_tick ||
+            window.serial != s.serial) {
             const u64 start = index * BindlessHeap::WindowStride;
             // Allocate took the table from the stream's newest chunk.
             const u64 whole = s.chunks.empty() ? 0 : s.chunks.back().buffer->Size();
@@ -4318,7 +4320,7 @@ bool NativeRenderer::UploadTables(DrawBindings& b, std::span<const std::vector<u
                 b.failed = true;
                 return false;
             }
-            window = {VkBuffer(buffer), index, list_tick, slot};
+            window = {VkBuffer(buffer), index, list_tick, s.serial, slot};
         }
         const u64 in_window = offset - index * BindlessHeap::WindowStride;
         b.push.SetBindlessTable(set, u64(window.slot) | (in_window << 32));
@@ -4401,7 +4403,7 @@ u32 NativeRenderer::KeptAllocate(u32 bytes) {
 void NativeRenderer::KeptRetire(u32 block) {
     if (block == ~0u) return;
     // The list open now may read it: free once the GPU ran that list.
-    kept_arena.retiring.emplace_back(r.scheduler.CurrentTick() + 1, block);
+    kept_arena.retiring.emplace_back(RecordingTick() + 1, block);
     --kept_arena.blocks;
 }
 
@@ -5034,7 +5036,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
             }
             if (!StoreLongSet(key_hash, key_check, layout, set, handles)) {
                 // FIX-GTS-503: written again once the GPU ran this list.
-                long_sets.retired.push_back({r.scheduler.CurrentTick() + 1, layout_key, set});
+                long_sets.retired.push_back({RecordingTick() + 1, layout_key, set});
             }
         } else if (cacheable) s.descriptor_sets.Store(key_hash, descriptor_key, set);
         sets[index] = set;

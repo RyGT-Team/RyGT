@@ -41,21 +41,21 @@ namespace RyGT
 
     partial class LoaderForm
     {
-        /// Whether GT7 runs on an NVIDIA card; false when the cards cannot be listed.
-        static bool OnNvidia(string uuid, int index)
+        /// Whether GT7 runs on an NVIDIA or AMD card; false when the cards cannot be listed.
+        static bool OnMultithreadedGpu(string uuid, int index)
         {
-            try { return VulkanDevices.PlaysOnNvidia(VulkanDevices.Enumerate(), uuid ?? "", index); }
+            try { return VulkanDevices.PlaysOnMultithreadedGpu(VulkanDevices.Enumerate(), uuid ?? "", index); }
             catch { return false; }
         }
 
         void AddRendererThreads(TableLayoutPanel page, TableLayoutPanel panel)
         {
             var renderer = new DarkComboBox { Name = "RendererThreads", DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, FlatStyle = FlatStyle.Flat, AccessibleName = "Renderer" };
-            bool nvidia = OnNvidia(ReadStringSetting("Vulkan", "device_uuid", ""), ReadIntSetting("Vulkan", "gpu_id", -1));
+            bool supportedGpu = OnMultithreadedGpu(ReadStringSetting("Vulkan", "device_uuid", ""), ReadIntSetting("Vulkan", "gpu_id", -1));
             renderer.Items.AddRange(new object[] { "Native (default)", "Native (Multithreaded)" });
             panel.Controls.Add(new SettingRow("Renderer", renderer) { NoLine = true });
             var hint = Hint("Multithreaded: three processor threads draw the long parts of a picture together instead of one, for more pictures a second in races with many cars. " +
-                            (nvidia ? "NVIDIA cards only, on a monitor; in a headset the game runs as with Native. " : "It needs an NVIDIA card: with this one the game runs as with Native. ") +
+                            (supportedGpu ? "NVIDIA and AMD cards, on a monitor; in a headset the game runs as with Native. " : "It needs an NVIDIA or AMD card: with this one the game runs as with Native. ") +
                             RendererThreads.Advice + " Takes effect when the game starts.");
             hint.Name = "RendererThreadsHint";
             panel.Controls.Add(hint);

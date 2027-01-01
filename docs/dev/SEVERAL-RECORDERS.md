@@ -2,9 +2,15 @@
 
 `SHADGT_RECORDERS=2` to `4` lets several threads of the renderer record a game's long passes together; the launcher's
 Renderer list calls it "Native (Multithreaded)". Without it there is one recorder, as before. It needs the native renderer,
-bindless and an NVIDIA card. In GT Sport it works in races, where the command thread chooses the pipelines. In a headset,
+bindless and an NVIDIA or AMD card. In GT Sport it works in races, where the command thread chooses the pipelines. In a headset,
 or with the UI drawn at screen resolution (`SHADGT_UI_HIRES`; GT Sport on a screen filled from its 16:9 picture has that too), there is one recorder. When something stands in its way the log says what: `PERF-SGT-516 (SHADGT_RECORDERS): one recorder,
 because ...` (`MakeSections`, `StartSections` and `NativeRenderer::WhyNoSections`).
+
+On AMD GPUs (`PERF-SGT-606`), `FIX-SGT-573` submits graphics work at most every 64 commands (`SHADGT_BATCH_COMMANDS`). Shared passes still
+record their chunks in parallel across recorders, while `OpenSection` and `CloseSection` rotate secondary command lists at
+chunk boundaries (`SectionBatchPlan`, `section_batch.h`) and submit each sub-batch separately so no Vulkan submission
+exceeds the configured batch limit; `SHADGT_BATCH_AUDIT=1` (on by default in Diagnostics builds) verifies actual
+commands per submission. One recorder remains the default everywhere.
 
 One recorder is the default everywhere; several are the player's choice. The launcher's lists advise against them with 6
 cores or fewer: the game already fills those, and players with 6 cores fell from about 50 to 30 fps when one renderer

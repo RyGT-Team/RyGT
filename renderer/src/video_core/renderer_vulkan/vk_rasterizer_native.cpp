@@ -519,7 +519,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     ASSERT_MSG(device, "NAT-100: no native device");
     const VkSemaphore semaphore = r.scheduler.GetWorkSemaphore()->Handle();
     timeline = device->ImportFence(reinterpret_cast<u64>(semaphore));
-    device->UseExternalTimeline(timeline.get(), [this] { return r.scheduler.CurrentTick(); });
+    device->UseExternalTimeline(timeline.get(), [this] { return RecordingTick(); });
     StartAsync(); // FEAT-GT7-300
     InitSecondQueue(); // PERF-SGT-496
     InitFrameCopy(); // PERF-GT7-303
@@ -1244,6 +1244,8 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
     s.gathers.clear(); // PERF-GTS-365: they went with the list
     s.gather_max = 0;
     s.gather_bytes = 0; // FIX-SGT-282
+    NoteSplicedCommands(ActiveSubmissionTick(), s.commands); // PERF-SGT-606
+    s.commands = 0;
     s.list = nullptr;
     s.cmd = CmdBuf{};
     ++s.serial;        // OPT-015: the list's upload memory retires with it

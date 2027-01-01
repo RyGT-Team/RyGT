@@ -888,13 +888,90 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> sa
     }
 }
 
+u32 NativeRenderer::BatchCommands() const {
+    return SpliceAfter(r.instance.GetDriverID());
+}
+
+u64 NativeRenderer::ActiveSubmissionTick() const noexcept {
+    const u64 active = ActiveSubmitSignal();
+    return active != 0 ? active : r.scheduler.CurrentTick();
+}
+
+u64 NativeRenderer::RecordingTick() const noexcept {
+    const u64 sec = section_retire_tick.load(std::memory_order_acquire);
+    return sec != 0 ? sec : r.scheduler.CurrentTick();
+}
+
+u32 NativeRenderer::UnsentInCurrentTick() const noexcept {
+    return unsent_tick == ActiveSubmissionTick() ? unsent_commands : 0u;
+}
+
+void NativeRenderer::NoteSplicedCommands(u64 tick, u32 commands) noexcept {
+    if (commands == 0) {
+        return;
+    }
+    if (unsent_tick != tick) {
+        unsent_tick = tick;
+        unsent_commands = 0;
+    }
+    unsent_commands += commands;
+}
+
+void NativeRenderer::NoteSubmitAudit() {
+    const u64 tick = ActiveSubmissionTick();
+    u32 submitted = 0;
+    if (unsent_tick == tick) {
+        submitted = std::exchange(unsent_commands, 0u);
+    }
+    READ_ONCE(bool, audit_once);
+    const bool audit_on = audit_once([] {
+        if constexpr (Common::DiagnosticsBuilt) {
+            return true;
+        }
+        const char* env = std::getenv("SHADGT_BATCH_AUDIT");
+        return env && env[0] == '1';
+    });
+    if (!audit_on || submitted == 0) {
+        return;
+    }
+    const u32 limit = BatchCommands();
+    const bool from_section = auditing_section_submit;
+    const bool bypassed = batch_audit.RecordSubmit(submitted, limit, from_section);
+    if (bypassed) {
+        static std::atomic<u32> warn_count{0};
+        if (warn_count.fetch_add(1, std::memory_order_relaxed) < 20) {
+            LOG_WARNING(Render_Vulkan,
+                        "PERF-SGT-606 batch audit: submission exceeded FIX-SGT-573 limit "
+                        "({} > {} commands, section={})",
+                        submitted, limit, from_section ? 1 : 0);
+        }
+    }
+    static auto last_report = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_report >= std::chrono::seconds{10}) {
+        last_report = now;
+        const auto snap = batch_audit.Take();
+        if (snap.submits != 0) {
+            const double avg = double(snap.total_commands) / double(snap.submits);
+            LOG_WARNING(Render_Vulkan,
+                        "PERF-SGT-606 batch audit (limit={}): submits={} (section={}) avg={:.1f} "
+                        "max={} over_limit={} hist[<=16:{},17-32:{},33-48:{},49-64:{},65-128:{},"
+                        "129-256:{},257-512:{},>512:{}]",
+                        limit, snap.submits, snap.section_submits, avg, snap.max_commands,
+                        snap.over_limit, snap.hist[0], snap.hist[1], snap.hist[2], snap.hist[3],
+                        snap.hist[4], snap.hist[5], snap.hist[6], snap.hist[7]);
+        }
+    }
+}
+
 void NativeRenderer::ChunkFlushCheck() {
     // Long lists are run and submitted as they grow, so the GPU starts on them (as the old
     // path's SubmitChunkIfNeeded does).
-    if (in_async) {
-        return; // FEAT-GT7-300: submitted when its guest submission ends
+    if (in_async || Ctx().section != nullptr) {
+        return; // FEAT-GT7-300: submitted at guest submit end; sections split by SectionBatchPlan
     }
-    if (Ctx().stream.commands >= SpliceAfter(r.instance.GetDriverID())) {
+    const u32 total = UnsentInCurrentTick() + Ctx().stream.commands;
+    if (total >= BatchCommands()) {
         Splice();
         r.scheduler.Flush();
         return;
@@ -916,7 +993,7 @@ void NativeRenderer::ChunkFlushCheck() {
         if (*env == '-' || end == env || *end || value > UINT32_MAX) return 128u;
         return std::max<u32>(u32(value), 1u);
     }();
-    if (feed_min == 0 || Ctx().stream.commands < feed_min || (Ctx().stream.commands & 15) != 0) {
+    if (feed_min == 0 || total < feed_min || (Ctx().stream.commands & 15) != 0) {
         return;
     }
     // PERF-GTS-397: not while a parallel pass is open. With parallel recording the GPU is

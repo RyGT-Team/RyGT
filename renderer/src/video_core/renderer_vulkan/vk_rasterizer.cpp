@@ -47,6 +47,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         buffer_cache.SubmitPendingArenaBinds(info);
 #ifdef RYTY_GPU
         if (native) {
+            native->NoteSubmitAudit(); // PERF-SGT-606
             native->WaitForAsync(info);
         }
 #endif

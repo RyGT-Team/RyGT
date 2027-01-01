@@ -2022,6 +2022,13 @@ namespace RyGT
             Check(VulkanDevices.PlaysOnNvidia(cards, "", -1) && VulkanDevices.PlaysOnNvidia(cards, "BB", 0) && VulkanDevices.PlaysOnNvidia(cards, "", 1) &&
                   !VulkanDevices.PlaysOnNvidia(cards, "aa", 1) && !VulkanDevices.PlaysOnNvidia(cards, "", 0) && !VulkanDevices.PlaysOnNvidia(cards, "cc", -1) &&
                   !VulkanDevices.PlaysOnNvidia(cards.GetRange(0, 1), "", -1), "Renderer: which card the game plays on");
+            // Multithreaded recording is supported on both NVIDIA and AMD cards, not Intel Arc.
+            var amdAndIntel = new List<VulkanDevice> { new VulkanDevice { Index = 0, Name = "AMD Radeon RX 6600 XT", Uuid = "dd" }, new VulkanDevice { Index = 1, Name = "Intel(R) Arc(TM) A750 Graphics", Uuid = "ee" } };
+            Check(VulkanDevices.PlaysOnMultithreadedGpu(cards, "", -1) && VulkanDevices.PlaysOnMultithreadedGpu(cards, "aa", 0) &&
+                  VulkanDevices.PlaysOnMultithreadedGpu(cards.GetRange(0, 1), "", -1) &&
+                  VulkanDevices.PlaysOnMultithreadedGpu(amdAndIntel, "dd", 0) &&
+                  !VulkanDevices.PlaysOnMultithreadedGpu(amdAndIntel, "ee", 1) &&
+                  !VulkanDevices.PlaysOnMultithreadedGpu(amdAndIntel.GetRange(1, 1), "", -1), "Renderer: NVIDIA and AMD support multithreaded recording");
             // FEAT-GT7-1282
             var where = new List<EnvVar>();
             Check(!VrDetail.ReadVr(where), "Play on: the monitor without the variable");

@@ -33,6 +33,65 @@
 namespace Vulkan {
 
 namespace {
+/// Immutable copy of a section's dynamic rendering attachments (always eLoad;
+/// SectionRefusal rejects clears and smooth mirrors, MakeSections rejects VR). Captured by value
+/// into OpenSection's replay control lambda so VkCommands can rotate secondary command lists
+/// between sub-batches without touching renderer state.
+struct SectionRenderPass {
+    std::array<vk::RenderingAttachmentInfo, 8> colors{};
+    vk::RenderingAttachmentInfo depth{};
+    vk::RenderingAttachmentInfo stencil{};
+    u32 width = 0, height = 0, num_layers = 0, num_color_attachments = 0;
+    bool has_depth = false, has_stencil = false;
+
+    static SectionRenderPass From(const RenderState& state) noexcept {
+        SectionRenderPass out{};
+        out.width = state.width;
+        out.height = state.height;
+        out.num_layers = state.num_layers;
+        out.num_color_attachments = state.num_color_attachments;
+        for (u32 i = 0; i < state.num_color_attachments; ++i) {
+            const auto& cb = state.color_attachments[i];
+            out.colors[i] = vk::RenderingAttachmentInfo{
+                .imageView = cb.image_view,
+                .imageLayout = cb.image_layout,
+                .loadOp = vk::AttachmentLoadOp::eLoad,
+                .storeOp = vk::AttachmentStoreOp::eStore,
+            };
+        }
+        const auto& db = state.depth_stencil_attachment;
+        const bool read_only_depth =
+            db.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+            db.image_layout == vk::ImageLayout::eDepthReadOnlyOptimal;
+        out.has_depth = db.has_depth;
+        out.has_stencil = db.has_stencil;
+        out.depth = vk::RenderingAttachmentInfo{
+            .imageView = db.image_view,
+            .imageLayout = db.image_layout,
+            .loadOp = vk::AttachmentLoadOp::eLoad,
+            .storeOp = read_only_depth ? vk::AttachmentStoreOp::eNone : vk::AttachmentStoreOp::eStore,
+        };
+        out.stencil = vk::RenderingAttachmentInfo{
+            .imageView = db.image_view,
+            .imageLayout = db.image_layout,
+            .loadOp = vk::AttachmentLoadOp::eLoad,
+            .storeOp = read_only_depth ? vk::AttachmentStoreOp::eNone : vk::AttachmentStoreOp::eStore,
+        };
+        return out;
+    }
+
+    void Begin(vk::CommandBuffer cmd) const noexcept {
+        cmd.beginRendering(vk::RenderingInfo{
+            .renderArea{.offset = {0, 0}, .extent = {width, height}},
+            .layerCount = num_layers,
+            .colorAttachmentCount = num_color_attachments,
+            .pColorAttachments = colors.data(),
+            .pDepthAttachment = has_depth ? &depth : nullptr,
+            .pStencilAttachment = has_stencil ? &stencil : nullptr,
+        });
+    }
+};
+
 void* NewObject(size_t size) {
     if (Common::RecordersAsked() > 1) {
         if (void* const at = Common::ObjectViews::Make(size)) return at;
@@ -93,7 +152,11 @@ bool NativeRenderer::SmoothsMirror() const noexcept {
 }
 
 const char* NativeRenderer::WhyNoSections() const {
-    if (r.instance.GetVendorID() != 0x10DE) return "the card is not NVIDIA's";
+    // PERF-SGT-606: allow AMD GPUs alongside NVIDIA; multi-recorder sections split across
+    // secondary command lists and submissions to honor FIX-SGT-573's command batch limit.
+    if (r.instance.GetVendorID() != 0x10DE && r.instance.GetVendorID() != 0x1002) {
+        return "the card is neither NVIDIA's nor AMD's";
+    }
     if (!r.scheduler.CommandThreadRing()) return "there is no Vulkan command thread";
     if (r.scheduler.LaneRing()) return "SHADGT_VR_LANE_RING";
     if (ParallelRecordingRequested()) return "SHADGT_PARALLEL_RECORDING";
@@ -253,12 +316,17 @@ bool NativeRenderer::OpenSection(const SectionReplay& replay) {
     std::ignore = DepthStandIn(true, true);
     PrepareImages();
     SectionBook& book = *section_book;
-    if (const u64 tick = r.scheduler.CurrentTick(); std::exchange(book.unsent_tick, tick) != tick) book.unsent = 0;
-    book.unsent += s.commands; // (Begin counts anew: see CloseSection)
-    Splice(); // the pass so far
+    Splice(); // the pass so far (accumulates s.commands into unsent_commands)
+    // PERF-SGT-606: plan chunk-to-submission splitting against FIX-SGT-573 / FEAT-SGT-544's limit.
+    // Flush prior unsent work first when not even one full chunk of 16 draws fits alongside it.
+    const SectionBatchPlan plan =
+        SectionBatchPlan::Make(BatchCommands(), 16u, 32u, UnsentInCurrentTick());
+    if (plan.flush_before) {
+        r.scheduler.Flush();
+    }
     DropDuePerFrameRegions();
     SortRegionWrites(); // the CPU's writes up to here; later ones wait for the end
-    Begin(); // the section's list, with a full barrier, and the mirrors that wait
+    Begin(); // batch 0's list, with a full barrier, and the mirrors that wait
     if (s.buffers_written) GlobalBarrier(); // the copies into those mirrors: the section's draws do not ask
     if (image_epoch != kept.written || Ctx().targets_memo.generation !=
                                            registry->Generation() + unmap_generation.load(std::memory_order_relaxed)) {
@@ -282,6 +350,19 @@ bool NativeRenderer::OpenSection(const SectionReplay& replay) {
     book.stream = &s;
     book.state = s.render;
     book.tick = r.scheduler.CurrentTick();
+    book.plan = plan;
+    book.sub_list_count = plan.MaxBatches();
+    ASSERT_MSG(book.sub_list_count <= book.sub_lists.size(), "PERF-SGT-606: too many section sub-lists");
+    // PERF-SGT-606: publish the section's worst-case final submission tick before helpers record,
+    // so BindlessHeap table windows, slots, ahead arenas, and RHI retirements outlive every sub-batch.
+    section_retire_tick.store(book.tick + book.sub_list_count - 1, std::memory_order_release);
+    book.sub_lists[0] = s.list;
+    CommandRing* const main_ring = r.scheduler.CommandThreadRing();
+    for (u32 b = 1; b < book.sub_list_count; ++b) {
+        auto* const extra = device->AcquireDeferredCommandList(main_ring);
+        ASSERT_MSG(extra, "PERF-SGT-606: no deferred list for section batch");
+        book.sub_lists[b] = extra;
+    }
     book.section = replay.section;
     book.wait_before = replay.wait_before;
     SectionBook::Begun& begun = *book.begun;
@@ -293,7 +374,16 @@ bool NativeRenderer::OpenSection(const SectionReplay& replay) {
     begun.async_blocks = async_blocks;
     r.scheduler.PausePendingOperations();
     CommandRing::PublishThread(); // what this thread still holds of the main ring, before it goes over to its own
-    r.scheduler.CommandThreadRing()->RecordControl([replay](Scheduler& scheduler) {
+    const auto sub_lists_copy = book.sub_lists;
+    const SectionRenderPass pass_info = SectionRenderPass::From(book.state);
+    main_ring->RecordControl([replay, book_ptr = &book, plan, lists = sub_lists_copy,
+                              pass_info](Scheduler& scheduler) {
+        const auto set_active = [&](u32 batch) {
+            book_ptr->active_cmd =
+                *reinterpret_cast<const vk::CommandBuffer*>(lists[batch]->NativeHandleSlot());
+        };
+        set_active(0);
+        u32 current_batch = 0;
         u64 ticks = 0;
         for (u32 number = 0;; ++number) {
             CommandRing* ring = nullptr;
@@ -302,8 +392,34 @@ bool NativeRenderer::OpenSection(const SectionReplay& replay) {
             const bool more = replay.wait_chunk(replay.section, number, ring, from, to);
             ticks += Common::WaitClock() - since;
             if (!more) break;
+            const u32 batch = plan.BatchOfChunk(number);
+            if (batch != current_batch) {
+                ASSERT_MSG(batch == current_batch + 1 && batch < plan.MaxBatches(),
+                           "PERF-SGT-606: out-of-order section batch transition");
+                book_ptr->active_cmd.endRendering();
+                book_ptr->active_cmd.end();
+                lists[batch]->BeginReplayed();
+                set_active(batch);
+                const vk::MemoryBarrier2 barrier{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                    .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                    .dstAccessMask =
+                        vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+                };
+                book_ptr->active_cmd.pipelineBarrier2(vk::DependencyInfo{
+                    .memoryBarrierCount = 1,
+                    .pMemoryBarriers = &barrier,
+                });
+                pass_info.Begin(book_ptr->active_cmd);
+                current_batch = batch;
+            }
             scheduler.ReplayFrom(*ring, from, to);
         }
+        // End the final open sub-list cleanly here so CloseSection can execute each sub-list in
+        // order across submissions without touching active_cmd.
+        book_ptr->active_cmd.endRendering();
+        book_ptr->active_cmd.end();
         Common::AddWait(Common::thread_waits.commands_chunk, ticks);
         replay.replayed(replay.section); // not looked at again here
     });
@@ -350,13 +466,16 @@ void NativeRenderer::JoinSection() {
         s.gather_bytes = 0;
     }
     CommandRing* const ring = book.rings[t_recorder_slot].get();
-    part.lent = device->LendCommandList(from.list, ring);
+    // PERF-SGT-606: route every recorder's chunk commands through book.active_cmd so VkCommands
+    // can rotate secondary command lists at batch boundaries.
+    const auto* const active_slot = reinterpret_cast<const u64*>(&book.active_cmd);
+    part.lent = device->LendCommandList(from.list, ring, active_slot);
     ASSERT_MSG(part.lent, "PERF-SGT-516: the section's list has no ring");
     part.last = ~0u - 1;
     s.serial = from.serial;
     s.upload_incarnation = from.upload_incarnation;
     s.list = part.lent.get();
-    s.cmd = from.cmd.OnRing(ring);
+    s.cmd = CmdBuf{ring, &book.active_cmd};
     s.hud = false;
     s.rendering = true;
     s.render = book.state;
@@ -376,7 +495,7 @@ void NativeRenderer::JoinSection() {
 void NativeRenderer::BeginChunk(u32 number) {
     SectionPart& part = section_part;
     Stream& s = Ctx().stream;
-    if (number != part.last + 1) { // else its own commands stand right before
+    if (number != part.last + 1 || part.book->plan.IsBatchStart(number)) { // else its own commands stand right before in the same list
         s.dynamic.Invalidate();
         s.pipelines.Invalidate();
         s.so_known = false;
@@ -433,7 +552,7 @@ NativeRenderer::ChunkRange NativeRenderer::EndChunk() {
     return {ring, part.from, ring->FinishPart()};
 }
 
-void NativeRenderer::CloseSection(u32 draws, u32 helpers) {
+void NativeRenderer::CloseSection(u32 draws, u32 helpers, std::span<const u32> chunk_draws) {
     SectionBook& book = *section_book;
     RecordContext& c = Ctx();
     ASSERT_MSG(r.scheduler.CurrentTick() == book.tick, "PERF-SGT-516: a submission inside a section");
@@ -441,6 +560,11 @@ void NativeRenderer::CloseSection(u32 draws, u32 helpers) {
     if (c.section) c.stream_now = c.stream_before;
     Stream& s = c.stream;
     boost::container::small_vector<SectionPart*, MaxRecorders> parts;
+    boost::container::small_vector<NativeRenderer*, MaxRecorders> joined_views;
+    const auto take = [](auto& to, auto& list) {
+        to.insert(to.end(), std::make_move_iterator(list.begin()), std::make_move_iterator(list.end()));
+        list.clear();
+    };
     for (u32 k = 0; k < recorder_count; ++k) {
         NativeRenderer& v = *recorder_views[k];
         if (!v.main_record_context.section) continue; // it came too late
@@ -448,34 +572,19 @@ void NativeRenderer::CloseSection(u32 draws, u32 helpers) {
         v.level_rule = 0;
         v.section_end = 0;
         parts.push_back(&v.section_part);
+        joined_views.push_back(&v);
         Stream& from = v.main_record_context.section_stream;
-        const auto take = [](auto& to, auto& list) {
-            to.insert(to.end(), std::make_move_iterator(list.begin()), std::make_move_iterator(list.end()));
-            list.clear();
-        };
         take(s.keep, from.keep);
         take(s.pooled_snapshots, from.pooled_snapshots);
         take(s.imported_view_leases, from.imported_view_leases);
         take(s.writeback_plan_leases, from.writeback_plan_leases);
         take(s.remembered_fill_receipts, from.remembered_fill_receipts);
-        {
-            std::scoped_lock lock{chunk_mutex}; // (the chunk used in part stays with its recorder)
-            RetireUploadChunks(from.chunks, retiring_chunks, from.chunk_used, book.tick, ChunkSize());
-        }
         from.gathers.clear();
         from.kept_pass.registers = 0;
         from.list = nullptr;
         from.cmd = CmdBuf{};
         from.rendering = false;
         v.section_part.lent.reset();
-        if (k == 0) continue;
-        v.retired_pipeline_owners.Retire(book.tick);
-        v.retired_pipeline_owners.Collect(r.scheduler.GetWorkSemaphore()->KnownGpuTick(),
-            [&](auto owners) { r.pipeline_cache.ReleaseCompletedPipelineOwners(std::move(owners)); });
-        for (size_t i = 0; i < std::min(async_ranges.size(), v.async_ranges.size()); ++i) {
-            if (v.async_ranges[i].used == book.tick) async_ranges[i].used = book.tick;
-            async_ranges[i].shared |= v.async_ranges[i].shared;
-        }
     }
     // Before any write of the CPU is filed: these uses came before it.
     for (SectionPart* const part : parts) {
@@ -487,14 +596,182 @@ void NativeRenderer::CloseSection(u32 draws, u32 helpers) {
         for (const auto& [address, size] : part->end_wishes) NotePerFrameRange(address, size);
         part->end_wishes.clear();
     }
+
+    // PERF-SGT-606: determine exact per-batch draw counts so every submission stays <= BatchCommands().
+    std::array<u32, 32> fallback_chunks{};
+    if (chunk_draws.empty() && draws != 0) {
+        u32 left = draws;
+        u32 count = 0;
+        while (left != 0 && count < fallback_chunks.size()) {
+            const u32 n = std::min(left, book.plan.chunk_draws);
+            fallback_chunks[count++] = n;
+            left -= n;
+        }
+        chunk_draws = {fallback_chunks.data(), count};
+    }
+    std::array<u32, 32> batch_draws{};
+    const u32 used_batches = book.plan.SumBatchDraws(chunk_draws, batch_draws);
+    ASSERT_MSG(used_batches >= 1 && used_batches <= book.sub_list_count,
+               "PERF-SGT-606: section sub-batch count out of bounds");
+
+    // Record the prologue into primary first (before sub_lists[0]), keeping all prologue resources
+    // alive until final_tick so later sub-batches reading prologue copies/uploads never see UAF.
+    Native::Rhi::CommandList* prologue_list = nullptr;
     if (book.prologue.list) {
         ++sections_with_prologue;
         ++image_epoch; // pictures were brought up to date: they must be told of the next writes again
-        Stream* const own = std::exchange(c.stream_now, &book.prologue);
-        Splice(); // runs first
-        c.stream_now = own;
+        Stream& p = book.prologue;
+        if (p.fb_open) {
+            Stream* const own = std::exchange(c.stream_now, &p);
+            EndRendering();
+            c.stream_now = own;
+        }
+        ReleaseFeedbackHold(p);
+        if (p.rendering) {
+            p.cmd.endRendering();
+            p.rendering = false;
+        }
+        p.list->End();
+        SplicePrologue(p);
+        r.scheduler.EndRendering();
+        r.scheduler.CommandBuffer().executeCommands(p.cmd);
+        prologue_list = p.list;
+        take(s.keep, p.keep);
+        take(s.pooled_snapshots, p.pooled_snapshots);
+        take(s.imported_view_leases, p.imported_view_leases);
+        take(s.writeback_plan_leases, p.writeback_plan_leases);
+        take(s.remembered_fill_receipts, p.remembered_fill_receipts);
+        p.gathers.clear();
+        p.gather_max = 0;
+        p.gather_bytes = 0;
+        p.list = nullptr;
+        p.cmd = CmdBuf{};
+        p.commands = 0;
+        ++p.serial;
+        ForgetBindings(p);
     }
-    Splice(); // the section
+
+    // Sub-lists were already ended by OpenSection's replay control lambda. Detach s.list before
+    // any intermediate Flush() so on_submit's Splice() is a no-op while we submit sub-batches.
+    s.upload_incarnation =
+        s.upload_incarnation && s.upload_incarnation != UINT64_MAX ? s.upload_incarnation + 1 : 0;
+    s.list = nullptr;
+    s.cmd = CmdBuf{};
+    s.rendering = false;
+    s.commands = 0;
+    r.scheduler.EndRendering();
+
+    const u32 prior_in_tick = UnsentInCurrentTick();
+    for (u32 b = 0; b < used_batches; ++b) {
+        r.scheduler.CommandBuffer().executeCommands(StreamCmdOf(*book.sub_lists[b]));
+        const u32 batch_total = (b == 0 ? prior_in_tick : 0u) + batch_draws[b];
+        unsent_tick = r.scheduler.CurrentTick();
+        unsent_commands = batch_total;
+        if (b + 1 < used_batches) {
+            auditing_section_submit = true;
+            r.scheduler.Flush();
+            auditing_section_submit = false;
+        }
+    }
+
+    // Retire every section and prologue resource at final_tick (the last sub-batch's submission)
+    // so nothing freed early can be read by a later sub-batch of the same section.
+    const u64 final_tick = r.scheduler.CurrentTick();
+    section_retire_tick.store(0, std::memory_order_release);
+    if (gds_ticks[0] > final_tick) {
+        gds_ticks[0] = final_tick;
+    }
+    for (const Native::ImageEntry* const entry : book.drawn) {
+        if (entry) {
+            const_cast<Native::ImageEntry*>(entry)->written_tick.store(
+                final_tick, std::memory_order_relaxed);
+        }
+    }
+    const u64 known_gpu_tick = r.scheduler.GetWorkSemaphore()->KnownGpuTick();
+    late_bound_done.insert(late_bound_done.end(), late_bound_prepared.begin(),
+                           late_bound_prepared.end());
+    late_bound_prepared.clear();
+    QueueCpuWritebacks(final_tick);
+    GpuTimeCollect();
+    SpliceHudStream(final_tick);
+    if (!s.remembered_fill_receipts.empty()) {
+        Native::EnqueueRetainedReceipts(s.remembered_fill_receipts, [&](auto receipts) {
+            r.scheduler.DeferPriorityOperationAt(final_tick, [receipts = std::move(receipts)] {
+                for (const auto& receipt : receipts) receipt->Complete();
+            });
+        });
+    }
+    if (prologue_list) {
+        device->MarkExecuted(prologue_list, {timeline.get(), final_tick});
+    }
+    for (u32 b = 0; b < used_batches; ++b) {
+        device->MarkExecuted(book.sub_lists[b], {timeline.get(), final_tick});
+    }
+    for (u32 b = used_batches; b < book.sub_list_count; ++b) {
+        device->ReleaseUnsubmitted(book.sub_lists[b]);
+    }
+    book.sub_list_count = 0;
+    SealTemporalPictures(final_tick);
+    CollectTemporalPictures(known_gpu_tick);
+    retired_pipeline_owners.Retire(final_tick);
+    retired_pipeline_owners.Collect(known_gpu_tick, [&](auto owners) {
+        r.pipeline_cache.ReleaseCompletedPipelineOwners(std::move(owners));
+    });
+    retired_writeback_plans.Retire(s.writeback_plan_leases, final_tick);
+    retired_writeback_plans.Collect(known_gpu_tick);
+    if (auto* direct = r.buffer_cache.GetDirectMemory()) {
+        direct->RetireLeasesAfterSplice(s.imported_view_leases, final_tick);
+        direct->ReleaseHeldAfterSplice(final_tick);
+    }
+    {
+        std::scoped_lock chunk_lock{chunk_mutex};
+        RetireUploadChunks(s.chunks, retiring_chunks, s.chunk_used, final_tick, ChunkSize());
+        if (prologue_list) {
+            RetireUploadChunks(book.prologue.chunks, retiring_chunks, book.prologue.chunk_used,
+                               final_tick, ChunkSize());
+        }
+        for (NativeRenderer* const vp : joined_views) {
+            Stream& from = vp->main_record_context.section_stream;
+            RetireUploadChunks(from.chunks, retiring_chunks, from.chunk_used, final_tick, ChunkSize());
+        }
+    }
+    UploadMemoFor(this).Clear();
+    if (Ctx().snapshot_upload_memo) Ctx().snapshot_upload_memo->Clear();
+    for (auto& upload : s.flat_uploads) {
+        upload.bytes.clear();
+        upload.binding = {};
+    }
+    LeaveBindPart(s, final_tick);
+    if (prologue_list) {
+        LeaveBindPart(book.prologue, final_tick);
+    }
+    for (auto& snapshot : s.pooled_snapshots) {
+        if (!snapshot_pool.Retire(snapshot, final_tick)) s.keep.push_back(std::move(snapshot));
+    }
+    s.pooled_snapshots.clear();
+    s.keep.clear();
+    s.gathers.clear();
+    s.gather_max = 0;
+    s.gather_bytes = 0;
+    device->Collect();
+    ++s.serial;
+    ForgetBindings(s);
+
+    for (auto& ar : async_ranges) {
+        if (ar.used == book.tick) ar.used = final_tick;
+    }
+    for (NativeRenderer* const vp : joined_views) {
+        if (vp == this) continue;
+        vp->retired_pipeline_owners.Retire(final_tick);
+        vp->retired_pipeline_owners.Collect(known_gpu_tick, [&](auto owners) {
+            r.pipeline_cache.ReleaseCompletedPipelineOwners(std::move(owners));
+        });
+        for (size_t i = 0; i < std::min(async_ranges.size(), vp->async_ranges.size()); ++i) {
+            if (vp->async_ranges[i].used == book.tick) async_ranges[i].used = final_tick;
+            async_ranges[i].shared |= vp->async_ranges[i].shared;
+        }
+    }
+
     // FIX-SGT-561: MakeRegion makes a region anew even for a range it covers already, and the old one stays until the flush: wish by wish
     // that filled a card of 8 GB. So once for all wishes that meet, and only for what no region covers.
     std::vector<std::pair<VAddr, VAddr>> region_wishes;
@@ -531,11 +808,17 @@ void NativeRenderer::CloseSection(u32 draws, u32 helpers) {
     r.scheduler.ResumePendingOperations();
     auto& counted = Common::GetWorkCounters().draws; // as Rasterizer::Draw does
     counted.store(counted.load(std::memory_order_relaxed) + helpers, std::memory_order_relaxed);
-    // Sent as ChunkFlushCheck does it: each submission costs the card. What waits for it (labels) goes with a later one, or when
-    // this thread runs dry.
-    if (std::exchange(book.unsent_tick, book.tick) != book.tick) book.unsent = 0;
-    book.unsent += draws;
-    if (book.unsent >= 512 || (book.unsent >= 128 && book.tick > 1 && r.scheduler.IsOwnDone(book.tick - 1))) r.scheduler.Flush();
+    // PERF-SGT-606: flush the final sub-batch using the active FIX-SGT-573 / FEAT-SGT-544 batch
+    // limit (64 on AMD, 512 elsewhere) instead of hardcoded 512/128 thresholds.
+    const u32 limit = BatchCommands();
+    const u32 feed_min = std::min(128u, limit);
+    const u32 remaining = UnsentInCurrentTick();
+    if (remaining >= limit ||
+        (remaining >= feed_min && final_tick > 1 && r.scheduler.IsOwnDone(final_tick - 1))) {
+        auditing_section_submit = true;
+        r.scheduler.Flush();
+        auditing_section_submit = false;
+    }
     mutex.unlock();
 }
 

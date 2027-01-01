@@ -73,7 +73,7 @@ void NativeRenderer::InitSecondQueue() {
     second.timeline = device->ImportFence(
         reinterpret_cast<u64>(static_cast<VkSemaphore>(r.scheduler.SideSemaphore()->Handle())));
     // What the device frees by tick may be used by a list on the second queue as well.
-    device->UseExternalTimeline(timeline.get(), [this] { return r.scheduler.CurrentTick(); }, [this] {
+    device->UseExternalTimeline(timeline.get(), [this] { return RecordingTick(); }, [this] {
         Semaphore* const main = r.scheduler.GetWorkSemaphore();
         main->Refresh();
         return main->KnownGpuTick();

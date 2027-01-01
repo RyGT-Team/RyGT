@@ -838,10 +838,14 @@ void Liverpool::RunSection(SectionSlot& slot) { // the main recorder: one job of
         const u32 chunks = section.WaitRecorded();
         if (s.log) Add(mine.wait_ticks, __rdtsc() - from);
         if (s.log) Common::AddWait(Common::thread_waits.recorder_ends, __rdtsc() - from);
+        std::array<u32, DrawnSection::MaxChunksCount> chunk_draws{};
         u32 all = 0;
-        for (u32 i = 0; i < chunks; ++i) all += section.DrawsOf(i);
+        for (u32 i = 0; i < chunks; ++i) {
+            chunk_draws[i] = section.DrawsOf(i);
+            all += chunk_draws[i];
+        }
         const u64 before_close = s.log ? __rdtsc() : 0;
-        native.CloseSection(all, all - draws);
+        native.CloseSection(all, all - draws, {chunk_draws.data(), chunks});
         if (s.log) Add(mine.close_ticks, __rdtsc() - before_close);
         TELL_FIRST(Closed, "shared section handed over");
         if (s.log) Add(mine.sections, 1);

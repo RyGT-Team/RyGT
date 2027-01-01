@@ -21,6 +21,7 @@
 #include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/renderer_vulkan/occlusion_predication.h"
 #include "video_core/renderer_vulkan/pipeline_owner.h"
+#include "video_core/renderer_vulkan/section_batch.h"
 #include "video_core/renderer_vulkan/stage_contents.h"
 #include "common/fast_hash.h"
 #include "common/mapping_writeback_gate.h"
@@ -193,7 +194,11 @@ public:
     };
     /// The main recorder: false: the pass cannot be shared, nothing is open. Else the renderer is its own until CloseSection.
     bool OpenSection(const SectionReplay& replay);
-    void CloseSection(u32 draws, u32 helpers); ///< all chunks taken are recorded: so many draws, so many of them not by this one
+    /// All chunks taken are recorded: `draws` total, `helpers` by non-main recorders,
+    /// and `chunk_draws` gives the draw count of each chunk (0..chunks-1) for per-batch submission accounting.
+    void CloseSection(u32 draws, u32 helpers, std::span<const u32> chunk_draws = {});
+    /// PERF-SGT-606: audits actual submitted command counts under FIX-SGT-573 semantics.
+    void NoteSubmitAudit();
     /// Every recorder on its own view, the first time it has a chunk; then around each chunk.
     void JoinSection();
     void BeginChunk(u32 number);
@@ -811,8 +816,12 @@ private:
         u64 prologue_from = 0;
         const Stream* stream = nullptr; ///< the main recorder's: not touched until the end
         RenderState state{};            ///< of the pass, without clears
-        u64 tick = 0;                   ///< of the submission the lists go with
-        u64 unsent_tick = 0, unsent = 0; ///< draws of sections in the submission being recorded
+        u64 tick = 0;                   ///< of the first submission the section starts in
+        /// PERF-SGT-606: chunk-to-submission plan and sub-lists for respecting FIX-SGT-573 batch limits.
+        SectionBatchPlan plan{};
+        vk::CommandBuffer active_cmd{}; ///< VkCommands thread only: current sub-list during chunk replay
+        std::array<Native::Rhi::CommandList*, 32> sub_lists{};
+        u32 sub_list_count = 0;
         void* section = nullptr;
         void (*wait_before)(void*, u32) = nullptr;
         std::mutex lock;
@@ -1152,6 +1161,15 @@ private:
     void CopyDisplayCrop(const Native::ImageEntry& source, Native::ImageEntry& crop,
                          vk::Extent2D visible);
     void ChunkFlushCheck();
+    /// PERF-SGT-606: active FIX-SGT-573 / FEAT-SGT-544 command batch limit (64 on AMD, 512 elsewhere).
+    u32 BatchCommands() const;
+    u64 ActiveSubmissionTick() const noexcept;
+    /// Worst-case submission tick for work being recorded now (covers every sub-batch
+    /// of an open multi-recorder section so bindless table windows, heap slots, ahead arenas, and
+    /// deferred RHI destructions never retire before the final sub-batch executes on the GPU).
+    u64 RecordingTick() const noexcept;
+    u32 UnsentInCurrentTick() const noexcept;
+    void NoteSplicedCommands(u64 tick, u32 commands) noexcept;
 
     /// Upload memory of the stream's list: (buffer, offset, CPU pointer).
     /// FIX-SGT-140: may_fail, a null buffer and pointer when device memory has run out.
@@ -4151,6 +4169,12 @@ private:
     std::unique_ptr<SectionBook> section_book; ///< null with one recorder
     std::array<u64, SectionRefusals> sections_refused{};
     u64 sections_opened = 0, sections_with_prologue = 0;
+    /// Commands already spliced into `unsent_tick` (main recorder only), plus batch audit.
+    u64 unsent_tick = 0;
+    u32 unsent_commands = 0;
+    std::atomic<u64> section_retire_tick{0}; ///< non-zero while a multi-batch section is open
+    bool auditing_section_submit = false;
+    SectionBatchAudit batch_audit{};
 #ifdef RYGT_REPLAY
     u64 sections_ever = 0;
 #endif

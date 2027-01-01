@@ -426,6 +426,7 @@ public:
         : device{device}, pool{pool}, cmd{cmd}, level{level} {}
 
     void Begin() override;
+    void BeginReplayed() override;
     void End() override;
     void BeginRendering(const RenderingDesc& desc) override;
     void EndRendering() override;
@@ -570,7 +571,8 @@ public:
     std::unique_ptr<Fence> ImportFence(u64 native_handle) override;
     CommandList* AcquireCommandList(CommandListLevel level) override;
     CommandList* AcquireDeferredCommandList(void* command_ring, bool compute) override;
-    std::unique_ptr<CommandList> LendCommandList(const CommandList* of, void* command_ring) override;
+    std::unique_ptr<CommandList> LendCommandList(const CommandList* of, void* command_ring,
+                                                 const u64* handle_slot = nullptr) override;
     std::unique_ptr<CommandList> WrapCommandBuffer(u64 native_cmdbuf) override;
     void ReleaseUnsubmitted(CommandList* list) override;
     void MarkExecuted(CommandList* list, FenceValue retire) override;
@@ -2126,12 +2128,13 @@ std::unique_ptr<CommandList> VulkanDevice::WrapCommandBuffer(u64 native_cmdbuf) 
     return std::make_unique<VulkanCommandList>(*this, nullptr, cmdbuf, CommandListLevel::Primary);
 }
 
-std::unique_ptr<CommandList> VulkanDevice::LendCommandList(const CommandList* of, void* command_ring) {
+std::unique_ptr<CommandList> VulkanDevice::LendCommandList(const CommandList* of, void* command_ring,
+                                                           const u64* handle_slot) {
     const auto* const from = static_cast<const VulkanCommandList*>(of);
     if (!from || !from->ring) return nullptr;
     auto lent = std::make_unique<VulkanCommandList>(*this, nullptr, vk::CommandBuffer{}, CommandListLevel::Secondary);
     lent->ring = static_cast<Vulkan::CommandRing*>(command_ring);
-    lent->at = from->at;
+    lent->at = handle_slot ? reinterpret_cast<const vk::CommandBuffer*>(handle_slot) : from->at;
     return lent;
 }
 
@@ -2344,6 +2347,16 @@ void VulkanCommandList::Begin() {
         });
         return;
     }
+    BeginHere();
+}
+
+void VulkanCommandList::BeginReplayed() {
+    graphics = nullptr;
+    compute = nullptr;
+#ifndef NDEBUG
+    timing = nullptr;
+#endif
+    ASSERT_MSG(pool && ring, "BeginReplayed requires a deferred command list");
     BeginHere();
 }
 
