@@ -1939,6 +1939,15 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
         hud_settings.hud_x1 = span[1];
         hud_settings.hud_y0 = span[2]; // FIX-SGT-200
         hud_settings.hud_y1 = span[3];
+        if (display->tall_menu) {
+            hud_settings.hud |= 512u; // FEAT-GT7-670: distinguish menu pages from race dialogs.
+        }
+        if (display->license_grain) {
+            hud_settings.hud |= 64u; // FIX-GT7-675
+        }
+        if (display->menu_blur) {
+            hud_settings.hud |= 32u; // FIX-GT7-672: continue the glass with the full scene.
+        }
         const vk::MemoryBarrier2 hud_written{
             .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
             .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
@@ -1978,7 +1987,7 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
                    display->output_view ? display->side_x1 : 1.0f, display->hud_black,
                    display->hud_white, hud_widgets, content_rect, HudOverlayProbe(),
                    display->hud_map_coefficients, display->hud_map_rects, paused_hud,
-                   display->pause_backdrop, display->pause_overlay);
+                   display->pause_backdrop, display->pause_overlay, display->menu_cursor);
     if (time_passes) {
         g_presenter_times.Mark(pass_cmdbuf, 2);
         g_presenter_times.End();

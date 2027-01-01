@@ -860,6 +860,12 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> sa
     if (!init && !uploads) {
         return;
     }
+    // PERF-GT7-976: uploads can replace a texture still sampled by the white
+    // menu list. Finish both backgrounds before touching the atlas.
+    if (uploads && temporal.hud_batch_open && !Ctx().hud_black_stream.list) {
+        CloseHudBatch();
+        Begin();
+    }
     Stream& s = Ctx().stream;
     trace.Next(2);
     EndRendering();

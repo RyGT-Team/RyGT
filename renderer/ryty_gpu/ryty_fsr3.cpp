@@ -637,6 +637,10 @@ Temporal::~Temporal() {
     }
 }
 
+bool Temporal3Requested() {
+    return TemporalRequested() && RequestedMajor() == 3;
+}
+
 bool Temporal::Available() {
     return LoadApi();
 }

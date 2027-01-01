@@ -53,6 +53,9 @@ public:
     GtsDlssPass(const Instance& instance, Scheduler& scheduler, Runtime& runtime);
     /// Temporal DLSS, or FSR-200 temporal FSR when DLSS is not on.
     bool Enabled() const { return !failed.load(std::memory_order_relaxed) && (RytyDlss::TemporalEnabled() || useFsr || useXess); }
+    bool UsesFsr3() const {
+        return useFsr && !failed.load(std::memory_order_relaxed) && RytyFsr3::Temporal3Requested();
+    }
     void SetOutputSize(vk::Extent2D size, bool hdrEncoded) {
         requestedSize = size;
         supportedDisplay = !hdrEncoded;

@@ -10486,12 +10486,12 @@ constexpr Sites kSites[] = {
 };
 const Sites* at = &kSites[0];
 u8* game;
-// The track's scene (wide_width x height), the menus' 16:9 panel (menu_width x menu_height) and
-// the display (output_width x output_height). FEAT-SGT-243: the display can be taller than 16:9
-// too: the menus then keep its width and take fewer rows (1920x1080 in 1920x1200).
+// FEAT-GT7-670: the menu scene, track scene and registered output are independent.
+// A full-height menu can share the track size or use the output of a reduced scene.
 u32 wide_width, menu_width, height, menu_height, output_width, output_height;
 bool dlss_layout;
 bool native_dlaa;
+bool full_height; // FEAT-GT7-670: menu and track can have identical dimensions.
 std::atomic<u32> active_extent{};
 using Configure = void(PS4_SYSV_ABI*)();
 using ApplyConfig = void(PS4_SYSV_ABI*)(void*, int);
@@ -10525,7 +10525,7 @@ void SetStage(void* next) { // called with state_lock held
     race_control = nullptr;
     active_stage.store(next, std::memory_order_release);
     std::fprintf(stderr, "[native] GT7 Rewards: %s\n",
-                 next ? "request 16:9 before scene load" : "release menu layout");
+                 next ? "request menu layout before scene load" : "release menu layout");
 }
 
 void PS4_SYSV_ABI QueueStage(void* queue, u16 opcode, const char* path, void* callback, u32 id,
@@ -10754,8 +10754,8 @@ void PS4_SYSV_ABI ConfigureTargets() {
     const u32 width = track ? wide_width : menu_width;
     const u32 scene_height = track ? height : menu_height;
     const u32 extent = PackedExtent(width, scene_height);
-    const bool wide = output_width > menu_width || output_height > menu_height;
-    const float ratio = track ? float(output_width) / output_height : 16.f / 9.f;
+    const bool wide = full_height || output_width > menu_width || output_height > menu_height;
+    const float ratio = Gt7MenuLayout::Projection(track, full_height, {output_width, output_height});
     auto* aspect = reinterpret_cast<float*>(game + at->projection_aspect);
     const bool changed = active_extent.load(std::memory_order_relaxed) != extent;
     bool applied = false;
@@ -10835,9 +10835,9 @@ void PS4_SYSV_ABI ApplyGraphicsConfig(void* config, int force) {
     // render targets and rebuild its dependent surfaces once on each transition.
     const bool track = TrackRequested();
     const u32 requested = track ? PackedExtent(wide_width, height) : PackedExtent(menu_width, menu_height);
-    const float ratio = track ? float(output_width) / output_height : 16.f / 9.f;
+    const float ratio = Gt7MenuLayout::Projection(track, full_height, {output_width, output_height});
     auto* aspect = reinterpret_cast<float*>(game + at->projection_aspect);
-    const bool shaped = output_width > menu_width || output_height > menu_height;
+    const bool shaped = full_height || output_width > menu_width || output_height > menu_height;
     // libScePad can initialize its projection constant once after the first menu frame.
     apply_original(config, force || active_extent.load(std::memory_order_acquire) != requested ||
                            (shaped && std::atomic_ref<float>(*aspect).load(std::memory_order_relaxed) != ratio));
@@ -10873,7 +10873,15 @@ void Install(u8* base) {
     };
     const char* dlaa = std::getenv("RYGT_NATIVE_DLAA");
     const auto& layout = Vulkan::RytyUpscale::DlssLayout();
-    if (dlss && !layout.Wide() && dlaa && std::string_view(dlaa) == "1") {
+    // FEAT-GT7-670: fixed artwork needs the split HUD to retain its proportions.
+    const char* tall_menus = std::getenv("RYGT_GT7_TALL_MENUS");
+    const char* split = std::getenv("SHADGT_HUD_SPLIT");
+    const float aspect = Vulkan::RytyDisplayAspect();
+    const bool allow_tall = !(split && *split == '0') && !Vulkan::RytyVr::Requested() &&
+                            (dlss || !InterfaceLayoutOn());
+    const bool tall_dlss = dlss && allow_tall && Gt7MenuLayout::FullHeight(
+        aspect, {layout.output.width, layout.output.height}, tall_menus);
+    if (dlss && !tall_dlss && !layout.Wide() && dlaa && std::string_view(dlaa) == "1") {
         // Menus and races already have the same size. Rewards can open before the race ends.
         native_dlaa = true;
         Native::NearCode near_code{base};
@@ -10893,20 +10901,20 @@ void Install(u8* base) {
         if (layout.scene.width ? (w != layout.scene.width || h != layout.scene.height)
                                : (w != 1920 || h != 1080)) return;
     } else {
-        // FIX-GT7-278: fit the finished menu on 16:10 instead of resizing the game's targets.
-        const float aspect = Vulkan::RytyDisplayAspect();
-        const char* tall_menus = std::getenv("RYGT_GT7_TALL_MENUS");
         const bool taller = u64(w) * 9 < u64(h) * 16;
-        if (taller && !Gt7MenuLayout::NativeTallMenus(aspect, tall_menus)) mirror_in_races();
+        if (taller && !Gt7MenuLayout::NativeTallMenus(tall_menus)) mirror_in_races();
         if (h < 360 || h > 2160 || w > 7680 || w % 16 || !Gt7MenuLayout::Shaped(w, h) ||
-            (taller && !Gt7MenuLayout::NativeTallMenus(aspect, tall_menus)) || u64(w) * h > 3840 * 2160 ||
+            (taller && !Gt7MenuLayout::NativeTallMenus(tall_menus)) || u64(w) * h > 3840 * 2160 ||
             std::abs(aspect - float(w) / h) > .01f) return;
     }
     const u32 display_w = !dlss ? w : layout.output.width ? layout.output.width : 3840;
     const u32 display_h = !dlss ? h : layout.output.height ? layout.output.height : 2160;
-    const u32 panel = Gt7MenuLayout::Panel(display_w, display_h).width;
-    const u32 panel_height = Gt7MenuLayout::Panel(display_w, display_h).height;
-    const bool wide = display_w > panel || display_h > panel_height;
+    const Gt7MenuLayout::Extent output{display_w, display_h};
+    const auto panel = Gt7MenuLayout::Panel(display_w, display_h);
+    const bool wide = display_w > panel.width || display_h > panel.height;
+    const bool native_height = dlss ? tall_dlss : allow_tall &&
+        Gt7MenuLayout::FullHeight(aspect, output, tall_menus);
+    const auto menu = native_height ? output : panel;
     if (!dlss && !wide) return;
     const auto matches = [&](u32 rva, const std::vector<u8>& bytes) {
         return ReadableRange(base + rva, bytes.size()) &&
@@ -10944,7 +10952,7 @@ void Install(u8* base) {
 
     // FIX-GT7-278: the optional native menu path changes scene_size to the 16:9 panel.
     // HDR re-registers the same flip allocations, which must keep all the track rows.
-    if (display_h > panel_height && Gt7MenuLayout::Is16By10(Vulkan::RytyDisplayAspect())) {
+    if (display_h > panel.height && Gt7MenuLayout::Is16By10(aspect)) {
         for (const auto& [site, reg, size] : {
                  std::tuple{at->hdr_flip_extent, u8{0xb8}, display_w},
                  std::tuple{at->hdr_flip_extent + 7, u8{0xb9}, display_h},
@@ -10964,8 +10972,8 @@ void Install(u8* base) {
 
     if (dlss) {
         // The title's first frame may precede the first GraphicsConfig.apply.
-        patches.push_back({at->extent + 17, Bytes(w), Bytes(panel), "GT7 initial menu width"});
-        patches.push_back({at->extent + 12, Bytes(h), Bytes(panel_height), "GT7 initial menu height"});
+        patches.push_back({at->extent + 17, Bytes(w), Bytes(menu.width), "GT7 initial menu width"});
+        patches.push_back({at->extent + 12, Bytes(h), Bytes(menu.height), "GT7 initial menu height"});
     }
     // The two camera initializers normally embed the same 16:9 float that the game's
     // projection getter reads. Read the getter's data at both stores, including after
@@ -11012,8 +11020,8 @@ void Install(u8* base) {
     wide_width = w;
     output_width = display_w;
     output_height = display_h;
-    menu_width = panel;
-    menu_height = panel_height;
+    menu_width = menu.width;
+    menu_height = menu.height;
     height = h;
     // No guest threads are running yet. Restore the previous profile if any write fails.
     size_t applied = 0;
@@ -11024,6 +11032,7 @@ void Install(u8* base) {
             reinterpret_cast<void*>(&ConfigureTargets), "GT7 scene and screen targets"));
         if (configure_original) {
             dlss_layout = dlss;
+            full_height = native_height;
             Rewards::Install(near_code, base);
             CropPage::Install(near_code, base);
             std::fprintf(stderr, "[native] GT7 frame layout: installed, menu %ux%u, track %ux%u\n",
@@ -11929,9 +11938,22 @@ u32 RytyGt7MenuWidth(u32 registered_width, u32 registered_height) {
 u32 RytyGt7MenuHeight(u32 registered_width, u32 registered_height) {
     return RytyGt7MenuWidth(registered_width, registered_height) ? Gt7NativeMenu::menu_height : 0;
 }
+// FEAT-GT7-670: only enable full-height presentation after the game accepted
+// the layout. A reduced DLSS scene must still switch at GraphicsConfig.apply.
+Gt7MenuLayout::Layout RytyGt7TallLayout(u32 width, u32 rows) {
+    using namespace Gt7NativeMenu;
+    if (!full_height || width != output_width || rows != output_height)
+        return Gt7MenuLayout::Layout::Fitted;
+    const auto active = active_extent.load(std::memory_order_acquire);
+    return Gt7MenuLayout::ActiveLayout({active & 0xffffu, active >> 16}, {width, rows},
+                                       {wide_width, height}, TrackRequested());
+}
 bool RytyGt7NativeDlssMenu() {
     using namespace Gt7NativeMenu;
-    if (native_dlaa) return Rewards::active_stage.load(std::memory_order_acquire) != nullptr;
+    if (native_dlaa || (full_height && dlss_layout && wide_width == output_width &&
+                         height == output_height)) {
+        return Rewards::active_stage.load(std::memory_order_acquire) != nullptr;
+    }
     return dlss_layout && active_extent.load(std::memory_order_acquire) != PackedExtent(wide_width, height);
 }
 // FEAT-GT7-204 (F02): the size of the screen as the game has it now (the track's or the menus' layout),
@@ -11947,9 +11969,12 @@ bool RytyGt7MenuActive() {
 bool RytyGt7RacePaused() {
     return g_gt7_race_paused.load(std::memory_order_relaxed);
 }
+// FIX-GT7-678: the music notification survives the switch to the Rewards stage.
+bool RytyGt7RewardsActive() {
+    return Gt7NativeMenu::Rewards::active_stage.load(std::memory_order_acquire) != nullptr;
+}
 bool RytyGt7ReplayReady() {
-    return g_gt7_replay_ready.load(std::memory_order_relaxed) &&
-           !Gt7NativeMenu::Rewards::active_stage.load(std::memory_order_acquire);
+    return g_gt7_replay_ready.load(std::memory_order_relaxed);
 }
 // GAME-006: the race runs (from its start countdown to its finish), and whether a hook reads it.
 /// DIAG-GT7-811: the car the player's entry gets when it is built next (the hook of SHADGT_PLAYER_CAR).

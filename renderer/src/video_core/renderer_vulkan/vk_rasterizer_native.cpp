@@ -2,6 +2,8 @@
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "video_core/host_shaders/gt7_menu_capture_comp.h"
+#include "video_core/renderer_vulkan/vk_shader_util.h"
 
 namespace Vulkan {
 void RytyWatchWrites(std::uint64_t address, std::uint32_t ms, std::string label); // DIAG-067
@@ -1198,7 +1200,8 @@ bool NativeRenderer::HudBatchOn() {
 
 void NativeRenderer::CloseHudBatch() {
     temporal.hud_batch_open = false;
-    if (++temporal.batches == 1 || temporal.batches % 6000 == 0) {
+    // PERF-GT7-976: native menus only defer white and are not DLSS batches.
+    if (Ctx().hud_black_stream.list && (++temporal.batches == 1 || temporal.batches % 6000 == 0)) {
         LOG_WARNING(Render_Vulkan,
                     "DLSS-GT7-001: HUD draws batched in their own lists: {} draws in {} batches",
                     temporal.batched_draws, temporal.batches);
@@ -1250,12 +1253,121 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
     ForgetBindings(s); // OPT-014
 }
 
-void NativeRenderer::Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh) {
+// FIX-GT7-672: restore the HUD only for GT7's full-screen dialogue blur.
+// The ordinary panel copy remains available on devices without storage support.
+void NativeRenderer::MenuCapture::Create(vk::Device device) {
+    tried = true;
+    constexpr auto input = vk::DescriptorType::eCombinedImageSampler;
+    constexpr auto output = vk::DescriptorType::eStorageImage;
+    constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
+    const std::array bindings{
+        vk::DescriptorSetLayoutBinding{0, input, 1, stage},
+        vk::DescriptorSetLayoutBinding{1, input, 1, stage},
+        vk::DescriptorSetLayoutBinding{2, input, 1, stage},
+        vk::DescriptorSetLayoutBinding{3, output, 1, stage},
+    };
+    auto filter = device.createSamplerUnique(vk::SamplerCreateInfo{
+        .magFilter = vk::Filter::eLinear,
+        .minFilter = vk::Filter::eLinear,
+        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+    });
+    if (filter.result != vk::Result::eSuccess) return;
+    sampler = std::move(filter.value);
+    auto set = device.createDescriptorSetLayoutUnique(vk::DescriptorSetLayoutCreateInfo{
+        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+        .bindingCount = static_cast<u32>(bindings.size()),
+        .pBindings = bindings.data(),
+    });
+    if (set.result != vk::Result::eSuccess) return;
+    descriptors = std::move(set.value);
+    // FIX-GT7-323: instructor flag and the width and height GT7 reads.
+    // PERF-GT7-988: the last two words locate the dispatch in the original panel.
+    constexpr vk::PushConstantRange mode{stage, 0, 5 * sizeof(u32)};
+    auto pl = device.createPipelineLayoutUnique(vk::PipelineLayoutCreateInfo{
+        .setLayoutCount = 1, .pSetLayouts = &*descriptors,
+        .pushConstantRangeCount = 1, .pPushConstantRanges = &mode,
+    });
+    if (pl.result != vk::Result::eSuccess) return;
+    layout = std::move(pl.value);
+    const auto module = CompileSPV(GT7_MENU_CAPTURE_COMP, device);
+    if (!module) return;
+    auto result = device.createComputePipelineUnique({}, vk::ComputePipelineCreateInfo{
+        .stage = {.stage = stage, .module = module, .pName = "main"},
+        .layout = *layout,
+    });
+    ForgetModuleCode(device, module); // FIX-GT7-672: release capture shader metadata with the module.
+    device.destroyShaderModule(module);
+    if (result.result == vk::Result::eSuccess) pipeline = std::move(result.value);
+}
+
+bool NativeRenderer::CaptureMenu(Stream& s, const Native::ImageEntry& scene,
+                                 const HudLayer& layer, const Native::ImageEntry& panel,
+                                 bool instructor, vk::Extent2D active, vk::Rect2D tile) {
+    constexpr auto format = vk::Format::eA2B10G10R10UnormPack32;
+    if (!(vk::ImageUsageFlags{panel.backend_usage} & vk::ImageUsageFlagBits::eStorage) ||
+        static_cast<vk::Format>(panel.image->Desc().format) != format ||
+        static_cast<vk::Format>(scene.image->Desc().format) != format) {
+        return false;
+    }
+    auto& pass = menu_capture;
+    if (!pass.tried) {
+        if (!r.instance.GetPhysicalDevice().getFeatures().shaderStorageImageExtendedFormats ||
+            !r.instance.IsFormatSupported(format, vk::FormatFeatureFlagBits2::eSampledImageFilterLinear |
+                                                   vk::FormatFeatureFlagBits2::eStorageImage)) {
+            pass.tried = true;
+            return false;
+        }
+        pass.Create(r.instance.GetDevice());
+    }
+    if (!pass.pipeline) return false;
+    VideoCore::ImageViewInfo view{};
+    view.format = format;
+    const std::array views{
+        View(scene, view, ViewUse::Sampled),
+        View(*layer.black, view, ViewUse::Sampled),
+        View(*layer.white, view, ViewUse::Sampled),
+        View(panel, view, ViewUse::Storage),
+    };
+    std::array<vk::DescriptorImageInfo, 4> images{};
+    std::array<vk::WriteDescriptorSet, 4> writes{};
+    for (u32 i = 0; i < views.size(); ++i) {
+        if (!views[i]) return false;
+        images[i] = {.sampler = i < 3 ? *pass.sampler : vk::Sampler{},
+                     .imageView = views[i], .imageLayout = vk::ImageLayout::eGeneral};
+        writes[i] = {.dstBinding = i, .descriptorCount = 1,
+                     .descriptorType = i < 3 ? vk::DescriptorType::eCombinedImageSampler
+                                             : vk::DescriptorType::eStorageImage,
+                     .pImageInfo = &images[i]};
+    }
+    s.cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *pass.pipeline);
+    s.cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pass.layout, 0, writes);
+    // PERF-GT7-988: the UV bounds refer to the full panel. Keep the original
+    // dispatch (including the extra filter texel) for scaled guest reads.
+    if (!tile.extent.width || !tile.extent.height || active.width != panel.info.size.width ||
+        active.height != panel.info.size.height) {
+        tile = vk::Rect2D{{0, 0}, {std::min(active.width + 1, panel.info.size.width),
+                                    std::min(active.height + 1, panel.info.size.height)}};
+    }
+    const std::array<u32, 5> mode{instructor ? 1u : 0u, active.width, active.height,
+                                  u32(tile.offset.x), u32(tile.offset.y)};
+    s.cmd.pushConstants(*pass.layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(mode), mode.data());
+    s.cmd.dispatch((tile.extent.width + 7) / 8, (tile.extent.height + 7) / 8, 1);
+    s.pipelines.Invalidate();
+    ForgetBindings(s);
+    return true;
+}
+
+void NativeRenderer::Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh, PanelRead read,
+                                   vk::Rect2D tile) {
+    const bool menu_blur = read != PanelRead::Scene;
+    const bool reuse = read == PanelRead::InstructorDetail;
+    const bool instructor = read == PanelRead::Instructor || reuse;
     const float aspect = RytyDisplayAspect();
     if (!hud) {
         // A picture of the interface's own (not a display, not a wide one): it takes the screen
         // for a panel's fill. The bloom's passes take seven pictures; the globe's is 1938 wide.
-        if (dw < 16 || dh < 16) {
+        if (dw < 16 || dh < 16 || b.sampled.size() > 3) {
             return;
         }
     }
@@ -1268,19 +1380,12 @@ void NativeRenderer::Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh) {
     // screen for those.)
     // FEAT-GT7-204 (F04): on a title frame the display holds the game's own 16:9 screen over its whole
     // width, so every picture made from it takes the whole of it.
-    const bool whole = !hud && (g_gt7_title_page ||
-                                (dh != 0 && dw >= 800 &&
-                                 static_cast<float>(dw) >= static_cast<float>(dh) * aspect * 0.95f &&
-                                 static_cast<float>(dw) <= static_cast<float>(dh) * aspect * 1.05f));
+    const bool whole_screen = !hud &&
+        (g_gt7_title_page || (dh != 0 && dw >= 800 &&
+                              static_cast<float>(dw) >= static_cast<float>(dh) * aspect * 0.95f &&
+                              static_cast<float>(dw) <= static_cast<float>(dh) * aspect * 1.05f));
     // (16:9 within 6%: a picture of the interface's own screen)
     const bool sixteen_nine = dw * 9 * 100 >= dh * 16 * 94 && dw * 9 * 100 <= dh * 16 * 106;
-    struct Middle {
-        std::array<std::shared_ptr<TemporalScratchImage>, 8> crops{};
-        u32 used = 0;
-        u64 version = ~0ull;
-        u64 at = ~0ull;
-    };
-    static std::unordered_map<u64, Middle> middles;
     for (const auto* sampled : b.sampled) {
         if (!Gt7WidePicture(sampled)) {
             continue;
@@ -1294,16 +1399,14 @@ void NativeRenderer::Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh) {
                 continue; // the screen's own picture stays whole in a HUD draw
             }
         } else {
-            if (b.sampled.size() > 3) {
-                continue;
-            }
             // FEAT-GT7-204 (F02): as in the 16:9-base build, a draw outside the HUD takes the screen's own
             // picture only (F01c's wider rule changed nothing on screen and is gone). The
             // globe's 1938-wide picture is taken too: it is the screen like any other.
             if (!display) {
                 continue;
             }
-            if (!whole && dw > ((h * 16 / 9 + 1) & ~1ull) && !sixteen_nine) {
+            if (!menu_blur && !whole_screen && !sixteen_nine &&
+                (tall_menu ? dh > (w * 9 + 8) / 16 : dw > ((h * 16 / 9 + 1) & ~1ull))) {
                 continue; // it takes the screen point by point
             }
         }
@@ -1311,6 +1414,52 @@ void NativeRenderer::Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh) {
         if (desc.mips > 1 || desc.layers > 1 || desc.samples > 1) {
             continue;
         }
+        // FIX-GT7-671: the half-size blur before the first widget is drawn
+        // back over the entire scene. Cropping its input to the panel first
+        // would magnify the globe vertically by 10/9 on a 16:10 display.
+        bool whole = whole_screen;
+        if (!whole && tall_menu && display && !hud && Gt7MenuLayout::Backdrop(dw, dh) &&
+            !RytyGtsInRace()) {
+            const auto over = g_gt7_scene_over.find(si.guest_address);
+            const auto layer = hud_layers.find(si.guest_address);
+            whole = layer != hud_layers.end() && layer->second.composite_frame == frame &&
+                    layer->second.clear_pending && layer->second.hud_frame != frame &&
+                    (over == g_gt7_scene_over.end() || over->second != frame ||
+                     layer->second.mission_photo_frame == frame); // FIX-GT7-984
+        }
+        const u32 crop_w =
+            whole ? static_cast<u32>(w)
+                  : std::min<u32>(static_cast<u32>(w), static_cast<u32>((h * 16 / 9 + 1) & ~1ull));
+        // FEAT-GT7-670: match the HUD's central panel in frosted glass and
+        // snapshots. Crop the sampled picture, never its VideoOut backing.
+        const u32 crop_h = (tall_menu || menu_blur) && !whole
+                               ? Gt7MenuLayout::Panel(si.size.width, si.size.height).height
+                               : static_cast<u32>(h);
+        const u32 crop_x = (static_cast<u32>(w) - crop_w) / 2;
+        // FIX-GT7-672: the frosted panel below the header moves to the
+        // bottom at presentation. Sample the same rows of the scene here.
+        const u32 crop_y = (static_cast<u32>(h) - crop_h) / (menu_blur ? 1 : 2);
+        // FEAT-GT7-204 (F02): the game's screen is smaller than the display it is shown on (3413x960 on
+        // 5120x1440 with DLSS): the display's picture holds the whole screen, and the interface
+        // reads the screen's own size from its corner (two thirds each way). So the middle goes,
+        // scaled by the same factor, into that corner of the draw's image. (F01b copied it one
+        // to one: the interface showed two thirds of the middle, enlarged.)
+        u32 part_w = crop_w;
+        u32 part_h = crop_h;
+        if (display) {
+            const u64 game_screen = RytyGt7ScreenExtent();
+            const u64 gw = game_screen >> 32;
+            const u64 gh = game_screen & 0xffffffffull;
+            if (gw >= 240 && gh >= 64 && gw < w && gh < h) {
+                part_w = static_cast<u32>((u64{crop_w} * gw + w / 2) / w);
+                part_h = static_cast<u32>((u64{crop_h} * gh + h / 2) / h);
+            }
+        }
+        const bool scaled = part_w != crop_w || part_h != crop_h;
+        if (whole && !scaled) {
+            continue; // the screen as it is
+        }
+        // FIX-GT7-672: unchanged full-screen reads need no view lookup or allocation.
         std::vector<std::pair<size_t, VideoCore::ImageViewInfo>> uses;
         {
             std::scoped_lock lock{views_mutex};
@@ -1332,44 +1481,59 @@ void NativeRenderer::Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh) {
         if (uses.empty()) {
             continue;
         }
-        const u32 crop_w =
-            whole ? static_cast<u32>(w)
-                  : std::min<u32>(static_cast<u32>(w), static_cast<u32>((h * 16 / 9 + 1) & ~1ull));
-        const u32 crop_x = (static_cast<u32>(w) - crop_w) / 2;
-        // FEAT-GT7-204 (F02): the game's screen is smaller than the display it is shown on (3413x960 on
-        // 5120x1440 with DLSS): the display's picture holds the whole screen, and the interface
-        // reads the screen's own size from its corner (two thirds each way). So the middle goes,
-        // scaled by the same factor, into that corner of the draw's image. (F01b copied it one
-        // to one: the interface showed two thirds of the middle, enlarged.)
-        u32 part_w = crop_w;
-        u32 part_h = static_cast<u32>(h);
-        if (display) {
-            const u64 game_screen = RytyGt7ScreenExtent();
-            const u64 gw = game_screen >> 32;
-            const u64 gh = game_screen & 0xffffffffull;
-            if (gw >= 240 && gh >= 64 && gw < w && gh < h) {
-                part_w = static_cast<u32>((u64{crop_w} * gw + w / 2) / w);
-                part_h = static_cast<u32>(gh);
+        // FIX-GT7-672: a dialogue sees the current panel, including its UI.
+        // Never reuse its composite for the raw scene or another HUD revision.
+        const HudLayer* capture = nullptr;
+        // FIX-GT7-323: the scene has already been reconstructed at display size.
+        // GT7 still addresses just its render-size corner when drawing the instructor.
+        const bool scaled_instructor = instructor && scaled && RytyUpscale::GuestOutputDlss();
+        if (reuse && !scaled_instructor) continue;
+        // FIX-GT7-676: the half-size replay blur needs the same complete
+        // HUD as a full-page capture, without a menu bar or instructor offset.
+        // FIX-GT7-984: locked covers also need both HUD layers without marking
+        // the whole page as glass. The game can sample a render-size corner.
+        const bool card = read == PanelRead::MissionCard;
+        const bool backdrop = read == PanelRead::ReplayBackdrop || card;
+        if (menu_blur && (Gt7MenuLayout::FullPage(dw, dh) || instructor || backdrop) && display &&
+            !whole && (!scaled || scaled_instructor || card)) {
+            const auto it = hud_layers.find(si.guest_address);
+            if (it != hud_layers.end() && it->second.hud_frame == frame &&
+                !it->second.clear_pending && it->second.black && it->second.white) {
+                capture = &it->second;
             }
         }
-        const bool scaled = part_w != crop_w || part_h != static_cast<u32>(h);
-        if (whole && !scaled) {
-            continue; // the screen as it is
-        }
-        Middle& m = middles[si.guest_address ^ (w << 40) ^ (h << 52) ^ (whole ? 2ull : 0ull)];
+        if (backdrop && !capture) continue;
+        MenuReadback& m = menu_readbacks[si.guest_address ^ (w << 40) ^ (h << 52) ^
+                                         (whole ? 2ull : 0ull) ^ (menu_blur ? 1ull : 0ull) ^
+                                         (capture ? 4ull : 0ull) ^ (scaled_instructor ? 8ull : 0ull) ^
+                                         (card ? 16ull : 0ull)];
+        // FIX-GT7-323: the name and portrait follow the panel in the same frame.
+        // They must not capture the panel again or read last frame's scratch.
+        if (reuse && (!capture || m.at != frame || m.used == 0)) continue;
         if (m.at != frame) {
             m.at = frame;
             m.used = 0;
         }
-        const u64 version = sampled->write_version.load(std::memory_order_relaxed);
-        if (m.used == 0 || m.version != version) {
-            if (m.used < m.crops.size()) {
+        u64 version = sampled->write_version.load(std::memory_order_relaxed);
+        // FIX-GT7-672: only a consecutive run of detached HUD writes can
+        // keep sampling the same scene. A dialogue also needs those HUD writes.
+        if (tall_menu && display && !whole && !menu_blur) {
+            const auto layer = hud_layers.find(si.guest_address);
+            if (layer != hud_layers.end() && layer->second.composite_frame == frame &&
+                layer->second.detached_version == version) {
+                version = layer->second.scene_version;
+            }
+        }
+        if (!reuse && (capture || m.used == 0 || m.version != version)) {
+            // FIX-GT7-984: each inline card draw consumes its own snapshot before
+            // the next GlobalBarrier. Refresh one dedicated image for the row.
+            if (m.used < m.crops.size() && (!card || m.used == 0)) {
                 ++m.used;
             }
             auto& crop = m.crops[m.used - 1];
             if (crop && (crop->info.pixel_format != si.pixel_format || crop->info.size.width != crop_w ||
-                         crop->info.size.height != h)) {
-                crop.reset();
+                         crop->info.size.height != crop_h)) {
+                RetireTemporalPicture(crop);
             }
             if (!crop) {
                 Native::ImageEntry like{};
@@ -1377,7 +1541,7 @@ void NativeRenderer::Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh) {
                 like.info.pitch = crop_w;
                 like.info.resources.levels = 1;
                 like.info.resources.layers = 1;
-                crop = MakeHudPicture(like, vk::Extent2D{crop_w, static_cast<u32>(h)});
+                crop = MakeHudPicture(like, vk::Extent2D{crop_w, crop_h});
             }
             if (crop && crop->image) {
                 EndRendering();
@@ -1387,21 +1551,26 @@ void NativeRenderer::Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh) {
                 const vk::Image to{Handle<VkImage_T>(crop->image->NativeHandle())};
                 const vk::ImageCopy copy{
                     .srcSubresource{vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                    .srcOffset{static_cast<s32>(crop_x), 0, 0},
+                    .srcOffset{static_cast<s32>(crop_x), static_cast<s32>(crop_y), 0},
                     .dstSubresource{vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                    .extent{crop_w, static_cast<u32>(h), 1}};
+                    .extent{crop_w, crop_h, 1}};
                 // (whole first also when scaled: what lies past the corner is then the picture
                 // too, so the corner's last row and column do not blend with nothing)
-                s.cmd.copyImage(from, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral, copy);
-                if (scaled) {
+                const bool captured = capture && CaptureMenu(s, *sampled, *capture, *crop,
+                                                              instructor, {part_w, part_h}, tile);
+                if (backdrop && !captured) continue;
+                if (!captured) {
+                    s.cmd.copyImage(from, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral, copy);
+                }
+                if (scaled && !captured) {
                     GlobalBarrier();
                     auto& s2 = Begin();
                     vk::ImageBlit blit{};
                     blit.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
                     blit.dstSubresource = blit.srcSubresource;
-                    blit.srcOffsets[0] = vk::Offset3D{static_cast<s32>(crop_x), 0, 0};
+                    blit.srcOffsets[0] = vk::Offset3D{static_cast<s32>(crop_x), static_cast<s32>(crop_y), 0};
                     blit.srcOffsets[1] =
-                        vk::Offset3D{static_cast<s32>(crop_x + crop_w), static_cast<s32>(h), 1};
+                        vk::Offset3D{static_cast<s32>(crop_x + crop_w), static_cast<s32>(crop_y + crop_h), 1};
                     blit.dstOffsets[1] =
                         vk::Offset3D{static_cast<s32>(part_w), static_cast<s32>(part_h), 1};
                     s2.cmd.blitImage(from, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral, blit,
@@ -1420,6 +1589,15 @@ void NativeRenderer::Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh) {
         for (const auto& [index, view_info] : uses) {
             if (const vk::ImageView view = View(*shown, view_info, ViewUse::Sampled)) {
                 b.images[index].imageView = view;
+                if (menu_blur && !backdrop && display) {
+                    if (auto it = hud_layers.find(si.guest_address); it != hud_layers.end()) {
+                        if (instructor) {
+                            it->second.instructor_frame = frame;
+                        } else {
+                            it->second.menu_blur_frame = frame;
+                        }
+                    }
+                }
                 b.key_layout = nullptr; // the descriptor set is this draw's own
             }
         }

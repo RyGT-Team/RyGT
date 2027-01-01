@@ -6,6 +6,7 @@
 
 #include "common/read_once.h"
 #include "ryty_gpu/ryty_dlss_layout.h"
+#include "ryty_gpu/gt7_menu_layout.h"
 #include "ryty_gpu/native/ordered_timing.h"
 #include <exception>
 #include "ryty_gpu/native/cpu_stack_registry.h"
@@ -1447,7 +1448,9 @@ inline bool Gt7WidePicture(const Native::ImageEntry* e) {
         return false;
     }
     const float aspect = RytyDisplayAspect();
-    if (aspect < 1.9f) {
+    // FEAT-GT7-670: only called for menu readbacks. Exclude ordinary 16:9 art.
+    const bool tall = Gt7MenuLayout::Is16By10(aspect);
+    if (!tall && aspect < 1.9f) {
         return false;
     }
     const auto& si = e->info;
@@ -1457,7 +1460,8 @@ inline bool Gt7WidePicture(const Native::ImageEntry* e) {
         si.props.is_block || si.props.is_volume) {
         return false;
     }
-    return w >= h * aspect * 0.95f && w <= h * aspect * 1.05f;
+    return tall ? std::abs(w - h * aspect) <= std::max(2.f, w * 0.01f)
+                : w >= h * aspect * 0.95f && w <= h * aspect * 1.05f;
 }
 
 bool ListedInPlace(VAddr address, u64 size);

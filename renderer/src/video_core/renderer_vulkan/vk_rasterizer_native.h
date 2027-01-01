@@ -314,6 +314,10 @@ public:
         /// GT7-UW: the frame's HUD drawn over black and over white (both null without one).
         vk::ImageView hud_black{};
         vk::ImageView hud_white{};
+        bool tall_menu = false; // FEAT-GT7-670
+        bool menu_cursor = false; // FIX-GT7-673: the last HUD draw owns the second pair.
+        bool license_grain = false; // FIX-GT7-675
+        bool menu_blur = false; // FIX-GT7-672: the full-page glass behind a menu.
         std::array<vk::ImageView, Shader::Gt7Map::MaxPlanes> hud_map_coefficients{};
         std::array<std::array<u32, 4>, Shader::Gt7Map::MaxMaps> hud_map_rects{};
         /// GT7-UW: the frame's HUD is a race's (its moved pieces apply; not to menus).
@@ -937,6 +941,16 @@ private:
         u32 map_count{};
         bool pq_display = false; // FIX-GT7-303: encoding of this HUD layer at record time.
         u64 map_frame = ~u64{0};
+        // FIX-GT7-672: a detached HUD write advances guest tracking only.
+        // FIX-GT7-673: publish the compact cursor only until the next draw on this HUD.
+        u64 cursor_frame = ~u64{0};
+        float cursor_top = 0.0f;
+        u64 instructor_frame = ~u64{0}; // FIX-GT7-674
+        u64 stadium_frame = ~u64{0}, grain_frame = ~u64{0}; // FIX-GT7-675
+        u64 menu_blur_frame = ~u64{0}; // FIX-GT7-672
+        u64 mission_cards_frame = ~u64{0}, mission_photo_frame = ~u64{0}; // FIX-GT7-984
+        u64 scene_version = 0;
+        u64 detached_version = ~u64{0};
         u64 composite_frame = ~u64{0}; ///< the frame the scene was drawn in
         u64 hud_frame = ~u64{0};       ///< the frame HUD draws went to the layer in
         bool clear_pending = false;    ///< the next HUD draw clears both pictures first
@@ -953,6 +967,28 @@ private:
     /// and course maps are drawn so every frame; menus' HUDs take none).
     std::unordered_map<VAddr, u64> hud_depth_drawn; ///< by address
     std::unordered_map<VAddr, HudLayer> hud_layers;
+    // FEAT-GT7-670: the views and GPU submissions belong to this renderer.
+    struct MenuReadback {
+        std::array<std::shared_ptr<TemporalScratchImage>, 8> crops{};
+        u32 used = 0;
+        u64 version = ~0ull;
+        u64 at = ~0ull;
+    };
+    std::unordered_map<u64, MenuReadback> menu_readbacks;
+    // FIX-GT7-672: created on the first full-panel dialogue readback.
+    struct MenuCapture {
+        bool tried{};
+        vk::UniqueSampler sampler;
+        vk::UniqueDescriptorSetLayout descriptors;
+        vk::UniquePipelineLayout layout;
+        vk::UniquePipeline pipeline;
+        void Create(vk::Device device);
+    } menu_capture;
+    // FIX-GT7-323: the smaller instructor fills read the same pre-dialogue picture.
+    enum class PanelRead { Scene, Glass, Instructor, InstructorDetail, ReplayBackdrop, MissionCard };
+    bool CaptureMenu(Stream& s, const Native::ImageEntry& scene, const HudLayer& layer,
+                     const Native::ImageEntry& panel, bool instructor, vk::Extent2D active,
+                     vk::Rect2D tile);
     // FIX-GT7-855: the guest reuses its blur scratch image for individual buttons too.
     VAddr pause_blur_address{};
     u64 pause_blur_frame = ~u64{0};
@@ -1054,7 +1090,8 @@ private:
     void ClearTemporalPictures();
     /// DLSS-GT7-001: the HUD split for this frame: a wide screen's, or a frame with the pass.
     bool HudSplitNow() const;
-    void Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh); // FEAT-GT7-204 (F01b)
+    void Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh, PanelRead read,
+                       vk::Rect2D tile); // PERF-GT7-988
     /// DLSS-GT7-001: how many times the display's size the prototype's HUD pictures are.
     u32 HudScale() const;
     std::shared_ptr<TemporalScratchImage> MakeHudPicture(const Native::ImageEntry& like, vk::Extent2D size);
@@ -3964,6 +4001,9 @@ private:
     bool SideDone(u64 value);
     void SendSide();
     bool center_wide_menu = false;
+    bool tall_startup_finished = false;
+    vk::Extent2D menu_output{}; // FIX-GT7-675: latch the same output as HudSpan.
+    bool tall_menu = false; // FEAT-GT7-670: latched for all draws up to the next flip.
     u64 frame = 0;
     /// PERF-GT7-922: the last frame in which a draw was left out for want of its pipeline (NoteSkippedReads).
     std::atomic<u64> last_skip_frame{0};

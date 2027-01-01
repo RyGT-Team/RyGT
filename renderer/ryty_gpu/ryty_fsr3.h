@@ -80,6 +80,7 @@ std::string ActiveVersionName();
 /// FSR-200: temporal FSR of the captured scene (GPU.fsr_temporal, on by default with FSR 3.1;
 /// SHADGT_FSR_TEMPORAL=0/1 overrides). Not with DLSS, which has the scene first.
 bool TemporalRequested();
+bool Temporal3Requested(); // PERF-GT7-976: exclude an explicit FSR 4 request.
 
 /// FSR-209: the temporal upscalers' output as a multiple of the scene's size (GPU.upscale_ratio,
 /// the launcher's preset: 1 native anti-aliasing, 1.5 FSR Quality, 2 FSR Performance, ...;
