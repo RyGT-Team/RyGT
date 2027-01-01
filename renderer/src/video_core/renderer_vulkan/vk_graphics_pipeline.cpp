@@ -1709,6 +1709,15 @@ GraphicsPipeline::GraphicsPipeline(
 
         // PERF-018: the shader libraries are keyed by everything their create info reads: the
         // layout's bindings, the stage modules, and the state of their pipeline subset.
+        // FIX-SGT-604: a module by its words, not by its handle. The driver gives a destroyed
+        // module's handle to another shader, whose pipelines then drew with the first one's library
+        // while a pipeline still held it: the GPU read addresses from the wrong words of its
+        // bindless table (one layout for all shaders, so nothing else in the key differed) and the
+        // device was lost (RTX 4070, 14 such pipelines in half a minute; RyGT #289, #514).
+        const auto add_module = [](LibraryKey& library_key, vk::ShaderModule module) {
+            const u64 words = ModuleHash(module);
+            library_key.Add(words != 0 ? words : u64(static_cast<VkShaderModule>(module)));
+        };
         LibraryKey pre_raster_key{1};
         pre_raster_key.Add(part_infos[1].flags);
         pre_raster_key.Add(pipeline_rendering_ci.viewMask);
@@ -1720,7 +1729,7 @@ GraphicsPipeline::GraphicsPipeline(
         }
         for (const auto& stage_info : pre_raster_stages) {
             pre_raster_key.Add(stage_info.stage);
-            pre_raster_key.Add(static_cast<VkShaderModule>(stage_info.module));
+            add_module(pre_raster_key, stage_info.module);
         }
         pre_raster_key.Add(tessellation_state.patchControlPoints);
         pre_raster_key.Add(
@@ -1740,7 +1749,7 @@ GraphicsPipeline::GraphicsPipeline(
         // SHD-002: the fragment stage's set only.
         fragment_key.Add(set_layout_hashes[Shader::Backend::StageSet(u32(Shader::SwStage::Fragment))]);
         for (const auto& stage_info : fragment_stages) {
-            fragment_key.Add(static_cast<VkShaderModule>(stage_info.module));
+            add_module(fragment_key, stage_info.module);
         }
         // Keep FS/fragment-output multisampling identical even without sample
         // shading. The old key could link a cached 1x FS library to 4x output.
