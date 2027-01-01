@@ -970,8 +970,9 @@ private:
         free_phys_mb = memory.ullAvailPhys >> 20;
         const u64 running_now = running.load(std::memory_order_relaxed);
         if (!ExtraBuildFits(u32(running_now), usual, free_phys_mb, ExtraRamMb())) return false; // FIX-SGT-585
-        const bool room = ReserveMb() == 0 || free_commit_mb + PageFileGrowthMb(memory.ullTotalPhys >> 20) >=
-                                                  ReserveMb() + (running_now + 1) * BuildMb();
+        const bool room = ReserveMb() == 0 ||
+                          (CommitLeavesRoom(u32(running_now), usual, free_commit_mb) &&
+                           free_commit_mb + PageFileGrowthMb(memory.ullTotalPhys >> 20) >= ReserveMb() + (running_now + 1) * BuildMb());
         if (!room) g_commit_short_until_ms.store(BuildClockMs() + 2000, std::memory_order_relaxed); // PERF-SGT-605
         return room;
 #else

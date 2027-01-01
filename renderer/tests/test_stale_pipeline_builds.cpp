@@ -197,3 +197,13 @@ TEST(StalePipelineBuilds, CancelledQueuedClosureBecomesANoopAndCompletesWaiter) 
     EXPECT_EQ(compiled, 0u);
     EXPECT_NO_THROW(future.get());
 }
+
+// PERF-SGT-605
+TEST(StalePipelineBuilds, CommitReallyFreeHoldsBuildsBack) {
+    using Vulkan::CommitLeavesRoom;
+    EXPECT_TRUE(CommitLeavesRoom(0, 6, 0)) << "one always runs";
+    EXPECT_FALSE(CommitLeavesRoom(1, 6, 2047));
+    EXPECT_TRUE(CommitLeavesRoom(5, 6, 2048)) << "the usual ones";
+    EXPECT_FALSE(CommitLeavesRoom(6, 6, 4095));
+    EXPECT_TRUE(CommitLeavesRoom(30, 6, 4096));
+}

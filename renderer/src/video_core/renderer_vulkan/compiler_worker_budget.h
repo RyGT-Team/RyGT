@@ -38,6 +38,12 @@ constexpr bool ExtraBuildFits(unsigned running, unsigned usual, unsigned long lo
                               unsigned long long each_mb = 256) {
     return keep_mb == 0 || running < usual || free_ram_mb >= keep_mb + (running + 1 - usual) * each_mb;
 }
+// PERF-SGT-605: whether one more build may run beside `running` with so much commit really free, whatever the page files can
+// grow by: Windows grows them late, and a game that took all it gave lost the GPU (RTX 4070, 32 GB: 0.3 to 2 GB left for
+// half an hour, all builds stuck in the driver). Below 4 GB only the `usual` ones run, below 2 GB one.
+constexpr bool CommitLeavesRoom(unsigned running, unsigned usual, unsigned long long free_commit_mb) {
+    return running == 0 || free_commit_mb >= 4096 || (free_commit_mb >= 2048 && running < usual);
+}
 struct CompilerWorkerBudget {
     // Concurrent tessellation compiles exhausted system commit in NVIDIA LLVM.
     // Share one admission limit between dispatch and direct driver calls.
