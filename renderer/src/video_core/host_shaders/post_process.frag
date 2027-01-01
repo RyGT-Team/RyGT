@@ -35,6 +35,7 @@ layout (std430, binding = 5) readonly buffer MenuEdges {
 layout (std430, binding = 6) readonly buffer HudBar {
     vec4 hud_bar;
     vec4 hud_bar_state;
+    vec4 hud_layout_info; // FIX-GT7-672
 };
 
 #ifdef GT7_HDR_MAPS // FIX-GT7-302
@@ -157,6 +158,24 @@ vec3 degamma(vec3 rgb) {
 }
 
 #ifdef GT7_HDR_MAPS // FIX-GT7-302
+// FIX-GT7-673: the second pair contains the isolated pointer over black and
+// white above a copy of the unmodified pixels behind it. Only the menu seam
+// needs that copy. The normal HUD already has the correct order everywhere else.
+vec3 menu_sample(sampler2D hud, sampler2D tile, vec2 p, bool cursor) {
+    if (cursor) {
+        const vec2 size = vec2(textureSize(tile, 0));
+        const vec2 extent = vec2(textureSize(hud, 0));
+        const vec2 local = clamp(p * extent, vec2(0.5), extent - 0.5) - vec2(layout_.map_rects[1].xy);
+        const vec2 span = vec2(size.x, size.y * 0.5);
+        if (all(greaterThanEqual(local, vec2(0.5))) && all(lessThanEqual(local, span - 0.5))) {
+            return textureLod(tile, (local + vec2(0.0, span.y)) / size, 0.0).rgb;
+        }
+    }
+    return textureLod(hud, p, 0.0).rgb;
+}
+#define MENU_BLACK(p) menu_sample(hudBlack, map_planes[2], p, use_cursor)
+#define MENU_WHITE(p) menu_sample(hudWhite, map_planes[3], p, use_cursor)
+
 // The guest's mode-12 compositor blends in encoded sRGB at its interface white.
 vec3 compose_map(vec3 scene, vec2 coord, uint index, sampler2D color_plane,
                  sampler2D coverage_plane) {
@@ -258,20 +277,25 @@ void main() {
     if (pp.hud != 0u && !bar) {
         // Where on the 16:9 HUD this pixel shows: a placed piece's, else the centred HUD's
         // (but not what a piece shows elsewhere).
-        // FIX-GT7-277: preserve the pit overlay as one centered 16:9 picture.
-        // Its opaque mattes extend into the unused rows without shifting any widgets.
+        // FIX-GT7-277: keep the pit controls centered and extend the mattes.
         // FIX-GT7-293: keep a result together from the first dimmed frame.
         // The selected Retry/Exit button distinguishes it from tyre selection.
-        const bool result_hud = (pp.hud & 2u) != 0u && (pp.hud & 4u) == 0u &&
-                                hud_bar_state.z != 0.0;
+        // FEAT-GT7-670: hold the trophy row at the same anchor throughout the
+        // dialogue and button phases, even if the race widgets disappear first.
+        // FIX-GT7-672: before the mattes close, the clock displaces the race
+        // widgets. Only accept that early signal while they are still active.
+        const bool race_widgets = (pp.hud & 2u) != 0u;
+        const bool result_hud = (pp.hud & 4u) == 0u &&
+            ((race_widgets && (hud_bar_state.z != 0.0 || hud_layout_info.w != 0.0)) ||
+             ((pp.hud & 8u) != 0u && hud_bar_state.z < 2.0 &&
+              (hud_layout_info.w > 0.0 || (hud_bar_state.z == 1.0 && hud_bar.y != 0.0))));
         // FIX-GT7-858: missions can show Try Again without race widgets.
         const bool replay_inset = (pp.hud & (2u | 8u)) != 0u && (pp.hud & 4u) == 0u &&
                                   hud_bar_state.z >= 2.0;
         // FIX-GT7-852: a nested window replaces the HUD with a 16:9 picture.
         // Its top centre can contain scenery, not the plain pause dimmer.
         const bool pause_panel = (pp.hud & 4u) != 0u && hud_bar_state.w == -1.0;
-        const bool letterboxed = (pp.hud & 2u) != 0u &&
-                                 (hud_bar.y != 0.0 || result_hud || pause_panel);
+        const bool letterboxed = (race_widgets && (hud_bar.y != 0.0 || pause_panel)) || result_hud;
         const bool matte_extension = letterboxed && !result_hud &&
                                      (uv.y < pp.hud_y0 || uv.y > pp.hud_y1);
         const bool letterbox_content = letterboxed && !matte_extension;
@@ -282,6 +306,19 @@ void main() {
         vec2 hud_uv = letterbox_content
                           ? vec2(uv.x, (uv.y - pp.hud_y0) / (pp.hud_y1 - pp.hud_y0))
                           : vec2(0.0);
+        // FEAT-GT7-670: carry POSITION/LAP and the standings into the pits
+        // at their race anchor. Leave the tyre panel and track map together.
+        const float band_height = pp.hud_y1 - pp.hud_y0;
+        if (letterboxed && !result_hud && !pause_panel && uv.x < 420.0 / 1920.0) {
+            const float end = (uv.x < 370.0 / 1920.0 ? 690.0 : 135.0) / 1080.0;
+            if (uv.y < pp.hud_y0 + end * band_height) {
+                hud_uv = vec2(uv.x, uv.y / band_height);
+                shown = hud_uv.y < end;
+                if (!shown && uv.x >= 370.0 / 1920.0) {
+                    color_linear.rgb = vec3(0.0);
+                }
+            }
+        }
         if (result_hud) {
             // Keep the medal and clock centred. Extend only the blank space
             // between them and the two rows anchored at the screen edges.
@@ -296,8 +333,11 @@ void main() {
                 hud_uv.y -= shift * clamp((hud_uv.y - 0.60) / (0.05 + shift), 0.0, 1.0);
             } else if (hud_uv.y < 0.25) {
                 hud_uv.y = min(uv.y / band, 0.25);
-            } else if (hud_uv.y > 0.87) {
-                hud_uv.y = max(1.0 - (1.0 - uv.y) / band, 0.87);
+            } else if (hud_uv.y > 0.60) {
+                // FIX-GT7-674: anchor the instructor and Retry/Exit together.
+                // Only the gap between NEW RECORD and the portrait grows.
+                const float shift = pp.hud_y0 / band;
+                hud_uv.y -= shift * clamp((hud_uv.y - 0.60) / (0.05 + shift), 0.0, 1.0);
             }
         }
         // FEAT-SGT-201: a full-screen overlay (the pause menu's dimming) is part of the HUD too, so
@@ -327,9 +367,8 @@ void main() {
         // across the Position widget. Test only the title's additional coverage.
         const float dimmer = paused_hud ? 1.0 - cover_top : hud_bar.w;
         const float title_threshold = mix(0.30, 1.0, clamp(dimmer, 0.0, 1.0));
-        const bool challenge = (pp.hud & 2u) != 0u && !letterboxed &&
+        const bool challenge = race_widgets && !letterboxed &&
                                hud_bar.z > title_threshold;
-        const float band_height = pp.hud_y1 - pp.hud_y0;
         const float title_end = (400.0 / 1080.0) * band_height;
         // FIX-GT7-288: below the title, let the standings widget continue through
         // the vacated band so a multi-car list is not cut at row 400.
@@ -342,7 +381,12 @@ void main() {
         // FIX-GT7-856: the Music Rally player and speedometer span several
         // standard widgets. Leave the pause controls in the middle.
         const bool music_race = (pp.hud & 2u) != 0u && !letterboxed && hud_bar.z == -1.0;
-        const bool music_grid = (pp.hud & 8u) != 0u && hud_bar.z == -2.0;
+        const bool grid = (pp.hud & 8u) != 0u;
+        // FIX-GT7-678: the music title changes how many black columns the fade
+        // covers. Rewards has no menu bar or dialog, regardless of the title width.
+        const bool rewards = (pp.hud & 1024u) != 0u;
+        const bool tall_menu = grid && (pp.hud & 512u) != 0u; // FEAT-GT7-670
+        const bool music_grid = grid && !letterboxed && hud_bar.z == -2.0;
         const uint count = (overlay || letterboxed || title_area || music_race) ?
                            0u : min(layout_.count.x, 16u);
         // FEAT-SGT-235: a HUD that starts with GT7's menu bar on a taller screen (the pre-race
@@ -354,17 +398,37 @@ void main() {
         // bar remains opaque. Keep its anchor independent of the bottom probe.
         // FIX-GT7-864: a closing replay dimmer also covers the menu bar
         // probes. Keep its stamp, buttons and pointer on the same canvas.
-        const bool standalone_bar = !replay_inset && (pp.hud & 8u) != 0u && cover_top < 0.10;
+        const bool standalone_bar = !rewards && !letterboxed && !replay_inset && grid && cover_top < 0.10;
         // FIX-GT7-853: after a scene-only gap in Circuit Experience, the music
         // half is already at the top. Move the whole opaque pre-race bar on
         // its first frame, keeping the filtered result when it disappears.
         const bool entering_bar = standalone_bar && hud_bar_state.x != 0.0 && hud_bar.y == 0.0;
-        const bool menu_bar_hud = !letterboxed && !replay_inset && (overlay || standalone_bar) &&
-                                  pp.hud_y0 > 0.0 && (hud_bar.x != 0.0 || entering_bar);
+        // FIX-GT7-672: opaque pages without the system bar must stay intact.
+        // Its old eight-frame coverage latch alone would cut through the helmet
+        // on Profile and through the car preview in Car Settings.
+        // FIX-GT7-676: the logger and standings are opaque like the exit
+        // dialog, but the outer fifths contain controls and graph scales.
+        const bool full_dialog = standalone_bar && !tall_menu && hud_bar.z > 0.99 &&
+                                 cover_bottom < 0.01 && hud_bar_state.w == -1.0;
+        const bool tall_page = (!rewards && tall_menu && !letterboxed && !replay_inset &&
+                                hud_bar_state.x != 0.0 && hud_layout_info.x <= 0.0) ||
+                               (full_dialog && hud_layout_info.x < 0.0);
         // FIX-GT7-292: the replay footer darkens the bottom, unlike a uniform
         // fade. Anchor its gradient and controls together, below the central UI.
-        const bool replay = (pp.hud & 16u) != 0u && !replay_inset;
+        const bool replay = !letterboxed && (pp.hud & 16u) != 0u && !replay_inset;
         const bool replay_footer = replay && cover_bottom + 0.02 < cover_top;
+        // FIX-GT7-677: the bar latch can outlive the B-2 result. Once the
+        // replay footer appears without a header, keep the trophies centred.
+        const bool stale_bar = replay_footer && !tall_menu && !standalone_bar && hud_bar_state.x == 0.0;
+        const bool menu_bar_hud = !rewards && !letterboxed && !replay_inset && !tall_page &&
+                                  !music_grid && !stale_bar && (overlay || standalone_bar) && pp.hud_y0 > 0.0 &&
+                                  (hud_bar.x != 0.0 || entering_bar);
+#ifdef GT7_HDR_MAPS
+        const bool use_cursor = tall_menu && menu_bar_hud && layout_.count.w != 0u;
+#else
+#define MENU_BLACK(p) texture(hudBlack, p).rgb
+#define MENU_WHITE(p) texture(hudWhite, p).rgb
+#endif
         // FIX-GT7-306: the camera target card crosses the footer cut and stays
         // visible when the playback controls fade out. Keep its anchor stable.
         const bool target_card = replay && uv.x < 400.0 / 1920.0 &&
@@ -392,7 +456,13 @@ void main() {
         // Give its centred pixels priority over the destination widget.
         const vec2 centered = vec2((uv.x - pp.hud_x0) / (pp.hud_x1 - pp.hud_x0),
                                    (uv.y - pp.hud_y0) / band_height);
-        if ((pp.hud & 32u) != 0u) {
+        // FIX-GT7-678: the black song intro precedes the Rewards stage. Once the
+        // stage opens, keep its fade continuous across the full width of the header.
+        const bool music_area = !letterboxed && grid && (rewards || uv.x >= 0.5) &&
+                                centered.y < 80.0 / 1080.0;
+        const bool song_fade = music_area && hud_bar.y != 0.0 && hud_bar.w > 0.99;
+        bool bar_fill = false;
+        if ((pp.hud & 128u) != 0u) {
             // FIX-GT7-855: the full-height scene already contains the blur.
             // Help text slides through the last row. Sample the plain margin
             // outside the canvas so its letters cannot fill the lower band.
@@ -416,8 +486,7 @@ void main() {
         } else if (paused_hud && pause_control(centered, hud_bar_state.w)) {
             hud_uv = centered;
             shown = true;
-        } else if (standalone_bar && !music_grid && hud_bar.z > 0.99 && cover_bottom < 0.01 &&
-                   hud_bar_state.w == -1.0) {
+        } else if (full_dialog && !tall_page && !song_fade) {
             // FIX-GT7-859: the championship exit dialog includes the entire
             // blurred scene. Keep the dialog centred and extend the backdrop
             // continuously to both edges instead of repeating a scenery row.
@@ -426,17 +495,28 @@ void main() {
             hud_uv = vec2(uv.x, uv.y < edge ? uv.y * margin / edge :
                           uv.y > 1.0 - edge ? 1.0 - (1.0 - uv.y) * margin / edge : centered.y);
             shown = true;
+        // FIX-GT7-962: the loading page outlives the menu layout. Let the
+        // song use its top anchor through the black fade on both sides of the flip.
+        } else if (tall_page && !(tall_menu && song_fade && hud_layout_info.x == 0.0)) {
+            shown = centered.y >= 0.0 && centered.y <= 1.0;
+            hud_uv = centered;
+            if (!shown) {
+                color_linear.rgb = vec3(centered.y < 0.0 ? hud_layout_info.y : hud_layout_info.z);
+            }
         } else if (menu_bar_hud && uv.x >= pp.hud_x0 && uv.x <= pp.hud_x1) {
             const float band = pp.hud_y1 - pp.hud_y0;
-            // FIX-GT7-859: keep the bar's shadow at its native height. The
-            // empty row after it carries the title gradient, before the logo.
-            const bool grid = (pp.hud & 8u) != 0u;
-            const float cut = (grid ? 88.5 : 80.0) / 1080.0 * band;
+            // FIX-GT7-671: keep the shadow with the bar. The first lights in
+            // License Center already start inside the last rows of the shadow.
+            const bool glass = tall_menu && (pp.hud & 32u) != 0u;
+            const float cut = (tall_menu && !glass ? 89.0 : grid && !glass ? 88.5 : 80.0) / 1080.0 * band;
             const float extra = 1.0 - band;
             const float x = (uv.x - pp.hud_x0) / (pp.hud_x1 - pp.hud_x0);
             float split = cut;
-            vec2 fill = vec2(x, (grid ? 88.5 : 81.5) / 1080.0);
-            if (grid && uv.y >= cut && uv.y < cut + extra + band * (40.0 / 1080.0)) {
+            vec2 fill = vec2(x, (tall_menu ? 89.5 : grid ? 88.5 : 81.5) / 1080.0);
+            // FIX-GT7-859: on the race grid the white pointer is the only
+            // ink crossing the title gradient. Menus capture it separately.
+            if (grid && !tall_menu &&
+                uv.y >= cut && uv.y < cut + extra + band * (40.0 / 1080.0)) {
                 // Keep the tail with the tip, including the wider right edge.
                 // Shift the cut down only in the columns occupied by the arrow.
                 const bool ink = pointer_at_seam(fill);
@@ -448,11 +528,80 @@ void main() {
                     }
                 }
             }
-            hud_uv = uv.y < split ? vec2(x, uv.y / band) :
-                     uv.y < split + extra ? fill : vec2(x, (uv.y - extra) / band);
-            shown = true;
-        } else if ((pp.hud & 8u) != 0u && uv.x >= 0.5 &&
-                   centered.y < 80.0 / 1080.0) {
+            // FIX-GT7-672: a blurred header carries a few rows of the old
+            // background across its edge. Keep the scene through that shadow.
+            const float join = split + extra + (glass ? 14.0 / 1080.0 * band : 0.0);
+            if (uv.y < split) {
+                bar_fill = tall_menu && uv.y >= 85.0 / 1080.0 * band;
+                hud_uv = vec2(x, uv.y / band);
+                shown = true;
+            } else if (uv.y < join) {
+                if (glass) {
+                    // FIX-GT7-672: below GT Auto's header, continue the glass
+                    // with the missing rows of the actual scene. The captured
+                    // part of the scene is bottom-aligned to meet these rows.
+                    // Match the soft background on both sides of the seam. A
+                    // sparse four-corner filter leaves moving edges doubled.
+                    const vec2 step_uv = vec2(1.35 / 1920.0, 1.35 / 1080.0 * band);
+                    vec3 blurred = vec3(0.0);
+                    for (int j = -3; j <= 3; j += 2) {
+                        for (int i = -3; i <= 3; i += 2) {
+                            blurred += textureLod(texSampler, uv + vec2(i, j) * step_uv, 0.0).rgb;
+                        }
+                    }
+                    // FIX-GT7-672: preserve the scene through a fading panel,
+                    // including the short blend into the game's own blur.
+                    const float weight = smoothstep(join - 6.0 / 1080.0 * band, join, uv.y);
+                    vec3 glass_color = blurred * (1.0 / 16.0);
+                    if (weight > 0.0) {
+                        const vec2 p = vec2(x, (uv.y - extra) / band);
+                        const vec3 black = MENU_BLACK(p);
+                        const vec3 white = MENU_WHITE(p);
+                        const float through = clamp(dot(white - black, vec3(1.0 / 3.0)), 0.0, 1.0);
+                        glass_color = mix(glass_color, color_linear.rgb * through + black, weight);
+                    }
+                    color_linear.rgb = glass_color;
+                    shown = false;
+                } else if (tall_menu && (pp.hud & 64u) != 0u) {
+                    // FIX-GT7-676: the grain replay (FIX-GT7-675) precedes the
+                    // game's fade. Match the paper just below the gap in the
+                    // display encoding, preserving the grain and the pointer.
+                    if (hud_layout_info.x > 0.0) {
+                        const vec2 paper = hud_layout_info.yz;
+                        const float through = clamp(paper.y - paper.x, 0.0, 1.0);
+                        const vec2 below = vec2(0.5, extra + band * (100.5 / 1080.0));
+                        const float target = paper.x + through * textureLod(texSampler, below, 0.0).g;
+                        const vec2 middle = vec2(0.5, split + 0.5 * extra);
+                        const float grain = textureLod(texSampler, middle, 0.0).g;
+                        // Ignore small variations in the unfaded paper texture.
+                        if (grain > target + 0.01) {
+                            color_linear.rgb *= target / grain;
+                        }
+                    }
+                    shown = false;
+                } else if (tall_menu && hud_layout_info.x == 2.0) {
+                    // FIX-GT7-676: continue the shop's 18-row weave in phase
+                    // with the panel. Above the logo only half a repeat fits.
+                    // The other half is offset horizontally by half a tile.
+                    float row = (uv.y - extra) * 1080.0 / band;
+                    float phase = mod(row - 87.0, 18.0);
+                    if (abs(x - 0.5) < 0.10) {
+                        float dx = phase >= 9.0 ? 9.0 / 1920.0 : 0.0;
+                        hud_uv = vec2(x + dx, max(89.5, 87.0 + mod(phase, 9.0)) / 1080.0);
+                    } else {
+                        hud_uv = vec2(x, (96.0 + mod(phase - 9.0, 18.0)) / 1080.0);
+                    }
+                    shown = true;
+                } else {
+                    bar_fill = tall_menu;
+                    hud_uv = fill;
+                    shown = true;
+                }
+            } else {
+                hud_uv = vec2(x, (uv.y - extra) / band);
+                shown = true;
+            }
+        } else if (music_area) {
             // FIX-GT7-310: the music notification grows left with the title
             // and outlives the Starting Grid header. Keep the upper right
             // anchored through loading and replay, including the vacated rows.
@@ -462,8 +611,9 @@ void main() {
         } else if (target_card || (replay_footer && uv.y >= 0.65)) {
             hud_uv = vec2(uv.x, 1.0 - (1.0 - uv.y) / band_height);
             shown = true;
-        } else if (!shown && !title_area && uv.x >= pp.hud_x0 && uv.x <= pp.hud_x1 && uv.y >= pp.hud_y0 &&
-            uv.y <= pp.hud_y1 && !(pause_footer && centered.y >= footer_start)) {
+        } else if (!shown && !letterboxed && !title_area && uv.x >= pp.hud_x0 &&
+                   uv.x <= pp.hud_x1 && uv.y >= pp.hud_y0 && uv.y <= pp.hud_y1 &&
+                   !(pause_footer && centered.y >= footer_start)) {
             hud_uv = centered;
             shown = true;
             for (uint i = 0u; i < count; ++i) {
@@ -484,7 +634,7 @@ void main() {
             hud_uv = vec2(0.5, 0.03);
             shown = true;
         }
-        if (!shown && overlay && !menu_bar_hud) {
+        if (!shown && overlay && !menu_bar_hud && !tall_page) {
             // FEAT-SGT-201: outside the 16:9 band the overlay's nearest edge pixel, where it is the
             // overlay's plain black fill (the top-centre spot checked above): the pause menu's
             // dimming reaches the screen's edges as at 16:9. Coloured or textured UI (a header, a
@@ -508,7 +658,11 @@ void main() {
         // FIX-GT7-858: align only the dimmer edges with the middle half of the display.
         // Leave the stamp, caption and buttons in their own layout.
         const float inset_edge = 0.5 * pp.hud_y0 + 2.0 / 1080.0;
-        if (replay_inset && abs(abs(uv.y - 0.5) - 0.25) < inset_edge &&
+        // FIX-GT7-983: the caption shares the instructor's bottom anchor.
+        // Correct only the matte below the replay, never the portrait over it.
+        if (replay_inset && (uv.y < 0.5 || !result_hud ||
+                             (uv.y >= 0.75 && hud_bar_state.z != 5.0)) &&
+            abs(abs(uv.y - 0.5) - 0.25) < inset_edge &&
             abs(uv.x - 0.5) < 0.25 + 2.0 / 1920.0) {
             hud_uv = uv;
             shown = true;
@@ -547,8 +701,19 @@ void main() {
 #endif
             // Over black the HUD left its colour times its coverage; over white also
             // 1 - coverage. Blended as the game blends it, in the display buffer's encoding.
-            const vec3 black = texture(hudBlack, hud_uv).rgb;
-            const vec3 white = texture(hudWhite, hud_uv).rgb;
+            vec3 black = MENU_BLACK(hud_uv);
+            vec3 white = MENU_WHITE(hud_uv);
+            if (bar_fill) {
+                // FIX-GT7-671: reject narrow highlights and posts before extending
+                // the background. Filter both passes to preserve HUD coverage.
+                const vec2 dx = vec2(32.0 / 1920.0, 0.0);
+                const vec3 bl = MENU_BLACK(hud_uv - dx);
+                const vec3 br = MENU_BLACK(hud_uv + dx);
+                const vec3 wl = MENU_WHITE(hud_uv - dx);
+                const vec3 wr = MENU_WHITE(hud_uv + dx);
+                black = clamp(black, min(bl, br), max(bl, br));
+                white = clamp(white, min(wl, wr), max(wl, wr));
+            }
             float transmission = dot(white - black, vec3(1.0 / 3.0));
             // FIX-GT7-862: remove the extra black layer behind the stamp,
             // preserving its premultiplied colour and the dimmed surround.
@@ -559,9 +724,26 @@ void main() {
             color_linear.rgb = color_linear.rgb * clamp(transmission, 0.0, 1.0) + black;
         }
 #ifdef GT7_HDR_MAPS
+        if (use_cursor) {
+            // FIX-GT7-673: move the pointer as one sprite through the space between
+            // the header and the page. Interpolate its origin, never its height.
+            const float top = uintBitsToFloat(layout_.map_rects[1].z);
+            const float shift = (1.0 - band_height) * smoothstep(48.0 / 1080.0, 120.0 / 1080.0, top);
+            const vec2 p = vec2(centered.x, (uv.y - shift) / band_height);
+            const vec2 local = p * vec2(textureSize(hudBlack, 0)) - vec2(layout_.map_rects[1].xy);
+            const vec2 size = vec2(textureSize(map_planes[2], 0));
+            const vec2 span = vec2(size.x, size.y * 0.5);
+            if (all(greaterThanEqual(local, vec2(0.0))) && all(lessThan(local, span))) {
+                const vec2 q = clamp(local, vec2(0.5), span - 0.5) / size;
+                const vec3 black = textureLod(map_planes[2], q, 0.0).rgb;
+                const vec3 white = textureLod(map_planes[3], q, 0.0).rgb;
+                const float through = clamp(dot(white - black, vec3(1.0 / 3.0)), 0.0, 1.0);
+                color_linear.rgb = color_linear.rgb * through + black;
+            }
+        }
         // FIX-GT7-861: only the dialog uses centred coordinates. Keep the
         // dimmer, timer, map and instruments in their ordinary pause layout.
-        if ((pp.hud & 64u) != 0u) {
+        if ((pp.hud & 256u) != 0u) {
             const float edge = 0.5 / float(textureSize(map_planes[10], 0).y);
             const bool outside = centered.y < 0.0 || centered.y >= 1.0;
             const vec2 p = vec2(outside ? 0.03 : centered.x, clamp(centered.y, edge, 1.0 - edge));

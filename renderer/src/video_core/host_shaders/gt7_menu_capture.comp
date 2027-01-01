@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#version 450
+
+// FIX-GT7-672: GT7 blurs the current screen, including the interface drawn
+// before the dialogue. Reassemble it into the usual 16:9 panel scratch image
+// in the game's display encoding, leaving the actual display untouched.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D scene;
+layout(binding = 1) uniform sampler2D hudBlack;
+layout(binding = 2) uniform sampler2D hudWhite;
+layout(binding = 3, rgb10_a2) uniform writeonly image2D panel;
+
+// FIX-GT7-323: the guest can read a smaller rectangle of the panel.
+// PERF-GT7-988: retain full-panel sampling coordinates for partial captures.
+layout(push_constant) uniform Capture { uint instructor; uint partWidth; uint partHeight; uint x; uint y; };
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy + uvec2(x, y));
+    ivec2 extent = imageSize(panel);
+    ivec2 part = ivec2(partWidth, partHeight);
+    if (any(greaterThanEqual(p, extent)) || any(greaterThan(p, part))) {
+        return;
+    }
+    // Repeat the last texel into a one-texel border for linear sampling.
+    vec2 uv = (vec2(min(p, part - 1)) + 0.5) / vec2(part);
+    vec3 black = textureLod(hudBlack, uv, 0.0).rgb;
+    vec3 white = textureLod(hudWhite, uv, 0.0).rgb;
+    float through = clamp(dot(white - black, vec3(1.0 / 3.0)), 0.0, 1.0);
+    ivec2 offset = textureSize(scene, 0) - extent; // bottom-aligned at presentation
+    // FIX-GT7-674: invert the result layout in post_process.frag. Between
+    // the record and the portrait the panel spans extra rows of the scene.
+    if (instructor != 0u) {
+        offset.y = int(round(float(offset.y) * (0.5 + 0.5 * clamp((uv.y - 0.60) / 0.05, 0.0, 1.0))));
+    }
+    // FIX-GT7-323: the reconstructed scene and both HUD records fill their
+    // images. Compose directly into the corner, without a second full-size blit.
+    vec4 background;
+    if (any(notEqual(part, extent))) {
+        vec2 sceneUV = (uv * vec2(extent) + vec2(offset)) / vec2(textureSize(scene, 0));
+        background = textureLod(scene, sceneUV, 0.0);
+    } else {
+        background = texelFetch(scene, p + offset, 0);
+    }
+    imageStore(panel, p, vec4(background.rgb * through + black, background.a));
+}

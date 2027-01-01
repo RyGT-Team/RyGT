@@ -32,7 +32,8 @@ void NativeRenderer::NoteTemporalDraw(const GraphicsPipeline& pipeline, const Ta
     // not split its HUD (HudSplitNow), so the mirror's second HUD draw below has no interface to
     // lay over the scene: World Circuits' zoomed map came out without its track list, header and
     // event panel (16:10 and 21:9, with DLSS on). Such a menu's pass is left to the game.
-    if (center_wide_menu) {
+    // FEAT-GT7-670: the menu scene already renders at output resolution.
+    if (center_wide_menu || tall_menu) {
         return;
     }
     // Only in a race, and only while the interface does not read the display back. The game
@@ -357,6 +358,10 @@ void NativeRenderer::ClearTemporalPictures() {
             ReleaseTemporalPicture(coefficients);
         }
     }
+    for (auto& [key, readback] : menu_readbacks) {
+        for (auto& crop : readback.crops) ReleaseTemporalPicture(crop);
+    }
+    menu_readbacks.clear();
     for (auto& slot : temporal.ui_scene) ReleaseTemporalPicture(slot);
     ReleaseTemporalPicture(temporal.kept);
     ReleaseTemporalPicture(temporal.raw_display);

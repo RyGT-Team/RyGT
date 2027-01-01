@@ -16,16 +16,24 @@ layout (binding = 1) uniform sampler2D hudWhite;
 // w = opacity of a uniform black fade in the race picture.
 // state: x = the last frames' answer, y = how many frames in a row gave it,
 // z = finish text (-1), Retry/Exit (1), replay opening (2), one lost
-//     opening (3), or the closing replay fade (4),
+//     opening (3), closing replay fade (4), or instructor over the replay (5),
 // w = FIX-GT7-852 pause layout: -2 for a footer, -1 for a window, 0 for buttons,
 // or the bottom of the Settings list in HUD coordinates.
 layout (std430, binding = 2) buffer HudBar {
     vec4 result;
     vec4 state;
+    // FIX-GT7-676: x = page with rows (-1), plain (0), system bar (1) or
+    // patterned shop header (2). yz = neutral page margins, or the paper
+    // over black and white when the system bar is present.
+    // w = dimmed result inset (1), or its clock before the mattes close (-1).
+    vec4 layout_info;
 };
 
 shared uint covered;
+shared uint bar_columns;
+shared vec2 page_edges[16];
 shared uint matte_columns; // FIX-GT7-277
+shared uint clock_strokes; // FIX-GT7-672
 shared uint finish_strokes; // FIX-GT7-863
 
 const float Row = 1.0 / 1080.0;
@@ -73,9 +81,12 @@ bool ResultButton(float x) {
 
 // FIX-GT7-858: Try Again cuts a half-width, half-height opening in the
 // dimmer. Check both horizontal edges away from the stamp and the caption.
-bool ReplayOpening(float x) {
-    return Coverage(vec2(x, 0.24)) - Coverage(vec2(x, 0.26)) > 0.1 &&
-           Coverage(vec2(x, 0.76)) - Coverage(vec2(x, 0.74)) > 0.1;
+bool ReplayTop(float x) {
+    return Coverage(vec2(x, 0.24)) - Coverage(vec2(x, 0.26)) > 0.1;
+}
+
+bool ReplayBottom(float x) {
+    return Coverage(vec2(x, 0.76)) - Coverage(vec2(x, 0.74)) > 0.1;
 }
 
 // FIX-GT7-852: image and camera adjustments cover the full width from row
@@ -127,17 +138,86 @@ bool MusicGrid() {
            max(Coverage(vec2(0.03, 0.21)), Coverage(vec2(0.15, 0.33))) < 0.3;
 }
 
+// FIX-GT7-676: Load Replay covers the lap selector but leaves the cyan
+// and yellow labels at the left. Check the flat divider too, so passing
+// scenery behind the championship exit dialog cannot switch the layout.
+vec3 PanelColor(float x, float y) {
+    return textureLod(hudBlack, vec2(x, y), 0.0).rgb;
+}
+
+bool PanelRows() {
+    // FIX-GT7-676: during the first frames of Load Replay the lap colours
+    // still blend with the track. The dark selection row already spans
+    // the middle two thirds. Check both ends and the gap underneath.
+    vec3 lap = PanelColor(0.10, 0.33);
+    if (lap.r > lap.b + 0.01) {
+        float left = PanelColor(0.17, 0.18).g;
+        float right = PanelColor(0.83, 0.18).g;
+        float edge = max(left, right) + 0.04;
+        if (abs(left - right) < 0.012 &&
+            min(PanelColor(0.16, 0.18).g, PanelColor(0.84, 0.18).g) > edge &&
+            min(PanelColor(0.17, 0.21).g, PanelColor(0.83, 0.21).g) > edge) {
+            return true;
+        }
+    }
+    vec3 cyan = PanelColor(0.10, 0.15);
+    // PQ compresses the green-red difference during the Load Replay fade.
+    if (cyan.b >= cyan.g && cyan.g > cyan.r + 0.012 && cyan.b > cyan.r + 0.025) {
+        vec3 divider = PanelColor(0.10, 0.25);
+        if (lap.r >= lap.g && lap.g > lap.b + 0.025 && lap.r > lap.b + 0.05 &&
+            divider.g + 0.02 < min(cyan.b, lap.r) &&
+            all(lessThan(abs(PanelColor(0.07, 0.33) - lap), vec3(0.025))) &&
+            all(lessThan(abs(PanelColor(0.134, 0.25) - divider), vec3(0.01))) &&
+            all(lessThan(abs(PanelColor(0.134, 0.15) - cyan), vec3(0.01)))) {
+            return true;
+        }
+    }
+
+    // The results table repeats neutral position tiles every 60 HUD rows.
+    const float x = 0.173;
+    vec3 tile = PanelColor(x, 0.20);
+    if (tile.g < 0.3 || max(abs(tile.r - tile.g), abs(tile.b - tile.g)) > 0.015) {
+        return false;
+    }
+    return tile.g > PanelColor(x, 265.5 * Row).g + 0.15 &&
+           all(lessThan(abs(PanelColor(x, 0.20 + 60.0 * Row) - tile), vec3(0.01))) &&
+           all(lessThan(abs(PanelColor(x, 0.20 + 120.0 * Row) - tile), vec3(0.01)));
+}
+
+bool ShopRed(vec2 p) {
+    vec3 c = textureLod(hudBlack, p, 0.0).rgb;
+    // Compare channel separation in both SDR and PQ, without a ratio to black.
+    return c.r > max(c.g, c.b) + 0.06;
+}
+
+// FIX-GT7-676: sample the paper below the bar, above the License Center
+// lettering. Keep both records so the scene can show through during a fade.
+vec2 PaperSample(float x) {
+    vec2 p = vec2(x, 100.5 * Row);
+    return vec2(textureLod(hudBlack, p, 0.0).g, textureLod(hudWhite, p, 0.0).g);
+}
+
 void main() {
     const uint id = gl_LocalInvocationID.x;
     if (id == 0u) {
         covered = 0u;
+        bar_columns = 0u;
         matte_columns = 0u;
+        clock_strokes = 0u;
         finish_strokes = 0u;
     }
     barrier();
     const float x = (float(id) + 0.5) / 16.0;
     if (Coverage(vec2(x, 10.5 * Row)) > 0.9 && Coverage(vec2(x, 70.5 * Row)) > 0.9) {
         atomicAdd(covered, 1u);
+        // FIX-GT7-672: Profile and Car Settings cover these rows too. Only
+        // the system bar fades from grey at the top to black just above its
+        // shadow across the screen. Test the ratio in the display encoding.
+        float top = textureLod(hudBlack, vec2(x, 4.5 * Row), 0.0).g;
+        float bottom = textureLod(hudBlack, vec2(x, 76.5 * Row), 0.0).g;
+        if (top > 2.0 * bottom + 0.001) {
+            atomicAdd(bar_columns, 1u);
+        }
     }
     if (Matte(vec2(x, 0.03)) && Matte(vec2(x, 0.97))) {
         atomicAdd(matte_columns, 1u);
@@ -151,9 +231,50 @@ void main() {
         textureLod(hudBlack, vec2(sx, 574.5 * Row), 0.0).g + 0.15) {
         atomicOr(finish_strokes, 1u << id);
     }
+    // FIX-GT7-672: the instructor and medal fade in before the black mattes.
+    // The clock is already centred. Look for its white lower strokes against
+    // the gap below the digits, across both halves of the variable-width time.
+    const float clock_x = 0.38 + 0.24 * x;
+    const vec3 clock_ink = textureLod(hudBlack, vec2(clock_x, 566.0 * Row), 0.0).rgb;
+    if (min(clock_ink.r, min(clock_ink.g, clock_ink.b)) >
+        textureLod(hudBlack, vec2(clock_x, 584.0 * Row), 0.0).g + 0.15) {
+        atomicOr(clock_strokes, 1u << id);
+    }
+    barrier();
+    // A full page can have a texture right up to its border. Derive two
+    // neutral margins once, rather than extending that texture column by column.
+    // FIX-GT7-672: a moving music title can temporarily hide part of the
+    // gradient. Keep the last classification for ambiguous samples only.
+    const bool system_bar = bar_columns >= 10u ||
+                            (bar_columns >= 6u && layout_info.x > 0.0);
+    const bool page = covered >= 14u && !system_bar;
+    if (page) {
+        page_edges[id] = vec2(textureLod(hudBlack, vec2(x, 0.5 * Row), 0.0).g,
+                              textureLod(hudBlack, vec2(x, 1.0 - 0.5 * Row), 0.0).g);
+    }
     barrier();
     if (id == 0u) {
+        if (page) {
+            vec2 sum = vec2(0.0);
+            for (int i = 0; i < 16; ++i) {
+                sum += page_edges[i];
+            }
+            layout_info.yz = sum / 16.0;
+        } else if (system_bar) {
+            // A moving pointer can cover one sample. Take the median once per frame.
+            vec2 left = PaperSample(0.03);
+            vec2 right = PaperSample(0.97);
+            layout_info.yz = clamp(PaperSample(0.5), min(left, right), max(left, right));
+        }
         const float found = covered >= 14u ? 1.0 : 0.0;
+        layout_info.x = system_bar ? 1.0 : 0.0;
+        if (page && PanelRows()) {
+            layout_info.x = -1.0;
+        } else if (system_bar && ShopRed(vec2(0.05, 0.10)) && ShopRed(vec2(0.95, 0.10)) &&
+                   ShopRed(vec2(0.05, 0.18)) && ShopRed(vec2(0.95, 0.18)) &&
+                   !ShopRed(vec2(0.5, 0.18))) {
+            layout_info.x = 2.0;
+        }
         vec4 s = state;
         if (s.x == found) {
             s.y = min(s.y + 1.0, 1000.0);
@@ -163,8 +284,18 @@ void main() {
         s.z = (ResultButton(0.40) || ResultButton(0.60)) &&
               Coverage(vec2(0.50, 0.03)) > 0.1 &&
               Coverage(vec2(0.75, 0.95)) > 0.1 ? 1.0 : 0.0;
-        if (s.z != 0.0 && ReplayOpening(0.32) && ReplayOpening(0.68)) {
-            s.z = 2.0;
+        // FIX-GT7-983: the instructor covers the lower edge and dims Retry.
+        // Confirm the opening at both sides when the lower probes are covered.
+        if (s.z != 0.0 && ReplayTop(0.32) && ReplayTop(0.68)) {
+            const bool bottom_left = ReplayBottom(0.32);
+            const bool bottom_right = ReplayBottom(0.68);
+            if (bottom_left && bottom_right) {
+                s.z = 2.0;
+            } else if (!bottom_left && !bottom_right &&
+                       Coverage(vec2(0.24, 0.33)) - Coverage(vec2(0.26, 0.33)) > 0.1 &&
+                       Coverage(vec2(0.76, 0.33)) - Coverage(vec2(0.74, 0.33)) > 0.1) {
+                s.z = 5.0;
+            }
         }
         s.w = PauseLayout(found != 0.0);
         // FIX-GT7-856: the song toast covers the upper right of the black
@@ -175,7 +306,19 @@ void main() {
         result.y = (matte_columns >= 14u || song_intro) ? 1.0 : 0.0;
         const float previous_fade = result.w;
         float fade = FadeOpacity(vec2(0.32, 0.33));
-        result.w = fade > 0.01 && abs(FadeOpacity(vec2(0.68, 0.33)) - fade) < 0.01 &&
+        float right = FadeOpacity(vec2(0.68, 0.33));
+        // FEAT-GT7-670: the New Record dialogue precedes Retry/Exit. The
+        // inset behind the medal is dimmed on both sides, unlike the pit camera.
+        layout_info.w = matte_columns >= 14u && fade > 0.1 && right > 0.1 ? 1.0 : 0.0;
+        // A plain fade has no digits. The countdown and pit controls leave
+        // the sides clear. Keep this early signal out of the menu path.
+        if (layout_info.w == 0.0 && bitCount(clock_strokes) >= 5 &&
+            (clock_strokes & 0x000fu) != 0u && (clock_strokes & 0xf000u) != 0u &&
+            Coverage(vec2(0.20, 0.50)) > 0.03 && Coverage(vec2(0.80, 0.50)) > 0.03) {
+            // FIX-GT7-674: the dimmer and instructor share one bottom anchor.
+            layout_info.w = -1.0;
+        }
+        result.w = fade > 0.01 && abs(right - fade) < 0.01 &&
                    abs(FadeOpacity(vec2(0.32, 0.67)) - fade) < 0.01 &&
                    abs(FadeOpacity(vec2(0.68, 0.67)) - fade) < 0.01 ? fade : 0.0;
         // FIX-GT7-862: on a dropped cutout the inset suddenly has exactly

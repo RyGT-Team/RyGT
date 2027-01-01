@@ -23,6 +23,7 @@
 namespace Vulkan {
 float RytyDisplayAspect();
 bool RytyGt7ReplayReady();
+bool RytyGt7RewardsActive();
 }
 #endif
 
@@ -38,6 +39,9 @@ bool RytyGt7ReplayReady();
 namespace Vulkan::HostPasses {
 
 namespace {
+// FIX-GT7-672: result, state and layout_info in hud_bar.comp.
+constexpr size_t HudBarSize = 3 * 4 * sizeof(float);
+
 struct PostProcessingConstants {
     PostProcessingPass::Settings settings;
     float dlss_sharpening = 0.0f;
@@ -249,7 +253,7 @@ void PostProcessingPass::Create(vk::Device device, vk::PhysicalDevice physical_d
     }
 
 #ifdef RYTY_GPU
-    // FIX-GT7-861: SDR dialogs can use the same statically indexed plane
+    // FIX-GT7-861, FIX-GT7-673: dialogs and cursors use the same statically indexed plane
     // bindings as the HDR maps. Other aspect ratios use the base pipeline.
     if (Common::IsGt7() && !EmulatorSettings.IsPatchShaders() &&
         Gt7MenuLayout::Is16By10(RytyDisplayAspect())) {
@@ -423,11 +427,13 @@ void PostProcessingPass::CreateHudBuffer(VmaAllocator allocator) {
     // FEAT-SGT-235: the race HUD's menu bar (hud_bar.comp), likewise.
     VkBuffer hud_bar{};
     VmaAllocationInfo hud_bar_info{};
-    if (vmaCreateBuffer(allocator, &edges_ci, &edges_alloc_ci, &hud_bar, &hud_bar_allocation,
+    auto hud_bar_ci = edges_ci;
+    hud_bar_ci.size = HudBarSize;
+    if (vmaCreateBuffer(allocator, &hud_bar_ci, &edges_alloc_ci, &hud_bar, &hud_bar_allocation,
                         &hud_bar_info) == VK_SUCCESS) {
         hud_bar_buffer = hud_bar;
-        std::memset(hud_bar_info.pMappedData, 0, 32);
-        vmaFlushAllocation(allocator, hud_bar_allocation, 0, 32);
+        std::memset(hud_bar_info.pMappedData, 0, HudBarSize);
+        vmaFlushAllocation(allocator, hud_bar_allocation, 0, HudBarSize);
     }
 }
 
@@ -439,7 +445,8 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
                                 std::optional<vk::Rect2D> content_rect, bool hud_overlay_probe,
                                 std::array<vk::ImageView, Shader::Gt7Map::MaxPlanes> hud_map_coefficients,
                                 std::array<std::array<u32, 4>, Shader::Gt7Map::MaxMaps> hud_map_rects,
-                                bool paused_hud, bool pause_backdrop, bool pause_overlay) {
+                                bool paused_hud, bool pause_backdrop, bool pause_overlay,
+                                bool menu_cursor) {
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
             .pLabelName = "Host/Post processing",
@@ -479,20 +486,25 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
     // GT7-UW: the HUD pictures stay in the general layout native mode keeps its pictures in;
     // without a HUD the input stands in (the shader does not read it then).
     const bool hud = hud_black && hud_white;
-    settings.hud = hud ? 1u : 0u;
+    // FEAT-GT7-670, FIX-GT7-672, FIX-GT7-675: preserve the menu, glass and grain flags.
+    settings.hud = hud ? 1u | (settings.hud & (32u | 64u | 512u)) : 0u;
 #ifdef RYTY_GPU
     // FIX-GT7-861: a separate dialog still needs compositing when the HUD fills the window.
     if (hud && pause_overlay) {
-        settings.hud |= 64u;
+        settings.hud |= 256u;
     }
     // FIX-GT7-277: preserve the letterboxed pit HUD on the tall GT7 race path.
     if (hud && settings.hud_y0 > 0.0f && hud_bar_buffer &&
         Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect())) {
         // FIX-GT7-291: distinguish the pre-race menu and demo from the race layout.
         settings.hud |= pause_overlay ? (4u | 2u) :
-                        pause_backdrop ? 32u : (hud_widgets.empty() ? 8u : 2u);
-        if (!pause_overlay && !pause_backdrop && hud_widgets.empty() && RytyGt7ReplayReady()) {
-            settings.hud |= 16u; // FIX-GT7-292: replay and post-finish controls.
+                        pause_backdrop ? 128u : (hud_widgets.empty() ? 8u : 2u);
+        if (!pause_overlay && !pause_backdrop && hud_widgets.empty()) {
+            if (RytyGt7RewardsActive()) {
+                settings.hud |= 1024u; // FIX-GT7-678: keep the music title above the fade.
+            } else if (RytyGt7ReplayReady()) {
+                settings.hud |= 16u; // FIX-GT7-292: replay and post-finish controls.
+            }
         }
         if (paused_hud && !hud_widgets.empty()) {
             settings.hud |= 4u; // FIX-GT7-281: fill vacated HUD regions with the pause dimmer.
@@ -510,20 +522,32 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         .imageLayout = hud ? vk::ImageLayout::eGeneral : vk::ImageLayout::eShaderReadOnlyOptimal,
     };
 
+    const auto output = std::ranges::find(output_pipelines, frame.image_view_format,
+                                          &OutputPipeline::format);
+    if (output == output_pipelines.end() || !output->pipeline) [[unlikely]] {
+        UNREACHABLE_MSG("Unsupported post-processing attachment format: {}",
+                        vk::to_string(frame.image_view_format));
+    }
+    // FIX-GT7-673: the cursor occupies the second pair instead of an HDR map.
+    // Without a complete pair or layer pipeline, use the normal HUD records.
+    const bool cursor = hud && menu_cursor && output->layer_pipeline &&
+                        hud_map_coefficients[2] && hud_map_coefficients[3];
     u32 map_mask = 0;
     if (hud && frame.image_view_format == HdrFrameFormat && HasGt7MapPipeline()) {
         for (u32 i = 0; i < Shader::Gt7Map::MaxMaps - u32(pause_overlay); ++i) {
-            if (hud_map_coefficients[2 * i] && hud_map_coefficients[2 * i + 1]) {
+            if (!(menu_cursor && i == 1) && hud_map_coefficients[2 * i] &&
+                hud_map_coefficients[2 * i + 1]) {
                 map_mask |= 1u << i;
             }
         }
     }
     const bool with_maps = map_mask != 0;
-    const bool layered = with_maps || pause_overlay;
+    const bool layered = with_maps || pause_overlay || cursor;
     std::array<vk::DescriptorImageInfo, Shader::Gt7Map::MaxPlanes> map_info;
     if (layered) {
         for (size_t i = 0; i < map_info.size(); ++i) {
             const bool have_map = (map_mask & (1u << (i / 2))) != 0 ||
+                                  (cursor && i / 2 == 1) ||
                                   (pause_overlay && i >= map_info.size() - 2);
             map_info[i] = {.sampler = *sampler,
                            .imageView = have_map ? hud_map_coefficients[i] : input,
@@ -539,14 +563,15 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         const u32 count = static_cast<u32>(std::min<size_t>(hud_widgets.size(), MaxHudWidgets));
         // FIX-SGT-236: the second word tells the shader that the caller already knows whether a
         // whole-screen interface is up, so its two probe points are not read.
-        const std::array<u32, 4> header{hud ? count : 0u, hud_overlay_probe ? 0u : 1u, map_mask, 0u};
+        const std::array<u32, 4> header{hud ? count : 0u, hud_overlay_probe ? 0u : 1u,
+                                        map_mask, cursor ? 1u : 0u};
         static_assert(sizeof(header) + MaxHudWidgets * sizeof(HudWidget) + sizeof(hud_map_rects) <=
                       HudSlotSize);
         std::memcpy(data, header.data(), sizeof(header));
         if (count != 0) {
             std::memcpy(data + sizeof(header), hud_widgets.data(), count * sizeof(HudWidget));
         }
-        if (with_maps) {
+        if (with_maps || cursor) {
             std::memcpy(data + sizeof(header) + MaxHudWidgets * sizeof(HudWidget),
                         hud_map_rects.data(), sizeof(hud_map_rects));
         }
@@ -566,7 +591,7 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
     const vk::DescriptorBufferInfo hud_bar_info{
         .buffer = hud_bar_buffer,
         .offset = 0,
-        .range = 32,
+        .range = HudBarSize,
     };
     vk::DescriptorImageInfo ui_info{
         .sampler = *sampler,
@@ -743,12 +768,6 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         });
     }
 
-    const auto output = std::ranges::find(output_pipelines, frame.image_view_format,
-                                          &OutputPipeline::format);
-    if (output == output_pipelines.end() || !output->pipeline) [[unlikely]] {
-        UNREACHABLE_MSG("Unsupported post-processing attachment format: {}",
-                        vk::to_string(frame.image_view_format));
-    }
     const auto active_layout = layered ? *map_pipeline_layout : *pipeline_layout;
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics,
                         layered ? *output->layer_pipeline : *output->pipeline);

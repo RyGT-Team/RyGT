@@ -3,6 +3,7 @@
 #include "ryty_gpu/ryty_replay_boxes.h"
 #include "ryty_gpu/ryty_replay_record.h"
 #endif
+#include "ryty_gpu/ryty_dlssg.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_ab.h" // DIAG-GT7-419
 #include "ryty_gpu/ryty_vr_focus.h"
@@ -30,6 +31,8 @@ extern std::unique_ptr<Vulkan::Presenter> presenter;
 #endif
 
 namespace Vulkan {
+
+Gt7MenuLayout::Layout RytyGt7TallLayout(u32 width, u32 rows); // FIX-GT7-962
 
 #if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
 // DIAG-SGT-313: in an F1 or F8 capture, each draw or dispatch skipped because its pipeline is not
@@ -127,6 +130,7 @@ template<class F> auto TimedProofInvoke(ProofPhaseStats&,bool,F&& fn) {
 } // namespace
 
 bool RytyGt7RacePaused();
+bool RytyGt7RewardsActive(); // PERF-GT7-976
 bool RytyRaceStartSignal(); // GAME-006: a hook reads the race's state
 bool RytyRaceRunning();     // the same: from the countdown to the finish, not while paused, never in a replay
 bool RytyIdleDemo();        // FEAT-SGT-387
@@ -455,6 +459,125 @@ std::optional<std::array<float, 4>> Gt7MapBounds(const GraphicsPipeline& pipelin
     }
     return bounds;
 }
+
+#ifdef RYTY_GPU
+// PERF-GT7-988: the mission blur samples interpolated UVs directly. Its
+// 217-square viewport describes the destination, not the source footprint.
+// Return an empty tile for a full capture if the guest draw changes.
+static vk::Rect2D Gt7MissionTile(const GraphicsPipeline& pipeline, const AmdGpu::Regs& regs,
+                                 const Shader::Info& fs, u32 width, u32 height) {
+    const auto* vs = pipeline.GetStages()[u32(Shader::SwStage::Vertex)];
+    // PERF-GT7-988: replacement shaders keep the guest hash but can sample outside the tile.
+    if (EmulatorSettings.IsPatchShaders() || !vs || vs->pgm_hash != 0xabe4841096315de1ull ||
+        fs.samplers.size() != 1 ||
+        regs.num_instances.NumInstances() != 1) {
+        return {};
+    }
+    const auto sampler = fs.samplers.front().GetSharp(fs);
+    const auto [first, instance] = DrawOffsets(regs, *vs, pipeline.GetFetchShader());
+    if (first || instance || sampler.force_unnormalized.Value() ||
+        AmdGpu::IsAnisoFilter(sampler.xy_min_filter) || AmdGpu::IsAnisoFilter(sampler.xy_mag_filter) ||
+        sampler.clamp_x.Value() != AmdGpu::ClampMode::ClampLastTexel ||
+        sampler.clamp_y.Value() != AmdGpu::ClampMode::ClampLastTexel) {
+        return {};
+    }
+    VertexInputs<vk::VertexInputAttributeDescription2EXT> attrs;
+    VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
+    VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
+    VertexInputs<AmdGpu::Buffer> guest;
+    pipeline.GetVertexInputs(attrs, bindings, divisors, guest, regs.vgt_instance_step_rate_0,
+                             regs.vgt_instance_step_rate_1);
+    if (attrs.size() != 3 || bindings.size() != 3 || guest.size() != 3 ||
+        attrs[2].location != 2 || attrs[2].binding != 2 || attrs[2].offset != 0 ||
+        attrs[2].format != vk::Format::eR32G32Sfloat || bindings[2].binding != 2 ||
+        bindings[2].inputRate != vk::VertexInputRate::eVertex) {
+        return {};
+    }
+    // Attribute 2 starts eight bytes into each XYUV vertex.
+    const auto& vb = guest[2];
+    std::array<float, 14> uv{};
+    if (!vb.base_address || vb.GetStride() != 16 || vb.GetSize() < sizeof(uv) ||
+        !Core::RytyMemory::GuardedCopy(uv.data(), reinterpret_cast<const void*>(u64(vb.base_address)),
+                                      sizeof(uv)) ||
+        uv[0] != uv[12] || uv[4] != uv[8] || uv[1] != uv[5] || uv[9] != uv[13]) {
+        return {};
+    }
+    const auto panel = Gt7MenuLayout::Panel(width, height);
+    const auto x = Gt7MenuLayout::MissionSpan(uv[0], uv[4], panel.width);
+    const auto y = Gt7MenuLayout::MissionSpan(uv[1], uv[9], panel.height);
+    return {{s32(x.start), s32(y.start)}, {x.length, y.length}};
+}
+
+// FIX-GT7-673: the pointer uses the same sprite shaders as ordinary buttons. Check the
+// actual four vertices and the per-instance transform before taking a copy of its layer.
+static std::optional<float> Gt7CursorTile(const GraphicsPipeline& pipeline, const AmdGpu::Regs& regs,
+                                           const Shader::Info& vs, u32 width, u32 height,
+                                           vk::Rect2D& tile) {
+    if (vs.pgm_hash != 0xfa3f5430 || regs.num_instances.NumInstances() != 1 ||
+        !regs.viewport_control.xscale_enable || !regs.viewport_control.yscale_enable ||
+        !regs.viewport_control.xoffset_enable || !regs.viewport_control.yoffset_enable ||
+        regs.IsClipDisabled()) {
+        return std::nullopt;
+    }
+    const auto [first, instance] = DrawOffsets(regs, vs, pipeline.GetFetchShader());
+    if (first || instance) return std::nullopt;
+    // fa3f5430 skips one vec4. Unlike the wide HUD's orthographic matrix, clip.w is
+    // the camera distance. The cursor spans 48x60 UI units at its normal scale.
+    std::array<float, 16> m{};
+    for (const auto& b : vs.buffers) {
+        if (b.IsSpecial() || b.is_written) continue;
+        const auto cb = b.GetSharp(vs);
+        if (!cb.base_address || cb.GetSize() < 16 + sizeof(m) ||
+            !Core::RytyMemory::GuardedCopy(m.data(),
+                reinterpret_cast<const void*>(u64(cb.base_address) + 16), sizeof(m))) {
+            return std::nullopt;
+        }
+        break;
+    }
+    if (!std::ranges::all_of(m, [](float v) { return std::isfinite(v); }) ||
+        !(m[15] > 0.f) || m[1] != 0.f || m[3] != 0.f || m[4] != 0.f || m[7] != 0.f ||
+        std::abs(960.f * m[0] / m[15] - 1.f) > 1.e-5f ||
+        std::abs(540.f * m[5] / m[15] + 1.f) > 1.e-5f) {
+        return std::nullopt;
+    }
+    const float x = .5f * (1.f + m[12] / m[15]);
+    const float y = .5f * (1.f - m[13] / m[15]);
+    // Outside the seam the ordinary HUD already moves the entire sprite together.
+    if (!(x >= 0.f && x <= 1.f && y > 18.f / 1080.f && y < 120.f / 1080.f)) {
+        return std::nullopt;
+    }
+    VertexInputs<vk::VertexInputAttributeDescription2EXT> attrs;
+    VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
+    VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
+    VertexInputs<AmdGpu::Buffer> guest;
+    pipeline.GetVertexInputs(attrs, bindings, divisors, guest, regs.vgt_instance_step_rate_0,
+                             regs.vgt_instance_step_rate_1);
+    if (attrs.empty() || guest.empty() || bindings.empty() || attrs.front().location != 0 ||
+        attrs.front().binding != 0 || attrs.front().offset != 0 ||
+        attrs.front().format != vk::Format::eR32G32Sfloat ||
+        bindings.front().binding != 0 || bindings.front().inputRate != vk::VertexInputRate::eVertex) {
+        return std::nullopt;
+    }
+    const auto& vb = guest.front();
+    std::array<float, 16> quad{};
+    constexpr std::array<float, 16> expected{0,0,0,0, 48,0,1,0, 48,60,1,1, 0,60,0,1};
+    if (!vb.base_address || vb.GetStride() != 16 || vb.GetSize() != sizeof(quad) ||
+        !Core::RytyMemory::GuardedCopy(quad.data(),
+            reinterpret_cast<const void*>(u64(vb.base_address)), sizeof(quad))) {
+        return std::nullopt;
+    }
+    for (size_t i = 0; i < quad.size(); ++i) {
+        if (!(std::abs(quad[i] - expected[i]) < 1.e-4f)) return std::nullopt;
+    }
+    // Keep the tile size constant while moving, including at a clipped side.
+    const u32 w = Gt7MenuLayout::CursorSpan(width, 48, Gt7MenuLayout::Canvas.width);
+    const u32 h = Gt7MenuLayout::CursorSpan(height, 60, Gt7MenuLayout::Canvas.height);
+    if (w > width || h > height) return std::nullopt;
+    tile = vk::Rect2D{{Gt7MenuLayout::CursorOrigin(s32(x * width), s32(width - w)),
+                       Gt7MenuLayout::CursorOrigin(s32(y * height), s32(height - h))}, {w, h}};
+    return y;
+}
+#endif
 
 // WIDE-010: where a HUD draw lands, from its geometry: the UI's vertex shaders place their
 // vertices (attribute 0, x y in pixels) with a matrix in their first constant buffer (clip =
@@ -3147,7 +3270,19 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     const u64 repeat_list = Ctx().stream.serial, repeat_pass = Ctx().stream.pass_serial;
     bool repeat_state = true;
-    Stream& s = Begin();
+    // PERF-GT7-976: only the draw itself can continue a menu batch. Nested
+    // Begin calls (e.g. an atlas clear during binding) must finish it first.
+    const auto begin_draw = [&]() -> Stream& {
+        if (!temporal.hud_batch_open || Gt7TemporalRequested()) {
+            return Begin();
+        }
+        const auto& cb = regs.color_buffers[0];
+        temporal.display_draw_now = cb && IsDisplayAddress(cb.Address());
+        Stream& stream = Begin();
+        temporal.display_draw_now = false;
+        return stream;
+    };
+    Stream& s = begin_draw();
     // NAT-161: the arguments are looked up before the draw's other buffers, as DispatchIndirect
     // does: a region a later lookup makes takes theirs in and leaves it as it was, holding what
     // the GPU wrote there; made last, their region could take in one this draw binds for
@@ -3373,6 +3508,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     std::optional<RenderState> hud_black_state;
     std::optional<RenderState> hud_white_state;
     HudLayer* hud_layer = nullptr;
+    float menu_art_scale = 1.f; // FIX-GT7-672: circuit photograph behind the page.
     u32 hud_scale = 1; // DLSS-GT7-001
     // (Multisampled, as a race's track and course maps are; a menu's small pictures drawn with
     // depth, like the World Map's 256x256 probe, are not.)
@@ -3413,9 +3549,87 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
 #endif
         if (layer.composite_frame == frame && !world_hud) {
             const Shader::Info* scene_fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-            gt7_scene_again = Gt7WideMenusNow() && scene_fs &&
+            // FEAT-GT7-670: menu movies can also paint the scene after the UI.
+            gt7_scene_again = (Gt7WideMenusNow() || (tall_menu && !RytyGtsInRace())) && scene_fs &&
                               g_gt7_scene_shaders.contains(scene_fs->pgm_hash);
 #ifdef RYTY_GPU
+            // FIX-GT7-671: World Circuits blends the blurred globe over the scene
+            // before the first widget. Keep that full-screen pass on the display,
+            // otherwise the menu bar extends one row of the globe over the sky.
+            if (tall_menu && layer.clear_pending && layer.hud_frame != frame &&
+                !g_gt7_title_page && !RytyGtsInRace() &&
+                !gt7_scene_again && scene_fs &&
+                scene_fs->pgm_hash == (layer.pq_display ? 0xba262d29 : 0x5ad38338) &&
+                scene_fs->images.size() == 1 && regs.num_indices == 4 && !indirect &&
+                regs.blend_control[0].enable && !targets.depth &&
+                regs.color_target_mask.GetMask(0) == 0xf && regs.viewport_control.xscale_enable &&
+                regs.viewport_control.yscale_enable &&
+                u32(regs.blend_control[0].color_src_factor) == 4 &&
+                u32(regs.blend_control[0].color_dst_factor) == 5) {
+                const auto image = scene_fs->images[0].GetSharp(*scene_fs);
+                const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+                const auto over = g_gt7_scene_over.find(targets.colors[0]->info.guest_address);
+                const u64 screen = RytyGt7ScreenExtent();
+                const auto& vp = regs.viewports[0];
+                // Match the half-size UI texture independently of the active viewport.
+                gt7_scene_again = vs && vs->pgm_hash == 0xfa3f5430 &&
+                                  (over == g_gt7_scene_over.end() || over->second != frame ||
+                                   layer.mission_photo_frame == frame) &&
+                                  std::abs(2.f * std::abs(vp.xscale) - float(screen >> 32)) <= 1.f &&
+                                  std::abs(2.f * std::abs(vp.yscale) - float(u32(screen))) <= 1.f &&
+                                  image.GetDataFmt() == AmdGpu::DataFormat::Format16_16_16_16 &&
+                                  image.GetNumberFmt() == AmdGpu::NumberFormat::Float &&
+                                  Gt7MenuLayout::Backdrop(image.width + 1, image.height + 1);
+            }
+            // FIX-GT7-672: the circuit picker paints its full-bleed photograph
+            // before the header and event cards. Keep it with the scene so a
+            // grandstand cannot be split by moving the header. The guest's 2x
+            // canvas is artwork, independent of the allocated display extent.
+            const bool first_art = tall_menu && layer.clear_pending && layer.hud_frame != frame &&
+                                   scene_fs && regs.blend_control[0].enable &&
+                                   scene_fs->pgm_hash == (layer.pq_display ? 0xba262d29 : 0x5ad38338);
+            if (tall_menu && !g_gt7_title_page && !gt7_scene_again && scene_fs &&
+                ((scene_fs->pgm_hash == 0x15ff214a && regs.num_indices == 4) ||
+                 (first_art && (regs.num_indices == 4 || regs.num_indices == 30))) &&
+                scene_fs->images.size() == 1 && !indirect && !targets.depth &&
+                regs.viewport_control.xscale_enable && regs.viewport_control.yscale_enable &&
+                !RytyGtsInRace()) {
+                const auto image = scene_fs->images[0].GetSharp(*scene_fs);
+                const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+                const u64 screen = RytyGt7ScreenExtent();
+                const float width = float(screen >> 32), height = float(u32(screen));
+                const auto& vp = regs.viewports[0];
+                // A clipped card can use the same shader and viewport as the photograph.
+                const auto covers = [&](const auto& rect, int x, int y) {
+                    return int(rect.top_left_x) + x <= 0 && int(rect.top_left_y) + y <= 0 &&
+                           int(rect.bottom_right_x) + x >= width && int(rect.bottom_right_y) + y >= height;
+                };
+                const bool offset = !regs.window_scissor.window_offset_disable;
+                const int x = offset ? regs.window_offset.window_x_offset : 0;
+                const int y = offset ? regs.window_offset.window_y_offset : 0;
+                // FIX-GT7-984: Mission Challenge uses a full canvas behind the cards
+                // and a rounded half-canvas photo behind the event picker.
+                const bool artwork = first_art
+                    ? Gt7MenuLayout::MissionArtwork(regs.num_indices, image.width + 1, image.height + 1)
+                    : Gt7MenuLayout::CircuitArtwork(image.width + 1, image.height + 1);
+                if (artwork && vs && vs->pgm_hash == 0xfa3f5430 && width > 0.f && height > 0.f &&
+                    regs.color_target_mask.GetMask(0) == 0xf &&
+                    (16.f / 9.f) * height <= r.instance.GetMaxViewportWidth() &&
+                    covers(regs.screen_scissor, 0, 0) && covers(regs.window_scissor, x, y) &&
+                    covers(regs.generic_scissor, x, y) &&
+                    std::abs(2.f * std::abs(vp.xscale) - width) <= 1.f &&
+                    std::abs(2.f * std::abs(vp.yscale) - height) <= 1.f) {
+                    gt7_scene_again = true;
+                    menu_art_scale = (16.f / 9.f) * height / width;
+                    if (first_art) {
+                        if (regs.num_indices == 4) {
+                            layer.mission_cards_frame = frame;
+                        } else {
+                            layer.mission_photo_frame = frame;
+                        }
+                    }
+                }
+            }
             // FIX-GT7-855: draw the blurred scene at display size. The following
             // dialog and help text can then stay on their own centered HUD.
             if (pause_blur_frame == frame && pause_blur_address && scene_fs && layer.black &&
@@ -3477,6 +3691,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 }
             }
             layer.composite_frame = frame;
+            layer.detached_version = ~u64{0};
             layer.clear_pending = true;
             // DLSS-GT7-001: the shown part of the display (ShownPart), times the HUD's scale.
             const vk::Extent2D shown = ShownPart(*targets.colors[0], &layer.pq_display);
@@ -3526,6 +3741,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             // before it (the garage's own page under a Scapes movie), so the HUD pictures start
             // again with the next HUD draw (the movie's logo).
             layer.clear_pending = true;
+            layer.stadium_frame = layer.grain_frame = ~u64{0}; // FIX-GT7-675
+            layer.menu_blur_frame = ~u64{0};
             layer.pause_backdrop_frame = ~u64{0};
             layer.dialog_frame = ~u64{0};
             layer.map_count = 0; // FIX-GT7-302: start the map records over with the HUD.
@@ -3554,6 +3771,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                                        : std::array<u32, 4>{};
                 layer.clear_pending = false;
                 layer.hud_frame = frame;
+                layer.cursor_frame = ~u64{0}; // FIX-GT7-673: preserve later HUD draws in guest order.
                 hud_layer = &layer;
                 // DLSS-GT7-001: larger pictures, larger render area; never past the pictures
                 // (made the shown part's size: a PS4 Pro surface is larger, NEO-GT7-006).
@@ -3725,10 +3943,13 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     READ_ONCE(bool, interface_inline_once);
     const bool interface_inline = interface_inline_once([] {
         const char* env = std::getenv("RYGT_GT7_INTERFACE_INLINE");
-        return Common::IsGt7() && !Gt7TemporalRequested() && !(env && env[0] == '0');
+        return Common::IsGt7() && !(env && env[0] == '0');
     });
-    if (interface_inline && hud_black_state && hud_layer && RytyRaceStartSignal() &&
-        !RytyRaceRunning()) {
+    // FEAT-GT7-670: the native menu bypasses the temporal pass even with DLSS.
+    // Record both backgrounds before GT7 overwrites the panel scratch image.
+    static const bool temporal_requested = Gt7TemporalRequested();
+    if (interface_inline && hud_black_state && hud_layer &&
+        (tall_menu || (!temporal_requested && RytyRaceStartSignal() && !RytyRaceRunning()))) {
         second_inline = true;
     }
     if (r.FrameDumpActive() || Rasterizer::ExposureLogOn()) {
@@ -4259,16 +4480,136 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     bool hud_batched = false;
     std::optional<RenderState> batched_black;
     std::optional<RenderState> batched_white;
+    // FIX-GT7-940: section workers borrow a pass. They cannot replace or retire
+    // the main recorder's panel captures, even when sampling the display.
+    const bool menu_readbacks = (tall_menu && !g_gt7_title_page && !Ctx().section) || Gt7WideNow();
     if (hud_mirrored && HudBatchOn() && hud_black_state && hud_white_state && !regs.stage_enable.hs_en) {
         bool reads_display = false;
         for (const auto* sampled : b.sampled) {
             reads_display |= sampled && IsDisplayAddress(sampled->info.guest_address);
             // FEAT-GT7-204 (F01b): so does a draw that gets the middle of a wide picture (Gt7ShowMiddle).
-            reads_display |= Gt7WideNow() && Gt7WidePicture(sampled);
+            reads_display |= menu_readbacks && Gt7WidePicture(sampled);
         }
         hud_batched = !reads_display;
     }
-    if (temporal.hud_batch_open && !hud_batched) {
+    // FIX-GT7-674: the panel scratch is reused for the instructor's text.
+    if (hud_white_state && hud_layer && hud_layer->instructor_frame == frame) {
+        second_inline = true;
+    }
+    // FIX-GT7-674: the instructor blurs the display after Retry/Exit. Its
+    // read must see both records, including draws deferred to the HUD list.
+    const auto panel_read = [&] {
+        if (!map_stage || map_stage->pgm_hash != 0xabe484107e4ac039ull ||
+            !targets.colors[0] || b.sampled.size() != 1 || !b.sampled[0] ||
+            !regs.viewport_control.xscale_enable || !regs.viewport_control.yscale_enable ||
+            (temporal.frame == frame && temporal.mirror) || Ctx().section) {
+            return PanelRead::Scene;
+        }
+        const auto& vp = regs.viewports[0];
+        const float width = 2.f * std::abs(vp.xscale);
+        const float height = 2.f * std::abs(vp.yscale);
+        // FIX-GT7-676: Load Replay captures the logger after its HUD draws.
+        // The viewport occupies only the top half of the blur scratch image.
+        const bool replay = height == Gt7MenuLayout::Canvas.height / 2 &&
+                            width == Gt7MenuLayout::Canvas.width / 2;
+        if (!(width >= 16.f && width < Gt7MenuLayout::Canvas.width + .5f && height >= 16.f &&
+              (height < Gt7MenuLayout::InstructorRows + .5f || replay)) ||
+            !Common::IsGt7() || !Gt7MenuLayout::Is16By10(RytyDisplayAspect()) ||
+            !RytyGtsInRace() || !Gt7WidePicture(b.sampled[0]) ||
+            IsDisplayAddress(targets.colors[0]->info.guest_address)) {
+            return PanelRead::Scene;
+        }
+        const auto it = hud_layers.find(b.sampled[0]->info.guest_address);
+        if (it == hud_layers.end() || it->second.composite_frame != frame ||
+            it->second.hud_frame != frame || it->second.clear_pending ||
+            !it->second.black || !it->second.white) {
+            return PanelRead::Scene;
+        }
+        if (replay) {
+            const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+            const auto& size = targets.colors[0]->info.size;
+            if (tall_menu || !interface_inline || temporal_requested || RytyRaceRunning() ||
+                RytyGt7RacePaused() || !vs || vs->pgm_hash != 0xabe4841096315de1ull ||
+                regs.num_indices != 4 || indirect || vp.xoffset != width * 0.5f ||
+                vp.yoffset != height * 0.5f || size.width != Gt7MenuLayout::Canvas.width / 2 ||
+                size.height != Gt7MenuLayout::Canvas.height) {
+                return PanelRead::Scene;
+            }
+            return PanelRead::ReplayBackdrop;
+        }
+        if (Gt7MenuLayout::InstructorPanel(u32(width + .5f), u32(height + .5f))) {
+            return PanelRead::Instructor;
+        }
+        // FIX-GT7-323: the smaller frosted panels use the same guest coordinates.
+        return it->second.instructor_frame == frame && RytyUpscale::GuestOutputDlss()
+                   ? PanelRead::InstructorDetail
+                   : PanelRead::Scene;
+    }();
+    // PERF-GT7-976: group consecutive menu draws to the same attachments.
+    // Finish white before a scratch write, panel read, or cursor snapshot.
+    const auto cursor_candidate = [&] {
+        if (is_indexed || regs.num_indices != 4 || !map_stage ||
+            map_stage->pgm_hash != (hud_layer->pq_display ? 0xba262d29 : 0x5ad38338) ||
+            map_stage->images.size() != 1) {
+            return false;
+        }
+        const auto image = map_stage->images.front().GetSharp(*map_stage);
+        return image.width + 1 == 48 && image.height + 1 == 60;
+    };
+    // PERF-GT7-976: temporal FSR and DLSS share the guest output layout.
+    // Only group its unscaled menu HUD, never a race or result pass.
+    const auto native_menu_output = [&] {
+        const bool dlss = EmulatorSettings.IsDlssEnabled();
+        const bool fg = EmulatorSettings.IsDlssgEnabled();
+        const bool fsr = EmulatorSettings.IsFsrEnabled();
+        if ((dlss || fsr) != RytyUpscale::GuestOutputDlss()) {
+            return false;
+        }
+        if (!dlss && !fsr && !fg) {
+            return true;
+        }
+        if (dlss || fsr) {
+            const auto quality = RytyUpscale::GetQuality();
+            if (!RytyGt7NativeDlssMenu()) {
+                return false;
+            }
+            if (fsr) {
+                if (dlss || fg || quality != RytyUpscale::Quality::Quality ||
+                    !EmulatorSettings.IsFsr3Enabled() || !r.temporalDlss.UsesFsr3()) {
+                    return false;
+                }
+            } else if (quality != RytyUpscale::Quality::Quality &&
+                       quality != RytyUpscale::Quality::Balanced) {
+                return false;
+            }
+        }
+        return hud_scale == 1 && fsr_display_frame != frame &&
+               (!fg || RytyDlssG::RequestedGeneratedFrames() == 1) &&
+               !RytyGt7RacePaused() && !RytyGt7RewardsActive() &&
+               RytyGt7TallLayout(targets.state.width, targets.state.height) ==
+                   Gt7MenuLayout::Layout::Menu;
+    };
+    const bool menu_batch = tall_menu && hud_layer && !g_gt7_title_page &&
+        hud_layer->menu_blur_frame != frame && hud_layer->pause_backdrop_frame != frame &&
+        (hud_layer->stadium_frame != frame || hud_layer->grain_frame == frame) &&
+        hud_layer->map_frame != frame && hud_layer->dialog_frame != frame &&
+        hud_layer->instructor_frame != frame && hud_black_state && hud_white_state &&
+        !hud_black_state->color_attachments[0].is_clear && second_inline && !hud_mirrored &&
+        (!temporal.hud_batch_open || (Ctx().hud_stream.rendering &&
+                                     Ctx().hud_stream.render == *hud_white_state)) &&
+        !raw_scene_state && !kept_result_state && !jitter_shift && !scale_composition &&
+        !temporal_requested && !EmulatorSettings.IsFrameGenEnabled() && native_menu_output() &&
+        !RytyGtsInRace() && !in_async && !s.wrapped_list &&
+        !indirect && !targets.depth && !regs.stage_enable.hs_en && !pipeline->LdsEmulation() &&
+        !b.region_writeback && !b.writes_buffers && b.stored.empty() && b.gpu_writes.empty() &&
+        !map_coefficient_states[0] && !map_coefficient_states[1] && !cursor_candidate() &&
+        panel_read == PanelRead::Scene && HudStreamOn() &&
+        std::ranges::none_of(b.sampled, [&](const auto* image) {
+            return image && (IsDisplayAddress(image->info.guest_address) || Gt7WidePicture(image));
+        });
+    if ((temporal.hud_batch_open && !hud_batched && !menu_batch) ||
+        ((panel_read == PanelRead::Instructor || panel_read == PanelRead::ReplayBackdrop) &&
+         Ctx().hud_stream.list)) {
         CloseHudBatch();
         Begin();
     }
@@ -4283,24 +4624,25 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         DrawPrepareImages(std::span<const Native::ImageEntry* const>{b.sampled}.subspan(kept), b.stored, // PERF-SGT-467
                           std::max(b.quiet, kept) - kept);                                               // PERF-SGT-578
     }
-    if (g_gt7_title_frame != frame && Gt7WideMenusNow() && targets.colors[0] &&
-        IsDisplayAddress(targets.colors[0]->info.guest_address)) { // FEAT-GT7-204 (F04): the title's logo
-        // 1.71's logo, a file texture: 1520x559 on a 1440-row display, 1225x450 on a 1080-row one (both
-        // measured). Another display size falls back to the 5400-frame start.
+    if (g_gt7_title_frame != frame && ((tall_menu && g_gt7_title_page) || Gt7WideMenusNow()) &&
+        targets.colors[0] && IsDisplayAddress(targets.colors[0]->info.guest_address)) {
+        // FEAT-GT7-670: the tall layout uses the same artwork at different scales.
+        // Keep the measured FEAT-GT7-204 title textures for the wide layout.
         for (const auto* sampled : b.sampled) {
             if (!sampled || !sampled->from_cpu) {
                 continue;
             }
             const u32 w = sampled->info.size.width;
             const u32 h = sampled->info.size.height;
-            if ((w == 1520 && h == 559) || (w == 1225 && h == 450) ||
+            if ((tall_menu && Gt7MenuLayout::TitleLogo({w, h}, targets.colors[0]->info.size.width)) ||
+                (w == 1520 && h == 559) || (w == 1225 && h == 450) ||
                 (w == 1285 && h == 1080)) { // FEAT-GT7-316: 1.73's title art (1080, 1440 and 1520 rows)
                 g_gt7_title_frame = frame;
                 break;
             }
         }
     }
-    if (Gt7WideNow() && targets.colors[0]) { // FEAT-GT7-204 (F01b)
+    if ((menu_readbacks || panel_read != PanelRead::Scene) && targets.colors[0]) { // FEAT-GT7-204 (F01b)
         const auto& target_info = targets.colors[0]->info;
         const bool into_display = IsDisplayAddress(target_info.guest_address);
         u64 dw = target_info.size.width;
@@ -4343,7 +4685,30 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
         }
         if (hud || !into_display) {
-            Gt7ShowMiddle(b, hud, dw, dh);
+            // FIX-GT7-672: the full UI canvas blur reads the screen after
+            // the service page has drawn, unlike a World Map icon's small fill.
+            const bool menu_blur = tall_menu && interface_inline && !into_display &&
+                                   Gt7MenuLayout::MenuGlass(dw, dh) &&
+                                   b.sampled.size() == 1 && map_stage &&
+                                   map_stage->pgm_hash == 0xabe484107e4ac039ull &&
+                                   !RytyGtsInRace();
+            // FIX-GT7-984: read the card after its cover, before the lock icon.
+            auto read = menu_blur ? PanelRead::Glass : panel_read;
+            vk::Rect2D tile{};
+            if (tall_menu && interface_inline && !into_display && !in_async && !Ctx().section &&
+                Gt7MenuLayout::MissionCard(dw, dh) && b.sampled.size() == 1 && b.sampled[0] &&
+                map_stage && map_stage->pgm_hash == 0xabe484107e4ac039ull &&
+                regs.num_indices == 4 && !indirect && !RytyGtsInRace()) {
+                const auto it = hud_layers.find(b.sampled[0]->info.guest_address);
+                if (it != hud_layers.end() && it->second.mission_cards_frame == frame) {
+                    read = PanelRead::MissionCard;
+                    if (!is_indexed) {
+                        const auto& size = b.sampled[0]->info.size;
+                        tile = Gt7MissionTile(*pipeline, regs, *map_stage, size.width, size.height);
+                    }
+                }
+            }
+            Gt7ShowMiddle(b, hud, dw, dh, read, tile);
         }
     }
     GtsSceneBinding scene_binding;
@@ -4368,13 +4733,38 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // Older launchers supplied only the 4K Performance flag.
     const auto hud_scene = layout.scene.width ? layout.scene : vk::Extent2D{1920, 1080};
     const auto hud_output = layout.output.width ? layout.output : vk::Extent2D{3840, 2160};
+    // FIX-GT7-993: Try Again cuts the replay out of the dimmer with stencil-only
+    // draws. They share the display's stencil, but still use scene coordinates.
+    // The same shaders also write smaller offscreen masks at their own size.
+    const auto display_stencil = [&] {
+        if (!targets.depth || regs.color_target_mask.raw || !regs.depth_control.stencil_enable ||
+            regs.depth_control.depth_enable || regs.depth_control.depth_write_enable ||
+            indirect || regs.num_indices != 4 || !map_stage || !Common::IsGt7() ||
+            !Gt7PauseBackdrop::IsLibraryShader(map_stage->pgm_hash, 0xe49af89f) ||
+            !regs.color_buffers[0] || !IsDisplayAddress(regs.color_buffers[0].Address()) ||
+            !Gt7MenuLayout::SceneViewport({hud_scene.width, hud_scene.height},
+                                          guest_vp.xscale, guest_vp.yscale,
+                                          guest_vp.xoffset, guest_vp.yoffset)) {
+            return false;
+        }
+        const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+        return vs && Gt7PauseBackdrop::IsLibraryShader(vs->pgm_hash, 0x5b605917);
+    };
     const bool scale_guest_display = RytyUpscale::GuestOutputDlss() && !native_fsr_composition &&
         r.temporalDlss.ActiveQuality() != RYGT_DLSS_QUALITY_DLAA && !UiHires::Wide() &&
-        targets.state.num_color_attachments == 1 && targets.colors[0] &&
         targets.state.width == hud_output.width && targets.state.height == hud_output.height &&
         std::abs(guest_vp.xscale) <= hud_scene.width * .5f &&
         std::abs(guest_vp.yscale) <= hud_scene.height * .5f &&
-        IsDisplayAddress(targets.colors[0]->info.guest_address) && !RytyGt7NativeDlssMenu();
+        ((targets.state.num_color_attachments == 1 && targets.colors[0] &&
+          IsDisplayAddress(targets.colors[0]->info.guest_address)) || display_stencil()) &&
+        // FIX-GT7-962: Rewards can publish the menu extent while the last race
+        // frame still draws its fade and music at scene size. Keep that full
+        // viewport scaled until the flip, without enlarging menu sub-rectangles.
+        (!RytyGt7NativeDlssMenu() ||
+         (!tall_menu && std::abs(guest_vp.xscale) == hud_scene.width * .5f &&
+          std::abs(guest_vp.yscale) == hud_scene.height * .5f &&
+          guest_vp.xoffset == hud_scene.width * .5f && guest_vp.yoffset == hud_scene.height * .5f &&
+          RytyGt7TallLayout(hud_output.width, hud_output.height) == Gt7MenuLayout::Layout::Menu));
     if (scale_guest_display) {
         auto& ui = UiHires::Get();
         ui.scale = float(hud_output.width) / hud_scene.width;
@@ -4630,7 +5020,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         ApplyRegionWritebackFallback(*b.region_writeback);
         RecordRegionSnapshots(b.region_writeback);
     }
-    Begin();
+    begin_draw();
     if (depth_snapshot) {
         // Earlier parallel nodes must be submitted before this pre-draw copy.
         Splice();
@@ -5110,7 +5500,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         parallel_bindings.ordinary_images=worker_result->ordinary_images;
     };
     // NAT-161 indirect draws and GT7-UW HUD draws stay on the serial recorder.
-    if(parallel && !parallel->closing && parallel->applied_mode.Enabled() && !indirect && !hud_black_state && !scale_guest_display) {
+    if(parallel && !parallel->closing && parallel->applied_mode.Enabled() && !indirect && !hud_black_state && !scale_guest_display && menu_art_scale == 1.f) {
 #if !defined(NDEBUG)
         static const bool whole_enabled=[] {const char* p=std::getenv("SHADGT_PARALLEL_WHOLE_PREFLIGHT");return p && p[0]=='1' && p[1]=='\0';}();
         const bool whole_sample=whole_enabled && ((++parallel->whole_seq & 127u)==0);
@@ -6294,6 +6684,120 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
     }
 #endif
+    // FIX-GT7-673: never remove the pointer from the game's HUD. Save the pixels under
+    // it in the lower half of each tile and draw the pointer alone in the upper half.
+    // A later HUD draw can then discard both tiles without having to replay anything.
+    bool license_grain = false; // FIX-GT7-675
+    std::optional<float> cursor_top;
+#ifdef RYTY_GPU
+    if (tall_menu && hud_layer && hud_layer->map_frame != frame && hud_black_state && hud_white_state &&
+        second_inline && !hud_mirrored && !raw_scene_state && !kept_result_state &&
+        !jitter_shift && hud_scale == 1 &&
+        !is_indexed && !indirect && regs.num_indices == 4 && !targets.depth &&
+        map_stage && map_stage->pgm_hash == (hud_layer->pq_display ? 0xba262d29 : 0x5ad38338) &&
+        map_stage->images.size() == 1 &&
+        regs.color_target_mask.GetMask(0) == 0xf && regs.blend_control[0].enable &&
+        u32(regs.blend_control[0].color_src_factor) == 4 &&
+        u32(regs.blend_control[0].color_dst_factor) == 5 &&
+        u32(regs.blend_control[0].color_func) == 0 &&
+        pipeline->RasterSamples() == 1 && !pipeline->LdsEmulation() && !b.region_writeback &&
+        !b.writes_buffers && b.stored.empty() && b.gpu_writes.empty() && b.sampled.size() == 1 &&
+        !EmulatorSettings.IsPatchShaders()) {
+        const auto image = map_stage->images.front().GetSharp(*map_stage);
+        const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+        const auto& size = hud_layer->black->info.size;
+        const bool first = hud_black_state->color_attachments[0].is_clear;
+        // FIX-GT7-675: License Center starts with the stadium strip, then
+        // tiles its paper texture over the title, before the licence buttons.
+        if (vs && vs->pgm_hash == 0xfa3f5430 &&
+            image.GetDataFmt() == AmdGpu::DataFormat::FormatBc7 &&
+            image.GetNumberFmt() == AmdGpu::NumberFormat::Unorm) {
+            if (first && image.width + 1 == Gt7MenuLayout::Canvas.width && image.height + 1 == 240) {
+                hud_layer->stadium_frame = frame;
+            }
+            license_grain = !first && hud_layer->stadium_frame == frame &&
+                            hud_layer->grain_frame != frame && hud_layer->menu_blur_frame != frame &&
+                            image.width + 1 == 260 && image.height + 1 == 260 &&
+                            !hud_batched && !native_fsr_composition && !scale_composition &&
+                            targets.state.num_color_attachments == 1;
+        }
+        if (!first && image.width + 1 == 48 && image.height + 1 == 60 && vs &&
+            hud_black_state->width == size.width && hud_black_state->height == size.height) {
+            cursor_top = Gt7CursorTile(*pipeline, regs, *vs, size.width, size.height, map_rect);
+        }
+        if (cursor_top) {
+            DynamicState geometry{};
+            auto* saved = Rasterizer::t_dynamic_state;
+            Rasterizer::t_dynamic_state = &geometry;
+            r.UpdateViewportScissorState();
+            Rasterizer::t_dynamic_state = saved;
+            if (geometry.viewports.size() != 1 || geometry.scissors.size() != 1 ||
+                geometry.viewports[0].x != 0.f || geometry.viewports[0].y != float(size.height) ||
+                geometry.viewports[0].width != float(size.width) ||
+                geometry.viewports[0].height != -float(size.height) ||
+                geometry.scissors[0] != vk::Rect2D{{0, 0}, {size.width, size.height}}) {
+                cursor_top.reset();
+            }
+        }
+        if (cursor_top) {
+            const VideoCore::TextureCache::ImageDesc desc{regs.color_buffers[0],
+                                                          r.liverpool->DrawCbExtent(0)};
+            const vk::Extent2D extent{map_rect.extent.width, 2u * map_rect.extent.height};
+            for (size_t i = 0; i < 2; ++i) {
+                auto* tile = TemporalPicture(hud_layer->map_coefficients[2 + i],
+                                             *targets.colors[0], extent);
+                const auto& source = i ? hud_layer->white : hud_layer->black;
+                const auto view = tile ? View(*tile, desc.view_info, ViewUse::Attachment)
+                                       : vk::ImageView{};
+                if (!view || !(source->image->Desc().usage & Native::Rhi::ImageUsageTransferSrc) ||
+                    !(tile->image->Desc().usage & Native::Rhi::ImageUsageTransferDst)) {
+                    cursor_top.reset();
+                    break;
+                }
+                auto state = *hud_black_state;
+                state.width = u16(map_rect.extent.width);
+                state.height = u16(map_rect.extent.height);
+                auto& attachment = state.color_attachments[0];
+                attachment.image_view = view;
+                attachment.is_clear = true;
+                attachment.clear_value.fill(i ? std::bit_cast<u32>(1.f) : 0u);
+                map_coefficient_states[i] = state;
+            }
+        }
+        if (cursor_top) {
+            EndRendering();
+            const auto barrier = [&](vk::PipelineStageFlags2 src, vk::AccessFlags2 read,
+                                     vk::PipelineStageFlags2 dst, vk::AccessFlags2 write) {
+                const vk::MemoryBarrier2 memory{.srcStageMask = src, .srcAccessMask = read,
+                                                .dstStageMask = dst, .dstAccessMask = write};
+                s.cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1,
+                                                         .pMemoryBarriers = &memory});
+            };
+            constexpr auto color = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+            constexpr auto copy = vk::PipelineStageFlagBits2::eTransfer;
+            using Access = vk::AccessFlagBits2;
+            barrier(color, Access::eColorAttachmentWrite, copy, Access::eTransferRead | Access::eTransferWrite);
+            constexpr vk::ImageSubresourceLayers layer{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+            const vk::ImageCopy region{
+                .srcSubresource = layer,
+                .srcOffset = {map_rect.offset.x, map_rect.offset.y, 0},
+                .dstSubresource = layer,
+                .dstOffset = {0, s32(map_rect.extent.height), 0},
+                .extent = {map_rect.extent.width, map_rect.extent.height, 1},
+            };
+            for (size_t i = 0; i < 2; ++i) {
+                const auto& source = i ? hud_layer->white : hud_layer->black;
+                const auto& tile = hud_layer->map_coefficients[2 + i];
+                s.cmd.copyImage(vk::Image{Handle<VkImage_T>(source->image->NativeHandle())},
+                                vk::ImageLayout::eGeneral,
+                                vk::Image{Handle<VkImage_T>(tile->image->NativeHandle())},
+                                vk::ImageLayout::eGeneral, region);
+            }
+            barrier(copy, Access::eTransferRead | Access::eTransferWrite, color,
+                    Access::eColorAttachmentRead | Access::eColorAttachmentWrite);
+        }
+    }
+#endif
     {
         PhaseClock part{stats.record_ns[1]};
         const bool goes_on = fold_pass != 0 && s.rendering && s.pass_serial == fold_pass; // PERF-GT7-1160
@@ -6334,6 +6838,16 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                                ? std::max(targets.depth->image->Desc().width / std::max(targets.depth->info.size.width, 1u), 1u)
                                : 1u;
     const auto hud_view_state = [&] {
+        if (menu_art_scale != 1.f) {
+            // Cover the screen at the photograph's own aspect. Only the
+            // background viewport changes, the following controls stay 1:1.
+            auto viewports = s.dynamic.viewports;
+            for (auto& viewport : viewports) {
+                viewport.x -= 0.5f * viewport.width * (menu_art_scale - 1.f);
+                viewport.width *= menu_art_scale;
+            }
+            s.dynamic.SetViewports(viewports);
+        }
         if (far_shadow > 1) {
             auto viewports = s.dynamic.viewports;
             for (auto& viewport : viewports) {
@@ -7273,7 +7787,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             s.cmd.pushConstants(pipeline->GetLayout(), AllGraphicsStageBits,
                 u32(offsetof(Shader::PushData, quad_sample_mask)), 8u, b.push.quad_sample_mask.data());
         }
-        if (hud_white_state && HudStreamOn() && !Ctx().stream.wrapped_list && !second_inline) {
+        if (hud_white_state && HudStreamOn() && !Ctx().stream.wrapped_list &&
+            (!second_inline || menu_batch)) {
             // GT7-UW: the same draw over white, in the HUD list (its state recorded there too).
             DrainBinder(); // FEAT-SGT-022: its jobs point at the streams
             std::swap(Ctx().stream, Ctx().hud_stream);
@@ -7283,6 +7798,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             issue();
             DrainBinder(); // FEAT-SGT-022: its jobs point at the streams
             std::swap(Ctx().stream, Ctx().hud_stream);
+            if (menu_batch) {
+                temporal.hud_batch_open = true;
+            }
         } else if (hud_white_state) {
             // GT7-UW: the same draw again over white (the pipeline, bindings and dynamic state
             // stay bound across the change of attachment).
@@ -7297,9 +7815,45 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if (hud_white_state && hud_layer && hud_layer->dialog_frame == frame) {
             hud_layer->dialog_clear_pending = false;
         }
-        if (record_map) {
+        if (license_grain && s.dynamic.viewports.size() == 1 && s.dynamic.scissors.size() == 1) {
+            const auto& size = hud_layer->black->info.size;
+            auto viewports = s.dynamic.viewports;
+            auto scissors = s.dynamic.scissors;
+            auto& vp = viewports.front();
+            const auto& clip = scissors.front();
+            const float band = Gt7MenuLayout::GrainBand({size.width, size.height},
+                                                       {menu_output.width, menu_output.height});
+            const float row = band / Gt7MenuLayout::Canvas.height;
+            const float start = 89.f * row;
+            if (band > 0.f && targets.state.width >= size.width && targets.state.height >= size.height &&
+                vp.x == 0.f && vp.y == float(size.height) && vp.width == float(size.width) &&
+                vp.height == -float(size.height) && clip.offset.x == 0 && clip.extent.width == size.width &&
+                clip.offset.y >= 0 && float(clip.offset.y) <= start &&
+                clip.extent.height == size.height - u32(clip.offset.y)) {
+                // FIX-GT7-675: replay only the gap below the bar, one texture
+                // period further down the same quad. Match the bottom panel
+                // at the join. Extending into it draws the grain twice.
+                const u32 top = u32(start);
+                const u32 end = u32(std::ceil(size.height - band + start));
+                vp.height = -band;
+                vp.y = float(size.height) - 512.f * row;
+                scissors.front() = vk::Rect2D{{0, s32(top)}, {size.width, end - top}};
+                auto scene = targets.state;
+                scene.color_attachments[0].is_clear = false;
+                BeginRendering(scene);
+                s.dynamic.SetViewports(viewports);
+                s.dynamic.SetScissors(scissors);
+                s.dynamic.Commit(r.instance, CmdBuf{s.cmd});
+                record_draw();
+                hud_layer->grain_frame = frame;
+                hud_layer->detached_version = ~u64{0};
+            }
+        }
+        if (record_map || cursor_top) {
             for (size_t i = 0; i < map_coefficient_states.size(); ++i) {
-                map_record = i == 0 ? Shader::Gt7Map::Foreground : Shader::Gt7Map::Coverage;
+                if (record_map) {
+                    map_record = i == 0 ? Shader::Gt7Map::Foreground : Shader::Gt7Map::Coverage;
+                }
                 BeginRendering(*map_coefficient_states[i]);
                 bind_state();
                 auto viewports = s.dynamic.viewports;
@@ -7325,9 +7879,15 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 s.dynamic.Commit(r.instance, CmdBuf{s.cmd});
                 record_draw();
             }
-            const u32 map = hud_layer->map_count++;
-            hud_layer->map_rects[map] = map_rect;
-            hud_layer->map_frame = frame;
+            if (cursor_top) {
+                hud_layer->cursor_top = *cursor_top;
+                hud_layer->cursor_frame = frame;
+                hud_layer->map_rects[1] = map_rect;
+            } else {
+                const u32 map = hud_layer->map_count++;
+                hud_layer->map_rects[map] = map_rect;
+                hud_layer->map_frame = frame;
+            }
         }
         map_record = 0u;
         // (Merge, shadGT: GT7's records below stay in the serial branch, where the draw's
@@ -7375,7 +7935,26 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     retired_pipeline_owners.Hold(pipeline_owner);
     {
         PhaseClock part{stats.record_ns[7]};
+        // FIX-GT7-672: World Map icons read the same scene between HUD draws.
+        // Both records went to separate attachments. Keep guest write tracking
+        // intact and reuse the raw crop only across that exact version chain.
+        const bool detached = tall_menu && !license_grain && hud_layer && hud_black_state &&
+                              hud_white_state && !hud_mirrored && !hud_batched && !raw_scene_state &&
+                              !kept_result_state && !native_fsr_composition && !scale_composition &&
+                              !targets.depth && !targets.state.color_attachments[0].is_clear &&
+                              !b.region_writeback && !b.writes_buffers && b.stored.empty() &&
+                              b.gpu_writes.empty();
+        if (detached) {
+            const u64 before = targets.colors[0]->write_version.load(std::memory_order_relaxed);
+            if (before != hud_layer->detached_version) {
+                hud_layer->scene_version = before;
+            }
+        }
         NoteWrites(&targets, b, only_reads_depth);
+        if (detached) {
+            hud_layer->detached_version =
+                targets.colors[0]->write_version.load(std::memory_order_relaxed);
+        }
     }
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     for (size_t cb = 0; cb < targets.colors.size(); ++cb) {

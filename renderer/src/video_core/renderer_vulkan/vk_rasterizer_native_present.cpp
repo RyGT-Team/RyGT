@@ -6,8 +6,9 @@ namespace Vulkan {
 bool RytyGt7RaceHookInstalled();
 u32 RytyGt7MenuWidth(u32 registered_width, u32 registered_height);
 u32 RytyGt7MenuHeight(u32 registered_width, u32 registered_height); // FEAT-SGT-243
-static bool Gt7TitlePageAfter(u64 finished) {
-    if (!Gt7WideMenusNow()) {
+Gt7MenuLayout::Layout RytyGt7TallLayout(u32 width, u32 rows); // FEAT-GT7-670
+static bool Gt7TitlePageAfter(u64 finished, bool tall_menu, bool startup_finished) {
+    if (tall_menu ? startup_finished : !Gt7WideMenusNow()) {
         return false;
     }
     if (g_gt7_title_frame == ~0ull) {
@@ -335,6 +336,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     frame_writebacks.clear();
     // Use one routing decision for all draws and the presentation of the same frame.
     const bool finished_wide_menu = center_wide_menu;
+    const bool finished_tall_menu = tall_menu; // FEAT-GT7-670
     const bool finished_title = g_gt7_title_page; // FEAT-GT7-204 (F04)
     // FIX-SGT-200: also on a screen taller than 16:9 (16:10, 4:3): the menus' 16:9 picture
     // goes between bars at the top and bottom instead of being stretched to the window's height
@@ -348,12 +350,23 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     // FEAT-SGT-243: on a display taller than 16:9 the menus' panel has the display's width and
     // fewer rows (1920x1080 in a 1920x1200 buffer); on a wider one, the display's rows.
     const u32 native_rows = RytyGt7MenuHeight(info.size.width, info.size.height);
+    // FEAT-GT7-670: keep an accepted full-height scene and split its UI. The title
+    // still captures its own complete artwork before the first menu is drawn.
+    const auto layout = RytyGt7TallLayout(info.size.width, info.size.height);
+    tall_menu = layout == Gt7MenuLayout::Layout::Menu;
+    menu_output = output_size; // FIX-GT7-675
     center_wide_menu = native_panel ? RytyGt7MenuActive()
-                                    : fit_gt7_menus && RytyGt7RaceHookInstalled() && !RytyGtsInRace();
+                                    : layout == Gt7MenuLayout::Layout::Fitted && fit_gt7_menus &&
+                                          RytyGt7RaceHookInstalled() && !RytyGtsInRace();
     {
         // FEAT-GT7-204 (F04): a title frame is drawn and shown as a 16:9 screen (HudSplitNow, and the
         // whole display in the 16:9 middle below).
-        const bool title = Gt7TitlePageAfter(frame);
+        // FEAT-GT7-670: never enter the title fallback again on an early
+        // return from a race or on Rewards with the race project still open.
+        tall_startup_finished |= layout == Gt7MenuLayout::Layout::Track ||
+                                 (tall_menu && RytyGtsInRace());
+        const bool title = Gt7TitlePageAfter(frame, tall_menu, tall_startup_finished);
+        tall_startup_finished |= tall_menu && !title;
         if (title != g_gt7_title_page) {
             static u32 lines = 0;
             if (lines < 24) {
@@ -576,6 +589,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     Splice();
     Display display{vk::Image{Handle<VkImage_T>(source->image->NativeHandle())}, view,
                     source->info.size.width, source->info.size.height};
+    display.tall_menu = finished_tall_menu; // FEAT-GT7-670
     display.center_menu = native_panel ? (narrow_flip || finished_title) : finished_wide_menu;
     display.picture_format = source->info.pixel_format;
     r.scheduler.EndRendering(); // WIDE-042: TakeFrame may blit
@@ -639,7 +653,23 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
                     }
                 }
             }
+            // FIX-GT7-673: only a final cursor draw may replace its original HUD pixels.
+            const auto& layer = it->second;
+            if (layer.cursor_frame + 1 == frame && !layer.clear_pending &&
+                layer.map_coefficients[2] && layer.map_coefficients[3]) {
+                const auto& rect = layer.map_rects[1];
+                for (size_t i = 2; i < 4; ++i) {
+                    display.hud_map_coefficients[i] =
+                        View(*layer.map_coefficients[i], hud_view, ViewUse::Sampled);
+                    display.temporal_images[4 + i] = layer.map_coefficients[i];
+                }
+                display.menu_cursor = true;
+                display.hud_map_rects[1] = {u32(rect.offset.x), u32(rect.offset.y),
+                                             std::bit_cast<u32>(layer.cursor_top), 0u};
+            }
             display.hud_race = it->second.race_frame + 1 == frame;
+            display.license_grain = it->second.grain_frame + 1 == frame; // FIX-GT7-675
+            display.menu_blur = it->second.menu_blur_frame + 1 == frame; // FIX-GT7-672
             display.pause_backdrop = it->second.pause_backdrop_frame + 1 == frame;
             // FIX-GT7-861: the recorder reserves the final pair only after the
             // last race map. Keep its views alive through NoteTemporalRead.
