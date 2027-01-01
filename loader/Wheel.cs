@@ -135,6 +135,8 @@ namespace RyGT
                 new Row { Action = "Throttle", Label = "Throttle pedal", Analog = true },
                 new Row { Action = "Brake", Label = "Brake pedal", Analog = true },
                 new Row { Action = "Clutch", Label = "Clutch pedal", Analog = true },
+                // FEAT-RT-192: optional analog handbrake lever or pedal axis; not part of PedalActions.
+                new Row { Action = "Handbrake", Label = "Handbrake", Analog = true },
                 new Row { Action = "R1", Label = "Shift up (right paddle, R1)" },
                 new Row { Action = "L1", Label = "Shift down (left paddle, L1)" },
                 new Row { Action = "Cross", Label = "Cross (confirm)" },
@@ -210,6 +212,10 @@ namespace RyGT
 
         static readonly string[] PedalActions = { "Throttle", "Brake", "Clutch" }; // the order the game finds them in
         static bool IsPedal(string action) { return Array.IndexOf(PedalActions, action) >= 0; }
+        // FEAT-RT-192: the game reads the Handbrake axis like a pedal (WheelInput.cpp, pedalAmount and
+        // isPedalAxis), so detection and the live bar must too. It stays out of PedalActions because
+        // that list drives Detect all, the automatic pedals and the "My pedals are" choice.
+        static bool ReadsAsPedal(string action) { return IsPedal(action) || action == "Handbrake"; }
         static bool IsGear(string action) { return Array.IndexOf(GearActions, action) >= 0; }
 
         /// Picked as pedals or shifter only (WheelSettings::IsPart).
@@ -545,7 +551,7 @@ namespace RyGT
                         int deflection = row.Action == "RightStickRight" || row.Action == "RightStickDown" ? travel : -travel;
                         value = Math.Max(0, Math.Min(32767, deflection)) * 1000 / 32767;
                     }
-                    else if (IsPedal(row.Action) && index < device.Rest.Length)
+                    else if (ReadsAsPedal(row.Action) && index < device.Rest.Length)
                     {
                         value = PedalTravel(device.Axes[index], device.Rest[index], row.Invert);
                     }
@@ -653,7 +659,9 @@ namespace RyGT
                 baseHats = deviceOrder.ToDictionary(id => id, id => (int[])devices[id].Hats.Clone());
                 detectUntil = DateTime.Now.AddSeconds(10);
                 Status = row.Analog
-                    ? "Now " + (row.Action == "Steering" ? "turn the wheel well to the right" : "press the " + row.Label.ToLowerInvariant() + " all the way") + "."
+                    ? "Now " + (row.Action == "Steering" ? "turn the wheel well to the right"
+                        : row.Action == "Handbrake" ? "pull the handbrake all the way"
+                        : "press the " + row.Label.ToLowerInvariant() + " all the way") + "."
                     : IsGear(row.Action) ? "Now put the shifter in " + row.Label.Replace("H-shifter ", "") + "."
                     : "Now press the button, move the stick or press the hat for " + row.Label + ".";
             }
@@ -694,7 +702,7 @@ namespace RyGT
                         int moved = device.Axes[axis] - start[axis];
                         if (Math.Abs(moved) < 20000 || found.Contains(id + " JOYAXIS:" + axis)) continue; // (the last pedal, let go)
                         var row = detecting;
-                        bool pedal = IsPedal(row.Action);
+                        bool pedal = ReadsAsPedal(row.Action);
                         // FIX-RT-178: a Logitech's pedals read the middle until one is touched, then all jump up to where they rest.
                         if (pedal && moved > 0 && Math.Abs(start[axis]) <= CentredRest && IsLogitech(device.Id)) continue;
                         int rest = axis < device.Rest.Length ? device.Rest[axis] : start[axis];
@@ -916,7 +924,7 @@ namespace RyGT
             // places: a cleared row is dropped, a re-mapped one comes back in its spot, rows that
             // never had a line collect in one tail block, and every other line - unknown actions,
             // extra bindings for the same action - stays as it is. FIX-RT-067: config-only joystick
-            // lines (Handbrake, for example) are not launcher-owned and keep their places too.
+            // lines for actions without a launcher row are not launcher-owned and keep their places too.
             // If the file changed under us, we settle for touching only the lines we recognize.
             var inputLines = File.Exists(inputPath) ? File.ReadAllLines(inputPath).ToList() : new List<string>();
             if (positionStable && inputLines.SequenceEqual(lastWritten ?? originalLines))

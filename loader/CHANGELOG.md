@@ -10,6 +10,7 @@ release here and `Version.cs` disagree.
 ## Unreleased
 
 * FEAT-GT7-1312: GT7 US 1.73 supports Chinese (Traditional and Simplified) alongside Thai: Set up now writes the full US 1.73 language list `US,FR,JP,BP,MS,TW,CN` (and `,TH` when Thai is selected) after converting, and the Game language list shows a Set up hint for both Chinese choices and Thai. Existing conversions need Set up once more before Chinese works.
+* FEAT-RT-192: the wheel Controls page has an analog Handbrake row and Detect button. Detection treats the lever like a pedal for centre-reversal, high-rest axes, the Logitech first-touch guard and the live travel bar, without adding it to Detect all or "My pedals are". GT7 only receives the handbrake when "Game sees" is set to a Fanatec or a MOZA.
 * FEAT-GT7-1311: the Display page's list "Renderer" has Native (Multithreaded), which draws the long parts of a picture with
   three processor threads instead of one (`SHADGT_RECORDERS=3`); GT7 has this list now, too. NVIDIA cards only, not in a
   headset, in GT Sport in races and experimental: no gain there so far. One thread stays the default in both games; the

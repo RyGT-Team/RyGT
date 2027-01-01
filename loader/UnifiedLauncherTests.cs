@@ -1666,6 +1666,14 @@ namespace RyGT
             send("state 0 0,-32768,32767,32767 - - 0,0,0,0");
             Check(logitech.StepDetect() && logitech.RowOf("Brake").Source == "JOYAXIS:1" && logitech.RowOf("Brake").Invert, "The next pedal too");
             logitech.CancelDetect();
+            send("state 0 0,0,0,0 - - 0,0,0,0");
+            logitech.StartDetect(logitech.RowOf("Handbrake"));
+            send("state 0 0,0,30500,0 - - 0,0,0,0");
+            Check(!logitech.StepDetect(), "The Logitech jump at the first touch is no handbrake pull");
+            send("state 0 0,0,-32768,0 - - 0,0,0,0");
+            Check(logitech.StepDetect() && logitech.RowOf("Handbrake").Source == "JOYAXIS:2" && logitech.RowOf("Handbrake").Invert,
+                  "The Logitech handbrake pull is found, and reversed");
+            logitech.CancelDetect();
 
             // Two pedals on one axis that rests in the middle: up and down.
             var centred = new Wheel(Path.Combine(root, "wheel-parts-centred"), GameInfo.GTSport);
@@ -1681,6 +1689,24 @@ namespace RyGT
             centred.StartDetect(centred.RowOf("Clutch"));
             centred.OnProbeLine("state 1 0,-32768 - - 0,32767");
             Check(centred.StepDetect() && centred.RowOf("Clutch").Source == "JOYAXIS:1" && !centred.RowOf("Clutch").Invert, "A pedal that rests high needs no reversing");
+
+            // FEAT-RT-192: the handbrake is read like a pedal even though it is not one of PedalActions.
+            centred.OnProbeLine("state 1 0,32767 - - 0,32767");
+            centred.StartDetect(centred.RowOf("Handbrake"));
+            Check(centred.Detecting != null && centred.Status == "Now pull the handbrake all the way.", "Handbrake detection asks for a pull");
+            centred.OnProbeLine("state 1 -32768,32767 - - 0,32767");
+            Check(centred.StepDetect() && centred.RowOf("Handbrake").Source == "JOYAXIS:0" && centred.RowOf("Handbrake").Invert,
+                  "A handbrake that rests in the middle and goes down is reversed");
+            Check(centred.Live(centred.RowOf("Handbrake")) == 1000, "The reversed handbrake bar shows full travel");
+            centred.OnProbeLine("state 1 0,32767 - - 0,32767");
+            Check(centred.Live(centred.RowOf("Handbrake")) == 0, "The released handbrake bar shows nothing");
+            centred.StartDetect(centred.RowOf("Handbrake"));
+            centred.OnProbeLine("state 1 0,-32768 - - 0,32767");
+            Check(centred.StepDetect() && centred.RowOf("Handbrake").Source == "JOYAXIS:1" && !centred.RowOf("Handbrake").Invert,
+                  "A handbrake that rests high needs no reversing");
+            Check(centred.Live(centred.RowOf("Handbrake")) == 1000, "The high-rest handbrake bar shows full travel");
+            centred.OnProbeLine("state 1 0,32767 - - 0,32767");
+            Check(centred.Live(centred.RowOf("Handbrake")) == 0, "The high-rest handbrake bar shows nothing when released");
         }
 
         /// FIX-RT-063: the setup log line names each applied custom variable and its value.
@@ -1909,7 +1935,8 @@ namespace RyGT
 
         // FEAT-RT-056: the wheel UI writes H-shifter gears as joystick lines with an optional
         // device suffix; the runtime reads those exact lines.
-        // FIX-RT-067: a config-only Handbrake line and an external edit survive both save paths.
+        // FIX-RT-067: a config-only joystick line (an action without a launcher row) and an external
+        // edit survive both save paths; FEAT-RT-192: the Handbrake row keeps its line too.
         static List<string> GridNames(System.Windows.Forms.Control of)
         {
             var names = new List<string>();
@@ -2265,7 +2292,10 @@ namespace RyGT
             {
                 GameInfo game = gameIndex == 0 ? GameInfo.GTSport : GameInfo.GT7;
                 var wheel = new Wheel(folder, game);
-                Check(wheel.RowOf("Handbrake") == null, "Handbrake stays config-only: no launcher row");
+                var handbrake = wheel.RowOf("Handbrake");
+                Check(handbrake != null && handbrake.Analog, "Wheel has an analog Handbrake row");
+                Check(handbrake.Source == "JOYAXIS:4" && handbrake.DeviceName == "Side device",
+                      "A saved Handbrake line loads into its row");
                 var gear1 = wheel.RowOf("Gear1");
                 Check(gear1 != null && !gear1.Analog, "Wheel has a discrete Gear1 row");
                 var gearR = wheel.RowOf("GearR");
@@ -2279,7 +2309,7 @@ namespace RyGT
                 Check(text.Contains("Gear1 = JOYBUTTON:16 @ Shifter"), "Gear1 keeps its device suffix");
                 Check(text.Contains("GearR = JOYHAT:UP"), "GearR accepts a hat binding");
                 Check(text.Contains("Cross = KEY:R1"), "Non-joystick lines stay in ryty-input.ini");
-                Check(text.Contains("Handbrake = JOYAXIS:4 @ Side device"), "A config-only Handbrake line survives a wheel save");
+                Check(text.Contains("Handbrake = JOYAXIS:4 @ Side device"), "The Handbrake row's line survives a wheel save in place");
                 string[] headers = {
                     "# Racing wheel (written by the RyGT launcher)",
                     "# Racing wheel (written by the RyGTS launcher)",
@@ -2317,7 +2347,7 @@ namespace RyGT
                 Check(text.Contains("Gear1 = JOYBUTTON:20 @ Shifter"), "Fallback save rewrites an owned gear line");
                 Check(text.Contains("GearR = JOYHAT:DOWN"), "Fallback save rewrites a hat gear line");
                 Check(text.Split(new[] { "Handbrake = JOYAXIS:4 @ Side device" }, StringSplitOptions.None).Length - 1 == 1,
-                    "Fallback save keeps the config-only Handbrake line once");
+                    "Fallback save keeps the Handbrake row's line once");
                 Check(text.Contains("# edited outside the launcher"), "Fallback save keeps an external edit");
                 headerCount = 0;
                 foreach (var header in headers)
