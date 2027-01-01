@@ -22,9 +22,6 @@ std::optional<bool> PlayBuildMemorySetting() {
     }();
     return setting;
 }
-bool PlayBuildMemory() {
-    return PlayBuildMemorySetting().value_or(false);
-}
 } // namespace
 
 void PipelineCache::ReleaseCompletedPipelineOwners(std::vector<std::shared_ptr<const void>> owners) {
@@ -218,21 +215,29 @@ void PipelineCache::TrimUnusedPipelines() {
         const char* env = std::getenv("SHADGT_BUILT_UNCLAIMED_S");
         return seconds{env && *env ? std::max<long long>(0, std::strtoll(env, nullptr, 10)) : 60};
     }();
-    if (built_idle.count() != 0 && PlayBuildMemory()) { // FIX-SGT-404
-        const auto unclaimed_idle = system_pressure ? std::min(built_idle, idle_ram) : built_idle;
+    // PERF-SGT-605: whatever the memory, and sooner once commit runs short, before builds are slowed down for it (4 GB). They stayed
+    // until the preparation's next step otherwise: 35,594 after scrolling through Brand Central, 12.5 GB that came back at once. The
+    // driver's cache has them if a draw asks again. Once a second: with thousands waiting a look at all of them takes a while.
+    const bool commit_short = FreeCommitMb() < DropUnclaimedBelowMb;
+    static steady_clock::time_point unclaimed_looked{};
+    static steady_clock::duration unclaimed_longest{};
+    if (built_idle.count() != 0 && PlayBuildMemorySetting().value_or(true) && now - unclaimed_looked >= seconds{1}) { // FIX-SGT-404
+        unclaimed_looked = now;
+        const auto unclaimed_idle = system_pressure || commit_short ? std::min(built_idle, idle_ram) : built_idle;
         const size_t dropped = ExpireUnclaimedBuiltPipelines(
             pending_builds, S().graphics_key, now, duration_cast<milliseconds>(unclaimed_idle),
-            retire_batch - std::min(retire_batch, retired.size()),
+            size_t{256} - std::min(size_t{256}, retired.size()),
             [&](const GraphicsPipelineKey& key, const std::shared_ptr<PipelineBuild>& build) {
                 NoteReleased(key); // FIX-GTS-498
                 retired.emplace_back(build);
             });
+        unclaimed_longest = std::max(unclaimed_longest, steady_clock::now() - now);
         if (dropped != 0) {
             stored_modules_dirty = true;
             static u64 dropped_total = 0;
             if ((dropped_total += dropped) % 1024 < dropped) {
-                LOG_INFO(Render_Vulkan, "FIX-SGT-395: {} built pipelines no draw took dropped, {} builds pending",
-                         dropped_total, pending_builds.size());
+                LOG_INFO(Render_Vulkan, "FIX-SGT-395: {} built pipelines no draw took dropped, {} builds pending; longest look {:.1f} ms",
+                         dropped_total, pending_builds.size(), duration<double, std::milli>(unclaimed_longest).count());
             }
         }
     }

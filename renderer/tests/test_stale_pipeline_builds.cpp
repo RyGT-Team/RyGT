@@ -209,21 +209,15 @@ TEST(StalePipelineBuilds, CommitReallyFreeHoldsBuildsBack) {
 }
 
 // PERF-SGT-605
-TEST(StalePipelineBuilds, HeldBackUntilThreeQuartersAreDone) {
-    Vulkan::BuildHold hold;
-    EXPECT_FALSE(hold.Refuses(false, 30000)) << "any number while memory is free";
-    EXPECT_FALSE(hold.Refuses(true, 20000)) << "room for what is on screen";
-    EXPECT_TRUE(hold.Holding());
-    EXPECT_FALSE(hold.Refuses(true, 20511));
-    EXPECT_TRUE(hold.Refuses(true, 20512));
-    EXPECT_FALSE(hold.Refuses(true, 12000)) << "as the queue shrinks there is room again";
-    EXPECT_TRUE(hold.Refuses(false, 12512)) << "held although memory came back";
-    EXPECT_TRUE(hold.Holding());
-    EXPECT_FALSE(hold.Refuses(true, 4000));
-    EXPECT_TRUE(hold.Holding()) << "not while memory is short";
-    EXPECT_FALSE(hold.Refuses(false, 5000));
-    EXPECT_FALSE(hold.Holding()) << "three quarters are done";
-    EXPECT_FALSE(hold.Refuses(false, 30000));
+TEST(StalePipelineBuilds, FreeCommitSaysHowManyMayWait) {
+    using Vulkan::BuildsMayWait;
+    EXPECT_EQ(BuildsMayWait(40960), 18432u);
+    EXPECT_EQ(BuildsMayWait(12288), 4096u);
+    EXPECT_EQ(BuildsMayWait(6144), 1024u);
+    EXPECT_EQ(BuildsMayWait(5120), 512u);
+    EXPECT_EQ(BuildsMayWait(4096), 512u) << "what is on screen still gets its pipelines";
+    EXPECT_EQ(BuildsMayWait(0), 512u);
+    EXPECT_EQ(BuildsMayWait(~0ull), 1u << 20) << "not known";
 }
 
 // PERF-SGT-605

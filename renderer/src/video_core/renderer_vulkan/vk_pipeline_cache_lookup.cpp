@@ -19,8 +19,8 @@ std::size_t PipelineCache::DropIdleBuilds(std::chrono::steady_clock::time_point 
     return count;
 }
 
-// PERF-SGT-605: the limit below holds only where a switch sets it; without one, new builds are held back while commit is
-// short (BuildHold) and nothing waiting is dropped. Both limits of FIX-SGT-585 were
+// PERF-SGT-605: the limit below holds only where a switch sets it; without one, the free commit says how many may wait
+// (BuildsMayWait) and nothing waiting is dropped. Both limits of FIX-SGT-585 were
 // made when the GPU was lost over long queues for a reason nobody knew; FIX-SGT-604 found it (draws got another shader's
 // library). With it an RTX 4070 in a PC with 32 GB built 90,000 pipelines with 40,000 waiting, the game at 45 GB: Windows
 // paged out what wasn't used and let the page file grow. Only commit, what Windows can still give, really ends.
@@ -36,16 +36,14 @@ bool PipelineCache::BuildQueueFull() {
         return env && *env ? std::optional{u32(std::strtoul(env, nullptr, 10))} : std::nullopt;
     }();
     if (!asked) {
-        static BuildHold hold; // (under the lookup lock)
-        const bool held = hold.Holding();
-        const u32 waiting = g_waiting_builds.load(std::memory_order_relaxed);
-        const bool refuses = hold.Refuses(CommitShort(), waiting);
-        if (hold.Holding() != held) {
-            LOG_INFO(Render_Vulkan, "PERF-SGT-605: {} builds wait: {}", waiting,
-                     held ? "new ones are taken again"
-                          : fmt::format("memory is short, new ones are held back until {} are left", hold.ResumeAt()));
+        const u64 free_mb = FreeCommitMb();
+        const u32 waiting = g_waiting_builds.load(std::memory_order_relaxed), most = BuildsMayWait(free_mb);
+        if (waiting < most) return false;
+        if (const auto now = std::chrono::steady_clock::now(); now - queue_full_logged >= std::chrono::seconds{10}) {
+            queue_full_logged = now;
+            LOG_INFO(Render_Vulkan, "PERF-SGT-605: {} builds wait, as many as {} MB of free commit allow: new ones are held back", waiting, free_mb);
         }
-        return refuses;
+        return true;
     }
     const u32 limit = *asked;
     if (limit == 0 || g_waiting_builds.load(std::memory_order_relaxed) < limit || g_tour_yields.load(std::memory_order_relaxed)) {

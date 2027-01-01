@@ -3,7 +3,7 @@
 
 // FIX-SGT-192: how many sessions used each stored graphics pipeline, kept across runs in
 // <cache dir>/<serial>.pipeline_uses. The precompile builds the most used first, so the pipelines
-// its keep (SHADGT_PRECOMPILE_KEEP, 2048) holds are the ones played most, not only the most recent;
+// its keep (SHADGT_PRECOMPILE_KEEP) holds are the ones played most, not only the most recent;
 // the trim under memory pressure releases the least used first. With a cache file per pipeline,
 // a released pipeline is built again from its file, which costs a few ms more than a hit in the
 // one in-memory driver cache did, so the pipelines that come back most should be kept.

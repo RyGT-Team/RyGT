@@ -44,46 +44,20 @@ constexpr bool ExtraBuildFits(unsigned running, unsigned usual, unsigned long lo
 constexpr bool CommitLeavesRoom(unsigned running, unsigned usual, unsigned long long free_commit_mb) {
     return running == 0 || free_commit_mb >= 4096 || (free_commit_mb >= 2048 && running < usual);
 }
-// PERF-SGT-605: below this much free commit (MB) new builds are held back. Early: what waits takes several GB by itself (the
-// commit came back when 27,000 were dropped), and held back at 4 GB, where builds are slowed down too, 35,000 went at 10 a
-// second. From here on they are worked off at full speed.
-constexpr unsigned HoldBuildsBelowMb = 12288;
+// PERF-SGT-605: how many builds may wait with this much free commit (MB); more are not queued, and none is dropped. Each
+// one waiting keeps its shaders, and its pipeline stays until a draw takes it or it goes (FIX-SGT-395): 2 MB are counted for
+// both, not yet measured apart. 4 GB are kept: below that fewer build at once, below 2 GB one does, and
+// then a race's own pipelines take minutes. 512 may always wait (FIX-SGT-585), so what is on screen gets its pipelines.
+constexpr unsigned BuildsMayWait(unsigned long long free_commit_mb) {
+    constexpr unsigned long long KeepMb = 4096, MbEach = 2, Least = 512, Most = 1u << 20;
+    return static_cast<unsigned>(std::clamp(free_commit_mb > KeepMb ? (free_commit_mb - KeepMb) / MbEach : 0, Least, Most));
+}
+// PERF-SGT-605: below this much free commit (MB), finished builds no draw took go after 10 s (FIX-SGT-395).
+constexpr unsigned DropUnclaimedBelowMb = 8192;
 // PERF-SGT-605: how many tessellated pipelines build at once: `asked`, or two below 4 GB of free commit (PERF-172 went by RAM).
 constexpr unsigned TessBuildsAtOnce(unsigned asked, unsigned long long free_commit_mb) {
     return asked <= 2 || free_commit_mb >= 4096 ? asked : 2;
 }
-// PERF-SGT-605: the builds of skipped draws are held back once commit is short, until three quarters of those waiting are
-// done. None of them is dropped. Meanwhile no more than `room` new ones may wait beside them, so what is on screen still
-// gets its pipelines (those asked for again are built first). Counted from the fewest seen waiting, as both shrink.
-class BuildHold {
-public:
-    static constexpr unsigned Room = 512;
-    /// Whether a new build has to wait outside; `waiting`: builds queued and not begun.
-    bool Refuses(bool commit_short, unsigned waiting) {
-        if (!holding) {
-            if (!commit_short) return false;
-            holding = true;
-            resume_at = waiting / 4;
-            fewest = waiting;
-        }
-        if (waiting <= resume_at && !commit_short) {
-            holding = false;
-            return false;
-        }
-        if (waiting < fewest) fewest = waiting;
-        return waiting - fewest >= Room;
-    }
-    bool Holding() const {
-        return holding;
-    }
-    unsigned ResumeAt() const {
-        return resume_at;
-    }
-
-private:
-    bool holding = false;
-    unsigned resume_at = 0, fewest = 0;
-};
 struct CompilerWorkerBudget {
     // Concurrent tessellation compiles exhausted system commit in NVIDIA LLVM.
     // Share one admission limit between dispatch and direct driver calls.
