@@ -597,6 +597,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_STAGE_WORKERS|choice|Native recorder & sync|1|1..4|Number of buffer stage worker threads (1-4); above 1 the recorder also obtains buffers under a shared lock. Only with the buffer stage.",
     "RYGTSW1|SHADGT_WRITE_THROUGH|flag|Native recorder & sync|off|exactly 1 = on; -DisablePerf 103 keeps it off|CPU stores to pages with GPU-written bytes go through without waiting for the GPU (FIX-079). Opt-in: froze some sessions at scene changes.",
     // Memory & VRAM
+    "RYGTSW1|SHADGT_UNMAP_SKIP_EMPTY_SYNC|flag|Memory & VRAM|on|0 = off|An unmap waits for the GPU thread only when a cached image or bound buffer memory is there to free (PERF-SGT-378: GT7 track-streaming stutters).",
     "RYGTSW1|SHADGT_UNMAPPED_QUERY_CACHE|flag|Memory & VRAM|on|0 = off|Remembers which guest memory is not mapped instead of asking the system again (much faster under Wine/Proton when a GT7 replay starts).",
     "RYGTSW1|SHADGT_GT7_FRAME_COPY|choice|Memory & VRAM|2 in VR, 0 otherwise|0 = off; 1 = reads only; 2 = reads and GPU writes (bindless: as 1); 3 = bindless only: by turns of 16 frames, with the times in the log|GT7: draws read the game's per-frame memory (constants, instance data) from a video-memory copy instead of over PCIe; halves the GPU time of a VR frame's eye passes (PERF-GT7-303).",
     "RYGTSW1|SHADGT_GT7_FRAME_COPY_LARGE|flag|Memory & VRAM|on|0 = off|GT7: lists of over 1 MB that the GPU itself writes stay in the per-frame copy in video memory too (PERF-GT7-826; SUGO).",
