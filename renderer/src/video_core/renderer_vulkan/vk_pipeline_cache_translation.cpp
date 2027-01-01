@@ -681,8 +681,7 @@ bool PipelineCache::HarvestTranslations(u64 hash, bool wait, HwStage hw_stage, S
         if (TranslateJobsDiag()) {
             LOG_WARNING(Render_Vulkan, "DIAG-GT7-073: #{} expired", job->diag_id); // (port)
         }
-        ForgetModuleCode(instance.GetDevice(), job->module);
-        instance.GetDevice().destroyShaderModule(job->module);
+        DestroyModule(instance.GetDevice(), job->module); // FIX-SGT-609
 #ifndef NDEBUG
         ++translate_stats.expired;
 #endif

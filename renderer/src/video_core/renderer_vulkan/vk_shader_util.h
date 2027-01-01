@@ -30,4 +30,19 @@ u64 ModuleHash(vk::ShaderModule module);
 float InterfaceWhiteNits(); // FIX-GT7-302: matches the guest interface shader patch.
 void ClearModuleCode(vk::Device device);
 
+/// FIX-SGT-609: a module nothing else needs goes, with what is kept of it here; on AMD once no library is left that was made of it.
+void DestroyModule(vk::Device device, vk::ShaderModule module);
+/// Keeps the modules a library is made of for as long as it lives.
+class ModuleHold {
+public:
+    ModuleHold(vk::Device device, std::vector<vk::ShaderModule> modules);
+    ~ModuleHold();
+    ModuleHold(const ModuleHold&) = delete;
+    ModuleHold& operator=(const ModuleHold&) = delete;
+
+private:
+    vk::Device device;
+    std::vector<vk::ShaderModule> modules;
+};
+
 } // namespace Vulkan

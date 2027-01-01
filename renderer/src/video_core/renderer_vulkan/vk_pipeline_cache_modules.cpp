@@ -135,8 +135,7 @@ void PipelineCache::PrefetchStoredModule(u64 pgm_hash, size_t perm_idx,
     }
     std::scoped_lock lk{prefetched_mutex};
     if (!prefetched_modules.emplace(key, module).second) {
-        ForgetModuleCode(device, module);
-        device.destroyShaderModule(module);
+        DestroyModule(device, module); // FIX-SGT-609
         return;
     }
     prefetched_order.push_back(key);
@@ -145,8 +144,7 @@ void PipelineCache::PrefetchStoredModule(u64 pgm_hash, size_t perm_idx,
         const u64 oldest = prefetched_order.front();
         prefetched_order.pop_front();
         if (const auto it = prefetched_modules.find(oldest); it != prefetched_modules.end()) {
-            ForgetModuleCode(device, it->second);
-            device.destroyShaderModule(it->second);
+            DestroyModule(device, it->second); // FIX-SGT-609
             prefetched_modules.erase(it);
             ++prefetched_evicted;
         }
