@@ -19,7 +19,8 @@ std::size_t PipelineCache::DropIdleBuilds(std::chrono::steady_clock::time_point 
     return count;
 }
 
-// PERF-SGT-605: the two limits below hold only while commit is short (CommitShort), or where a switch sets them. They were
+// PERF-SGT-605: the limit below holds only where a switch sets it; without one, new builds are held back while commit is
+// short (BuildHold) and nothing waiting is dropped. Both limits of FIX-SGT-585 were
 // made when the GPU was lost over long queues for a reason nobody knew; FIX-SGT-604 found it (draws got another shader's
 // library). With it an RTX 4070 in a PC with 32 GB built 90,000 pipelines with 40,000 waiting, the game at 45 GB: Windows
 // paged out what wasn't used and let the page file grow. Only commit, what Windows can still give, really ends.
@@ -34,10 +35,20 @@ bool PipelineCache::BuildQueueFull() {
         const char* env = std::getenv("SHADGT_BUILD_QUEUE_MAX");
         return env && *env ? std::optional{u32(std::strtoul(env, nullptr, 10))} : std::nullopt;
     }();
-    const bool commit_short = !asked && CommitShort();
-    const u32 limit = asked ? *asked : commit_short ? 512u : 0u;
-    if (limit == 0 || g_waiting_builds.load(std::memory_order_relaxed) < limit ||
-        (g_tour_yields.load(std::memory_order_relaxed) && !commit_short)) {
+    if (!asked) {
+        static BuildHold hold; // (under the lookup lock)
+        const bool held = hold.Holding();
+        const u32 waiting = g_waiting_builds.load(std::memory_order_relaxed);
+        const bool refuses = hold.Refuses(CommitShort(), waiting);
+        if (hold.Holding() != held) {
+            LOG_INFO(Render_Vulkan, "PERF-SGT-605: {} builds wait: {}", waiting,
+                     held ? "new ones are taken again"
+                          : fmt::format("memory is short, new ones are held back until {} are left", hold.ResumeAt()));
+        }
+        return refuses;
+    }
+    const u32 limit = *asked;
+    if (limit == 0 || g_waiting_builds.load(std::memory_order_relaxed) < limit || g_tour_yields.load(std::memory_order_relaxed)) {
         return false;
     }
     const auto now = std::chrono::steady_clock::now();
@@ -221,14 +232,14 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             stale_ahead_checked = now;
             ExpireStaleAheadBuilds(pending_builds, S().graphics_key, now);
             // FIX-SGT-277: async builds no draw asked for lately. SHADGT_ASYNC_BUILD_IDLE_S
-            // (2 since FIX-SGT-585, 10 before; 0 keeps them all). PERF-SGT-605: all are kept, 2 only while commit is
-            // short: those on screen are built first (BuildOnScreen), the others are ready when their car comes back.
+            // (2 since FIX-SGT-585, 10 before; 0 keeps them all). PERF-SGT-605: all are
+            // kept: those on screen are built first (BuildOnScreen), the others are ready when their car comes back.
             const auto async_idle = [] {
                 static const long long asked = [] {
                     const char* env = std::getenv("SHADGT_ASYNC_BUILD_IDLE_S");
                     return env && *env ? std::max<long long>(0, std::strtoll(env, nullptr, 10)) : -1;
                 }();
-                return std::chrono::milliseconds{(asked >= 0 ? asked : CommitShort() ? 2 : 0) * 1000};
+                return std::chrono::milliseconds{(asked >= 0 ? asked : 0) * 1000};
             }();
             // FEAT-SGT-385: the preparation tour's builds are made for no later draw: a car it
             // loaded is gone after a second or so, and its builds wait behind hundreds of others

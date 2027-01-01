@@ -207,3 +207,30 @@ TEST(StalePipelineBuilds, CommitReallyFreeHoldsBuildsBack) {
     EXPECT_FALSE(CommitLeavesRoom(6, 6, 4095));
     EXPECT_TRUE(CommitLeavesRoom(30, 6, 4096));
 }
+
+// PERF-SGT-605
+TEST(StalePipelineBuilds, HeldBackUntilThreeQuartersAreDone) {
+    Vulkan::BuildHold hold;
+    EXPECT_FALSE(hold.Refuses(false, 30000)) << "any number while memory is free";
+    EXPECT_FALSE(hold.Refuses(true, 20000)) << "room for what is on screen";
+    EXPECT_TRUE(hold.Holding());
+    EXPECT_FALSE(hold.Refuses(true, 20511));
+    EXPECT_TRUE(hold.Refuses(true, 20512));
+    EXPECT_FALSE(hold.Refuses(true, 12000)) << "as the queue shrinks there is room again";
+    EXPECT_TRUE(hold.Refuses(false, 12512)) << "held although memory came back";
+    EXPECT_TRUE(hold.Holding());
+    EXPECT_FALSE(hold.Refuses(true, 4000));
+    EXPECT_TRUE(hold.Holding()) << "not while memory is short";
+    EXPECT_FALSE(hold.Refuses(false, 5000));
+    EXPECT_FALSE(hold.Holding()) << "three quarters are done";
+    EXPECT_FALSE(hold.Refuses(false, 30000));
+}
+
+// PERF-SGT-605
+TEST(StalePipelineBuilds, TessellatedBuildsGoByCommit) {
+    using Vulkan::TessBuildsAtOnce;
+    EXPECT_EQ(TessBuildsAtOnce(64, 4096), 64u);
+    EXPECT_EQ(TessBuildsAtOnce(64, 4095), 2u);
+    EXPECT_EQ(TessBuildsAtOnce(2, 0), 2u);
+    EXPECT_EQ(TessBuildsAtOnce(0, 0), 0u) << "the shared gate";
+}

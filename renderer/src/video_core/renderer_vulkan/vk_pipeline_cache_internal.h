@@ -908,13 +908,10 @@ private:
 // one always runs, each further one only while the system's free commit (RAM plus page file
 // left) stays above a reserve plus a share per build. SHADGT_COMPILE_RESERVE_MB=<n> sets the
 // reserve (2048 by default, 0 = no check), SHADGT_COMPILE_BUILD_MB=<n> the share (1024).
-// PERF-SGT-605: until when (steady clock, ms) commit counts as short: 2 s after the gate last had no room for a build.
-inline std::atomic<s64> g_commit_short_until_ms{0};
-inline s64 BuildClockMs() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
+// PERF-SGT-605: the commit free (MB) when the gate last looked, which it does for every build beside another.
+inline std::atomic<u64> g_free_commit_mb{~u64{0}};
 inline bool CommitShort() {
-    return BuildClockMs() < g_commit_short_until_ms.load(std::memory_order_relaxed);
+    return g_free_commit_mb.load(std::memory_order_relaxed) < HoldBuildsBelowMb;
 }
 class CompileMemoryGate {
 public:
@@ -967,14 +964,13 @@ private:
         MEMORYSTATUSEX memory{sizeof(memory)};
         if (!GlobalMemoryStatusEx(&memory)) return true;
         free_commit_mb = memory.ullAvailPageFile >> 20;
+        g_free_commit_mb.store(free_commit_mb, std::memory_order_relaxed); // PERF-SGT-605
         free_phys_mb = memory.ullAvailPhys >> 20;
         const u64 running_now = running.load(std::memory_order_relaxed);
         if (!ExtraBuildFits(u32(running_now), usual, free_phys_mb, ExtraRamMb())) return false; // FIX-SGT-585
-        const bool room = ReserveMb() == 0 ||
-                          (CommitLeavesRoom(u32(running_now), usual, free_commit_mb) &&
-                           free_commit_mb + PageFileGrowthMb(memory.ullTotalPhys >> 20) >= ReserveMb() + (running_now + 1) * BuildMb());
-        if (!room) g_commit_short_until_ms.store(BuildClockMs() + 2000, std::memory_order_relaxed); // PERF-SGT-605
-        return room;
+        return ReserveMb() == 0 ||
+               (CommitLeavesRoom(u32(running_now), usual, free_commit_mb) && // PERF-SGT-605
+                free_commit_mb + PageFileGrowthMb(memory.ullTotalPhys >> 20) >= ReserveMb() + (running_now + 1) * BuildMb());
 #else
         return true;
 #endif
