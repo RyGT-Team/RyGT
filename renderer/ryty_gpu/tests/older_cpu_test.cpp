@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "ryty_gpu/ryty_older_cpu.h"
@@ -62,7 +63,7 @@ using TestFn = uint64_t (__attribute__((sysv_abi))*)(uint64_t, uint64_t, uint64_
 
 struct Harness {
     uint8_t* image = nullptr;
-    size_t image_size = 65536;
+    size_t image_size = 1024 * 1024;
     size_t cursor = 0x100;
     std::vector<uint64_t> roots;
     RytyOlderCpuResult result;
@@ -248,9 +249,46 @@ int main() {
     h.AddTest({0xF3, 0x48, 0x0F, 0xBC, 0xC3});
     h.patched_site = h.last_payload;
 
+    // 29. EXTRQ and INSERTQ: every length and place, xmm2 from RAX and xmm0 from RBX, the result's
+    // low half in RAX. Once with the same register for both.
+    struct Field {
+        size_t extrq, insertq, insertq_same;
+        int length, index;
+    };
+    std::vector<Field> fields;
+    for (int length = 1; length <= 64; length += length < 8 ? 1 : 8) {
+        for (int index = 0; index + length <= 64; index += index < 8 ? 1 : 8) {
+            const auto l = static_cast<uint8_t>(length & 63), i = static_cast<uint8_t>(index);
+            const auto add = [&](std::initializer_list<uint8_t> tested) {
+                std::vector<uint8_t> code = {0x66, 0x48, 0x0F, 0x6E, 0xD0,  // movq xmm2, rax
+                                             0x66, 0x48, 0x0F, 0x6E, 0xC3}; // movq xmm0, rbx
+                code.insert(code.end(), tested);
+                code.insert(code.end(), {0x66, 0x48, 0x0F, 0x7E, 0xD0}); // movq rax, xmm2
+                return h.AddTest(code);
+            };
+            fields.push_back({add({0x66, 0x0F, 0x78, 0xC2, l, i}), add({0xF2, 0x0F, 0x78, 0xD0, l, i}),
+                              add({0xF2, 0x0F, 0x78, 0xD2, l, i}), length, index});
+        }
+    }
+
     h.Finalize();
 
     uint64_t fl = 0, rz = 0;
+
+    for (const auto& field : fields) {
+        const uint64_t mask = field.length == 64 ? ~0ull : (1ull << field.length) - 1;
+        for (const auto& [a, b] : {std::pair{0x0123456789ABCDEFull, 0xFEDCBA9876543210ull},
+                                   std::pair{0ull, ~0ull}, std::pair{~0ull, 0ull},
+                                   std::pair{0x8000000000000001ull, 0x5A5A5A5AA5A5A5A5ull}}) {
+            const uint64_t kept = a & ~(mask << field.index);
+            uint64_t got = h.Get(field.extrq)(a, b, 0, 0, &fl, &rz);
+            Check(rz == 1, "extrq", got, (a >> field.index) & mask, fl, 0, kCf | kZf | kSf | kOf);
+            got = h.Get(field.insertq)(a, b, 0, 0, &fl, &rz);
+            Check(rz == 1, "insertq", got, kept | (b & mask) << field.index, fl, 0, kCf | kZf | kSf | kOf);
+            got = h.Get(field.insertq_same)(a, b, 0, 0, &fl, &rz);
+            Check(rz == 1, "insertq same", got, kept | (a & mask) << field.index, fl, 0, kCf | kZf | kSf | kOf);
+        }
+    }
 
     // --- LZCNT 32 (4B UD2 -> VEH) ---
     uint64_t r = h.Get(t_lzcnt32_4b)(0xDEADBEEF00000000ull, 0, 0, 0, &fl, &rz);
