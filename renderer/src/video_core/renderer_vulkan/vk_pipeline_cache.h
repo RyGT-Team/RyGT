@@ -490,6 +490,7 @@ public:
     /// Waits come back during an offline pause, after the finish and in GT Sport's replays.
     static bool RaceNeverWaits();
     static bool IsGt7ThumbnailDraw(const AmdGpu::Regs& regs); // FIX-GT7-913
+    static bool IsGt7ReadBackDraw(const AmdGpu::Regs& regs); // FIX-GT7-1313
     /// FIX-SGT-048: pipelines of skipped draws into a picture then read are built first.
     static bool SkippedReadFirst();
     /// FIX-SGT-048: while one lives on a thread, the pipeline lookups there that skip a draw move

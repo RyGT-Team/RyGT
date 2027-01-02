@@ -234,12 +234,14 @@ bool PipelineCache::HullWaitBudgeted(SwStage sw_stage, const Shader::ShaderParam
            !force_wait && !wait_for_shaders && regs_override == nullptr && AsyncTranslation() &&
            AsyncPipelines() && !MenusWait() && !PreservesDepthOutput() &&
            !IsGt7OneShotShader(params.hash) && !LearnedOneOffWait(Regs()) &&
-           !IsGt7ThumbnailDraw(Regs()); // FIX-GT7-913
+           !IsGt7ThumbnailDraw(Regs()) && // FIX-GT7-913
+           !IsGt7ReadBackDraw(Regs());    // FIX-GT7-1313
 }
 
 bool PipelineCache::SkipTranslationWait(SwStage sw_stage, const Shader::ShaderParams& params) {
     // FIX-GT7-913
-    if (sw_stage != SwStage::Compute && !regs_override && IsGt7ThumbnailDraw(Regs())) {
+    if (sw_stage != SwStage::Compute && !regs_override &&
+        (IsGt7ThumbnailDraw(Regs()) || IsGt7ReadBackDraw(Regs()))) {
         return false;
     }
     if (HullWaitBudgeted(sw_stage, params)) {
