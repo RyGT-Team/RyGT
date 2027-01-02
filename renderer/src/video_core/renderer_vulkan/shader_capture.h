@@ -49,6 +49,9 @@ struct TourResumePoint {
     u32 steps = 0;
     std::vector<u32> missed;
 };
+/// FEAT-SGT-322: whether the shader store has a pending preparation tour (started or resumed, not yet done).
+bool TourPending();
+
 TourResumePoint TourResume();
 void NoteTourProgress(u32 upto, u32 steps, const std::vector<u32>& missed = {});
 
