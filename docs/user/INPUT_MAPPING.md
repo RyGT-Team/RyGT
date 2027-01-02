@@ -136,6 +136,7 @@ Optional, beside the game executable, with `Key = Value` lines:
 | `FfbSmoothing` | 50 | GT7 only: joins the steps in the game's force, in percent (0-100). 50 runs to each new force over one step of the game, about a hundredth of a second; 0 plays the forces as they come. |
 | `FfbFeel` | 0 | GT7 only, with a Fanatec wheel in `Present`: lets the end of the grip be felt, in percent (0-100). When the rear begins to slide the wheel pulls into the slide, when the front runs out of grip it goes light. 0 is the game's force alone. |
 | `FfbMenuSpring` | 0 | GT7 only, with a Fanatec wheel in `Present`: 1 keeps the spring to the middle that the game plays in menus and pauses. It is left out at 0, as a strong direct drive wheel can swing to and fro on it. |
+| `RevLeds` | 1 | Logitech wheels with rev lights, on Windows: they show the game's own shift lights. 0 leaves them alone. |
 | `PadIsWheel` | 0 | 1 makes player 1's pad report itself as the steering wheel too. Leave it at 0: with it on, GT Sport sends no driving forces through logiWheel and ignores the wheel in a race. |
 
 ### Force feedback

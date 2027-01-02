@@ -2252,6 +2252,9 @@ namespace RyGT
             Check(!new Wheel(folder, GameInfo.GT7).MenuSpring, "The menu spring is off at first");
             new Wheel(folder, GameInfo.GT7) { MenuSpring = true }.Save();
             Check(new Wheel(folder, GameInfo.GT7).MenuSpring, "The menu spring is saved and read back");
+            Check(new Wheel(folder, GameInfo.GT7).RevLights, "The rev lights are on at first");
+            new Wheel(folder, GameInfo.GT7) { RevLights = false }.Save();
+            Check(!new Wheel(folder, GameInfo.GT7).RevLights, "The rev lights are saved and read back");
         }
 
         static void WheelBindingChecks(string root)

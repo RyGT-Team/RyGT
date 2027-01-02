@@ -236,6 +236,8 @@ struct WheelSettings {
     bool carLock = true;
     // Percent of pedal travel ignored at the released end (0-20), so a noisy pedal rests at 0.
     int pedalDeadzone = 2;
+    // FEAT-RT-193: the title's rev lights on a Logitech wheel's own.
+    bool revLeds = true;
 };
 const WheelSettings& Wheel();
 // Wheel().ffbVibration, and what the launcher has written since.

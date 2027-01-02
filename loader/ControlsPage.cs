@@ -2205,6 +2205,8 @@ namespace RyGT
             AddPicker(to, Wheel.Role.Device, "My wheel is");
             to.Controls.Add(Tip(new SettingRow("Rotation", WheelSlider(90, 2880, 10, (char)0xB0 + "", () => wheel.Rotation, v => wheel.Rotation = v)),
                 "Degrees, as set in your wheel's software."));
+            to.Controls.Add(Tip(WheelSwitch("Rev lights", () => wheel.RevLights, on => wheel.RevLights = on), // FEAT-RT-193
+                "Logitech wheels with rev lights, such as the G29 and G PRO: they light up with the game's own shift lights."));
             to.Controls.Add(Note(Restart));
             to.Controls.Add(new Heading("Force feedback"));
             to.Controls.Add(Tip(new SettingRow("Strength", WheelSlider(0, 200, 1, "%", () => wheel.Gain, v => wheel.Gain = v)),

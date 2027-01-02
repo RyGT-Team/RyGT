@@ -1,5 +1,6 @@
 #include "prx/libScePad/include/FanatecVibration.hpp"
 #include "prx/libScePad/include/PadState.hpp"
+#include "prx/libScePad/include/RevLights.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -155,6 +156,12 @@ int FallbackSpring() {
     return 0x7FFF * std::clamp(std::atoi(text != nullptr ? text : "30"), 0, 100) / 100;
 }
 
+void ShowRevLights(const std::uint8_t* command, bool fanatec) {
+    const auto share = RevLights(command, fanatec);
+    WheelInput* input = wheel.load();
+    if (share && input != nullptr) input->SetRevLights(*share);
+}
+
 void FanatecReport(const std::uint8_t* report, std::size_t length) {
     std::uint8_t r[8]{};
     std::memcpy(r, report, std::min<std::size_t>(length, 8));
@@ -172,6 +179,7 @@ void FanatecReport(const std::uint8_t* report, std::size_t length) {
     } else {
         LogFanatec(r, first == 0xf8 ? " (extended)" : " (not handled)");
         if (first == 0xf8 && c[1] == 0x81) ReportedRange(c[2] | (c[3] << 8));
+        ShowRevLights(c, true);
     }
     static int updates = 0;
     if (++updates % (Pad::WheelLog() ? 500 : 2000) == 0) {
@@ -495,6 +503,7 @@ void WheelReport(const std::uint8_t* report, std::size_t length) {
         if (first == 0xf8) {
             LogCommand(c, c[1] == 0x81 ? " (wheel range)" : c[1] == 0x12 ? " (leds)" : " (extended)");
             if (c[1] == 0x81) ReportedRange(c[2] | (c[3] << 8));
+            ShowRevLights(c, false);
             continue;
         }
         if (first == 0xf5) { autocenter = false; LogCommand(c, " (autocenter off)"); continue; }
@@ -682,6 +691,7 @@ const WheelSettings& Wheel() {
             else if (key == "ffbdamping") result.ffbDamping = std::clamp(std::atoi(value.c_str()), 0, 100);
             else if (key == "ffbdetail") result.ffbDetail = std::clamp(std::atoi(value.c_str()), 0, 200);
             else if (key == "ffbvibration") result.ffbVibration = std::clamp(std::atoi(value.c_str()), 0, 400);
+            else if (key == "revleds") result.revLeds = std::atoi(value.c_str()) != 0;
             else if (key == "capability") result.capability = static_cast<int>(std::strtol(value.c_str(), nullptr, 0));
             else if (key == "present") {
                 const auto colon = value.find(':');

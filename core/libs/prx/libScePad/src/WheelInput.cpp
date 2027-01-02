@@ -5,9 +5,19 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <utility>
 
 #include "SDL.h"
 #include "prx/libc/include/General.hpp"
+
+#ifdef _WIN32
+#include <windows.h>
+#ifndef DIRECTINPUT_VERSION
+#define DIRECTINPUT_VERSION 0x0800
+#endif
+#include <dinput.h>
+#endif
 
 namespace {
 
@@ -38,6 +48,39 @@ constexpr std::array LogitechXboxWheels{std::uint16_t{0xC262}, std::uint16_t{0xC
 template <std::size_t N>
 bool contains(const std::array<std::uint16_t, N>& list, std::uint16_t value) {
     return std::find(list.begin(), list.end(), value) != list.end();
+}
+
+// FEAT-RT-193: a Logitech wheel's driver takes its rev lights as a DirectInput escape: command 0 with the speed now, the speed
+// of the first light and the red line (Steering Wheel SDK 8.75). It takes it from the device that holds the wheel exclusively
+// only, which is SDL's, for the force feedback. The driver's answer (an HRESULT), or nothing where there is no such device.
+std::optional<long> showRevLights(SDL_Haptic* haptic, float share) {
+#ifdef _WIN32
+    // _SDL_Haptic of 3rdparty/SDL2 (src/haptic/SDL_syshaptic.h); its hwdata begins with the DirectInput device, null for XInput.
+    struct HapticView {
+        Uint8 index;
+        void* effects;
+        int neffects, nplaying;
+        unsigned int supported;
+        int naxes;
+        IDirectInputDevice8W** hwdata;
+    };
+    IDirectInputDevice8W** hwdata = reinterpret_cast<HapticView*>(haptic)->hwdata;
+    IDirectInputDevice8W* input = hwdata != nullptr ? *hwdata : nullptr;
+    if (input == nullptr) return std::nullopt;
+    struct {
+        DWORD size, version;
+        FLOAT speed, firstLight, redLine;
+    } data{sizeof(data), 1, share, 1.0f / 9.0f, 1.0f};
+    DIEFFESCAPE escape{};
+    escape.dwSize = sizeof(escape);
+    escape.lpvInBuffer = &data;
+    escape.cbInBuffer = sizeof(data);
+    return input->Escape(&escape);
+#else
+    (void)haptic;
+    (void)share;
+    return std::nullopt;
+#endif
 }
 
 bool isLogitechWheel(std::uint16_t vendor, std::uint16_t product) {
@@ -260,6 +303,7 @@ void WheelInput::close(SDL_JoystickID instanceId) {
     Device& device = **it;
     PAD_WHEEL_LOG("Pad: disconnected %s", device.name.c_str());
     if (device.haptic != nullptr) {
+        if (device.lightsSent > 0.0f) showRevLights(device.haptic, 0.0f); // nobody else puts them out
         for (const int effect : {device.springEffect, device.constantEffect, device.gameSpringEffect, device.damperEffect, device.frictionEffect}) {
             if (effect >= 0) SDL_HapticDestroyEffect(device.haptic, effect);
         }
@@ -630,6 +674,7 @@ bool WheelInput::Update() {
         std::lock_guard lock(forcesMutex);
         playedForces = applied;
     }
+    if (wheel && wheel->haptic && wheel->vendor == VendorLogitech) updateRevLights(*wheel, now);
     if (wheel && wheel->vendor == VendorThrustmaster && wheel->lowerName.find("t300") != std::string::npos && now >= nextCheck) {
         nextCheck = now + std::chrono::seconds(1);
         const bool recent = lastCommand != std::chrono::steady_clock::time_point{} &&
@@ -757,6 +802,25 @@ SDL_HapticEffect conditionEffect(Uint16 type, bool direction, int coefficient, i
     return effect;
 }
 
+}
+
+void WheelInput::SetRevLights(float share) {
+    revLights.store(share, std::memory_order_relaxed);
+}
+
+void WheelInput::updateRevLights(Device& device, std::chrono::steady_clock::time_point now) {
+    const float share = revLights.load(std::memory_order_relaxed);
+    if (share < 0.0f || !Pad::Wheel().revLeds) return;
+    // Twice a second without a change, too: the wheel's own software may have set them meanwhile.
+    if (share == device.lightsSent && now - device.lightsSentAt < std::chrono::milliseconds(500)) return;
+    device.lightsSent = share;
+    device.lightsSentAt = now;
+    const auto result = showRevLights(device.haptic, share);
+    if (!result) return;
+    if (*result >= 0 && !std::exchange(device.lightsTaken, true))
+        APS5_LOG_ERR("Pad: the wheel shows the game's rev lights (%d%% of them now)", static_cast<int>(share * 100.0f));
+    if (*result < 0 && !std::exchange(device.lightsRefused, true))
+        APS5_LOG_ERR("Pad: the wheel does not take the game's rev lights: 0x%08x", static_cast<unsigned>(*result));
 }
 
 // Plays the title's forces on the wheel, changing an effect only when its value moved.

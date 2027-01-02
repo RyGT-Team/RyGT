@@ -5,6 +5,7 @@ log and the existing documentation.
 
 ## Unreleased
 
+* FEAT-RT-193: a Logitech wheel's own rev lights show the game's shift lights, on Windows. GT7 sends them to the wheel it sees (nine lights of a Fanatec rim, five of a G29); RyGT left them out. `RevLeds=0` in the wheel file turns them off.
 * FIX-SGT-609: on AMD cards the game no longer crashes in `amdvlk64.dll` while shaders are compiled, most of all with little RAM free. RyGT unloaded a shader once the parts made of it were done, as Vulkan allows, but AMD's driver reads it again when it puts such parts together. It stays now until they are gone. The driver could also take another shader's code from that place, which may be behind lost graphics cards too.
 * FIX-SGT-604: the graphics card no longer draws with another draw's shader. RyGT shares finished parts of shaders and told them apart by a number the driver gives each shader, which it gives again to another one once the first is released. The mix-up could lose the graphics card while shaders were compiled, most of all during the shader preparation and in the dealerships. They are told apart by their code now.
 * DIAG-SGT-601: the crash report also says how many compute jobs were left out because their shader was not built yet, and names the last eight with their time; at log level Info the same line comes at the normal end of a game. In a race such jobs are skipped, and later work may use what they would have written.

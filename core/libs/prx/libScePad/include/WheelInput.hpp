@@ -77,6 +77,8 @@ public:
     WheelForces RequestedForces() const;
     // FEAT-RT-183: the force levels last set on the wheel's haptic; false without one.
     bool PlayedForces(WheelForces& out) const;
+    // FEAT-RT-193: the share of the title's rev lights that is lit, 0 to 1.
+    void SetRevLights(float share);
 
 private:
     struct Device {
@@ -114,6 +116,9 @@ private:
         std::chrono::steady_clock::time_point lastSteeringAt{};
         float steeringSpeed = 0.0f;
         float centering = 0.0f;
+        float lightsSent = -1.0f;
+        std::chrono::steady_clock::time_point lightsSentAt{};
+        bool lightsTaken = false, lightsRefused = false;
     };
     struct ActiveBinding {
         Pad::JoystickBinding binding;
@@ -142,6 +147,7 @@ private:
     void open(int deviceIndex);
     void close(SDL_JoystickID instanceId);
     void startSpring(Device& device);
+    void updateRevLights(Device& device, std::chrono::steady_clock::time_point now);
     void playForces(Device& device, const WheelForces& forces, int steering);
     void rebuild();
     void addDefaults(Device& primary, std::vector<ActiveBinding>& out) const;
@@ -166,6 +172,7 @@ private:
     std::chrono::steady_clock::time_point lastDriveCommand{}, nextCheck{};
     std::atomic<bool> gameControllerWheel{false};
     std::atomic<bool> shifter{false};
+    std::atomic<float> revLights{-1.0f};
     int springStrength = 30;
 };
 
