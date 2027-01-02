@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// FEAT-SGT-536: the games' BMI1, LZCNT, TZCNT and MOVBE instructions on processors without them
+// FEAT-SGT-536: the games' BMI1, LZCNT, TZCNT and MOVBE instructions on processors without them,
+// and EXTRQ and INSERTQ on those without SSE4a, all of Intel's (FIX-SGT-613)
 // (ryty_older_cpu.cpp says how). On a processor that has them nothing here does anything.
 //
-// SHADGT_OLDER_CPU=1 changes the code on any processor (to test this), =0 on none.
+// SHADGT_OLDER_CPU=1 changes the code on any processor (to test this), =2 only EXTRQ and INSERTQ,
+// =0 on none.
 #pragma once
 
 #include <cstdint>

@@ -16,6 +16,10 @@
 // (FIX-074), which hold moved game instructions, are searched too; the search runs before the game
 // patches and the change after them, leaving what they rewrote alone; jump tables are only followed
 // within their own function, and their targets always count as branch targets.
+//
+// FIX-SGT-613: also EXTRQ and INSERTQ (SSE4a) where the processor lacks them: on every one from
+// Intel. The runtime's exception handler can carry those out, but GT7 compresses a saved livery
+// with them, 1.8 million for one large decal, and stood at "Rendering... 0 %" for five minutes.
 #include "ryty_gpu/ryty_older_cpu.h"
 
 #ifndef NOMINMAX
@@ -58,11 +62,13 @@ enum MnemonicSlot : size_t {
     kSlotBlsi,
     kSlotBlsmsk,
     kSlotBlsr,
+    kSlotExtrq,
+    kSlotInsertq,
     kSlotCount
 };
 
 const char* kSlotNames[kSlotCount] = {
-    "LZCNT", "TZCNT", "MOVBE", "ANDN", "BEXTR", "BLSI", "BLSMSK", "BLSR",
+    "LZCNT", "TZCNT", "MOVBE", "ANDN", "BEXTR", "BLSI", "BLSMSK", "BLSR", "EXTRQ", "INSERTQ",
 };
 
 struct TrappedSite {
@@ -115,6 +121,7 @@ struct Features {
     bool need_bmi1 = false;
     bool need_movbe = false;
     bool need_lzcnt = false;
+    bool need_sse4a = false;
     bool forced = false;
     ZydisDecoder decoder{};
 };
@@ -130,7 +137,7 @@ void Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t* a, uint32_t* b, uint32_t* 
     __cpuid_count(leaf, subleaf, *a, *b, *c, *d);
 }
 
-void DetectFeatures(bool* need_bmi1, bool* need_movbe, bool* need_lzcnt) {
+void DetectFeatures(bool* need_bmi1, bool* need_movbe, bool* need_lzcnt, bool* need_sse4a) {
     uint32_t a = 0, b = 0, c = 0, d = 0;
     Cpuid(0, 0, &a, &b, &c, &d);
     const uint32_t max_basic = a;
@@ -138,6 +145,7 @@ void DetectFeatures(bool* need_bmi1, bool* need_movbe, bool* need_lzcnt) {
     bool has_movbe = false;
     bool has_bmi1 = false;
     bool has_lzcnt = false;
+    bool has_sse4a = false;
 
     if (max_basic >= 1) {
         Cpuid(1, 0, &a, &b, &c, &d);
@@ -151,11 +159,13 @@ void DetectFeatures(bool* need_bmi1, bool* need_movbe, bool* need_lzcnt) {
     if (a >= 0x80000001u) {
         Cpuid(0x80000001u, 0, &a, &b, &c, &d);
         has_lzcnt = ((c >> 5) & 1u) != 0;
+        has_sse4a = ((c >> 6) & 1u) != 0;
     }
 
     *need_bmi1 = !has_bmi1;
     *need_movbe = !has_movbe;
     *need_lzcnt = !has_lzcnt;
+    *need_sse4a = !has_sse4a;
 }
 
 const Features& GetFeatures() {
@@ -164,16 +174,19 @@ const Features& GetFeatures() {
         ZydisDecoderInit(&f.decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
         const char* setting = std::getenv("SHADGT_OLDER_CPU");
         if (setting && setting[0] == '0') return f;
-        DetectFeatures(&f.need_bmi1, &f.need_movbe, &f.need_lzcnt);
+        DetectFeatures(&f.need_bmi1, &f.need_movbe, &f.need_lzcnt, &f.need_sse4a);
         if (setting && setting[0] == '1') {
-            f.forced = f.need_bmi1 = f.need_movbe = f.need_lzcnt = true;
+            f.forced = f.need_bmi1 = f.need_movbe = f.need_lzcnt = f.need_sse4a = true;
+        } else if (setting && setting[0] == '2') {
+            f.forced = f.need_sse4a = true;
         }
         return f;
     }();
     return features;
 }
 
-int ClassifyMnemonic(ZydisMnemonic m, bool need_bmi1, bool need_movbe, bool need_lzcnt) {
+int ClassifyMnemonic(ZydisMnemonic m, bool need_bmi1, bool need_movbe, bool need_lzcnt,
+                     bool need_sse4a) {
     switch (m) {
     case ZYDIS_MNEMONIC_LZCNT:
         return need_lzcnt ? int(kSlotLzcnt) : -1;
@@ -191,6 +204,10 @@ int ClassifyMnemonic(ZydisMnemonic m, bool need_bmi1, bool need_movbe, bool need
         return need_bmi1 ? int(kSlotBlsmsk) : -1;
     case ZYDIS_MNEMONIC_BLSR:
         return need_bmi1 ? int(kSlotBlsr) : -1;
+    case ZYDIS_MNEMONIC_EXTRQ:
+        return need_sse4a ? int(kSlotExtrq) : -1;
+    case ZYDIS_MNEMONIC_INSERTQ:
+        return need_sse4a ? int(kSlotInsertq) : -1;
     default:
         return -1;
     }
@@ -530,11 +547,59 @@ struct LowerOpDesc {
     uint32_t bextr_const_ctrl = 0;
 };
 
+// EXTRQ and INSERTQ (SSE4a, which only AMD processors have) with the field's length and place in the
+// instruction. The forms that take them from a register are left to the exception handler. Legacy SSE
+// instructions, because like the originals they leave the upper half of a YMM register alone.
+bool EmitSse4a(Xbyak::CodeGenerator& c, const ZydisDecodedInstruction& inst, const ZydisDecodedOperand* ops) {
+    const bool insert = inst.mnemonic == ZYDIS_MNEMONIC_INSERTQ;
+    const int first_imm = insert ? 2 : 1;
+    if (inst.operand_count_visible != first_imm + 2) return false;
+    for (int i = 0; i < first_imm + 2; ++i) {
+        if (ops[i].type != (i < first_imm ? ZYDIS_OPERAND_TYPE_REGISTER : ZYDIS_OPERAND_TYPE_IMMEDIATE)) return false;
+    }
+    int length = static_cast<int>(ops[first_imm].imm.value.u & 63);
+    const int index = static_cast<int>(ops[first_imm + 1].imm.value.u & 63);
+    if (length == 0) length = 64;
+    const int above = 64 - length - index;
+    if (above < 0) return false; // undefined
+    const int dst = ops[0].reg.value - ZYDIS_REGISTER_XMM0;
+    if (dst < 0 || dst > 15) return false;
+    const Xbyak::Xmm d(dst);
+    if (!insert) {
+        if (above != 0) c.psllq(d, above);
+        if (length != 64) c.psrlq(d, 64 - length);
+        return true;
+    }
+    const int src = ops[1].reg.value - ZYDIS_REGISTER_XMM0;
+    if (src < 0 || src > 15) return false;
+    int spare = 0;
+    while (spare == dst || spare == src) ++spare;
+    const Xbyak::Xmm t(spare);
+    constexpr int32_t frame = kRedZone + 16;
+    c.lea(Xbyak::util::rsp, Xbyak::util::ptr[Xbyak::util::rsp - frame]);
+    c.movdqu(Xbyak::util::xword[Xbyak::util::rsp], t);
+    // The bits of the field that change, and only those.
+    c.movq(t, Xbyak::Xmm(src));
+    if (index != 0) c.psllq(t, index);
+    c.pxor(t, d);
+    c.movq(t, t);
+    if (above != 0) c.psllq(t, above);
+    if (length != 64) c.psrlq(t, 64 - length);
+    if (index != 0) c.psllq(t, index);
+    c.pxor(d, t);
+    c.movdqu(t, Xbyak::util::xword[Xbyak::util::rsp]);
+    c.lea(Xbyak::util::rsp, Xbyak::util::ptr[Xbyak::util::rsp + frame]);
+    return true;
+}
+
 // Emits the lowered x86-64 sequence for ONE guest instruction into `c` (leaves RSP restored and
 // exact architectural result + EFLAGS intact, ready for either another lowered op or return jump).
 bool EmitLoweredOp(Xbyak::CodeGenerator& c, const LowerOpDesc& op) {
     const ZydisDecodedInstruction& inst = *op.inst;
     const ZydisDecodedOperand* ops = op.ops;
+    if (inst.mnemonic == ZYDIS_MNEMONIC_EXTRQ || inst.mnemonic == ZYDIS_MNEMONIC_INSERTQ) {
+        return EmitSse4a(c, inst, ops);
+    }
     const uintptr_t orig_rip = op.orig_rip;
     const bool has_bextr_const = op.has_bextr_const;
     const uint32_t bextr_const_ctrl = op.bextr_const_ctrl;
@@ -1194,7 +1259,7 @@ bool ValidateCodeTarget(const ZydisDecoder& dec, const unsigned char* image,
 }
 
 bool CanMove(const ZydisDecodedInstruction& next,
-                        bool need_bmi1, bool need_movbe, bool need_lzcnt) {
+                        bool need_bmi1, bool need_movbe, bool need_lzcnt, bool need_sse4a) {
     if (next.length == 0 || next.length > 15) return false;
     if (IsPrivilegedOrInvalid(next)) return false;
     if (next.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE) return false;
@@ -1204,7 +1269,7 @@ bool CanMove(const ZydisDecodedInstruction& next,
         return false;
     }
     // Never fuse another unsupported instruction or SSE4a instruction.
-    if (ClassifyMnemonic(next.mnemonic, need_bmi1, need_movbe, need_lzcnt) >= 0) return false;
+    if (ClassifyMnemonic(next.mnemonic, need_bmi1, need_movbe, need_lzcnt, need_sse4a) >= 0) return false;
     if (next.meta.isa_set == ZYDIS_ISA_SET_SSE4A) return false;
     return true;
 }
@@ -1216,7 +1281,7 @@ bool CanMove(const ZydisDecodedInstruction& next,
 bool EmulateInstruction(CONTEXT* c, const ZydisDecodedInstruction& inst,
                         const ZydisDecodedOperand* ops, uintptr_t rip) {
     const auto m = inst.mnemonic;
-    const int slot = ClassifyMnemonic(m, true, true, true);
+    const int slot = ClassifyMnemonic(m, true, true, true, false); // the runtime has EXTRQ and INSERTQ
     if (slot < 0) return false;
 
     if (m == ZYDIS_MNEMONIC_LZCNT || m == ZYDIS_MNEMONIC_TZCNT) {
@@ -1342,7 +1407,7 @@ bool EndsCode(const ZydisDecodedInstruction& inst) {
 
 bool RytyOlderCpuNeeded() {
     const Features& f = GetFeatures();
-    return f.need_bmi1 || f.need_movbe || f.need_lzcnt;
+    return f.need_bmi1 || f.need_movbe || f.need_lzcnt || f.need_sse4a;
 }
 
 RytyOlderCpuImage* RytyOlderCpuScan(uint8_t* base, std::span<const RytyOlderCpuRange> ranges,
@@ -1423,7 +1488,7 @@ RytyOlderCpuImage* RytyOlderCpuScan(uint8_t* base, std::span<const RytyOlderCpuR
                 if (!Decode(base + pc, DecodableBytes(exec_ranges, pc), &inst, ops)) break;
                 if (IsPrivilegedOrInvalid(inst)) break;
 
-                const int slot = ClassifyMnemonic(inst.mnemonic, f.need_bmi1, f.need_movbe, f.need_lzcnt);
+                const int slot = ClassifyMnemonic(inst.mnemonic, f.need_bmi1, f.need_movbe, f.need_lzcnt, f.need_sse4a);
                 if (slot >= 0) {
                     Site site{};
                     site.off = pc;
@@ -1630,7 +1695,9 @@ RytyOlderCpuResult RytyOlderCpuRewrite(RytyOlderCpuImage* found) {
     const auto decode_at = [&](uint64_t off, Decoded& out) {
         return Decode(base + off, DecodableBytes(image.ranges, off), &out.inst, out.ops) && unchanged(off, out.inst.length);
     };
-    const auto can_move = [&](const Decoded& d) { return CanMove(d.inst, f.need_bmi1, f.need_movbe, f.need_lzcnt); };
+    const auto can_move = [&](const Decoded& d) {
+        return CanMove(d.inst, f.need_bmi1, f.need_movbe, f.need_lzcnt, f.need_sse4a);
+    };
     const auto moved = [&](uint64_t off, const Decoded& d) {
         return MovedInstruction{base + off, &d.inst, d.ops, image.image_base + off};
     };

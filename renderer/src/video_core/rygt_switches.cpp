@@ -906,7 +906,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_DECALS|flag|Runtime|on|0 = off|Copies custom decals from the decals folder next to the exe into the game's decal cache (GTS-006). 0 turns it off.",
     "RYGTSW1|SHADGT_FAST_CIPHER|flag|Runtime|on|0 = off; GT7 only, applied when the code bytes match and the self-test passes|GT7: faster AVX2/SSE decryption of game files, cutting load times (PERF-GT7-113). 0 uses the game's own code.",
     "RYGTSW1|SHADGT_FAST_CIPHER_SSE|flag|Runtime|off|1 (first char) = on|Forces the SSE (4-block) path of the fast file cipher instead of AVX2.",
-    "RYGTSW1|SHADGT_OLDER_CPU|flag|Runtime|auto|0 = never, 1 = on any processor (a test)|Replaces the games' BMI1, LZCNT, TZCNT and MOVBE instructions when a game starts, on processors without them (FEAT-SGT-536).",
+    "RYGTSW1|SHADGT_OLDER_CPU|choice|Runtime|auto|0 = never; 1 = all, on any processor (a test); 2 = only EXTRQ and INSERTQ, on any processor (a test)|Replaces the games' BMI1, LZCNT, TZCNT, MOVBE, EXTRQ and INSERTQ instructions when a game starts, on processors without them (FEAT-SGT-536, FIX-SGT-613).",
     "RYGTSW1|SHADGT_FILE_SHARE_DELETE|flag|Runtime|on|0 = off|Game files can be renamed or deleted while open, as on PS4, so replay saves work (GTS-014). 0 turns it off.",
     "RYGTSW1|SHADGT_LEWIS|flag|Runtime|on|0 = off|Unlocks the Lewis Hamilton challenge DLC by answering its unlock keys. 0 turns it off.",
     "RYGTSW1|SHADGT_LIVERY|flag|Runtime|on|0 = off|Patches the menu script so the Livery Editor works offline (GTS-003). 0 turns it off.",
