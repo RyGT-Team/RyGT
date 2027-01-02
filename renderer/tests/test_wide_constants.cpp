@@ -40,6 +40,17 @@ struct Switch {
     const char* name;
 };
 
+/// These tests and test_bindless_reads.cpp count the reads of a shader as they are emitted, before PERF-SGT-606 and 610 make functions
+/// of them. Every test of this program gets that form, unless SHADGT_SMALL_SPIRV is given.
+const bool g_as_emitted = [] {
+    if (std::getenv("SHADGT_SMALL_SPIRV") != nullptr) return false;
+#ifdef _WIN32
+    return _putenv_s("SHADGT_SMALL_SPIRV", "0") == 0;
+#else
+    return setenv("SHADGT_SMALL_SPIRV", "0", 1) == 0;
+#endif
+}();
+
 /// Loads by address (they name an alignment) and from the heap's buffers, of one word and of four.
 struct Loads {
     u32 address = 0, address_wide = 0, heap = 0, heap_wide = 0;

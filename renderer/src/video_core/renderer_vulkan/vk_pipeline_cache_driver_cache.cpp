@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: PipelineCache's construction, destruction and the driver cache, moved from vk_pipeline_cache.cpp.
+#include "shader_recompiler/backend/spirv/small_spirv.h"
 #include "common/bindless_switch.h"
 #include "video_core/shader_store_prune.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
@@ -407,6 +408,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         VideoCore::DirectMemory::Enabled() && instance.IsExternalMemoryHostSupported();
     profile.bindless = Common::BindlessOn(); // FEAT-SGT-082
     profile.short_fma = instance.IsShortFma(); // PERF-SGT-606
+    Shader::Backend::SPIRV::SmallSpirv::quick_default.store(Common::IsGt7(), std::memory_order_relaxed); // PERF-SGT-610
+    profile.nvidia = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary; // PERF-SGT-610
     // PERF-GTS-479: buffers earlier runs never read in place, read before any translation.
     // FIX-SGT-202: only with SHADGT_LEARNED_DIRECT=1.
     if (profile.direct_buffers && !Shader::DirectLearning::Enabled()) {

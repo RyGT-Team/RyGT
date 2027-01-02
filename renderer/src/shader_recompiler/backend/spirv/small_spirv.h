@@ -3,13 +3,16 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 #include <utility>
 #include <vector>
 
 #include "common/types.h"
+#include "common/vr_switch.h"
 
 // PERF-SGT-606: shaders written out smaller, with the same meaning. GT7's had 97 KB each (1,017 of the preparation tour's, pixel shaders
 // 157 KB in the middle), and the driver keeps a copy of every one that is loaded. Stored shaders stay valid beside them: no new store.
@@ -24,16 +27,42 @@ enum Part : u32 {
     Repeats = 16,    ///< a value worked out again is the first one, unused constants go (8.5 % of what is left; 0.7 ms a shader)
     ShortFma = 32,   ///< multiply-adds by OpFmaKHR: 6 words, not 9 with their mark; a fifth of GT7's words. Where the card has it
     Flat = 64,       ///< a word of the flattened user data is a function called: 6 words, not 12
-    All = 127,
+    // PERF-SGT-610, quicker to build as well (small_spirv_maths.h):
+    Rounding = 128,   ///< a pixel shader's sums may be rounded once where the PS4 rounded twice: last bits of a colour
+    Decimals = 256,   ///< a word that is only ever a decimal is read and carried on as one
+    HalfFloats = 512, ///< cutting a colour to half floats is left to the target (Translator::V_CVT_PKRTZ_F16_F32)
+    OneCheck = 1024,  ///< neighbouring words of a buffer share one check
+    BlockReads = 2048, ///< three or four neighbouring constants by one read (NVIDIA)
+    Places = 4096,    ///< vertex and domain shaders: NoContraction only on what a position or a branch is made of
+    HandOver = 8192,  ///< what a helper function works out from tables that don't change is worked out once and handed to it
+    AllMaths = Rounding | Decimals | OneCheck | BlockReads | Places | HandOver,
+    Meaning = 127, ///< the parts that change no result
+    All = 16383,
 };
 
-/// SHADGT_SMALL_SPIRV: the parts wanted, added up; all of them by default, 0: as before.
+/// PERF-SGT-610: whether the parts that may change a last bit are on by default. The pipeline cache sets it before any shader is
+/// translated: in GT7, where they were tested.
+inline std::atomic<bool> quick_default{false};
+
+/// SHADGT_SMALL_SPIRV: the parts wanted, added up; 0: as before. None with a headset (FIX-SGT-612): VR's own
+/// changes find their places in a shader by its names and sums (EyesPatch, FocusPatch, GlassPatch and others).
 inline u32 Wanted() {
     static const u32 wanted = [] {
+        if (Common::VrAsked()) return 0u;
         const char* const env = std::getenv("SHADGT_SMALL_SPIRV");
-        return env && *env ? u32(std::strtoul(env, nullptr, 10)) & All : u32(All);
+        return env && *env ? u32(std::strtoul(env, nullptr, 10)) & All : quick_default.load(std::memory_order_relaxed) ? u32(All) : u32(Meaning);
     }();
     return wanted;
+}
+
+/// FIX-SGT-612: a shader written out smaller says so in its generator's version, which means nothing to a driver. AMD's store is the same
+/// with and without a headset: with one, such a shader is translated again (DataBase::Load).
+constexpr u32 SmallMark = 0x5347;
+inline void MarkSmall(std::vector<u32>& code) {
+    if (code.size() > 5) code[2] = (code[2] & 0xffff0000u) | SmallMark;
+}
+inline bool IsSmall(std::span<const u32> code) {
+    return code.size() > 5 && code[0] == 0x07230203u && (code[2] & 0xffffu) == SmallMark;
 }
 
 /// The parts for one program. RainPatch (ryty_vr_focus.cpp) knows GT7's rain (hull 11dde19e) by its words: left as it is.

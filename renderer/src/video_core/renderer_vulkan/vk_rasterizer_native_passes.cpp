@@ -831,6 +831,9 @@ void NativeRenderer::BindGraphics(Stream& s, const GraphicsPipeline& pipeline,
             if (pipeline.SampleLocationSamples() != 0) {
                 s.dynamic.ResendSampleLocations(cmdbuf); // NEO-GTS-508
             }
+            if (const u32 samples = pipeline.OpenSamples(); samples != 0) { // PERF-SGT-611
+                cmdbuf.SetSamples(static_cast<vk::SampleCountFlagBits>(samples), pipeline.OpenPositions(), pipeline.SampleLocationSamples() != 0);
+            }
         });
     }
 }

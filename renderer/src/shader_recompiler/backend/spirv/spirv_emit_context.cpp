@@ -95,7 +95,9 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
     } else {
         SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
     }
-    String(fmt::format("{:#x}", info.pgm_hash));
+    // PERF-SGT-610: the game has many copies of one shader under different hashes. With the hash in its words each was another shader for
+    // the driver, built anew. VR's changes look for it, and have it (SmallSpirv::Wanted).
+    if (!(small_parts & SmallSpirv::Names)) String(fmt::format("{:#x}", info.pgm_hash));
 
     AddCapability(spv::Capability::Shader);
     DefineArithmeticTypes();

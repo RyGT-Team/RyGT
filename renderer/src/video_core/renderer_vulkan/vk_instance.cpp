@@ -782,6 +782,12 @@ bool Instance::CreateDevice() {
             feature_chain.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
         LOG_INFO(Render_Vulkan, "- extendedDynamicState3ColorWriteMask: {}",
                  dynamic_state_3_features.extendedDynamicState3ColorWriteMask);
+        // PERF-SGT-611: in GT7, where it was tested; not with a headset.
+        const char* const open = std::getenv("SHADGT_OPEN_SAMPLES");
+        open_samples = (open && *open ? open[0] != '0' : Common::IsGt7()) && !Common::VrAsked() &&
+                       dynamic_state_3_features.extendedDynamicState3RasterizationSamples &&
+                       dynamic_state_3_features.extendedDynamicState3SampleMask;
+        LOG_INFO(Render_Vulkan, "PERF-SGT-611: one pixel shader build for every sample count: {}", open_samples ? "yes" : "no");
     }
     custom_border_color = add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     depth_clip_control = add_extension(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
@@ -1655,8 +1661,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT{
             .extendedDynamicState3DepthClampEnable = shader_object,
             .extendedDynamicState3PolygonMode = shader_object,
-            .extendedDynamicState3RasterizationSamples = shader_object,
-            .extendedDynamicState3SampleMask = shader_object,
+            .extendedDynamicState3RasterizationSamples = shader_object || open_samples,
+            .extendedDynamicState3SampleMask = shader_object || open_samples,
+            .extendedDynamicState3SampleLocationsEnable = ArePositionsOpen(),
             .extendedDynamicState3AlphaToCoverageEnable = shader_object,
             .extendedDynamicState3LogicOpEnable = shader_object,
             .extendedDynamicState3ColorBlendEnable = shader_object,

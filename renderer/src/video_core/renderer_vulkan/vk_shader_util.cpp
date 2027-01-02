@@ -9,6 +9,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,7 @@
 #include "common/logging/log.h"
 #include "common/ryty_config.h"
 #include "core/emulator_settings.h"
+#include "shader_recompiler/backend/spirv/small_spirv.h"
 #include "video_core/renderer_vulkan/held_modules.h"
 #include "video_core/renderer_vulkan/early_depth.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -39,6 +41,7 @@ std::unordered_map<VkDevice, std::unordered_map<VkShaderModule, std::vector<u32>
 // FIX-SGT-192: each module's SPIR-V hash, for keys that stay the same from one run to the next.
 std::mutex hash_mutex;
 std::unordered_map<VkShaderModule, u64> module_hashes;
+std::unordered_set<VkShaderModule> small_modules; // PERF-SGT-611; with hash_mutex
 
 // FIX-GT7-143: the brightness of GT7's own interface on an HDR output ("paper white").
 //
@@ -202,6 +205,13 @@ void RememberModuleHash(vk::ShaderModule module, std::span<const u32> code) {
     const u64 hash = XXH3_64bits(code.data(), code.size_bytes()) | 1; // never 0
     std::scoped_lock lock{hash_mutex};
     module_hashes.insert_or_assign(static_cast<VkShaderModule>(module), hash);
+    if (Shader::Backend::SPIRV::SmallSpirv::IsSmall(code)) small_modules.insert(static_cast<VkShaderModule>(module));
+    else small_modules.erase(static_cast<VkShaderModule>(module));
+}
+
+bool ModuleIsSmall(vk::ShaderModule module) {
+    std::scoped_lock lock{hash_mutex};
+    return small_modules.contains(static_cast<VkShaderModule>(module));
 }
 
 u64 ModuleHash(vk::ShaderModule module) {
@@ -214,6 +224,7 @@ void ForgetModuleCode(vk::Device device, vk::ShaderModule module) {
     {
         std::scoped_lock lock{hash_mutex};
         module_hashes.erase(static_cast<VkShaderModule>(module));
+        small_modules.erase(static_cast<VkShaderModule>(module));
     }
     std::scoped_lock lock{code_mutex};
     if (const auto it = module_code.find(static_cast<VkDevice>(device)); it != module_code.end())

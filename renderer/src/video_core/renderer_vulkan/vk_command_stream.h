@@ -1073,7 +1073,17 @@ public:
     void setLineWidth(float width) const {
         Call([=](vk::CommandBuffer cmd) { cmd.setLineWidth(width); });
     }
-    void setAttachmentFeedbackLoopEnableEXT(vk::ImageAspectFlags aspects) const {
+    /// PERF-SGT-611: for a pipeline that leaves its sample count open: every sample is drawn.
+    void SetSamples(vk::SampleCountFlagBits samples, bool positions_open, bool positions) const {
+        Call([=](vk::CommandBuffer cmd) {
+            const vk::SampleMask mask = ~vk::SampleMask{0};
+            cmd.setRasterizationSamplesEXT(samples);
+            cmd.setSampleMaskEXT(samples, &mask);
+            if (positions_open) {
+                cmd.setSampleLocationsEnableEXT(positions);
+            }
+        });
+    }    void setAttachmentFeedbackLoopEnableEXT(vk::ImageAspectFlags aspects) const {
         Call([=](vk::CommandBuffer cmd) { cmd.setAttachmentFeedbackLoopEnableEXT(aspects); });
     }
     /// NEO-GTS-508: the locations are copied with the command.

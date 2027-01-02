@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include "shader_recompiler/backend/spirv/small_spirv.h"
+#include "shader_recompiler/backend/spirv/small_spirv_maths.h"
 #include "shader_recompiler/backend/spirv/small_spirv_repeats.h"
 #include "video_core/renderer_vulkan/pipeline_retention_budget.h"
 
@@ -138,6 +139,74 @@ TEST(SmallSpirv, MultiplyAddsByTheShortOne) {
     EXPECT_FALSE(Shader::Backend::SPIRV::SmallSpirv::ShortenFma(few)) << "five are not worth it";
 }
 
+// PERF-SGT-610
+namespace {
+namespace Small = Shader::Backend::SPIRV::SmallSpirv;
+using Words = std::vector<std::vector<u32>>;
+
+/// A shader of one block: values 50 and 51 are decimals handed to it. Each of 30 to 34 is marked NoContraction.
+std::vector<u32> Sums(u32 stage, std::vector<u32> body, bool depth = false) {
+    std::vector<u32> code{0x07230203, 0x10600, 0, 100, 0, Op(6, 11), 9, 0x4c534c47, 0x6474732e, 0x3035342e, 0, Op(5, 15), stage, 20, 0x6e69616d, 0};
+    if (depth) code.insert(code.end(), {Op(3, 16), 20, 12}); // DepthReplacing
+    for (u32 i = 0; i < 5; ++i) code.insert(code.end(), {Op(3, 71), 30 + i, 42});
+    code.insert(code.end(), {Op(4, 71), 60, 11, 0, Op(4, 71), 61, 30, 0}); // 60: the position; 61: a place of its own
+    code.insert(code.end(), {Op(2, 19), 1, Op(3, 33), 2, 1, Op(3, 22), 3, 32, Op(4, 21), 4, 32, 0, Op(4, 32), 5, 3, 3, Op(4, 43), 3, 50, 0x3f800000,
+                             Op(4, 43), 3, 51, 0x40000000, Op(4, 59), 5, 60, 3, Op(4, 59), 5, 61, 3, Op(5, 54), 1, 20, 0, 2, Op(2, 248), 21});
+    code.insert(code.end(), body.begin(), body.end());
+    code.insert(code.end(), {Op(1, 253), Op(1, 56)});
+    return code;
+}
+const std::vector<u32> TimesAndPlus{Op(5, 133), 3, 30, 50, 51, Op(5, 129), 3, 31, 30, 51, Op(3, 62), 61, 31};
+} // namespace
+
+TEST(SmallSpirvMaths, APixelsSumIsRoundedOnce) {
+    auto code = Sums(4, TimesAndPlus);
+    ASSERT_TRUE(Small::Maths::Run(code, Small::Rounding, false));
+    EXPECT_EQ(Of(code, 12), (Words{{3, 31, 9, 50, 50, 51, 51}}));
+    EXPECT_TRUE(Of(code, 133).empty() && Of(code, 129).empty());
+    EXPECT_EQ(Of(code, 71), (Words{{60, 11, 0}, {61, 30, 0}})) << "no mark is left";
+}
+
+TEST(SmallSpirvMaths, NotWhereADepthOrAPlaceIsMade) {
+    for (auto code : {Sums(4, TimesAndPlus, true), Sums(0, TimesAndPlus), Sums(5, TimesAndPlus)}) {
+        ASSERT_TRUE(Small::Maths::Run(code, Small::Rounding, false));
+        EXPECT_EQ(Of(code, 133).size(), 1u);
+        EXPECT_EQ(Of(code, 71).size(), 7u) << "every mark stays";
+    }
+}
+
+TEST(SmallSpirvMaths, WhatBecomesAWholeNumberStaysExact) { // GT7's tunnel ceilings
+    auto code = Sums(4, {Op(5, 131), 3, 30, 50, 51, Op(4, 109), 4, 40, 30, Op(5, 131), 3, 31, 51, 50, Op(3, 62), 61, 31, Op(3, 62), 61, 40});
+    ASSERT_TRUE(Small::Maths::Run(code, Small::Rounding, false));
+    EXPECT_EQ(Of(code, 71), (Words{{30, 42}, {60, 11, 0}, {61, 30, 0}}));
+}
+
+TEST(SmallSpirvMaths, APositionStaysExact) {
+    auto code = Sums(0, {Op(5, 129), 3, 30, 50, 51, Op(5, 131), 3, 31, 30, 51, Op(5, 133), 3, 32, 50, 51, Op(3, 62), 60, 31, Op(3, 62), 61, 32});
+    ASSERT_TRUE(Small::Maths::Run(code, Small::Places, false));
+    const auto marks = Of(code, 71);
+    EXPECT_NE(std::ranges::find(marks, std::vector<u32>{30, 42}), marks.end()) << "the position is made of it";
+    EXPECT_NE(std::ranges::find(marks, std::vector<u32>{31, 42}), marks.end());
+    EXPECT_EQ(std::ranges::find(marks, std::vector<u32>{32, 42}), marks.end()) << "only the pixel shader gets it";
+}
+
+TEST(SmallSpirvMaths, NothingAskedForNothingDone) {
+    auto code = Sums(4, TimesAndPlus);
+    const auto before = code;
+    EXPECT_FALSE(Small::Maths::Run(code, Small::Meaning, true));
+    EXPECT_EQ(code, before);
+}
+
+// FIX-SGT-612
+TEST(SmallSpirv, SaysThatItIsSmall) {
+    auto code = Branches();
+    code[2] = 0x00080001;
+    EXPECT_FALSE(Small::IsSmall(code));
+    Small::MarkSmall(code);
+    EXPECT_TRUE(Small::IsSmall(code));
+    EXPECT_EQ(code[2] >> 16, 8u) << "whose generator it was stays";
+    EXPECT_FALSE(Small::IsSmall({}));
+}
 // PERF-SGT-607
 TEST(PipelineRetention, AModuleGoesOnceBuiltAndNotOnScreen) {
     using Clock = std::chrono::steady_clock;
