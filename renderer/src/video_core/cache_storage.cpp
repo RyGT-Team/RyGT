@@ -22,6 +22,7 @@
 
 #include "video_core/buffer_cache/direct_memory.h"
 #include "video_core/cache_storage.h"
+#include "shader_recompiler/backend/spirv/small_spirv.h"
 #include "video_core/shader_store_codec.h"
 #include "video_core/shader_store_prune.h"
 #include "video_core/shader_store_file.h"
@@ -767,7 +768,13 @@ void DataBase::Load(BlobType type, const std::string& name, std::vector<u32>& da
 
     auto path = archived ? std::filesystem::path{name}
                                                            : cache_path / name;
-    return LoadVector(type, path, data, archived, pack.get(), BlobFileName(type, name));
+    LoadVector(type, path, data, archived, pack.get(), BlobFileName(type, name));
+    // FIX-SGT-612: a shader written out smaller, made without a headset, counts as missing with one: it is translated again.
+    if (type == BlobType::ShaderBinary && Common::VrAsked() && Shader::Backend::SPIRV::SmallSpirv::IsSmall(data)) {
+        static std::atomic_bool told{};
+        if (!told.exchange(true)) LOG_INFO(Render, "FIX-SGT-612: shaders made without a headset are translated again");
+        data.clear();
+    }
 }
 
 bool DataBase::Exists(BlobType type, const std::string& name) const {

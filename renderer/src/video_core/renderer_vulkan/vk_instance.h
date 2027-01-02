@@ -306,6 +306,16 @@ public:
         return dynamic_state_3 && dynamic_state_3_features.extendedDynamicState3ColorWriteMask;
     }
 
+    /// PERF-SGT-611: one pixel shader build for every sample count: the count and the mask are set at the draw (SHADGT_OPEN_SAMPLES=0:
+    /// a build for each, as before).
+    bool AreSamplesOpen() const {
+        return open_samples && graphics_pipeline_library;
+    }
+    /// The game's own sample positions can be switched on and off at the draw as well.
+    bool ArePositionsOpen() const {
+        return AreSamplesOpen() && sample_locations && dynamic_state_3_features.extendedDynamicState3SampleLocationsEnable;
+    }
+
     /// PERF-017: VK_EXT_graphics_pipeline_library is enabled.
     bool IsGraphicsPipelineLibrarySupported() const {
         return graphics_pipeline_library;
@@ -595,6 +605,11 @@ public:
     /// that driver's own faults.
     bool IsNvidiaDriver() const {
         return nvidia_driver;
+    }
+
+    /// VK_KHR_shader_fma for 32-bit floats (PERF-SGT-606).
+    bool IsShortFma() const {
+        return short_fma;
     }
 
     /// FIX-188: what the renderer does on Intel alone, by part. FEAT-SGT-563: with
@@ -897,6 +912,7 @@ private:
     bool conditional_rendering{}; ///< FIX-SGT-314
     bool depth_clip_enable{};
     bool dynamic_state_3{};
+    bool open_samples{}; ///< PERF-SGT-611
     bool shading_rate_attachment{};
     bool shader_object{}; ///< SO-001
     bool shader_object_tessellation{}; ///< SO-003
@@ -927,6 +943,7 @@ private:
     bool shader_atomic_float2{};
     bool workgroup_memory_explicit_layout{};
     bool maintenance_5{};
+    bool short_fma{}; ///< PERF-SGT-606
     bool maintenance_8{};
     bool anti_lag{};
     bool pipeline_binary{}; // BIN-001

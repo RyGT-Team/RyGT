@@ -1406,6 +1406,23 @@ struct PipelineCache::PipelineBuild {
     // FIX-SGT-411: a build of a draw with a shader new to this session, counted for the compile
     // notice until it is built or cancelled (not while a built one waits for its draw).
     NewShaderWork new_shader_work;
+    /// PERF-SGT-607: from when it is made until it is built, or dropped, its shaders' modules are needed.
+    struct CodeUse {
+        std::array<std::shared_ptr<std::atomic<u32>>, MaxShaderStages> of;
+        ~CodeUse() {
+            Release();
+        }
+        void Take(const Shader::Info& info, size_t stage) {
+            of[stage] = info.code_users;
+            of[stage]->fetch_add(1, std::memory_order_relaxed);
+        }
+        void Release() {
+            for (auto& users : of) {
+                if (users) users->fetch_sub(1, std::memory_order_release);
+                users.reset();
+            }
+        }
+    } code_use;
     WaitingBuild waiting; ///< FIX-SGT-585: from when draws skip it until a worker starts it
     void SetAsync() {
         async = true;

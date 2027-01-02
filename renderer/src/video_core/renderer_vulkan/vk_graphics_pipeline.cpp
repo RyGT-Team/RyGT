@@ -861,7 +861,28 @@ GraphicsPipeline::GraphicsPipeline(
     // NEO-GTS-508: last in the list, and only in the fragment libraries and the whole pipeline:
     // the vertex input and pre-rasterization libraries (and their keys) stay as they were.
     const u32 pre_raster_dynamic_count = static_cast<u32>(dynamic_states.size());
-    if (sample_locations) {
+    // PERF-SGT-611: one build of a pixel shader for every sample count: the count, and whether the game's sample positions are taken,
+    // are set after the bind. Not where the targets' counts differ; and only for shaders written out smaller: the driver has none of
+    // those from before, while the ones players have stored would all be built again.
+    const bool open_positions_possible = instance.ArePositionsOpen() && !interpolates_at_sample;
+    const bool open_samples =
+        instance.AreSamplesOpen() && !instance.IsShaderObjectEnabled() && fragment_stage &&
+        ModuleIsSmall(modules[u32(Shader::SwStage::Fragment)]) && (!sample_locations || open_positions_possible) &&
+        !fs_info.SampleTable() && !fs_info.single_sample_barycentric &&
+        (key.depth_samples == 0 || key.depth_samples == key.num_samples) &&
+        std::ranges::all_of(std::span{key.color_samples}.first(key.num_color_attachments),
+                            [&](u8 samples) { return samples == 0 || samples == key.num_samples; });
+    open_positions = open_samples && open_positions_possible;
+    if (open_samples) {
+        dynamic_states.push_back(vk::DynamicState::eRasterizationSamplesEXT);
+        dynamic_states.push_back(vk::DynamicState::eSampleMaskEXT);
+        open_sample_count = raster_samples;
+    }
+    if (open_positions) {
+        dynamic_states.push_back(vk::DynamicState::eSampleLocationsEnableEXT);
+    }
+    const bool positions_state = sample_locations || open_positions;
+    if (positions_state) {
         dynamic_states.push_back(vk::DynamicState::eSampleLocationsEXT);
     }
 
@@ -1428,10 +1449,14 @@ GraphicsPipeline::GraphicsPipeline(
         .sampleLocationsEnable = VK_TRUE,
     };
     vk::PipelineMultisampleStateCreateInfo fragment_multisampling = sdata.multisampling;
-    if (sample_locations) {
+    if (positions_state) {
         output_sample_locations.pNext = output_multisampling.pNext;
         output_multisampling.pNext = &output_sample_locations;
         fragment_multisampling.pNext = &fragment_sample_locations;
+    }
+    if (open_samples) { // ignored, but the same in both libraries and in their keys
+        output_multisampling.rasterizationSamples = vk::SampleCountFlagBits::e1;
+        fragment_multisampling.rasterizationSamples = vk::SampleCountFlagBits::e1;
     }
 
     static_cast<void>(early_depth); // read by test builds only
@@ -1755,10 +1780,10 @@ GraphicsPipeline::GraphicsPipeline(
         }
         // Keep FS/fragment-output multisampling identical even without sample
         // shading. The old key could link a cached 1x FS library to 4x output.
-        AddFragmentMultisampleKey(fragment_key, sdata.multisampling);
+        AddFragmentMultisampleKey(fragment_key, fragment_multisampling);
         // NEO-GTS-508: a fragment library with custom sample locations is another library (also
         // keyed by its dynamic state list below).
-        fragment_key.Add(sample_locations);
+        fragment_key.Add(positions_state);
         fragment_key.Add(pipeline_rendering_ci.viewMask);
         // FIX-GT7-030: tessellated pipelines' libraries are not optimized (FIX-057): the others must
         // not draw with them.

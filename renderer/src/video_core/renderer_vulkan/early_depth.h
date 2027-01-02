@@ -226,13 +226,10 @@ inline vk::ShaderModule Choose(vk::Device device, vk::ShaderModule module, u64 p
         if (const auto found = g_twins.find(hash); found != g_twins.end() && (!found->second.discards || may_discard)) {
             Twin& twin = found->second;
             if (!twin.module && !twin.words.empty()) {
-                std::vector<u8> plain;
                 std::vector<u32> words;
-                const bool packed = Storage::Codec::IsCompressed(twin.words); // SPIR-V never begins like a frame
-                if (!packed || Storage::Codec::Decompress(twin.words, plain)) {
-                    const std::vector<u8>& bytes = packed ? plain : twin.words;
-                    words.resize(bytes.size() / sizeof(u32));
-                    std::memcpy(words.data(), bytes.data(), words.size() * sizeof(u32));
+                if (Storage::Codec::Decode(twin.words)) { // packed, or the words as they are
+                    words.resize(twin.words.size() / sizeof(u32));
+                    std::memcpy(words.data(), twin.words.data(), words.size() * sizeof(u32));
                 }
                 if (!words.empty()) {
                     const vk::ShaderModuleCreateInfo info = {

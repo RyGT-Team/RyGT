@@ -4438,6 +4438,7 @@ bool InterfacePatch(std::span<const u32> code, std::vector<u32>& out) {
             break;
         case 65:
         case 66: area[w[2]] = area[w[1]]; [[fallthrough]];
+        case 4427: // OpFmaKHR (PERF-SGT-606)
         case 12: case 61: case 80: case 81: case 86: case 103: case 112: case 124: case 127: case 129: case 131: case 133: case 136:
             if (function == entry && w[2] < made.size()) made[w[2]] = static_cast<u32>(at);
             if (on_heap && op == 61 && (plain.contains(w[1]) || deep.contains(w[1]))) (plain.contains(w[1]) ? plain_words : deep_words).insert(HeapWord(code, made, numbers, w[3]));

@@ -12,6 +12,7 @@
 #include <sirit/sirit.h>
 
 #include "shader_recompiler/backend/bindings.h"
+#include "shader_recompiler/backend/spirv/small_spirv.h"
 #include "shader_recompiler/bindless_rows.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/value.h"
@@ -52,6 +53,14 @@ public:
     ~EmitContext();
 
     Id Def(const IR::Value& value);
+
+    // PERF-SGT-606: no names unless they are wanted.
+    Id Name(Id target, std::string_view name) {
+        return small_parts & SmallSpirv::Names ? target : Sirit::Module::Name(target, name);
+    }
+    Id MemberName(Id type, u32 member, std::string_view name) {
+        return small_parts & SmallSpirv::Names ? type : Sirit::Module::MemberName(type, member, name);
+    }
 
     void DefineBufferProperties();
     void DefineAmdPerVertexAttribs();
@@ -202,6 +211,7 @@ public:
         if (Sirit::ValidId(flat_constants) && dword < info.srt_info.flattened_bufsize_dw) {
             if (const Id word = WideFlatWord(dword); Sirit::ValidId(word)) return word; // PERF-SGT-546
             // PERF-SGT-478: by address, unchecked: the binder uploads all flattened_bufsize_dw.
+            if (Sirit::ValidId(flat_read)) return OpFunctionCall(U32[1], flat_read, flat_constants, ConstU32(dword)); // PERF-SGT-606
             return OpLoad(U32[1],
                           OpAccessChain(physical_pointer_type_u32, flat_constants, u32_zero_value,
                                         ConstU32(dword)),
@@ -441,7 +451,21 @@ public:
     std::pair<Id, Id> BindlessTablePlace();
     /// Table word word (a u32 value, constant or not), read from the heap's window.
     Id BindlessTableWord(Id word);
+    /// One at a fixed place (PERF-SGT-606).
+    Id BindlessTableWordAt(u32 word);
+    void DefineHeapTables();
+    std::unordered_map<u32, Id> table_rows; ///< row: its place, made in main's first block
+    bool share_table_rows = false;          ///< while DefineBufferProperties loads the table's words there
+    /// PERF-SGT-606: functions that read a word of a buffer of the heap, checked as BufferPointer does. Made before main for what the
+    /// program reads often enough: (alias, flags as heap_buffers has them, function).
+    void DefineBufferReads(const IR::Program& program);
+    u32 BufferFlags(u32 handle) const;
+    std::vector<std::tuple<u32, u32, Id>> buffer_reads;
+    Id FlatConstantsPointerType();
+    Id flat_pointer_type{};
+    Id flat_read{}; ///< the same for a word of the flattened user data, by its pointer
     Id heap_tables{};
+    const u32 small_parts; ///< SmallSpirv::Part (PERF-SGT-606)
     Id BindlessHeapVariable(Id image_type, bool storage);
     /// The heap's storage-buffer array (binding 3) seen as alias's element type; NonWritable
     /// unless written, Coherent if written and coherent. Second: the element pointer type.

@@ -169,6 +169,14 @@ public:
     u32 SampleLocationSamples() const noexcept {
         return sample_location_samples;
     }
+    /// PERF-SGT-611: the sample count to set after each bind, when the pipeline leaves it open; else 0.
+    u32 OpenSamples() const noexcept {
+        return open_sample_count;
+    }
+    /// It leaves open whether it takes the game's sample positions.
+    bool OpenPositions() const noexcept {
+        return open_positions;
+    }
     /// NEO-GTS-511: the rasterization sample count.
     u32 RasterSamples() const noexcept {
         return pipeline_raster_samples;
@@ -371,6 +379,8 @@ private:
     bool uses_sample0_offsets{}; ///< NEO-GTS-513
     bool per_pixel_fallback{}; ///< NEO-GTS-511
     u32 pixel_rate_shading{}; ///< NEO-GTS-512
+    u32 open_sample_count{}; ///< PERF-SGT-611
+    bool open_positions{};   ///< PERF-SGT-611
 
     GraphicsPipelineKey key;
     u32 lds_emulation{};

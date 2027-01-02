@@ -1,9 +1,12 @@
+#include <map>
 #include "common/recoverable.h"
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/assert.h"
 #include "common/div_ceil.h"
+#include "shader_recompiler/ir/basic_block.h"
+#include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
@@ -80,7 +83,8 @@ void Name(EmitContext& ctx, Id object, std::string_view format_str, Args&&... ar
 EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_info_, Info& info_,
                          Bindings& binding_)
     : Sirit::Module(profile_.supported_spirv), info{info_}, runtime_info{runtime_info_},
-      profile{profile_}, hw_stage{info.hw_stage}, sw_stage{info.sw_stage}, binding{binding_} {
+      profile{profile_}, hw_stage{info.hw_stage}, sw_stage{info.sw_stage}, binding{binding_},
+      small_parts{SmallSpirv::WantedFor(info.pgm_hash)} {
     const bool lds_emulation = info.sw_stage == SwStage::TessellationControl &&
                                runtime_info.sw.tcs.lds_emulation != 0; // FIX-227
     const bool tes_dump = (info.sw_stage == SwStage::TessellationEval ||
@@ -91,7 +95,9 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
     } else {
         SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
     }
-    String(fmt::format("{:#x}", info.pgm_hash));
+    // PERF-SGT-610: the game has many copies of one shader under different hashes. With the hash in its words each was another shader for
+    // the driver, built anew. VR's changes look for it, and have it (SmallSpirv::Wanted).
+    if (!(small_parts & SmallSpirv::Names)) String(fmt::format("{:#x}", info.pgm_hash));
 
     AddCapability(spv::Capability::Shader);
     DefineArithmeticTypes();
@@ -278,6 +284,7 @@ void EmitContext::DefineBufferProperties() {
         // Left out: rows 0-1 unless a buffer takes the pointer path, a heap buffer's mode word,
         // and a mip fallback image's level words (read at word + lod where used).
         std::tie(bindless_table_slot, bindless_table_base) = BindlessTablePlace();
+        share_table_rows = true;
         direct_table_words.resize(SamplerWord(u32(info.samplers.size()))); // rows, slots
         const auto load = [&](u32 word) {
             if (word < direct_table_words.size()) {
@@ -310,6 +317,7 @@ void EmitContext::DefineBufferProperties() {
         for (u32 j = 0; j < info.samplers.size(); ++j) {
             load(SamplerWord(j));
         }
+        share_table_rows = false; // later ones may be in a block that does not come before every other
     }
     if (!profile.needs_buffer_offsets || profile.bindless) { // FEAT-SGT-082: exact addresses
         return;
@@ -1531,7 +1539,8 @@ Id EmitContext::DefineUfloatM5ToFloat32(u32 mantissa_bits, const std::string_vie
 // PERF-SGT-478: the flattened user data as an array behind their device address. The reads' offsets
 // are constants below flattened_bufsize_dw, and a draw or dispatch whose row has no address is not
 // recorded, so there is no bounds check.
-void EmitContext::DefineFlatConstants(u32 entry) {
+Id EmitContext::FlatConstantsPointerType() {
+    if (Sirit::ValidId(flat_pointer_type)) return flat_pointer_type;
     // (A length of its own: this type's decorations must not land on another u32 array's.)
     const Id words = TypeArray(U32[1], ConstU32(65536U));
     Decorate(words, spv::Decoration::ArrayStride, 4U);
@@ -1540,8 +1549,11 @@ void EmitContext::DefineFlatConstants(u32 entry) {
     MemberName(block, 0, "constants");
     MemberDecorate(block, 0, spv::Decoration::Offset, 0U);
     MemberDecorate(block, 0, spv::Decoration::NonWritable);
-    flat_constants = OpConvertUToPtr(TypePointer(spv::StorageClass::PhysicalStorageBuffer, block),
-                                     DirectTableAddress(entry));
+    return flat_pointer_type = TypePointer(spv::StorageClass::PhysicalStorageBuffer, block);
+}
+
+void EmitContext::DefineFlatConstants(u32 entry) {
+    flat_constants = OpConvertUToPtr(FlatConstantsPointerType(), DirectTableAddress(entry));
     Name(flat_constants, "flat_constants");
     if (wide_flat_rows.empty()) return;
     const Id rows = TypeArray(U32[4], ConstU32(16384U)); // PERF-SGT-546
@@ -1561,7 +1573,7 @@ Id EmitContext::DirectTableWord(u32 index) {
     }
     if (profile.bindless) {
         // FEAT-SGT-082: the stage's table, a uniform buffer window of the heap.
-        return BindlessTableWord(ConstU32(index));
+        return BindlessTableWordAt(index);
     }
     const auto& table = buffers[direct_table_index];
     const auto [id, pointer_type] = table.Alias(PointerType::U32);
@@ -1817,7 +1829,7 @@ std::pair<Id, Id> EmitContext::BindlessTablePlace() {
     return {slot, OpShiftRightLogical(U32[1], offset, ConstU32(4U))};
 }
 
-Id EmitContext::BindlessTableWord(Id word) {
+void EmitContext::DefineHeapTables() {
     if (!Sirit::ValidId(heap_tables)) {
         // The heap's binding 4: uniform buffers of 64 KB (a uvec4 array), one per window.
         const Id array_type = TypeArray(U32[4], ConstU32(4096U));
@@ -1834,11 +1846,101 @@ Id EmitContext::BindlessTableWord(Id word) {
         Name(heap_tables, "heap_tables");
         interfaces.push_back(heap_tables);
     }
+}
+
+Id EmitContext::BindlessTableWord(Id word) {
+    DefineHeapTables();
     const auto [slot, base] = BindlessTablePlace();
     const Id vec = OpIAdd(U32[1], base, OpShiftRightLogical(U32[1], word, ConstU32(2U)));
     const Id comp = OpBitwiseAnd(U32[1], word, ConstU32(3U));
     const Id pointer = TypePointer(spv::StorageClass::Uniform, U32[1]);
     return OpLoad(U32[1], OpAccessChain(pointer, heap_tables, slot, u32_zero_value, vec, comp));
+}
+
+Id EmitContext::BindlessTableWordAt(u32 word) {
+    if (!(small_parts & SmallSpirv::Table)) return BindlessTableWord(ConstU32(word));
+    DefineHeapTables();
+    const auto [slot, base] = BindlessTablePlace();
+    const u32 row = word / 4;
+    Id vec = base;
+    if (const auto it = table_rows.find(row); share_table_rows && it != table_rows.end()) {
+        vec = it->second;
+    } else if (row != 0) {
+        vec = OpIAdd(U32[1], base, ConstU32(row));
+        if (share_table_rows) table_rows.emplace(row, vec);
+    }
+    // The word itself stays in sight: HeapWord and OnHeap (ryty_vr_focus.cpp) know a picture by it.
+    const Id comp = OpBitwiseAnd(U32[1], ConstU32(word), ConstU32(3U));
+    const Id pointer = TypePointer(spv::StorageClass::Uniform, U32[1]);
+    return OpLoad(U32[1], OpAccessChain(pointer, heap_tables, slot, u32_zero_value, vec, comp));
+}
+
+u32 EmitContext::BufferFlags(u32 handle) const { // as BufferPointer asks BindlessBufferVariable for a read
+    const bool written = handle < info.buffers.size() && info.buffers[handle].is_written;
+    return (written ? 1u : 0u) | (written && buffers[handle].coherent ? 2u : 0u);
+}
+
+void EmitContext::DefineBufferReads(const IR::Program& program) {
+    if (!profile.bindless) return;
+    if ((small_parts & SmallSpirv::Flat) && std::ranges::any_of(info.buffers, [](const auto& buffer) { return buffer.buffer_type == BufferType::Flatbuf; }) &&
+        Sirit::ValidId(physical_pointer_type_u32)) {
+        u32 count = 0;
+        for (const IR::Block* const block : program.blocks) {
+            count += u32(std::ranges::count_if(block->Instructions(), [](const IR::Inst& inst) {
+                return inst.GetOpcode() == IR::Opcode::GetUserData || (inst.GetOpcode() == IR::Opcode::ReadConst && inst.Flags<u32>() != 0);
+            }));
+        }
+        if (count >= 8) { // the function takes some 35 words itself
+            const Id pointer_type = FlatConstantsPointerType();
+            flat_read = OpFunction(U32[1], spv::FunctionControlMask::MaskNone, TypeFunction(U32[1], pointer_type, U32[1]));
+            const Id from = OpFunctionParameter(pointer_type), word = OpFunctionParameter(U32[1]);
+            Decorate(from, spv::Decoration::Aliased);
+            AddLabel();
+            OpReturnValue(OpLoad(U32[1], OpAccessChain(physical_pointer_type_u32, from, u32_zero_value, word), spv::MemoryAccessMask::Aligned, 4u));
+            OpFunctionEnd();
+        }
+    }
+    if (!(small_parts & SmallSpirv::Reads)) return;
+    std::map<std::pair<u32, u32>, u32> reads; // (alias, flags): how many
+    for (const IR::Block* const block : program.blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            u32 count = 0;
+            PointerType alias = PointerType::U32;
+            switch (inst.GetOpcode()) {
+            case IR::Opcode::ReadConstBuffer:
+            case IR::Opcode::LoadBufferU32: count = 1; break;
+            case IR::Opcode::LoadBufferU32x2: count = 2; break;
+            case IR::Opcode::LoadBufferU32x3: count = 3; break;
+            case IR::Opcode::LoadBufferU32x4: count = 4; break;
+            case IR::Opcode::LoadBufferF32: count = 1, alias = PointerType::F32; break;
+            case IR::Opcode::LoadBufferF32x2: count = 2, alias = PointerType::F32; break;
+            case IR::Opcode::LoadBufferF32x3: count = 3, alias = PointerType::F32; break;
+            case IR::Opcode::LoadBufferF32x4: count = 4, alias = PointerType::F32; break;
+            default: continue;
+            }
+            if (!inst.Arg(0).IsImmediate()) continue;
+            const u32 handle = inst.Arg(0).U32();
+            if (handle < buffers.size() && BindlessBufferIsDescriptor(handle)) reads[{u32(alias), BufferFlags(handle)}] += count;
+        }
+    }
+    for (const auto& [kind, count] : reads) {
+        if (count < 3) continue; // the function takes some 65 words itself
+        const auto [alias, flags] = kind;
+        const Id type = PointerType(alias) == PointerType::U32 ? U32[1] : F32[1];
+        const auto [variable, pointer_type] = BindlessBufferVariable(PointerType(alias), (flags & 1) != 0, (flags & 2) != 0);
+        const Id function = OpFunction(type, spv::FunctionControlMask::MaskNone, TypeFunction(type, U32[1], U32[1], U32[1], U32[1]));
+        const Id slot = OpFunctionParameter(U32[1]), start = OpFunctionParameter(U32[1]);
+        const Id size = OpFunctionParameter(U32[1]), index = OpFunctionParameter(U32[1]);
+        AddLabel();
+        const Id byte = OpShiftLeftLogical(U32[1], index, ConstU32(2U));
+        const Id end = OpIAdd(U32[1], byte, ConstU32(4U));
+        const Id in_bounds = OpLogicalAnd(U1[1], OpULessThanEqual(U1[1], end, size), OpUGreaterThanEqual(U1[1], end, byte));
+        const Id element = OpShiftRightLogical(U32[1], OpIAdd(U32[1], start, byte), ConstU32(2U));
+        const Id at = OpSelect(U32[1], in_bounds, element, ConstU32(0xFFFFFFFFu));
+        OpReturnValue(OpLoad(type, OpAccessChain(pointer_type, variable, slot, u32_zero_value, at)));
+        OpFunctionEnd();
+        buffer_reads.emplace_back(alias, flags, function);
+    }
 }
 
 std::pair<u32, Id> EmitContext::PhysicalElement(PointerType alias) {
@@ -1879,6 +1981,14 @@ bool EmitContext::BindlessWalks(u32 handle) const {
 // heaviest compute shader has 249 such reads, and next to no draw binds a guest address). Each arm
 // loads for itself, as there: the form whose walk the driver was seen to skip.
 Id EmitContext::BufferRead(u32 handle, PointerType alias, Id index, Id type) {
+    if (profile.bindless && !buffer_reads.empty() && BindlessBufferIsDescriptor(handle)) { // PERF-SGT-606
+        const u32 flags = BufferFlags(handle);
+        for (const auto& [kind, have, function] : buffer_reads) {
+            if (kind != u32(alias) || have != flags) continue;
+            const u32 entry = TableEntry(handle);
+            return OpFunctionCall(type, function, DirectTableWord(entry), DirectTableWord(entry + 1), DirectTableWord(entry + 2), index);
+        }
+    }
     if (!BindlessWalks(handle) || !BindlessWalkBranchEnabled()) {
         return BufferLoad(BufferPointer(handle, alias, index, false), type);
     }

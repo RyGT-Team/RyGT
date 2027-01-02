@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PERF-SGT-441: the shader store's zstd frames, and the blobs written before them.
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <vector>
 #include <gtest/gtest.h>
 
@@ -69,9 +71,8 @@ TEST(ShaderStoreCodec, ATornFrameIsRefused) {
     EXPECT_FALSE(Codec::Decode(longer));
     auto edited = frame;
     edited[edited.size() / 2] ^= 0xff;
-    std::vector<std::uint8_t> out;
     // An edited frame either fails or (without a checksum) must at least keep its size.
-    if (Codec::Decompress(edited, out)) EXPECT_EQ(out.size(), 25000u * 4);
+    if (Codec::Decode(edited)) EXPECT_EQ(edited.size(), 25000u * 4);
 }
 
 TEST(ShaderStoreCodec, AFrameWordsDontFitIsRefused) {
@@ -118,3 +119,46 @@ TEST(ShaderStoreCodec, RefreshComparesWhatTheFileHolds) {
 }
 
 } // namespace
+
+// PERF-SGT-608
+TEST(ShaderStoreCodec, SpirvSortedAndBack) {
+    namespace Codec = Storage::Codec;
+    const auto op = [](std::uint32_t words, std::uint32_t code) { return words << 16 | code; };
+    std::vector<std::uint32_t> spirv{0x07230203, 0x00010600, 0, 90, 0, op(2, 17), 1, op(4, 21), 5, 32, 0, op(4, 43), 5, 6, 0xfffffffe, op(4, 74), 80, 20, 7,
+                                     op(5, 54), 2, 4, 0, 3, op(2, 248), 10};
+    for (std::uint32_t i = 0; i < 400; ++i) spirv.insert(spirv.end(), {op(5, 128), 5, 20 + i, i ? 19 + i : 6, 6});
+    spirv.insert(spirv.end(), {op(3, 62), 0xffffffff, 1, op(1, 253), op(1, 56)});
+    const std::span<const std::uint8_t> bytes{reinterpret_cast<const std::uint8_t*>(spirv.data()), spirv.size() * 4};
+    const auto sorted = Codec::SortSpirv(bytes);
+    ASSERT_FALSE(sorted.empty());
+    EXPECT_LT(sorted.size(), bytes.size() / 2);
+    std::vector<std::uint8_t> back;
+    ASSERT_TRUE(Codec::UnsortSpirv(sorted, back));
+    EXPECT_TRUE(std::ranges::equal(back, bytes));
+
+    auto stored = Codec::Encode(spirv, 3);
+    std::vector<std::uint8_t> plain;
+    ASSERT_TRUE(Codec::Decompress(stored, plain));
+    EXPECT_TRUE(Codec::IsSorted(plain));
+    ASSERT_TRUE(Codec::Decode(stored));
+    EXPECT_TRUE(std::ranges::equal(stored, bytes));
+
+    for (std::size_t cut = 0; cut < sorted.size(); cut += 7) { // torn anywhere
+        EXPECT_FALSE(Codec::UnsortSpirv(std::span{sorted}.first(cut), back)) << cut;
+    }
+    for (std::size_t i = 0; i < sorted.size(); ++i) { // wrong anywhere: refused or other words, never read past its end
+        auto wrong = sorted;
+        wrong[i] ^= 0x5a;
+        (void)Codec::UnsortSpirv(wrong, back);
+    }
+}
+
+TEST(ShaderStoreCodec, OnlyWholeSpirvIsSorted) {
+    namespace Codec = Storage::Codec;
+    const auto sort = [](const std::vector<std::uint32_t>& words) { return Codec::SortSpirv({reinterpret_cast<const std::uint8_t*>(words.data()), words.size() * 4}); };
+    EXPECT_TRUE(sort({}).empty());
+    EXPECT_TRUE(sort({1, 2, 3, 4, 5, 1u << 16 | 56}).empty()) << "a .meta";
+    EXPECT_TRUE(sort({0x07230203, 0, 0, 9, 0, 3u << 16 | 62, 1}).empty()) << "cut short";
+    EXPECT_TRUE(sort({0x07230203, 0, 0, 9, 0, 0}).empty());
+    EXPECT_FALSE(sort({0x07230203, 0, 0, 9, 0, 1u << 16 | 56}).empty());
+}

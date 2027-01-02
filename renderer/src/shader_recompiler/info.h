@@ -168,6 +168,8 @@ struct Info : InfoPersistent {
     // FIX-SGT-411: translated in this session for a draw because the shader store had no match
     // (not read from the store, the manifest or the precompile). Outside the serialized POD.
     bool new_this_session{};
+    /// PERF-SGT-607: the pipeline builds that still need its module; its copies count with it.
+    std::shared_ptr<std::atomic<u32>> code_users = std::make_shared<std::atomic<u32>>(0);
 
     ReadConstType readconst_types{};
     CopyShaderData gs_copy_data;

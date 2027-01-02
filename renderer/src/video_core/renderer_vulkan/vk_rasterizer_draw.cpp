@@ -461,6 +461,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, bool world_hud) {
         if (pipeline->SampleLocationSamples() != 0) {
             DynState().ResendSampleLocations(cmdbuf); // NEO-GTS-508
         }
+        if (const u32 samples = pipeline->OpenSamples(); samples != 0) { // PERF-SGT-611
+            cmdbuf.SetSamples(static_cast<vk::SampleCountFlagBits>(samples), pipeline->OpenPositions(), pipeline->SampleLocationSamples() != 0);
+        }
 
         if (quad_triangles) {
             // Non-indexed quads index from 0 with the first vertex as the vertex offset, which
@@ -795,6 +798,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
     if (pipeline->SampleLocationSamples() != 0) {
         DynState().ResendSampleLocations(cmdbuf); // NEO-GTS-508
+    }
+    if (const u32 samples = pipeline->OpenSamples(); samples != 0) { // PERF-SGT-611
+        cmdbuf.SetSamples(static_cast<vk::SampleCountFlagBits>(samples), pipeline->OpenPositions(), pipeline->SampleLocationSamples() != 0);
     }
 
     if (is_indexed) {

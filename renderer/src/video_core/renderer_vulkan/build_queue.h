@@ -70,6 +70,9 @@ private:
     std::atomic<bool> held{};
 };
 
+/// PERF-SGT-607: pipeline builds done since the start: when modules may have become idle.
+inline std::atomic<u64> g_builds_finished{0};
+
 /// FIX-SGT-585: builds of skipped draws that no worker has started yet, all together.
 inline std::atomic<u32> g_waiting_builds{0};
 

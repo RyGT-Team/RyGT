@@ -289,6 +289,30 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
         info.hw.fs.en_flags = regs.ps_input_ena;
         info.hw.fs.addr_flags = regs.ps_input_addr;
         info.hw.fs.num_inputs = regs.num_interp;
+        // PERF-SGT-611: with one sample a pixel, its position is the pixel's centre: a shader that reads at the sample is then the one that
+        // reads at the centre (the same registers), and that is how it is translated where it runs once per pixel with several samples
+        // (NEO-GT7-005): the same words, so one build serves both. Only where that rule holds (NVIDIA in the PS4 Pro mode): elsewhere,
+        // as on AMD, draws with several samples take the words that read at the sample, and so must the ones with one.
+        const bool centre_with_several = Libraries::Kernel::sceKernelIsNeoMode() != 0 && instance.IsMixedDepthSamplesSupported() &&
+                                         !instance.IsMixedAnySamplesSupported();
+        if (instance.AreSamplesOpen() && centre_with_several && info.hw.fs.addr_flags.persp_sample_ena &&
+            !info.hw.fs.addr_flags.persp_center_ena && !info.hw.fs.en_flags.persp_center_ena) {
+            u32 raster = S().graphics_key.num_samples; // the depth's, at this point
+            // As in the pipeline's key: no colour target counts while colour output is off.
+            const bool no_colour = regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
+            for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !no_colour; ++cb) {
+                const auto& col_buf = regs.color_buffers[cb];
+                if (col_buf && regs.color_target_mask.GetMask(cb) != 0) {
+                    raster = std::max<u32>(raster, col_buf.NumSamples());
+                }
+            }
+            if (raster <= 1) {
+                info.hw.fs.addr_flags.persp_sample_ena = 0;
+                info.hw.fs.addr_flags.persp_center_ena = 1;
+                info.hw.fs.en_flags.persp_center_ena = info.hw.fs.en_flags.persp_sample_ena;
+                info.hw.fs.en_flags.persp_sample_ena = 0;
+            }
+        }
         // FIX-419-GTS (follows FIX-GT7-061): the launcher's opt-in, off when unset.
         READ_ONCE(bool, direct_barycentric_requested_once);
         const bool direct_barycentric_requested = direct_barycentric_requested_once([&] { return SingleSampleBarycentricRequested(); });

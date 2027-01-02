@@ -22,6 +22,8 @@
 #include "common/func_traits.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
+#include "shader_recompiler/backend/spirv/small_spirv_maths.h"
+#include "shader_recompiler/backend/spirv/small_spirv_repeats.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/basic_block.h"
@@ -907,12 +909,21 @@ std::vector<u32> EmitSPIRV(const Profile& device_profile, const RuntimeInfo& run
     }
     EmitContext ctx{profile, runtime_info, program.info, binding};
     ctx.PlanWideConstants(program); // PERF-SGT-546
+    ctx.DefineBufferReads(program); // PERF-SGT-606
     const Id main{DefineMain(ctx, program)};
     DefineEntryPoint(program.info, ctx, main);
     SetupCapabilities(program.info, profile, runtime_info, ctx);
     SetupFloatMode(ctx, profile, runtime_info, main);
     PatchPhiNodes(program, ctx);
     std::vector<u32> code = ctx.Assemble();
+    if (ctx.small_parts & SmallSpirv::Repeats) { // PERF-SGT-606; the group comes last
+        SmallSpirv::JoinRepeats(code);
+        SmallSpirv::Maths::Run(code, ctx.small_parts, profile.nvidia); // PERF-SGT-610
+        SmallSpirv::DropUnused(code);
+    }
+    if ((ctx.small_parts & SmallSpirv::ShortFma) && profile.short_fma) SmallSpirv::ShortenFma(code);
+    if (ctx.small_parts & SmallSpirv::Decorations) SmallSpirv::GroupNoContraction(code);
+    if (ctx.small_parts != 0) SmallSpirv::MarkSmall(code); // FIX-SGT-612
     if (profile.bindless && Common::BindlessDumpOn()) {
         // FEAT-SGT-082 diagnosis: each bindless module once, for spirv-val.
         static std::mutex dump_mutex;

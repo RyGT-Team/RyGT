@@ -27,6 +27,8 @@ void ForgetModuleCode(vk::Device device, vk::ShaderModule module);
 /// records it; a module made another way is recorded with RememberModuleHash.
 void RememberModuleHash(vk::ShaderModule module, std::span<const u32> code);
 u64 ModuleHash(vk::ShaderModule module);
+/// PERF-SGT-611: whether its words were written out smaller (SmallSpirv::IsSmall).
+bool ModuleIsSmall(vk::ShaderModule module);
 float InterfaceWhiteNits(); // FIX-GT7-302: matches the guest interface shader patch.
 void ClearModuleCode(vk::Device device);
 

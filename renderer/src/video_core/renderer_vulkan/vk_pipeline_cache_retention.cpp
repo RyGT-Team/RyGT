@@ -22,6 +22,14 @@ std::optional<bool> PlayBuildMemorySetting() {
     }();
     return setting;
 }
+/// PERF-SGT-607 (SHADGT_UNLOAD_SHADERS_S): how long after a draw last asked for a shader its module goes; 0: with its pipelines only.
+std::chrono::seconds UnloadAfter() {
+    static const std::chrono::seconds after = [] {
+        const char* const env = std::getenv("SHADGT_UNLOAD_SHADERS_S");
+        return std::chrono::seconds{env && *env ? std::max<long long>(0, std::strtoll(env, nullptr, 10)) : 30};
+    }();
+    return after;
+}
 bool PlayBuildMemory() {
     return PlayBuildMemorySetting().value_or(false);
 }
@@ -260,6 +268,7 @@ void PipelineCache::TrimUnusedPipelines() {
         stored_released_at = now;
         ReleaseIdleStoredModules();
     }
+    if (!in_race) UnloadBuiltModules(now); // PERF-SGT-607
     // Modules only in a later pass than the last retirement: the cleanup worker is FIFO, so they
     // are destroyed after the pipelines and stage libraries built from them.
     if (retired.empty() && prewarm_settle_queue.empty() && !prewarm_settle_dirty &&
@@ -556,6 +565,85 @@ void PipelineCache::ReleaseIdleStoredModules() {
             }
         });
     });
+}
+
+// PERF-SGT-607: modules whose builds are done and that no draw has asked for lately go, though pipelines made of them stay: those
+// don't need them. The programs are gone through a millisecond at a time, a round at most every 5 s and only after builds; all at
+// once 12,000 took 55 ms under the lookup lock. Lookup mutex held.
+void PipelineCache::UnloadBuiltModules(std::chrono::steady_clock::time_point now) {
+    const std::chrono::steady_clock::duration keep = UnloadAfter();
+    if (keep.count() == 0 || instance.IsShaderObjectEnabled()) return; // shader objects are made of them at a draw
+    // A patched module is not what the store has, and an archive is still being written.
+    if (EmulatorSettings.IsPatchShaders() || EmulatorSettings.IsPipelineCacheArchived()) return;
+    auto& round = unload_round;
+    const auto start = std::chrono::steady_clock::now();
+    if (round.next >= round.programs.size()) {
+        const u64 finished = g_builds_finished.load(std::memory_order_relaxed);
+        // What was asked for too lately last time is looked at once more, without new builds.
+        if ((finished == round.builds && !round.again) || now - round.begun < std::chrono::seconds{5}) return;
+        round.builds = finished, round.begun = now, round.next = 0, round.again = false;
+        round.programs.clear();
+        round.programs.reserve(program_cache.size());
+        for (const auto& [hash, program] : program_cache) round.programs.push_back(hash);
+    }
+    const auto& store = Storage::DataBase::Instance();
+    std::vector<vk::ShaderModule> doomed;
+    for (size_t steps = 0; round.next < round.programs.size(); ++steps) {
+        if (steps % 16 == 15 && std::chrono::steady_clock::now() - start >= std::chrono::milliseconds{1}) break;
+        const size_t pgm_hash = round.programs[round.next++];
+        const auto it = program_cache.find(pgm_hash);
+        if (it == program_cache.end() || !it->second || TranslatedEverySession(pgm_hash)) continue;
+        auto& program = *it->second;
+        bool changed = false;
+        for (size_t perm_idx = 0; perm_idx < program.modules.size(); ++perm_idx) {
+            auto& permutation = program.modules[perm_idx];
+            const auto* info = permutation.info.get();
+            // Compute pipelines are few, and their jobs keep the module at hand.
+            if (!permutation.module || permutation.stored || !info || info->sw_stage == Shader::SwStage::Compute) continue;
+            const auto asked = permutation.asked == std::chrono::steady_clock::time_point{} ? std::nullopt : std::optional{permutation.asked};
+            if (!ModuleMayGo(info->code_users->load(std::memory_order_acquire) != 0, asked, now, keep)) {
+                round.again = true;
+                continue;
+            }
+            if (seen_pins.contains(info) || std::ranges::find(S().infos, info) != S().infos.end()) continue;
+            if (!permutation.reloadable && // translated in this session: once the other thread has written it
+                (!store.Exists(Storage::BlobType::ShaderBinary, fmt::format("{:#018x}_{}", pgm_hash, perm_idx)) ||
+                 !store.Exists(Storage::BlobType::ShaderMeta, fmt::format("{:#018x}", HashCombine(pgm_hash, perm_idx))))) {
+                continue;
+            }
+            doomed.push_back(permutation.module);
+            permutation.module = nullptr;
+            permutation.stored = permutation.unloaded = true;
+            permutation.reloadable = false;
+            permutation.inputs.valid = false;
+            changed = true;
+        }
+        if (changed) {
+            program.match_memo.valid = false;
+            program.ahead_memo.valid = false;
+            program.last_match = program.ahead_last_match = ~size_t{0};
+        }
+    }
+    const auto took = std::chrono::steady_clock::now() - start;
+    round.longest = std::max(round.longest, took);
+    if (const u64 before = modules_unloaded; (modules_unloaded += doomed.size()) / 2048 != before / 2048) {
+        LOG_INFO(Render_Vulkan, "PERF-SGT-607: {} shader modules let go of once their pipelines were built; draws needed {} again, {:.2f} ms each; longest step {:.1f} ms",
+                 modules_unloaded, modules_back, modules_back ? modules_back_us / 1000.0 / modules_back : 0.0, std::chrono::duration<double, std::milli>(round.longest).count());
+    }
+    if (doomed.empty()) return;
+    const vk::Device device = instance.GetDevice();
+    scheduler.DeferOperation([device, doomed = std::move(doomed)]() mutable {
+        PipelineRetirementWorker().Enqueue([device, doomed = std::move(doomed)] {
+            for (const auto module : doomed) {
+                DestroyModule(device, module); // FIX-SGT-609: on AMD once no library of it is left, its driver reads it again
+            }
+        });
+    });
+}
+
+void PipelineCache::NoteModuleBack(std::chrono::steady_clock::duration took) {
+    ++modules_back;
+    modules_back_us += u64(std::chrono::duration_cast<std::chrono::microseconds>(took).count());
 }
 
 // FIX-GTS-468: once the splash precompile is done, its pipelines that no draw has used, beyond

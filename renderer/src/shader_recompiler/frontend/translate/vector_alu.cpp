@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "shader_recompiler/backend/spirv/small_spirv.h"
 #include "shader_recompiler/frontend/opcodes.h"
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/attribute.h"
@@ -884,7 +885,10 @@ void Translator::V_CVT_PKRTZ_F16_F32(const GcnInst& inst) {
     // +-65504 instead of +-Inf (LLVM folds amdgcn.cvt.pkrtz(65535.0) to 65504).
     // PackHalf2x16 has no defined rounding mode, so first truncate each value to one that
     // f16 represents exactly; the pack is then exact on any host.
+    // PERF-SGT-610: 17 steps for each part of a colour, for its last bit. Without them the pack rounds as the host does.
+    const bool host_rounds = (Backend::SPIRV::SmallSpirv::Wanted() & Backend::SPIRV::SmallSpirv::HalfFloats) != 0;
     const auto truncate_to_f16 = [&](const IR::F32& value) {
+        if (host_rounds) return value;
         const IR::U32 bits{ir.BitCast<IR::U32>(value)};
         const IR::U32 sign{ir.BitwiseAnd(bits, ir.Imm32(0x80000000u))};
         const IR::U32 exponent{ir.BitFieldExtract(bits, ir.Imm32(23u), ir.Imm32(8u))};

@@ -30,6 +30,7 @@
 #include "core/libraries/kernel/process.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/spirv_check.h"
 #include "video_core/renderer_vulkan/buffer_families.h"
 #include "video_core/renderer_vulkan/card_writes.h"
 #include "video_core/renderer_vulkan/address_labels.h"
@@ -624,6 +625,13 @@ bool Instance::CreateDevice() {
     // Optional
     maintenance_5 = add_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
     maintenance_8 = add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
+    { // PERF-SGT-606: not for a card that only plays another one
+        const auto chain = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceShaderFmaFeaturesKHR>();
+        const char* const simulated = std::getenv("SHADGT_SIMULATE_GPU");
+        short_fma = !(simulated && *simulated) && chain.get<vk::PhysicalDeviceShaderFmaFeaturesKHR>().shaderFmaFloat32 && add_extension(VK_KHR_SHADER_FMA_EXTENSION_NAME);
+        g_short_fma.store(short_fma, std::memory_order_relaxed);
+        LOG_INFO(Render_Vulkan, "PERF-SGT-606: multiply-adds by OpFmaKHR: {}", short_fma ? "yes" : "no");
+    }
     // PERF-210 (SHADGT_ANTI_LAG=1): AMD Anti-Lag, see AntiLagUpdate.
     if (const char* env = std::getenv("SHADGT_ANTI_LAG"); env && env[0] == '1') {
         const auto chain = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
@@ -774,6 +782,12 @@ bool Instance::CreateDevice() {
             feature_chain.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
         LOG_INFO(Render_Vulkan, "- extendedDynamicState3ColorWriteMask: {}",
                  dynamic_state_3_features.extendedDynamicState3ColorWriteMask);
+        // PERF-SGT-611: in GT7, where it was tested; not with a headset.
+        const char* const open = std::getenv("SHADGT_OPEN_SAMPLES");
+        open_samples = (open && *open ? open[0] != '0' : Common::IsGt7()) && !Common::VrAsked() &&
+                       dynamic_state_3_features.extendedDynamicState3RasterizationSamples &&
+                       dynamic_state_3_features.extendedDynamicState3SampleMask;
+        LOG_INFO(Render_Vulkan, "PERF-SGT-611: one pixel shader build for every sample count: {}", open_samples ? "yes" : "no");
     }
     custom_border_color = add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     depth_clip_control = add_extension(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
@@ -1647,8 +1661,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT{
             .extendedDynamicState3DepthClampEnable = shader_object,
             .extendedDynamicState3PolygonMode = shader_object,
-            .extendedDynamicState3RasterizationSamples = shader_object,
-            .extendedDynamicState3SampleMask = shader_object,
+            .extendedDynamicState3RasterizationSamples = shader_object || open_samples,
+            .extendedDynamicState3SampleMask = shader_object || open_samples,
+            .extendedDynamicState3SampleLocationsEnable = ArePositionsOpen(),
             .extendedDynamicState3AlphaToCoverageEnable = shader_object,
             .extendedDynamicState3LogicOpEnable = shader_object,
             .extendedDynamicState3ColorBlendEnable = shader_object,
@@ -1698,6 +1713,9 @@ bool Instance::CreateDevice() {
         },
         vk::PhysicalDeviceMaintenance8FeaturesKHR{
             .maintenance8 = true,
+        },
+        vk::PhysicalDeviceShaderFmaFeaturesKHR{
+            .shaderFmaFloat32 = true,
         },
         vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT{
             .attachmentFeedbackLoopLayout = true,
@@ -1839,6 +1857,9 @@ bool Instance::CreateDevice() {
     }
     if (!maintenance_8) {
         device_chain.unlink<vk::PhysicalDeviceMaintenance8FeaturesKHR>();
+    }
+    if (!short_fma) {
+        device_chain.unlink<vk::PhysicalDeviceShaderFmaFeaturesKHR>();
     }
     if (!attachment_feedback_loop) {
         device_chain.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>();
