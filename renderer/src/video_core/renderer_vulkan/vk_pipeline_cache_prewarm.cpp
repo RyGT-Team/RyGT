@@ -1113,6 +1113,57 @@ bool PipelineCache::IsGt7ThumbnailDraw(const AmdGpu::Regs& regs) {
 #endif
 }
 
+// FIX-GT7-1313: GT7's livery editor reads some of its pictures back with the CPU: where on the body
+// a decal goes, the livery's own pictures (4096x4096) for the design's file, and the design's small
+// picture. In the editor only these targets are linear. Each is drawn once or a few times, so a
+// draw left out while its pipeline builds is never made good: a decal that does not show, a design
+// saved without it. The one-off rules do not cover it: menus slower than 52 frames a second count
+// as in play (FIX-GTS-516), where a one-off draw waits 12 ms at most. So, out of races, a draw into
+// a linear target waits for its pipeline. The car for the small picture is drawn into ordinary
+// targets many frames in a row, just after the livery's pictures: these make every draw wait for
+// 300 frames. SHADGT_LIVERY_SAVE_WAIT=0: as before.
+bool PipelineCache::IsGt7ReadBackDraw(const AmdGpu::Regs& regs) {
+#ifdef RYTY_GPU
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADGT_LIVERY_SAVE_WAIT");
+        return !(env && env[0] == '0') && Common::IsGt7();
+    }();
+    if (!enabled || RytyGtsInRace()) {
+        return false;
+    }
+    static std::atomic<u64> all_wait_until{0};
+    const u64 frames = Common::GetGameFrameTotals().frames;
+    if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Normal) {
+        for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+            const auto& color = regs.color_buffers[cb];
+            if (!color || regs.color_target_mask.GetMask(cb) == 0 || color.IsTiled()) {
+                continue;
+            }
+            if (color.Pitch() == 4096 && color.Height() == 4096 &&
+                all_wait_until.exchange(frames + 300, std::memory_order_relaxed) <= frames) {
+                LOG_INFO(Render_Vulkan, "GT7 saves a livery: every draw waits for its pipeline");
+            }
+            return true;
+        }
+        // The car's body, 32x32 pixels around the place a decal goes to, drawn once and then copied
+        // into a linear target.
+        const auto& vp = regs.viewports[0];
+        const auto& first = regs.color_buffers[0];
+        const auto& second = regs.color_buffers[1];
+        if (vp.xscale == 16.f && vp.yscale == -16.f && regs.depth_buffer.DepthValid() && first &&
+            second && regs.color_target_mask.GetMask(0) != 0 &&
+            regs.color_target_mask.GetMask(1) != 0 &&
+            first.GetDataFmt() == AmdGpu::DataFormat::Format16_16_16_16 &&
+            second.GetDataFmt() == AmdGpu::DataFormat::Format16_16_16_16) {
+            return true;
+        }
+    }
+    return frames < all_wait_until.load(std::memory_order_relaxed);
+#else
+    return false;
+#endif
+}
+
 bool PipelineCache::OneOffBounded() const {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_ONE_OFF_BOUNDED");

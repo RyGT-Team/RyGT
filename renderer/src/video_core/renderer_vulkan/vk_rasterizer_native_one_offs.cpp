@@ -703,7 +703,7 @@ bool NativeRenderer::DrawMustNotSkip(const AmdGpu::Regs& regs) {
     one_off_kept_shadow = false;   // FIX-GT7-153
     one_off_kept_shadow_first = false;
     // FIX-GT7-913
-    if (PipelineCache::IsGt7ThumbnailDraw(regs)) {
+    if (PipelineCache::IsGt7ThumbnailDraw(regs) || PipelineCache::IsGt7ReadBackDraw(regs)) {
         one_off_photo_output = true;
         return true;
     }
